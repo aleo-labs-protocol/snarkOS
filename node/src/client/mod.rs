@@ -466,18 +466,9 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                         };
                         // Check if the state root is in the ledger.
                         if !_node.ledger().contains_state_root(&state_root).unwrap_or(false) {
-                            debug!("Failed to find global state root for deployment from peer_ip {peer_ip}, propagating anyway");
-                            // Propagate the `UnconfirmedTransaction`.
-                            _node.propagate(Message::UnconfirmedTransaction(serialized), &[peer_ip]);
-                            #[cfg(feature = "metrics")]
-                            snarkos_node_metrics::increment_counter_1(
-                                snarkos_node_metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED,
-                                "site",
-                                "client_unverified",
-                            );
+                            debug!("Failed to find global state root for deployment from peer_ip {peer_ip}, dropping");
                             _node.num_verifying_deploys.fetch_sub(1, Relaxed);
                             return;
-                            // Also skip the `check_transaction_basic` call if it is already propagated.
                         }
                         // Check the deployment.
                         #[cfg(feature = "metrics")]
@@ -553,18 +544,11 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
 
                         for state_root in state_roots {
                             if !_node.ledger().contains_state_root(&state_root).unwrap_or(false) {
-                                debug!("Failed to find global state root for execution from peer_ip {peer_ip}, propagating anyway");
-                                // Propagate the `UnconfirmedTransaction`.
-                                _node.propagate(Message::UnconfirmedTransaction(serialized), &[peer_ip]);
-                                #[cfg(feature = "metrics")]
-                                snarkos_node_metrics::increment_counter_1(
-                                    snarkos_node_metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED,
-                                    "site",
-                                    "client_unverified",
+                                debug!(
+                                    "Failed to find global state root for execution from peer_ip {peer_ip}, dropping"
                                 );
                                 _node.num_verifying_executions.fetch_sub(1, Relaxed);
                                 return;
-                                // Also skip the `check_transaction_basic` call if it is already propagated.
                             }
                         }
                         // Check the execution.
