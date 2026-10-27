@@ -280,7 +280,7 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Validator<N, C> {
         transaction: Transaction<N>,
     ) -> bool {
         // Add the unconfirmed transaction to the memory pool.
-        if let Err(error) = self.consensus.add_unconfirmed_transaction(transaction).await {
+        if let Err(error) = self.consensus.add_unconfirmed_transaction(transaction, || {}).await {
             trace!("[UnconfirmedTransaction] {error}");
             return true; // Maintain the connection.
         }
