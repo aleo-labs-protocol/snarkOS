@@ -189,17 +189,14 @@ impl VerificationLane {
 
     /// Rejects immediately when this lane's queue is already full.
     pub(crate) async fn acquire(&self) -> Result<VerificationSlot, RestError> {
-        let queued = self
-            .queued
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| RestError::too_many_requests(anyhow::anyhow!("Too many verifications in progress")))?;
-        let concurrent = self
-            .concurrent
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| RestError::too_many_requests(anyhow::anyhow!("Too many verifications in progress")))?;
+        let queued = self.queued.clone().try_acquire_owned().map_err(|_| {
+            RestError::too_many_requests(anyhow::anyhow!("Too many verifications in progress"))
+                .with_code(codes::VERIFICATION_BUSY)
+        })?;
+        let concurrent = self.concurrent.clone().acquire_owned().await.map_err(|_| {
+            RestError::too_many_requests(anyhow::anyhow!("Too many verifications in progress"))
+                .with_code(codes::VERIFICATION_BUSY)
+        })?;
         Ok(VerificationSlot { _queued: queued, _concurrent: concurrent })
     }
 }
@@ -327,8 +324,8 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             .allow_origin(Any)
             .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
             .allow_headers([CONTENT_TYPE])
-            // Let browser clients read the v1 deprecation notice.
-            .expose_headers([DEPRECATION, LINK]);
+            // Let browser clients read the v1 deprecation notice, and how a broadcast transaction was admitted.
+            .expose_headers([DEPRECATION, LINK, routes::ADMISSION]);
 
         // Prepare the rate limiting setup.
         let governor_config = GovernorConfigBuilder::default()
@@ -827,15 +824,18 @@ mod route_tests {
     use super::*;
     use snarkos_node_bft_ledger_service::MockLedgerService;
     use snarkos_node_network::ConnectionMode;
-    use snarkos_node_router::test_helpers::{TestRouter, client, sample_genesis_block};
+    use snarkos_node_router::{
+        Outbound,
+        test_helpers::{TestRouter, client, sample_genesis_block},
+    };
     use snarkvm::{
         ledger::{
-            block::{Header, Transactions},
+            block::{Execution, Header, Transaction, Transactions},
             committee::test_helpers::sample_committee,
             store::{StorageMode, helpers::memory::ConsensusMemory},
             test_helpers::sample_genesis_committee,
         },
-        prelude::{MainnetV0, PrivateKey, Program, Transaction},
+        prelude::{MainnetV0, PrivateKey, Program},
         utilities::TestRng,
     };
 
@@ -1608,6 +1608,89 @@ mod route_tests {
 
         // The waiter returns the height-1 body instead of rebuilding.
         assert_eq!(body.unwrap(), built);
+    }
+
+    /// Posts `body` to `transaction/broadcast` on v2, with the given query string.
+    async fn broadcast(rest: &CurrentRest, query: &str, body: String) -> (StatusCode, http::HeaderMap, String) {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/v2/mainnet/transaction/broadcast{query}"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4130))));
+
+        let response = rest.build_versioned_router(TEST_RPS).oneshot(request).await.unwrap();
+        let (status, headers) = (response.status(), response.headers().clone());
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, headers, String::from_utf8_lossy(&body).to_string())
+    }
+
+    /// Returns the `code` of a v2 error body.
+    fn error_code(body: &str) -> Option<String> {
+        serde_json::from_str::<SerializedRestError>(body).ok()?.code
+    }
+
+    #[tokio::test]
+    async fn broadcasting_an_accepted_transaction_is_an_idempotent_success() {
+        let rest = sample_rest().await;
+        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let transaction = genesis.transactions().iter().next().unwrap().transaction().clone();
+
+        // `check_transaction=false` is ignored, so it gets the same answer.
+        for query in ["", "?check_transaction=true", "?check_transaction=false"] {
+            let (status, headers, body) = broadcast(&rest, query, serde_json::to_string(&transaction).unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{query}: {body}");
+            assert_eq!(headers.get(routes::ADMISSION).unwrap(), "in_ledger", "{query}");
+            let id: <CurrentNetwork as Network>::TransactionID = serde_json::from_str(&body).unwrap();
+            assert_eq!(id, transaction.id(), "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn broadcasting_an_invalid_transaction_is_unprocessable_even_without_check_transaction() {
+        let rest = sample_rest().await;
+        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let mut executions = genesis.transactions().iter().filter_map(|confirmed| match confirmed.transaction() {
+            Transaction::Execute(_, _, execution, _) => Some(execution.clone()),
+            _ => None,
+        });
+        let (first, second) = (executions.next().unwrap(), executions.next().unwrap());
+        // The transitions of two transactions under one proof: a new ID, and a proof that cannot verify.
+        let transitions = first.transitions().chain(second.transitions()).cloned().collect::<Vec<_>>();
+        let execution =
+            Execution::from(transitions.into_iter(), first.global_state_root(), first.proof().cloned()).unwrap();
+        let transaction = Transaction::from_execution(execution, None).unwrap();
+
+        for query in ["", "?check_transaction=false"] {
+            let (status, headers, body) = broadcast(&rest, query, serde_json::to_string(&transaction).unwrap()).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {body}");
+            assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{query}: {body}");
+            // Verification rejected it; it was not merely a body that failed to deserialize.
+            let message = serde_json::from_str::<SerializedRestError>(&body).unwrap().message;
+            assert_eq!(message, "Invalid transaction", "{query}: {body}");
+            assert!(headers.get(routes::ADMISSION).is_none(), "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn broadcasting_a_malformed_body_is_a_bad_request_with_a_code() {
+        let rest = sample_rest().await;
+        let (status, _, body) = broadcast(&rest, "", "{ not json".to_string()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::MALFORMED_BODY), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_client_with_no_peers_reaches_none() {
+        let rest = sample_rest().await;
+        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let transaction = genesis.transactions().iter().next().unwrap().transaction().clone();
+        let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
+            transaction_id: transaction.id(),
+            transaction: Data::Object(transaction),
+        });
+        assert_eq!(rest.routing.propagate_submission(message), 0);
     }
 
     /// The routes of the removed `history` feature, in history compatibility mode.
