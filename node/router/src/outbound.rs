@@ -37,6 +37,18 @@ pub trait Outbound<N: Network> {
         self.router().propagate(message, excluded_peers)
     }
 
+    /// Sends a transaction or solution that a client of this node submitted to every connected peer,
+    /// validators first, even to peers this node sent it to before. Returns the number of peers
+    /// the message was queued for.
+    fn propagate_submission(&self, message: Message<N>) -> usize {
+        let mut connected_peers = self.router().filter_connected_peers(|_| true);
+        connected_peers.sort_by_key(|peer| !peer.node_type.is_validator());
+        connected_peers
+            .into_iter()
+            .filter(|peer| self.router().send_again(peer.listener_addr, message.clone()).is_some())
+            .count()
+    }
+
     /// Sends the given message to every connected validator, excluding the sender and any specified IPs.
     fn propagate_to_validators(&self, message: Message<N>, excluded_peers: &[SocketAddr]) {
         self.router().propagate_to_validators(message, excluded_peers)
