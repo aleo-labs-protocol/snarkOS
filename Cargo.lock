@@ -5907,6 +5907,7 @@ version = "5.1.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "ciborium",
  "criterion",
  "indexmap 2.14.2",
  "proptest",
