@@ -243,6 +243,14 @@ impl<N: Network> TransactionsQueueInner<N> {
     fn pop_transaction(&mut self) -> Option<(N::TransactionID, Transaction<N>)> {
         self.pop().map(|(id, queued)| (id, queued.transaction))
     }
+
+    /// Removes every transaction, and returns how many were removed.
+    pub fn clear(&mut self) -> usize {
+        let num_transactions = self.len();
+        self.fifo_queue.clear();
+        self.priority_queue = Default::default();
+        num_transactions
+    }
 }
 
 struct PriorityQueue<N: Network> {

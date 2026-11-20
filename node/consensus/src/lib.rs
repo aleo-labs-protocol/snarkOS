@@ -15,7 +15,9 @@
 
 #![forbid(unsafe_code)]
 
+mod seen_transactions;
 mod transactions_queue;
+use seen_transactions::SeenTransactions;
 use transactions_queue::{OnVerified, QueueInsertion, Queued, TransactionsQueue};
 
 #[macro_use]
@@ -41,7 +43,7 @@ use snarkos_node_bft::{
     },
     spawn_blocking,
 };
-use snarkos_node_bft_ledger_service::LedgerService;
+use snarkos_node_bft_ledger_service::{LedgerService, check_deployment_not_frozen};
 use snarkos_node_bft_storage_service::BFTPersistentStorage;
 use snarkos_node_sync::{BlockSync, Ping};
 use snarkos_utilities::{
@@ -58,6 +60,7 @@ use snarkvm::{
         store::StorageMode,
     },
     prelude::*,
+    synthesizer::process::deployment_freeze::FreezeWindow,
     utilities::flatten_error,
 };
 
@@ -178,7 +181,7 @@ pub struct Consensus<N: Network> {
     /// The recently-seen unconfirmed solutions.
     seen_solutions: Arc<Mutex<LruCache<SolutionID<N>, ()>>>,
     /// The recently-seen unconfirmed transactions.
-    seen_transactions: Arc<Mutex<LruCache<N::TransactionID, ()>>>,
+    seen_transactions: Arc<Mutex<SeenTransactions<N>>>,
     /// The transactions held back until this node learns their global state root.
     awaiting_state_root: Arc<Mutex<AwaitingStateRoot<N>>>,
     /// Bounds the fee checks that run at once.
@@ -249,7 +252,7 @@ impl<N: Network> Consensus<N> {
             solutions_queue: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(CAPACITY_FOR_SOLUTIONS).unwrap()))),
             transactions_queue: Default::default(),
             seen_solutions: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(1 << 16).unwrap()))),
-            seen_transactions: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(1 << 16).unwrap()))),
+            seen_transactions: Arc::new(Mutex::new(SeenTransactions::new(NonZeroUsize::new(1 << 16).unwrap()))),
             awaiting_state_root: Default::default(),
             fee_check_slots: Arc::new(Semaphore::new(MAX_PARALLEL_FEE_CHECKS)),
             pending_fee_checks: Arc::new(Semaphore::new(MAX_PENDING_FEE_CHECKS)),
@@ -479,6 +482,11 @@ impl<N: Network> Consensus<N> {
         Ok(())
     }
 
+    /// Returns the deployment freeze window if deployments are frozen for the next block (node policy).
+    pub fn deployment_freeze_policy(&self) -> Option<FreezeWindow> {
+        self.ledger.deployment_freeze_policy()
+    }
+
     /// Adds the given unconfirmed transaction to the memory pool, which will then eventually be passed
     /// to the BFT layer for inclusion in a batch.
     ///
@@ -592,6 +600,17 @@ impl<N: Network> Consensus<N> {
         on_verified: OnVerified,
     ) -> Result<Option<TransactionAdmission>> {
         let transaction_id = transaction.id();
+        let is_deploy = transaction.is_deploy();
+        // Turn deployments away while they are frozen, before any other check.
+        if is_deploy {
+            check_deployment_not_frozen(self.ledger.deployment_freeze_policy()).inspect_err(|_| {
+                #[cfg(feature = "metrics")]
+                metrics::record_mempool_transaction(
+                    metrics::transaction_kind(&transaction),
+                    "rejected_deployments_frozen",
+                );
+            })?;
+        }
         // Calculate the transmission checksum.
         let bytes = transaction.to_bytes_le()?;
         let size = bytes.len();
@@ -607,7 +626,7 @@ impl<N: Network> Consensus<N> {
             bail!("Transaction '{}' is a fee transaction (skipping)", fmt_id(transaction_id));
         }
         // Check if the transaction was recently seen.
-        if via == Via::Gossip && self.seen_transactions.lock().put(transaction_id, ()).is_some() {
+        if via == Via::Gossip && self.seen_transactions.lock().insert(transaction_id, is_deploy) {
             #[cfg(feature = "metrics")]
             metrics::record_mempool_transaction(kind, "recently_seen");
             return Ok(None);
@@ -633,7 +652,7 @@ impl<N: Network> Consensus<N> {
             Via::Gossip => {
                 // Before any proof work, check that the memory pool would admit the transaction.
                 if !self.transactions_queue.read().would_admit(transaction.is_execute(), priority_fee) {
-                    self.seen_transactions.lock().pop(&transaction_id);
+                    self.seen_transactions.lock().forget([&transaction_id]);
                     #[cfg(feature = "metrics")]
                     {
                         metrics::record_mempool_transaction(kind, "rejected_pool_full");
@@ -652,7 +671,7 @@ impl<N: Network> Consensus<N> {
                 // Reject the transaction if too many wait for a fee check. It is forgotten by the seen cache, so it
                 // can be resubmitted.
                 let Ok(_pending_fee_check) = self.pending_fee_checks.try_acquire() else {
-                    self.seen_transactions.lock().pop(&transaction_id);
+                    self.seen_transactions.lock().forget([&transaction_id]);
                     #[cfg(feature = "metrics")]
                     metrics::record_mempool_transaction(kind, "rejected_fee_checks_busy");
                     bail!("Too many transactions wait for a fee check");
@@ -678,7 +697,7 @@ impl<N: Network> Consensus<N> {
         });
         // Forget an evicted transaction, so it can be resubmitted: the BFT worker never checked it.
         if let Ok(QueueInsertion::InsertedWithEviction(evicted_id)) = insertion {
-            self.seen_transactions.lock().pop(&evicted_id);
+            self.seen_transactions.lock().forget([&evicted_id]);
             #[cfg(feature = "metrics")]
             metrics::untrack_transmissions(&self.transmissions_tracker, [metrics::TrackedId::Transaction(evicted_id)]);
         }
@@ -693,7 +712,7 @@ impl<N: Network> Consensus<N> {
                     );
                 }
                 if via == Via::Client {
-                    self.seen_transactions.lock().put(transaction_id, ());
+                    self.seen_transactions.lock().insert(transaction_id, is_deploy);
                 }
                 Ok(Some(TransactionAdmission::Inserted))
             }
@@ -702,7 +721,7 @@ impl<N: Network> Consensus<N> {
             // The queue returns an error only when it is full. Forget the transaction, so it can be resubmitted.
             Err(_) => {
                 if via == Via::Gossip {
-                    self.seen_transactions.lock().pop(&transaction_id);
+                    self.seen_transactions.lock().forget([&transaction_id]);
                 }
                 Ok(Some(TransactionAdmission::PoolFull))
             }
@@ -719,6 +738,14 @@ impl<N: Network> Consensus<N> {
         }
         // Determine the available capacity.
         let capacity = Primary::<N>::MAX_TRANSMISSIONS_TOLERANCE.saturating_sub(num_unconfirmed_transmissions);
+        // Read the deployment freeze policy before taking the locks below.
+        let deployment_freeze = self.ledger.deployment_freeze_policy();
+        // Forget the deployments seen so far, including those dropped below and from the BFT's
+        // ready queue, so that a resend after the freeze is not ignored as recently seen. This
+        // scans the seen cache once per freeze, so do it before taking the queue lock.
+        if let Some(freeze) = deployment_freeze {
+            self.seen_transactions.lock().forget_deployments(freeze);
+        }
         // Retrieve the held-back transactions whose global state root this node now knows, then the queued ones.
         let mut transactions = self.take_awaited_transactions(capacity);
         let capacity = capacity.saturating_sub(transactions.len());
@@ -728,6 +755,18 @@ impl<N: Network> Consensus<N> {
         transactions.extend({
             // Acquire the lock on the transactions queue.
             let mut tx_queue = self.transactions_queue.write();
+            // While deployments are frozen, drop the queued deployments instead of sending them to the BFT.
+            // Nothing is charged, and their owners can send them again after the freeze. The worker
+            // also refuses them, so this only saves the capacity they would take up on the way.
+            if let Some(freeze) = deployment_freeze {
+                let num_dropped = tx_queue.deployments.clear();
+                if num_dropped > 0 {
+                    debug!(
+                        "Dropped {num_dropped} queued deployments - deployments are frozen until block {}",
+                        freeze.end
+                    );
+                }
+            }
             // Determine the number of deployments to send.
             let num_deployments = tx_queue.deployments.len().min(capacity).min(deployment_budget);
             // Determine the number of executions to send.
@@ -838,7 +877,7 @@ impl<N: Network> Consensus<N> {
     /// Forgets a transaction dropped before the BFT worker checked it: the seen cache forgets it, so that
     /// it can be resubmitted, and the metrics stop tracking it.
     fn forget_unchecked_transaction(&self, transaction_id: N::TransactionID) {
-        self.seen_transactions.lock().pop(&transaction_id);
+        self.seen_transactions.lock().forget([&transaction_id]);
         #[cfg(feature = "metrics")]
         metrics::untrack_transmissions(&self.transmissions_tracker, [metrics::TrackedId::Transaction(transaction_id)]);
     }
