@@ -25,6 +25,7 @@ use snarkvm::{
         puzzle::{Solution, SolutionID},
     },
     prelude::{Address, ConsensusVersion, Field, Network, Result, Zero, bail, consensus_config_value},
+    synthesizer::process::deployment_freeze::FreezeWindow,
 };
 
 use indexmap::IndexMap;
@@ -66,6 +67,8 @@ pub struct MockLedgerService<N: Network> {
     paused_state_root: Mutex<Option<(N::StateRoot, Arc<Barrier>)>>,
     /// The number of fee checks run.
     num_fee_checks: AtomicUsize,
+    /// The deployment freeze the ledger reports for the next block.
+    deployment_freeze: Option<FreezeWindow>,
 }
 
 impl<N: Network> MockLedgerService<N> {
@@ -83,6 +86,7 @@ impl<N: Network> MockLedgerService<N> {
             unknown_state_roots: Default::default(),
             paused_state_root: Default::default(),
             num_fee_checks: Default::default(),
+            deployment_freeze: None,
         }
     }
 
@@ -163,6 +167,12 @@ impl<N: Network> MockLedgerService<N> {
     /// Returns the number of fee checks run.
     pub fn num_fee_checks(&self) -> usize {
         self.num_fee_checks.load(Ordering::Relaxed)
+    }
+
+    /// Reports the given deployment freeze for the next block.
+    pub fn with_deployment_freeze(mut self, freeze: FreezeWindow) -> Self {
+        self.deployment_freeze = Some(freeze);
+        self
     }
 }
 
@@ -392,6 +402,11 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
     fn is_stopped(&self) -> bool {
         // No ledger to check against.
         false
+    }
+
+    /// Returns the configured deployment freeze.
+    fn deployment_freeze_policy(&self) -> Option<FreezeWindow> {
+        self.deployment_freeze
     }
 }
 
