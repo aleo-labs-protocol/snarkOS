@@ -16,6 +16,7 @@
 mod router;
 
 use crate::{
+    AuthorityRetention,
     bft::{helpers::fmt_id, ledger_service::CoreLedgerService, spawn_blocking},
     cdn::CdnBlockSync,
     traits::NodeInterface,
@@ -37,7 +38,7 @@ use snarkos_node_tcp::{
     P2P,
     protocols::{Disconnect, Handshake, OnConnect, Reading},
 };
-use snarkos_utilities::{NodeDataDir, SignalHandler, Stoppable};
+use snarkos_utilities::{NodeDataDir, SignalHandler, Stoppable, locks::parking_lot::Mutex};
 
 use snarkvm::{
     console::network::Network,
@@ -45,19 +46,14 @@ use snarkvm::{
         Ledger,
         block::{Block, Header},
         puzzle::{Puzzle, Solution, SolutionID},
-        store::ConsensusStorage,
+        store::{ConsensusStorage, StorageMode},
     },
     prelude::{VM, block::Transaction},
 };
 
-use aleo_std::StorageMode;
 use anyhow::{Context, Result};
 use core::future::Future;
-#[cfg(feature = "locktick")]
-use locktick::parking_lot::Mutex;
 use lru::LruCache;
-#[cfg(not(feature = "locktick"))]
-use parking_lot::Mutex;
 use std::{
     net::SocketAddr,
     num::NonZeroUsize,
@@ -68,7 +64,7 @@ use std::{
             Ordering::{Acquire, Relaxed},
         },
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     task::JoinHandle,
@@ -139,6 +135,7 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
         rest_verification_limits: RestVerificationLimits,
         history_api_url: Option<String>,
         history_json: bool,
+        authority_retention: AuthorityRetention,
         account: Account<N>,
         trusted_peers: &[SocketAddr],
         genesis: Block<N>,
@@ -154,7 +151,11 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
             let storage_mode = storage_mode.clone();
             let genesis = genesis.clone();
 
-            spawn_blocking!(Ledger::<N, C>::load(genesis, storage_mode))
+            spawn_blocking!(Ledger::<N, C>::load_with_options(
+                genesis,
+                storage_mode,
+                authority_retention.load_options()
+            ))
         }
         .with_context(|| "Failed to initialize the ledger")?;
 
@@ -180,7 +181,9 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
         .await?;
 
         // Initialize the sync module.
-        let sync = Arc::new(BlockSync::new(ledger_service.clone(), ConnectionMode::Router));
+        let sync = Arc::new(
+            BlockSync::new(ledger_service.clone(), ConnectionMode::Router).with_trusted_peers_only(trusted_peers_only),
+        );
 
         // Set up the ping logic.
         let locators = sync.get_block_locators()?;
@@ -230,18 +233,20 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
         }
 
         // Set up everything else after CDN sync is done.
-        if let Some(cdn_sync) = cdn_sync
-            && let Err(error) = cdn_sync.wait().await.with_context(|| "Failed to synchronize from the CDN")
-        {
-            crate::log_clean_error(&storage_mode);
-            node.shut_down().await;
-            return Err(error);
-        }
+        let cdn_fallback = match crate::finish_cdn_sync(cdn_sync, &ledger, &node.sync, &node.ping).await {
+            Ok(cdn_fallback) => cdn_fallback,
+            Err(error) => {
+                crate::log_clean_error(&storage_mode);
+                node.shut_down().await;
+                return Err(error);
+            }
+        };
 
         // Initialize the routing.
         node.initialize_routing().await;
         // Initialize the sync module.
         node.initialize_sync();
+        node.spawn(crate::monitor_stuck_sync(node.sync.clone(), node.signal_handler.clone(), cdn_fallback));
         // Initialize solution verification.
         node.initialize_solution_verification();
         // Initialize deployment verification.
@@ -281,12 +286,15 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
         // Start the block request generation loop (outgoing).
         let self_ = self.clone();
         self.spawn(async move {
+            let mut next_request_slot = None;
             while !self_.signal_handler.is_stopped() {
-                // Wait for peer updates or timeout
-                let _ = timeout(Self::MAX_SYNC_INTERVAL, self_.sync.wait_for_peer_update()).await;
+                // Wait for peer updates, a peer's block request limit to allow a request, or timeout.
+                let deadline = Instant::now() + Self::MAX_SYNC_INTERVAL;
+                let deadline = next_request_slot.map_or(deadline, |slot: Instant| slot.min(deadline));
+                let _ = tokio::time::timeout_at(deadline.into(), self_.sync.wait_for_peer_update()).await;
 
                 // Perform the sync routine.
-                self_.try_issuing_block_requests().await;
+                next_request_slot = self_.try_issuing_block_requests().await;
             }
 
             info!("Stopped block request generation");
@@ -330,8 +338,8 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
     }
 
     /// Client-side version of `snarkvm_node_bft::Sync::try_block_sync()`.
-    async fn try_issuing_block_requests(&self) {
-        self.sync.try_issuing_block_requests(self.router()).await;
+    async fn try_issuing_block_requests(&self) -> Option<Instant> {
+        self.sync.try_issuing_block_requests(self.router()).await
     }
 
     /// Initializes solution verification.

@@ -1,10 +1,10 @@
 [package]
 name = "snarkos-display"
-version = "4.13.0"
+version = "5.0.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "A display for a decentralized operating system"
 homepage = "https://aleo.org"
-repository = "https://github.com/ProvableHQ/snarkOS"
+repository = "https://github.com/aleo-labs-protocol/snarkOS"
 keywords = [
   "aleo",
   "cryptography",
@@ -18,8 +18,6 @@ edition = "2024"
 
 [features]
 default = [ ]
-locktick = [ "snarkos-node/locktick", "snarkos-utilities/locktick" ]
-serial = [ "snarkvm/serial", "snarkos-node/serial" ]
 
 [dependencies.anyhow]
 workspace = true

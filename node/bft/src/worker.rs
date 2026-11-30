@@ -26,6 +26,7 @@ use crate::{
     spawn_blocking,
 };
 use snarkos_node_bft_ledger_service::{LedgerService, deserialize_transaction_strict};
+use snarkos_utilities::locks::parking_lot::{Mutex, RwLock};
 use snarkvm::{
     console::prelude::*,
     ledger::{
@@ -37,10 +38,6 @@ use snarkvm::{
 
 use anyhow::Context;
 use indexmap::{IndexMap, IndexSet};
-#[cfg(feature = "locktick")]
-use locktick::parking_lot::{Mutex, RwLock};
-#[cfg(not(feature = "locktick"))]
-use parking_lot::{Mutex, RwLock};
 use rand::seq::IteratorRandom;
 
 use std::{future::Future, net::SocketAddr, sync::Arc};
@@ -681,7 +678,7 @@ impl<N: Network> Worker<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::helpers::CALLBACK_EXPIRATION_IN_SECS;
+    use crate::{helpers::CALLBACK_EXPIRATION_IN_SECS, test_helpers::sample_transaction};
     use snarkos_node_bft_ledger_service::{BeginLedgerUpdateError, LedgerService, LedgerUpdateService};
     use snarkos_node_bft_storage_service::BFTMemoryService;
     use snarkvm::{
@@ -692,7 +689,6 @@ mod tests {
             PendingBlock,
             committee::Committee,
             narwhal::{BatchCertificate, Transmission, TransmissionID},
-            test_helpers::sample_execution_transaction_with_fee,
         },
         prelude::Address,
     };
@@ -733,6 +729,7 @@ mod tests {
             fn get_block_round(&self, height: u32) -> Result<u64>;
             fn get_block(&self, height: u32) -> Result<Block<N>>;
             fn get_blocks(&self, heights: Range<u32>) -> Result<Vec<Block<N>>>;
+            fn authority_pruned_below(&self) -> Result<Option<u32>>;
             fn get_solution(&self, solution_id: &SolutionID<N>) -> Result<Option<Solution<N>>>;
             fn get_unconfirmed_transaction(&self, transaction_id: N::TransactionID) -> Result<Option<Transaction<N>>>;
             fn get_batch_certificate(&self, certificate_id: &Field<N>) -> Result<BatchCertificate<N>>;
@@ -1045,7 +1042,7 @@ mod tests {
 
         // Create the Worker.
         let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
-        let transaction = sample_execution_transaction_with_fee(false, rng, 0);
+        let transaction = sample_transaction(rng);
         let transaction_id = transaction.id();
         let transaction_data = Data::Object(transaction);
         let checksum = transaction_data.to_checksum::<CurrentNetwork>().unwrap();
@@ -1120,7 +1117,7 @@ mod tests {
 
         // Create the Worker.
         let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
-        let transaction = sample_execution_transaction_with_fee(false, rng, 0);
+        let transaction = sample_transaction(rng);
         let transaction_id = transaction.id();
         let transaction_data = Data::Object(transaction);
         let checksum = transaction_data.to_checksum::<CurrentNetwork>().unwrap();

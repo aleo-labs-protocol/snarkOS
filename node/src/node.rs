@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use crate::{
+    AuthorityRetention,
     BootstrapClient,
     Client,
     Prover,
@@ -25,7 +26,7 @@ use crate::{
 };
 
 use snarkos_account::Account;
-use snarkos_utilities::{DevHotswapConfig, NodeDataDir, SignalHandler};
+use snarkos_utilities::{DevHotswapConfig, NodeDataDir, SignalHandler, locks::parking_lot::RwLock};
 
 use snarkvm::prelude::{
     Address,
@@ -35,16 +36,15 @@ use snarkvm::prelude::{
     PrivateKey,
     ViewKey,
     block::Block,
-    store::helpers::{memory::ConsensusMemory, rocksdb::ConsensusDB},
+    store::{
+        StorageMode,
+        aleo_ledger_dir,
+        helpers::{memory::ConsensusMemory, rocksdb::ConsensusDB},
+    },
 };
 
-use aleo_std::{StorageMode, aleo_ledger_dir};
 use anyhow::{Result, bail};
 
-#[cfg(feature = "locktick")]
-use locktick::parking_lot::RwLock;
-#[cfg(not(feature = "locktick"))]
-use parking_lot::RwLock;
 use std::{
     cmp,
     collections::HashMap,
@@ -95,6 +95,7 @@ impl<N: Network> Node<N> {
         rest_verification_limits: RestVerificationLimits,
         history_api_url: Option<String>,
         history_json: bool,
+        authority_retention: AuthorityRetention,
         account: Account<N>,
         trusted_peers: &[SocketAddr],
         trusted_validators: &[SocketAddr],
@@ -119,6 +120,7 @@ impl<N: Network> Node<N> {
                 rest_verification_limits,
                 history_api_url,
                 history_json,
+                authority_retention,
                 account,
                 trusted_peers,
                 trusted_validators,
@@ -187,6 +189,7 @@ impl<N: Network> Node<N> {
         rest_verification_limits: RestVerificationLimits,
         history_api_url: Option<String>,
         history_json: bool,
+        authority_retention: AuthorityRetention,
         account: Account<N>,
         trusted_peers: &[SocketAddr],
         genesis: Block<N>,
@@ -206,6 +209,7 @@ impl<N: Network> Node<N> {
                 rest_verification_limits,
                 history_api_url,
                 history_json,
+                authority_retention,
                 account,
                 trusted_peers,
                 genesis,
@@ -512,35 +516,24 @@ impl<N: Network> Node<N> {
 #[cfg(test)]
 mod tests {
     use super::existing_startup_checkpoint_height;
-    use std::{
-        fs,
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use std::fs;
 
     #[test]
     fn seeds_last_checkpoint_height_when_startup_checkpoint_directory_exists() {
         let startup_height = 42;
-        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let base_path = std::env::temp_dir().join(format!("snarkos_checkpoint_seed_test_{unique}"));
-        let checkpoint_path = base_path.join(format!("checkpoint_{startup_height}"));
-        fs::create_dir_all(&checkpoint_path).unwrap();
+        let base_dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(base_dir.path().join(format!("checkpoint_{startup_height}"))).unwrap();
 
-        let seeded_height = existing_startup_checkpoint_height(base_path.as_path(), startup_height);
+        let seeded_height = existing_startup_checkpoint_height(base_dir.path(), startup_height);
         assert_eq!(seeded_height, Some(startup_height));
-
-        fs::remove_dir_all(base_path).unwrap();
     }
 
     #[test]
     fn does_not_seed_last_checkpoint_height_when_startup_checkpoint_directory_missing() {
         let startup_height = 42;
-        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let base_path = std::env::temp_dir().join(format!("snarkos_checkpoint_seed_test_{unique}"));
-        fs::create_dir_all(&base_path).unwrap();
+        let base_dir = tempfile::tempdir().unwrap();
 
-        let seeded_height = existing_startup_checkpoint_height(base_path.as_path(), startup_height);
+        let seeded_height = existing_startup_checkpoint_height(base_dir.path(), startup_height);
         assert_eq!(seeded_height, None);
-
-        fs::remove_dir_all(base_path).unwrap();
     }
 }

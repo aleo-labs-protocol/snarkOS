@@ -38,8 +38,16 @@ pub enum BeginLedgerUpdateError {
     NotSupportedForProver,
 }
 
+/// The ledger holds no committee for the given round.
+///
+/// A ledger that has not yet advanced to `round` returns this error for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("No committee found for round {round} in the ledger")]
+pub struct CommitteeNotFound {
+    pub round: u64,
+}
+
 /// Allows performing updates to the ledger and prevents concurrent updates while the object is alive.
-#[cfg(feature = "ledger-write")]
 pub trait LedgerUpdateService<N: Network> {
     /// Checks the given block is valid subdag.
     fn check_block_subdag(
@@ -52,6 +60,8 @@ pub trait LedgerUpdateService<N: Network> {
     /// Checks the given block is a valid next block for the ledger.
     fn check_next_block(&self, block: Block<N>) -> Result<Block<N>, CheckBlockError<N>>;
     /// Prepares the next block in the ledger, using a committed subdag and its transmissions.
+    ///
+    /// Returns an error if a certificate of the subdag is already in the ledger.
     fn prepare_advance_to_next_quorum_block(
         &self,
         subdag: Subdag<N>,
@@ -100,6 +110,10 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     /// The range is inclusive of the start and exclusive of the end.
     fn get_blocks(&self, heights: Range<u32>) -> Result<Vec<Block<N>>>;
 
+    /// Returns the authority-pruning watermark `W`: the blocks at heights `1..W` have had their
+    /// authority pruned and cannot be served. `None` if nothing has been pruned.
+    fn authority_pruned_below(&self) -> Result<Option<u32>>;
+
     /// Returns the solution for the given solution ID, or `None` if no such solution exists.
     fn get_solution(&self, solution_id: &SolutionID<N>) -> Result<Option<Solution<N>>>;
 
@@ -119,7 +133,7 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     fn get_committee_lookback_for_round(&self, round: u64) -> Result<Committee<N>>;
 
     /// Returns the deterministic hotswapped dev committee for the given round, if active.
-    #[cfg(feature = "test_network")]
+    #[cfg(feature = "dev-committee-override")]
     fn dev_committee_for_round(&self, _round: u64) -> Result<Option<Committee<N>>> {
         Ok(None)
     }
@@ -150,7 +164,6 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     /// Start a transactional update to the ledger.
     ///
     /// Note: This may block and should only be called from a blocking task.
-    #[cfg(feature = "ledger-write")]
     fn begin_ledger_update<'a>(&'a self) -> Result<Box<dyn LedgerUpdateService<N> + 'a>, BeginLedgerUpdateError>;
 
     /// Checks that the subDAG in a given block is valid, but does not fully verify the block.

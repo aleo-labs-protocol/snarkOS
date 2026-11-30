@@ -1,10 +1,10 @@
 [package]
 name = "snarkos-utilities"
-version = "4.13.0"
+version = "5.0.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "Utilities for a decentralized operating system"
 homepage = "https://aleo.org"
-repository = "https://github.com/ProvableHQ/snarkOS"
+repository = "https://github.com/aleo-labs-protocol/snarkOS"
 keywords = [
   "aleo",
   "cryptography",
@@ -17,7 +17,7 @@ license = "Apache-2.0"
 edition = "2024"
 
 [features]
-test_network = [ ]
+test-helpers = [ ]
 
 [dependencies.anyhow]
 workspace = true
@@ -29,12 +29,16 @@ features = [ "macros", "rt", "signal", "sync" ]
 [dependencies.tracing]
 workspace = true
 
-[dependencies.locktick]
-optional = true
-workspace = true
-
 [dependencies.parking_lot]
 workspace = true
+
+[target.'cfg(locktick)'.dependencies.snarkvm]
+workspace = true
+features = [ "utilities" ]
+
 [dev-dependencies.tokio]
 workspace = true
 features = [ "macros", "rt", "time" ]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [ 'cfg(locktick)' ] }

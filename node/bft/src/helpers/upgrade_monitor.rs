@@ -14,16 +14,13 @@
 // limitations under the License.
 
 use snarkos_node_bft_events::ConsensusSchedule;
+use snarkos_utilities::locks::parking_lot::Mutex;
 use snarkvm::{
     console::network::Network,
     ledger::committee::Committee,
     prelude::{Address, FromBytes, IoResult, Read, Result, ToBytes, Write},
 };
 
-#[cfg(feature = "locktick")]
-use locktick::parking_lot::Mutex;
-#[cfg(not(feature = "locktick"))]
-use parking_lot::Mutex;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -471,13 +468,6 @@ impl<N: Network> UpgradeMonitor<N> {
         );
     }
 
-    /// Holds the lock on the evidence until the returned guard is dropped, which pauses a handshake
-    /// where it records the peer's schedule.
-    #[cfg(feature = "test")]
-    pub fn lock_for_test(&self) -> impl Sized + '_ {
-        self.state.lock()
-    }
-
     /// Returns the path of the record of a required upgrade.
     pub fn record_path(&self) -> &Path {
         &self.record_path
@@ -518,7 +508,7 @@ mod tests {
     };
 
     use rand::RngExt;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
 
     type CurrentNetwork = MainnetV0;
 
@@ -535,19 +525,15 @@ mod tests {
     }
 
     /// A directory for the record of a required upgrade, removed on drop.
-    struct RecordDir(PathBuf);
+    struct RecordDir(TempDir);
 
     impl RecordDir {
         fn new() -> Self {
-            static COUNT: AtomicUsize = AtomicUsize::new(0);
-            let count = COUNT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("snarkos-upgrade-monitor-{}-{count}", std::process::id()));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
+            Self(tempfile::tempdir().unwrap())
         }
 
         fn record_path(&self) -> PathBuf {
-            self.0.join("required-consensus-upgrade")
+            self.0.path().join("required-consensus-upgrade")
         }
 
         fn write(&self, bytes: &[u8]) {
@@ -556,12 +542,6 @@ mod tests {
 
         fn read(&self) -> Option<RequiredUpgrade> {
             fs::read(self.record_path()).ok().map(|bytes| RequiredUpgrade::from_bytes_le(&bytes).unwrap())
-        }
-    }
-
-    impl Drop for RecordDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
         }
     }
 

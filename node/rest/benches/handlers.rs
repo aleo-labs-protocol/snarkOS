@@ -26,12 +26,12 @@
 //! network-free signal for which handlers are worth wrapping, not throughput at production
 //! scale.
 
-use aleo_std::StorageMode;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use snarkvm::{
     console::collections::U64,
     ledger::store::{
         ConsensusStore,
+        StorageMode,
         helpers::{memory::ConsensusMemory, rocksdb::ConsensusDB},
     },
     prelude::*,
@@ -320,9 +320,9 @@ fn bench_mapping_lookups(c: &mut Criterion) {
 /// Advances `ledger` to the latest consensus version with empty blocks.
 ///
 /// A ledger at genesis is at `ConsensusVersion::V1`, which verifies with Varuna V1, a verifier the
-/// network no longer runs. Under `test_consensus_heights` each version from V2 onward lasts one
+/// network no longer runs. Under `dev-network` each version from V2 onward lasts one
 /// block, so only the latest version stays put across the blocks a benchmark adds.
-#[cfg(feature = "test_consensus_heights")]
+#[cfg(feature = "dev-network")]
 fn advance_to_latest(
     ledger: &Ledger<CurrentNetwork, CurrentStorage>,
     private_key: &PrivateKey<CurrentNetwork>,
@@ -355,7 +355,7 @@ fn advance_to_latest(
 /// Each transaction is built fresh, checked, but never applied to its ledger. Both pay with a
 /// public fee, not a fee record -- see the comment on the equivalent deploy in
 /// `build_chain_fixture` for why.
-#[cfg(feature = "test_consensus_heights")]
+#[cfg(feature = "dev-network")]
 fn bench_transaction_verification(c: &mut Criterion) {
     let mut group = c.benchmark_group("transaction_verification");
 
@@ -427,17 +427,12 @@ fn bench_db_backup(c: &mut Criterion) {
     group.bench_function("backup_database", |b| {
         b.iter_batched(
             || {
+                let dir = tempfile::tempdir().unwrap();
                 // The checkpoint path must not exist yet -- `backup_database` creates it.
-                let suffix = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .expect("system clock is before the epoch")
-                    .as_nanos();
-                std::env::temp_dir().join(format!("snarkos-rest-bench-backup-{}-{suffix}", std::process::id()))
+                let path = dir.path().join("backup");
+                (dir, path)
             },
-            |dir| {
-                ledger.backup_database(&dir).unwrap();
-                std::fs::remove_dir_all(&dir).ok();
-            },
+            |(_dir, path)| ledger.backup_database(&path).unwrap(),
             criterion::BatchSize::LargeInput,
         )
     });
@@ -452,10 +447,10 @@ criterion_group!(
     bench_mapping_lookups,
     bench_db_backup,
 );
-#[cfg(feature = "test_consensus_heights")]
+#[cfg(feature = "dev-network")]
 criterion_group!(verification, bench_transaction_verification);
 
-#[cfg(feature = "test_consensus_heights")]
+#[cfg(feature = "dev-network")]
 criterion_main!(handlers, verification);
-#[cfg(not(feature = "test_consensus_heights"))]
+#[cfg(not(feature = "dev-network"))]
 criterion_main!(handlers);

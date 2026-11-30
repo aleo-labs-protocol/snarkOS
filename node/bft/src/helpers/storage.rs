@@ -16,6 +16,7 @@
 use crate::helpers::{check_timestamp_for_liveness, fmt_id};
 use snarkos_node_bft_ledger_service::LedgerService;
 use snarkos_node_bft_storage_service::StorageService;
+use snarkos_utilities::locks::parking_lot::{Mutex, RwLock};
 use snarkvm::{
     ledger::{
         block::{Block, Transaction},
@@ -27,12 +28,7 @@ use snarkvm::{
 
 use anyhow::Context;
 use indexmap::{IndexMap, IndexSet, map::Entry};
-#[cfg(feature = "locktick")]
-use locktick::parking_lot::{Mutex, RwLock};
 use lru::LruCache;
-#[cfg(not(feature = "locktick"))]
-use parking_lot::{Mutex, RwLock};
-#[cfg(not(feature = "serial"))]
 use rayon::prelude::*;
 use std::{
     cmp,
@@ -582,10 +578,13 @@ impl<N: Network> Storage<N> {
                 bail!("Missing certificates for the previous round {previous_round} in storage {gc_log}")
             }
             // Ensure the number of previous certificate IDs is at or below the number of committee members.
-            // As for the `test_network` clause, a more robust approach would be to set the
-            // previous_committee_lookback appropriately when dev-on-prod is activated, or to only skip this
-            // check right at the hotswap height.
-            if !cfg!(feature = "test_network")
+            // Skipped under a dev committee: its first rounds reference the real committee's
+            // certificates, which can outnumber it.
+            #[cfg(feature = "dev-committee-override")]
+            let under_dev_committee = self.ledger.dev_committee_for_round(previous_round)?.is_some();
+            #[cfg(not(feature = "dev-committee-override"))]
+            let under_dev_committee = false;
+            if !under_dev_committee
                 && batch_header.previous_certificate_ids().len() > previous_committee_lookback.num_members()
             {
                 bail!("Too many previous certificates for round {round} {gc_log}")
@@ -1463,7 +1462,7 @@ pub(crate) mod tests {
         // carries neither the transmission nor its ID, so only the ledger and storage know it; any
         // block will do here, hence the sample genesis block.
         let certificate_2 = make_certificate(1, rng);
-        let block = snarkvm::ledger::test_helpers::sample_genesis_block(rng);
+        let block = crate::test_helpers::sample_genesis_block(rng);
         storage
             .sync_certificate_with_block(&block, certificate_2.clone(), &Default::default(), false)
             .expect("syncing a certificate referencing a previously-aborted transmission must succeed");

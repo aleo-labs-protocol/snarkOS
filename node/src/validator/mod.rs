@@ -15,10 +15,10 @@
 
 mod router;
 
-use crate::traits::NodeInterface;
+use crate::{AuthorityRetention, traits::NodeInterface};
 
 use snarkos_account::Account;
-#[cfg(feature = "test_network")]
+#[cfg(feature = "dev-committee-override")]
 use snarkos_node_bft::ledger_service::{persist_dev_committee_start_round_if_unwritten, prepare_dev_committee_options};
 use snarkos_node_bft::{helpers::UpgradeMonitor, ledger_service::CoreLedgerService, spawn_blocking};
 use snarkos_node_cdn::CdnBlockSync;
@@ -38,24 +38,18 @@ use snarkos_node_tcp::{
     P2P,
     protocols::{Disconnect, Handshake, OnConnect, Reading},
 };
-use snarkos_utilities::{DevHotswapConfig, NodeDataDir, SignalHandler};
+use snarkos_utilities::{DevHotswapConfig, NodeDataDir, SignalHandler, locks::parking_lot::Mutex};
 
 use snarkvm::prelude::{
     Ledger,
     Network,
     block::{Block, Header},
     puzzle::Solution,
-    store::ConsensusStorage,
+    store::{ConsensusStorage, StorageMode},
 };
 
-use aleo_std::StorageMode;
 use anyhow::{Context, Result};
-use cfg_if::cfg_if;
 use core::future::Future;
-#[cfg(feature = "locktick")]
-use locktick::parking_lot::Mutex;
-#[cfg(not(feature = "locktick"))]
-use parking_lot::Mutex;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::task::JoinHandle;
 
@@ -88,6 +82,7 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
         rest_verification_limits: RestVerificationLimits,
         history_api_url: Option<String>,
         history_json: bool,
+        authority_retention: AuthorityRetention,
         account: Account<N>,
         trusted_peers: &[SocketAddr],
         trusted_validators: &[SocketAddr],
@@ -98,8 +93,8 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
         trusted_peers_only: bool,
         dev_txs: bool,
         dev: Option<u16>,
-        #[cfg(feature = "test_network")] dev_hotswap_config: Option<DevHotswapConfig>,
-        #[cfg(not(feature = "test_network"))] _dev_hotswap_config: Option<DevHotswapConfig>,
+        #[cfg(feature = "dev-committee-override")] dev_hotswap_config: Option<DevHotswapConfig>,
+        #[cfg(not(feature = "dev-committee-override"))] _dev_hotswap_config: Option<DevHotswapConfig>,
         proposal_spent_limit_multiplier: u64,
         signal_handler: Arc<SignalHandler>,
     ) -> Result<Self> {
@@ -109,18 +104,13 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
             let storage_mode = storage_mode.clone();
             let genesis = genesis.clone();
 
-            cfg_if! {
-                if #[cfg(feature = "test_network")] {
-                    if let Some(config) = dev_hotswap_config
-                        .map(|cfg| prepare_dev_committee_options(&node_data_dir, cfg)) {
-                            spawn_blocking!(Ledger::<N, C>::load_with_dev_committee(genesis, storage_mode, config?))
-                    } else {
-                         spawn_blocking!(Ledger::<N, C>::load(genesis, storage_mode))
-                    }
-                }  else {
-                    spawn_blocking!(Ledger::<N, C>::load(genesis, storage_mode))
-                }
+            #[cfg_attr(not(feature = "dev-committee-override"), allow(unused_mut))]
+            let mut options = authority_retention.load_options();
+            #[cfg(feature = "dev-committee-override")]
+            if let Some(cfg) = dev_hotswap_config {
+                options = options.with_dev_committee(prepare_dev_committee_options(&node_data_dir, cfg)?);
             }
+            spawn_blocking!(Ledger::<N, C>::load_with_options(genesis, storage_mode, options))
         }
         .with_context(|| "Failed to initialize the ledger")?;
 
@@ -131,7 +121,7 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
 
         // If snarkVM picked the start round itself (no CLI flag and no persisted file),
         // record it now so subsequent restarts are stable.
-        #[cfg(feature = "test_network")]
+        #[cfg(feature = "dev-committee-override")]
         if let Some(committee) = ledger.dev_committee() {
             persist_dev_committee_start_round_if_unwritten(&node_data_dir, committee.starting_round())?;
         }
@@ -154,7 +144,9 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
         .await?;
 
         // Initialize the block synchronization logic.
-        let sync = Arc::new(BlockSync::new(ledger_service.clone(), ConnectionMode::Gateway));
+        let sync = Arc::new(
+            BlockSync::new(ledger_service.clone(), ConnectionMode::Gateway).with_trusted_peers_only(trusted_peers_only),
+        );
         let locators = sync.get_block_locators()?;
         let ping = Arc::new(Ping::new(router.clone(), locators));
 
@@ -189,6 +181,7 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
         node.initialize_upgrade_check(signal_handler.clone());
 
         // Perform sync with CDN (if enabled).
+        let stuck_signal_handler = signal_handler.clone();
         let cdn_sync = cdn.map(|base_url| Arc::new(CdnBlockSync::new(base_url, ledger.clone(), signal_handler)));
 
         // Initialize the transaction pool.
@@ -213,19 +206,21 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
         }
 
         // Set up everything else after CDN sync is done.
-        if let Some(cdn_sync) = cdn_sync
-            && let Err(error) = cdn_sync.wait().await.with_context(|| "Failed to synchronize from the CDN")
-        {
-            crate::log_clean_error(&storage_mode);
-            node.shut_down().await;
-            return Err(error);
-        }
+        let cdn_fallback = match crate::finish_cdn_sync(cdn_sync, &ledger, &node.sync, &node.ping).await {
+            Ok(cdn_fallback) => cdn_fallback,
+            Err(error) => {
+                crate::log_clean_error(&storage_mode);
+                node.shut_down().await;
+                return Err(error);
+            }
+        };
 
         // Start the BFT and consensus handlers now that CDN sync is complete. This ensures that
         // committed subdags are only processed after the initial sync from the CDN has finished.
         node.start_consensus_handlers().await?;
         // Initialize the routing.
         node.initialize_routing().await;
+        node.spawn(crate::monitor_stuck_sync(node.sync.clone(), stuck_signal_handler, cdn_fallback));
         // Initialize the notification message loop.
         node.handles.lock().push(crate::start_notification_message_loop());
 
@@ -592,7 +587,7 @@ mod tests {
 
     type CurrentNetwork = MainnetV0;
 
-    /// Use `RUST_MIN_STACK=67108864 cargo test --release profiler --features timer` to run this test.
+    /// Use `RUST_MIN_STACK=67108864 cargo test --release profiler` to run this test.
     #[ignore]
     #[tokio::test]
     async fn test_profiler() -> Result<()> {
@@ -624,6 +619,7 @@ mod tests {
             RestVerificationLimits::max::<CurrentNetwork, ConsensusMemory<CurrentNetwork>>(),
             None,
             false,
+            Default::default(),
             account,
             &[],
             &[],

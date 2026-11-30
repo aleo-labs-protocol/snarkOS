@@ -132,9 +132,6 @@ function get_network_name() {
     1)
       echo "testnet"
       ;;
-    2)
-      echo "canary"
-      ;;
     *)
       >&2 echo "Unknown network ID: $network_id, defaulting to mainnet"
       echo "mainnet"
@@ -390,6 +387,8 @@ function check_logs() {
   local max_client_log_size_bytes=${5:-}
   # Optional Unix epoch timestamp; only log lines at or after this time are checked.
   local since_epoch=${6:-}
+  # Optional extended regex; ERROR lines that match it are expected and do not fail the check.
+  local expected_errors=${7:-}
 
   if [ -n "$since_epoch" ]; then
     log "Only checking log lines at or after $(epoch_to_iso "$since_epoch")"
@@ -416,10 +415,14 @@ function check_logs() {
 
     validator_log_content=$(log_lines_since "$validator_log" "$since_epoch")
 
-    if echo "$validator_log_content" | grep -q "ERROR"; then
+    validator_errors=$(echo "$validator_log_content" | grep "ERROR" || true)
+    if [ -n "$expected_errors" ] && [ -n "$validator_errors" ]; then
+      validator_errors=$(echo "$validator_errors" | grep -vE "$expected_errors" || true)
+    fi
+    if [ -n "$validator_errors" ]; then
       log "❌ Test failed! Validator #${validator_index} logs contain errors."
       # Print the errors to the console.
-      echo "$validator_log_content" | grep "ERROR"
+      echo "$validator_errors"
       return 1
     fi
   done
@@ -442,10 +445,14 @@ function check_logs() {
 
     client_log_content=$(log_lines_since "$client_log" "$since_epoch")
 
-    if echo "$client_log_content" | grep -q "ERROR"; then
+    client_errors=$(echo "$client_log_content" | grep "ERROR" || true)
+    if [ -n "$expected_errors" ] && [ -n "$client_errors" ]; then
+      client_errors=$(echo "$client_errors" | grep -vE "$expected_errors" || true)
+    fi
+    if [ -n "$client_errors" ]; then
       log "❌ Test failed! Client #${client_index} logs contain errors."
       # Print the errors to the console.
-      echo "$client_log_content" | grep "ERROR"
+      echo "$client_errors"
       return 1
     fi
   done
@@ -462,6 +469,7 @@ function check_nodes() {
   local total_clients=$2
   local network_name=$3
 
+  local node_index port status
   for node_index in $(seq 0 $((total_validators+total_clients-1))); do
     port=$((3030 + node_index))
     status=$(curl -s -o /dev/null -w "%{http_code}" "http://$localhost:$port/v2/$network_name/version")
@@ -511,12 +519,13 @@ function wait_for_peers() {
 }
 
 # Succeeds if the node with the given index has the specified number of BFT connections (or greater)
+# within max_wait seconds (default 300).
 function wait_for_bft_connections() {
   local node_index=$1
   local min_peers=$2
   local network_name=$3
+  local max_wait=${4:-300}
 
-  local max_wait=300
   local poll_interval=1
   local port=$((3030 + node_index))
 
@@ -538,7 +547,7 @@ function wait_for_bft_connections() {
     sleep "$poll_interval"
   done
 
-  log "❌ BFT connections did not reach $min_peers within 5 minutes."
+  log "❌ BFT connections did not reach $min_peers within ${max_wait}s."
   return 1
 }
 
@@ -631,16 +640,25 @@ function wait_for_heights() {
   : "${max_wait:=300}"
   : "${poll_interval:=5}"
 
-  local start
-  start=$(now) 
-  
+  local start elapsed
+  start=$(now)
+  # `check_heights` logs progress only for an elapsed time that is a positive multiple of 60.
+  local logged_minutes=0
+  local report
+
   while (( $(elapsed_since "$start") < max_wait )); do
-    if check_heights "$start_index" "$end_index" "$min_height" "$network_name" "$elapsed"; then
+    elapsed=$(elapsed_since "$start")
+    report=0
+    if (( elapsed / 60 > logged_minutes )); then
+      logged_minutes=$((elapsed / 60))
+      report=$((logged_minutes * 60))
+    fi
+    if check_heights "$start_index" "$end_index" "$min_height" "$network_name" "$report"; then
       return 0
     fi
 
     # Continue waiting
-    sleep 5
+    sleep "$poll_interval"
   done
   return 1
 }
@@ -658,161 +676,119 @@ function print_client_logs() {
 }
 
 
-# Function checking that the first node reached the latest (unchanging) consensus version.
+# Blocks until the node with the given index reaches the activation height of the last version in
+# the consensus version schedule it serves, and checks that it runs that version there.
 function wait_for_stable_consensus_version() {
   local node_index=$1
   local network_name=$2
-  
-  local last_seen_consensus_version=0
-  local last_seen_height=0
 
-  # Check consensus versions periodically with a timeout
-  log "ℹ️ Waiting for consensus version to stabilize..."
-  local start
+  local max_wait=300
+  local port=$((3030 + node_index))
+  # Versions that are not scheduled have a height of `u32::MAX`, and are never reached.
+  local filter='[.consensus_heights[] | select(. != 4294967295)] | "\(length) \(last)"'
+
+  local schedule="" final_version final_height height consensus_version
+  local start next_report=10
   start=$(now)
-  
-  while (( $(elapsed_since "$start") < 300 )); do  # 5 minutes max
-    consensus_version=$(get_consensus_version "$node_index" "$network_name" || echo "0")
-    height=$(get_block_height "$node_index" "$network_name" || echo "0")
 
-    # If the consensus version is greater than the last seen, we update it.
-    if (( consensus_version > last_seen_consensus_version )); then
-      log "✅ Consensus version updated to $consensus_version"
-    # If the consensus version is the same whereas the block height is different and at least 10, we can assume that the consensus version is stable
-    elif (( (height != last_seen_height) && (height >= 10) )); then
-        log "✅ Consensus version is stable at $consensus_version with height $height"
-        return 0
+  log "ℹ️ Waiting for the last scheduled consensus version..."
+  while (( $(elapsed_since "$start") < max_wait )); do
+    if [[ -z "$schedule" ]]; then
+      if schedule=$(curl -s --max-time 5 "http://$localhost:$port/v2/$network_name/version" | jq -er "$filter" 2>/dev/null) &&
+         [[ "$schedule" =~ ^[0-9]+\ [0-9]+$ ]]; then
+        read -r final_version final_height <<< "$schedule"
+        # A devnet makes about one block every 2 s.
+        if (( final_height * 4 > max_wait )); then
+          max_wait=$(( final_height * 4 ))
+        fi
+        log "Node #${node_index} schedules consensus version $final_version at height $final_height"
+      else
+        schedule=""
+      fi
     fi
 
-    last_seen_consensus_version=$consensus_version
-    last_seen_height=$height
+    if [[ -n "$schedule" ]]; then
+      height=$(get_block_height_by_port "$port" "$network_name" 5)
+      if (is_integer "$height") && (( height >= final_height )); then
+        consensus_version=$(get_consensus_version "$node_index" "$network_name" || echo "")
+        if [[ "$consensus_version" != "$final_version" ]]; then
+          log "❌ Node #${node_index} is at consensus version ${consensus_version:-<none>} at height $height, expected $final_version"
+          return 1
+        fi
+        log "✅ Consensus version is stable at $consensus_version with height $height"
+        return 0
+      fi
+    fi
 
-    # Continue waiting
-    sleep 10
-    log "Waited $(elapsed_since "$start") seconds so far..."
+    if (( $(elapsed_since "$start") >= next_report )); then
+      log "Waited $(elapsed_since "$start") seconds so far (height ${height:-<none>})..."
+      next_report=$((next_report + 10))
+    fi
+    sleep 1
   done
 
+  if [[ -z "$schedule" ]]; then
+    log "❌ Node #${node_index} did not serve its consensus version schedule within ${max_wait}s"
+  else
+    log "❌ Node #${node_index} did not reach height $final_height within ${max_wait}s"
+  fi
   return 1
 }
 
 ########################################
-# Consensus version probing helpers
+# Consensus version schedule helpers
 ########################################
 
-# Arrays to track temporary probe nodes (separate from main test nodes)
-declare -a PROBE_PIDS
-
-# Stop all probe nodes
-function stop_probe_nodes() {
-  log "Stopping ${#PROBE_PIDS[@]} probe node(s)..."
-  for pid in "${PROBE_PIDS[@]}"; do
-    if kill -0 "$pid" 2>/dev/null; then
-      kill "$pid" 2>/dev/null || true
-    fi
-  done
-  for pid in "${PROBE_PIDS[@]}"; do
-    wait "$pid" 2>/dev/null || true
-  done
-  PROBE_PIDS=()
-}
-
-# Start a temporary devnet with the given binary, wait for consensus to stabilize,
-# and return the stable consensus version and block height.
-# Output format: "consensus_version block_height"
+# Print the consensus version that a devnet of the given binary settles on, and the block height
+# at which that version activates, as "consensus_version activation_height".
+#
+# Both are read from the default consensus version schedule of the binary, which the REST API
+# of a single node serves before the node has any peers.
+#
+# Arguments:
+#   - bin: the snarkos binary to query
+#   - label: names the log file of the node
 #
 # Required variables (must be set before calling):
-#   - total_validators: number of validators to start
-#   - network_id: network ID (0=mainnet, 1=testnet, 2=canary)
+#   - network_id: network ID (0=mainnet, 1=testnet)
 #   - network_name: network name string
 #   - log_dir: directory for log files
-function probe_stable_consensus_version() {
-  local bin="$1"
-  local probe_log_prefix
-  probe_log_prefix="$log_dir/probe-$(basename "$bin")"
+function query_default_consensus_version() {
+  local bin=$1
+  local label=$2
+  local max_wait=120
 
-  log "Probing stable consensus version using $bin..."
+  "$bin" clean --dev=0 "--network=$network_id" >/dev/null 2>&1 || true
 
-  # Clean up any existing data first
-  for node_index in $(seq 0 $((total_validators-1))); do
-    "$bin" clean "--dev=$node_index" "--network=$network_id" >/dev/null 2>&1 || true
-  done
+  # A node that is built for a test network serves the schedule in CONSENSUS_VERSION_HEIGHTS
+  # in place of its default one.
+  env -u CONSENSUS_VERSION_HEIGHTS "$bin" start --nodisplay "--network=$network_id" --verbosity=1 \
+    --dev=0 --client "--logfile=$log_dir/consensus-version-$label.log" >/dev/null 2>&1 &
+  local pid=$!
 
-  # Start all validator nodes with the probe binary
-  PROBE_PIDS=()
-  for node_index in $(seq 0 $((total_validators-1))); do
-    local probe_log="${probe_log_prefix}-validator-${node_index}.log"
-    
-    # Build trusted validators list
-    local trusted_validators=""
-    for ((peer_index = 0; peer_index < total_validators; peer_index++)); do
-      if [ "$peer_index" -ne "$node_index" ]; then
-        if [ -n "$trusted_validators" ]; then
-          trusted_validators+=","
-        fi
-        trusted_validators+="127.0.0.1:$((5000+peer_index))"
-      fi
-    done
-
-    # Hide node output from stdout
-    "$bin" start --nodisplay "--network=$network_id" "--verbosity=1" \
-      "--dev=$node_index" "--dev-num-validators=$total_validators" \
-      --validator "--logfile=$probe_log" "--validators=$trusted_validators" >/dev/null 2>&1 &
-    PROBE_PIDS[node_index]=$!
+  # Versions that are not scheduled have a height of `u32::MAX`, and are never reached.
+  local filter='[.consensus_heights[] | select(. != 4294967295)] | "\(length) \(last)"'
+  local result=""
+  local start
+  start=$(now)
+  while (( $(elapsed_since "$start") < max_wait )) && kill -0 "$pid" 2>/dev/null; do
+    if result=$(curl -s --max-time 5 "http://$localhost:3030/v2/$network_name/version" | jq -er "$filter" 2>/dev/null); then
+      break
+    fi
+    result=""
     sleep 1
   done
 
-  # Wait for nodes to become ready
-  log "Waiting for probe nodes to become ready..."
-  local max_wait=120
-  local start
-  start=$(now)
-  
-  while (( $(elapsed_since "$start") < max_wait )); do
-    local all_ready=true
-    for node_index in $(seq 0 $((total_validators-1))); do
-      local port=$((3030 + node_index))
-      if ! curl -s "http://$localhost:$port/v2/$network_name/block/height/latest" >/dev/null 2>&1; then
-        all_ready=false
-        break
-      fi
-    done
-    if $all_ready; then
-      log "All probe nodes ready after $(elapsed_since "$start")s"
-      break
-    fi
-    sleep 2
-  done
+  kill -9 "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  "$bin" clean --dev=0 "--network=$network_id" >/dev/null 2>&1 || true
 
-  if (( $(elapsed_since "$start") >= max_wait )); then
-    log "ERROR: Probe nodes did not become ready within ${max_wait}s"
-    stop_probe_nodes
+  if [[ ! "$result" =~ ^[0-9]+\ [0-9]+$ ]]; then
+    log "ERROR: $bin did not serve its consensus version schedule (see $log_dir/consensus-version-$label.log)"
     return 1
   fi
 
-  # Wait for consensus version to stabilize
-  log "Waiting for consensus version to stabilize..."
-  if ! wait_for_stable_consensus_version 0 "$network_name"; then
-    log "ERROR: Consensus version did not stabilize"
-    stop_probe_nodes
-    return 1
-  fi
-
-  # Get the stable consensus version and current height
-  local stable_consensus_version
-  local stable_height
-  stable_consensus_version=$(get_consensus_version 0 "$network_name")
-  stable_height=$(get_block_height 0 "$network_name")
-
-  log "Probe complete: consensus_version=$stable_consensus_version, height=$stable_height"
-
-  # Stop and clean up probe nodes
-  stop_probe_nodes
-
-  for node_index in $(seq 0 $((total_validators-1))); do
-    "$bin" clean "--dev=$node_index" "--network=$network_id" >/dev/null 2>&1 || true
-  done
-
-  echo "$stable_consensus_version $stable_height"
+  echo "$result"
 }
 
 ########################################
@@ -842,11 +818,14 @@ SNARKOS_RELEASE_VERSION_FILE="${SNARKOS_RELEASE_VERSION_FILE:-$SNARKOS_RELEASE_D
 
 # Build snarkos with optimized settings for CI (faster builds).
 function ci_cargo_install_snarkos() {
+  # Releases from before `dev-network` name this feature `test_network`.
+  local feature=dev-network
+  grep -q '^test_network = ' Cargo.toml && feature=test_network
   CARGO_PROFILE_RELEASE_LTO=off \
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
   CARGO_PROFILE_RELEASE_OPT_LEVEL=2 \
   CARGO_PROFILE_RELEASE_DEBUG=0 \
-    cargo install --locked --path . --features test_network "$@"
+    cargo install --locked --path . --features "$feature" "$@"
 }
 
 # Download and build the latest snarkOS release from GitHub.
@@ -1027,7 +1006,7 @@ function get_network_block_height() {
   local network_name=$2
 
   local greatest=""
-  local height
+  local height node_index
 
   for ((node_index = 0; node_index < total_nodes; node_index++)); do
     height=$(get_block_height_by_port $((3030 + node_index)) "$network_name" 5)

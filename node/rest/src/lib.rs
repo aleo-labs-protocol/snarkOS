@@ -39,6 +39,7 @@ use snarkos_node_router::{
     messages::{Message, UnconfirmedTransaction},
 };
 use snarkos_node_sync::BlockSync;
+use snarkos_utilities::locks::parking_lot::Mutex;
 use snarkvm::{
     console::{program::ProgramID, types::Field},
     ledger::narwhal::Data,
@@ -47,7 +48,7 @@ use snarkvm::{
 
 use anyhow::{Context, Result, ensure};
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{ConnectInfo, DefaultBodyLimit, Query, State},
     http::{
         HeaderName,
@@ -62,11 +63,7 @@ use axum::{
     routing::{get, post},
 };
 use axum_extra::response::ErasedJson;
-#[cfg(feature = "locktick")]
-use locktick::parking_lot::Mutex;
 use lru::LruCache;
-#[cfg(not(feature = "locktick"))]
-use parking_lot::Mutex;
 use std::{
     net::SocketAddr,
     num::NonZeroUsize,
@@ -142,6 +139,9 @@ pub const API_VERSION_V2: &str = "v2";
 /// The capacity of the LRU holding recently requested blocks.
 const BLOCK_CACHE_SIZE: usize = 128;
 
+/// Recently requested blocks, serialized, with their heights.
+type BlockCache<N> = LruCache<<N as Network>::BlockHash, (u32, ErasedJson)>;
+
 /// Permits that keep a REST verification in a type's queue and in a concurrent slot.
 ///
 /// Move the slot into the blocking task that performs the verification, so the permits are
@@ -204,6 +204,36 @@ impl VerificationLane {
     }
 }
 
+/// The latest `programs/summary` response body, built at most once per block height.
+pub(crate) struct ProgramsSummaryCache {
+    /// The height and serialized JSON body of the latest summary.
+    latest: Mutex<Option<(u32, Bytes)>>,
+    /// One permit, so only one build runs at a time. Requests wait for it asynchronously.
+    build: Arc<Semaphore>,
+}
+
+impl Default for ProgramsSummaryCache {
+    fn default() -> Self {
+        Self { latest: Default::default(), build: Arc::new(Semaphore::new(1)) }
+    }
+}
+
+impl ProgramsSummaryCache {
+    /// Returns the cached body if it was built at `min_height` or later.
+    fn get(&self, min_height: u32) -> Option<Bytes> {
+        self.latest.lock().as_ref().filter(|(h, _)| *h >= min_height).map(|(_, body)| body.clone())
+    }
+
+    /// Call only while holding the build permit.
+    fn set(&self, height: u32, body: Bytes) {
+        *self.latest.lock() = Some((height, body));
+    }
+
+    async fn acquire_build(&self) -> Result<OwnedSemaphorePermit, RestError> {
+        self.build.clone().acquire_owned().await.map_err(|err| RestError::internal_server_error(anyhow::anyhow!(err)))
+    }
+}
+
 /// A REST API server for the ledger.
 #[derive(Clone)]
 pub struct Rest<N: Network, C: ConsensusStorage<N>, R: Routing<N>> {
@@ -222,7 +252,9 @@ pub struct Rest<N: Network, C: ConsensusStorage<N>, R: Routing<N>> {
     /// Concurrent and queued REST verification slots for deploys, executions, and solutions.
     verification_slots: Arc<VerificationSlots>,
     /// A cache containing recently requested blocks.
-    block_cache: Arc<Mutex<LruCache<N::BlockHash, ErasedJson>>>,
+    block_cache: Arc<Mutex<BlockCache<N>>>,
+    /// The latest `programs/summary` body, shared by all route prefixes.
+    programs_summary: Arc<ProgramsSummaryCache>,
     /// The upstream for the routes of the removed `history` feature, if `--history-compat-mode` is set.
     history_compat: Option<Arc<HistoryCompat>>,
 }
@@ -262,6 +294,7 @@ impl<N: Network, C: 'static + ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> 
             handles: Default::default(),
             verification_slots: Arc::new(VerificationSlots::new(rest_verification_limits)),
             block_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(BLOCK_CACHE_SIZE).unwrap()))),
+            programs_summary: Default::default(),
             history_compat,
         };
         // Spawn the server.
@@ -381,6 +414,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             .route("/program/{id}/mapping/{name}/{key}", get(Self::get_mapping_value))
             .route("/program/{id}/amendment_count", get(Self::get_program_amendment_count))
             .route("/program/{id}/{edition}/amendment_count", get(Self::get_program_amendment_count_for_edition))
+            .route("/programs/summary", get(Self::get_programs_summary))
 
             // GET ../sync/.. (with the deprecated ../sync_status alias)
             .route("/sync_status", get(Self::get_sync_status))
@@ -689,6 +723,7 @@ mod tests {
             Router::new()
                 .route("/not_found", get(|| async { Err::<(), RestError>(RestError::not_found(anyhow!("missing"))) }))
                 .route("/bad_request", get(|| async { Err::<(), RestError>(RestError::bad_request(anyhow!("bad"))) }))
+                .route("/gone", get(|| async { Err::<(), RestError>(RestError::gone(anyhow!("pruned"))) }))
                 .route(
                     "/service_unavailable",
                     get(|| async { Err::<(), RestError>(RestError::service_unavailable(anyhow!("gone"))) }),
@@ -710,6 +745,9 @@ mod tests {
             app.clone().oneshot(Request::builder().uri("/bad_request").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
+        let res = app.clone().oneshot(Request::builder().uri("/gone").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
         let res =
             app.oneshot(Request::builder().uri("/service_unavailable").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -726,6 +764,9 @@ mod tests {
         let res =
             app.clone().oneshot(Request::builder().uri("/v2/bad_request").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        let res = app.clone().oneshot(Request::builder().uri("/v2/gone").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::GONE);
 
         let res =
             app.oneshot(Request::builder().uri("/v2/service_unavailable").body(Body::empty()).unwrap()).await.unwrap();
@@ -791,14 +832,15 @@ mod route_tests {
         ledger::{
             block::{Header, Transactions},
             committee::test_helpers::sample_committee,
-            store::helpers::memory::ConsensusMemory,
+            store::{StorageMode, helpers::memory::ConsensusMemory},
+            test_helpers::sample_genesis_committee,
         },
-        prelude::MainnetV0,
+        prelude::{MainnetV0, PrivateKey, Program, Transaction},
         utilities::TestRng,
     };
 
-    use aleo_std::StorageMode;
     use axum::body::to_bytes;
+    use std::str::FromStr;
     use tower::ServiceExt; // for `oneshot`
 
     type CurrentNetwork = MainnetV0;
@@ -815,8 +857,6 @@ mod route_tests {
     /// port and spawn a server. None of the routes exercised here touch `consensus`, `cdn_sync`,
     /// `routing` or `block_sync`; those fields exist only to satisfy the type.
     async fn sample_rest() -> CurrentRest {
-        let rng = &mut TestRng::default();
-
         // `Ledger::load` reaches snarkVM's sequential-operation thread and blocks on the reply,
         // which panics if called from an async context. Production always drives these from a
         // blocking task, so do the same here.
@@ -829,6 +869,13 @@ mod route_tests {
         .await
         .expect("the ledger task panicked")
         .expect("couldn't load the test ledger");
+
+        sample_rest_with(ledger).await
+    }
+
+    /// Builds a `Rest` over the given ledger, as `sample_rest` does.
+    async fn sample_rest_with(ledger: Ledger<CurrentNetwork, ConsensusMemory<CurrentNetwork>>) -> CurrentRest {
+        let rng = &mut TestRng::default();
 
         let ledger_service = Arc::new(MockLedgerService::new(sample_committee(rng)));
 
@@ -845,6 +892,7 @@ mod route_tests {
                 num_verifying_solutions: 1,
             })),
             block_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(BLOCK_CACHE_SIZE).unwrap()))),
+            programs_summary: Default::default(),
             history_compat: None,
         }
     }
@@ -1086,6 +1134,69 @@ mod route_tests {
         send(&rest.build_versioned_router(TEST_RPS), uri).await
     }
 
+    /// Tests the `/v2` block routes on a ledger that prunes with snarkVM's smallest window: a block or
+    /// a range below the watermark is gone, also when the block is cached, and everything from the
+    /// watermark on is served.
+    #[tokio::test]
+    async fn pruned_blocks_are_gone() {
+        use snarkvm::{
+            ledger::{LoadOptions, store::min_authority_retention_blocks},
+            prelude::{PrivateKey, VM, store::ConsensusStore},
+        };
+        type PrunedLedger = Ledger<CurrentNetwork, ConsensusMemory<CurrentNetwork>>;
+
+        const TIP: u32 = 110;
+        let window = min_authority_retention_blocks::<CurrentNetwork>();
+        let advance = |ledger: PrunedLedger, private_key: PrivateKey<CurrentNetwork>, to: u32| {
+            tokio::task::spawn_blocking(move || {
+                let rng = &mut TestRng::default();
+                while ledger.latest_height() < to {
+                    let block = ledger.prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng);
+                    ledger.advance_to_next_block(&block.unwrap()).unwrap();
+                }
+                ledger
+            })
+        };
+        let (ledger, private_key) = tokio::task::spawn_blocking(move || {
+            let rng = &mut TestRng::default();
+            let private_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+            let store = ConsensusStore::<CurrentNetwork, ConsensusMemory<_>>::open(StorageMode::new_test(None));
+            let genesis = VM::from(store.unwrap()).unwrap().genesis_beacon(&private_key, rng).unwrap();
+            let options = LoadOptions::default().with_authority_retention(Some(window));
+            (PrunedLedger::load_with_options(genesis, StorageMode::new_test(None), options).unwrap(), private_key)
+        })
+        .await
+        .unwrap();
+
+        // Cache block 1 while it is the latest, then advance until it is pruned.
+        let ledger = advance(ledger, private_key, 1).await.unwrap();
+        let rest = sample_rest_with(ledger.clone()).await;
+        assert_eq!(get_versioned(&rest, "/v2/mainnet/block/latest").await.0, StatusCode::OK);
+        let ledger = advance(ledger, private_key, TIP).await.unwrap();
+        let w = ledger.vm().block_store().authority_pruned_below().unwrap().unwrap();
+        assert_eq!(w, TIP - (window - 1));
+
+        let status = async |uri: &str| get_versioned(&rest, uri).await.0;
+        let hash = |height: u32| ledger.get_hash(height).unwrap();
+        // The cached block, by height and by hash.
+        assert!(rest.block_cache.lock().contains(&hash(1)));
+        assert_eq!(status("/v2/mainnet/block/1").await, StatusCode::GONE);
+        assert_eq!(status(&format!("/v2/mainnet/block/{}", hash(1))).await, StatusCode::GONE);
+        // Uncached blocks below the watermark.
+        assert_eq!(status("/v2/mainnet/block/2").await, StatusCode::GONE);
+        assert_eq!(status(&format!("/v2/mainnet/block/{}", w - 1)).await, StatusCode::GONE);
+        assert_eq!(status(&format!("/v2/mainnet/block/{}", hash(w - 1))).await, StatusCode::GONE);
+        // Ranges that start below the watermark, or straddle it.
+        assert_eq!(status("/v2/mainnet/blocks?start=1&end=5").await, StatusCode::GONE);
+        assert_eq!(status(&format!("/v2/mainnet/blocks?start={}&end={}", w - 1, w + 1)).await, StatusCode::GONE);
+        // Genesis and everything from the watermark on are served.
+        assert_eq!(status("/v2/mainnet/block/0").await, StatusCode::OK);
+        assert_eq!(status("/v2/mainnet/blocks?start=0&end=1").await, StatusCode::OK);
+        assert_eq!(status(&format!("/v2/mainnet/block/{w}")).await, StatusCode::OK);
+        assert_eq!(status(&format!("/v2/mainnet/block/{}", hash(w))).await, StatusCode::OK);
+        assert_eq!(status(&format!("/v2/mainnet/blocks?start={w}&end={}", w + 5)).await, StatusCode::OK);
+    }
+
     /// Sends a request through an already-built router, so that state held by its layers -- the
     /// rate limiter in particular -- persists across calls.
     async fn send(router: &axum::Router, uri: &str) -> (StatusCode, String) {
@@ -1175,7 +1286,7 @@ mod route_tests {
         // v1 replaces every error status with a 500 by design, so a rate-limited caller cannot
         // learn what happened from the status. The message has to say so instead; it previously
         // read only "Failed to convert error", which is what made `--rest-rps` rejections look
-        // like missing data. See ProvableHQ/snarkOS#4443.
+        // like missing data. See aleo-labs-protocol/snarkOS#4443.
         let (status, body) = send(&router, "/mainnet/block/height/latest").await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(body.contains("429"), "the v1 rate limit message does not name the status: {body}");
@@ -1188,7 +1299,7 @@ mod route_tests {
 
         // The ledger holds only the genesis block. `get_block` wraps the ledger's "Missing block
         // hash" in its own context, which used to hide the marker from the error mapping and
-        // produce a 500 for a height the node simply did not have. See ProvableHQ/snarkOS#4337.
+        // produce a 500 for a height the node simply did not have. See aleo-labs-protocol/snarkOS#4337.
         let (status, _) = get_versioned(&rest, "/v2/mainnet/block/1").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
@@ -1346,7 +1457,7 @@ mod route_tests {
         // This pins current behavior rather than endorsing it: the singular state root route
         // answers a height it does not have with `200 null`, while the range route and most other
         // routes report a missing resource as a 404. Changing it needs a version bump, so it is
-        // recorded here to keep the inconsistency visible. See ProvableHQ/snarkOS#4097.
+        // recorded here to keep the inconsistency visible. See aleo-labs-protocol/snarkOS#4097.
         for prefix in ["/mainnet", "/v2/mainnet"] {
             let (status, body) = get_versioned(&rest, &format!("{prefix}/stateRoot/1")).await;
             assert_eq!(status, StatusCode::OK, "{prefix} changed the missing state root status");
@@ -1390,6 +1501,113 @@ mod route_tests {
 
         let hash: <CurrentNetwork as Network>::BlockHash = serde_json::from_str(&body).unwrap();
         assert_eq!(hash, sample_genesis_block::<CurrentNetwork>().hash());
+    }
+
+    /// Returns a test ledger and the key its genesis funds, since the mainnet genesis funds no key
+    /// we hold.
+    async fn funded_ledger() -> (Ledger<CurrentNetwork, ConsensusMemory<CurrentNetwork>>, PrivateKey<CurrentNetwork>) {
+        // Ledger and VM calls panic in an async context.
+        tokio::task::spawn_blocking(|| {
+            let (private_keys, genesis) = sample_genesis_committee();
+            (Ledger::load(genesis, StorageMode::new_test(None)).unwrap(), private_keys[0])
+        })
+        .await
+        .expect("the ledger task panicked")
+    }
+
+    /// Advances the ledger by one block holding the given transactions.
+    async fn advance(
+        ledger: &Ledger<CurrentNetwork, ConsensusMemory<CurrentNetwork>>,
+        private_key: &PrivateKey<CurrentNetwork>,
+        transactions: Vec<Transaction<CurrentNetwork>>,
+    ) {
+        let (ledger, private_key) = (ledger.clone(), *private_key);
+        tokio::task::spawn_blocking(move || {
+            let rng = &mut TestRng::default();
+            let block =
+                ledger.prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], transactions, rng).unwrap();
+            ledger.advance_to_next_block(&block).unwrap();
+        })
+        .await
+        .expect("the ledger task panicked");
+    }
+
+    #[tokio::test]
+    async fn programs_summary_lists_deployed_programs() {
+        let (ledger, private_key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        let before = rest.programs_summary_body().await.unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&before).unwrap()["height"], 0);
+
+        let deployment = {
+            let ledger = ledger.clone();
+            tokio::task::spawn_blocking(move || {
+                // Named to sort before `credits.aleo`.
+                let program = Program::<CurrentNetwork>::from_str(
+                    "program aaa_summary.aleo;\n\nfunction hello:\n    input r0 as u32.private;\n    input r1 as u32.private;\n    add r0 r1 into r2;\n    output r2 as u32.private;\n",
+                )
+                .unwrap();
+                ledger.vm().deploy(&private_key, &program, None, 600_000, None, &mut TestRng::default()).unwrap()
+            })
+            .await
+            .expect("the deploy task panicked")
+        };
+        advance(&ledger, &private_key, vec![deployment]).await;
+
+        // The new height replaces the cached body.
+        for prefix in ["/mainnet", "/v1/mainnet", "/v2/mainnet"] {
+            let (status, body) = get_versioned(&rest, &format!("{prefix}/programs/summary")).await;
+            assert_eq!(status, StatusCode::OK, "{prefix}: {body}");
+            assert_eq!(
+                body,
+                r#"{"height":1,"programs":[{"program_id":"aaa_summary.aleo","edition":0,"amendment_count":0},{"program_id":"credits.aleo","edition":0,"amendment_count":0}]}"#,
+                "{prefix}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn programs_summary_is_cached_per_height() {
+        let rest = sample_rest().await;
+        let first = rest.programs_summary_body().await.unwrap();
+        let second = rest.programs_summary_body().await.unwrap();
+        // The same allocation: the second request reused the cached body instead of rescanning.
+        assert_eq!(first.as_ptr(), second.as_ptr());
+    }
+
+    #[tokio::test]
+    async fn programs_summary_builds_once_for_concurrent_requests() {
+        let rest = sample_rest().await;
+
+        // Both requests miss the empty cache and wait for the permit, which is dropped after them.
+        let permit = rest.programs_summary.acquire_build().await.unwrap();
+        let (first, second, ()) = tokio::join!(
+            biased;
+            rest.programs_summary_body(),
+            rest.programs_summary_body(),
+            async { drop(permit) },
+        );
+        assert_eq!(first.unwrap().as_ptr(), second.unwrap().as_ptr());
+    }
+
+    #[tokio::test]
+    async fn programs_summary_waiter_accepts_a_newer_build() {
+        let (ledger, private_key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        let built = Bytes::from_static(b"built at height 1");
+
+        // The request is polled first, so it sees height 0, misses the cache and waits for the
+        // permit. Meanwhile another build finishes at height 1, and the ledger moves to height 2.
+        let permit = rest.programs_summary.acquire_build().await.unwrap();
+        let (body, ()) = tokio::join!(biased; rest.programs_summary_body(), async {
+            advance(&ledger, &private_key, vec![]).await;
+            rest.programs_summary.set(1, built.clone());
+            advance(&ledger, &private_key, vec![]).await;
+            drop(permit);
+        });
+
+        // The waiter returns the height-1 body instead of rebuilding.
+        assert_eq!(body.unwrap(), built);
     }
 
     /// The routes of the removed `history` feature, in history compatibility mode.

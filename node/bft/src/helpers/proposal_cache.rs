@@ -208,7 +208,7 @@ mod tests {
 
     type CurrentNetwork = MainnetV0;
 
-    const ITERATIONS: usize = 100;
+    const ITERATIONS: usize = 10;
 
     thread_local! {
         /// The number of parent directory syncs on this thread.

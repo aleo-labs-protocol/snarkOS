@@ -1,10 +1,10 @@
 [package]
 name = "snarkos-node-bft-ledger-service"
-version = "4.13.0"
+version = "5.0.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "A ledger service for the memory pool in a decentralized operating system"
 homepage = "https://aleo.org"
-repository = "https://github.com/ProvableHQ/snarkOS"
+repository = "https://github.com/aleo-labs-protocol/snarkOS"
 keywords = [
   "aleo",
   "cryptography",
@@ -18,23 +18,13 @@ edition = "2024"
 
 [features]
 default = [ ]
-ledger = [ "parking_lot", "rand", "rayon", "tokio", "tracing" ]
-ledger-write = [ ]
-locktick = [
-  "dep:locktick",
-  "snarkvm/locktick",
-  "snarkos-utilities/locktick"
-]
 metrics = [ "dep:snarkos-node-metrics", "snarkvm/metrics" ]
-mock = [ "parking_lot", "tracing" ]
-prover = [ ]
+mock = [ ]
 cuda = [ "snarkvm/cuda" ]
-serial = [
-  "snarkvm/serial"
-]
-test = [ "mock", "translucent" ]
-test_network = [ "snarkvm/dev-committee", "snarkvm/dev_genesis_state_root" ]
-translucent = [ "ledger" ]
+test-helpers = [ "mock" ]
+dev-network = [ "snarkvm/dev-network" ]
+# See `cli/Cargo.toml`.
+dev-committee-override = [ "snarkvm/dev-committee-override" ]
 
 [dependencies.anyhow]
 workspace = true
@@ -46,11 +36,6 @@ version = "0.1"
 workspace = true
 features = [ "serde", "rayon" ]
 
-[dependencies.locktick]
-workspace = true
-features = [ "parking_lot" ]
-optional = true
-
 [dependencies.snarkos-node-metrics]
 workspace = true
 optional = true
@@ -58,17 +43,11 @@ optional = true
 [dependencies.snarkos-utilities]
 workspace = true
 
-[dependencies.parking_lot]
-workspace = true
-optional = true
-
 [dependencies.rand]
 workspace = true
-optional = true
 
 [dependencies.rayon]
 workspace = true
-optional = true
 
 [dependencies.snarkvm]
 workspace = true
@@ -77,15 +56,17 @@ features = [ "console", "ledger", "synthesizer" ]
 [dependencies.tokio]
 workspace = true
 features = [ "macros", "rt-multi-thread" ]
-optional = true
 
 [dependencies.thiserror]
 workspace = true
 
 [dependencies.tracing]
 workspace = true
-optional = true
 features = [ "log" ]
+
+[dev-dependencies.snarkos-utilities]
+workspace = true
+features = [ "test-helpers" ]
 
 [dev-dependencies.snarkvm]
 workspace = true
