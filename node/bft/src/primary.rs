@@ -200,6 +200,8 @@ pub struct Primary<N: Network> {
     node_data_dir: NodeDataDir,
     /// Serializes stores of the proposal cache, so that an older snapshot never overwrites a newer one,
     /// and holds the latest round to record when there is no proposal, and the last stored generation.
+    // `store_proposal_cache` needs `lock_owned`, which the locktick-backed facade Mutex lacks.
+    #[allow(clippy::disallowed_types)]
     proposal_cache_lock: Arc<tokio::sync::Mutex<(u64, u64)>>,
     /// Bumped after every change to `signed_proposals` or the proposal.
     proposal_cache_generation: Arc<AtomicU64>,
