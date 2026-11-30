@@ -61,7 +61,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     runtime::{self, Handle, Runtime},
@@ -69,7 +69,7 @@ use tokio::{
     task,
     time::sleep,
 };
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use ureq::http;
 
 /// The recommended minimum number of 'open files' limit for a validator.
@@ -77,8 +77,15 @@ use ureq::http;
 #[cfg(target_family = "unix")]
 const RECOMMENDED_MIN_NOFILES_LIMIT: u64 = 2048;
 
-/// The time between attempts to resolve a trusted hostname that did not resolve.
-const TRUSTED_HOSTNAME_RETRY_INTERVAL: Duration = Duration::from_secs(120);
+/// The wait before the first retry of a trusted hostname that did not resolve.
+/// The wait doubles after each failed retry, up to `TRUSTED_HOSTNAME_MAX_RETRY_DELAY`.
+const TRUSTED_HOSTNAME_INITIAL_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+/// The longest wait between retries of a trusted hostname that did not resolve.
+const TRUSTED_HOSTNAME_MAX_RETRY_DELAY: Duration = Duration::from_secs(120);
+
+/// The time after which a failed retry of a trusted hostname logs an error instead of a warning.
+const TRUSTED_HOSTNAME_ERROR_AFTER: Duration = Duration::from_secs(30 * 60);
 
 /// Default (and maximum) concurrent REST deploy verifications.
 const DEFAULT_NUM_VERIFYING_DEPLOYS: usize =
@@ -450,7 +457,7 @@ impl Start {
 
 impl Start {
     /// Returns the initial peer(s) to connect to, from the given configurations,
-    /// and the entries that did not resolve, which `spawn_trusted_hostname_resolver` retries.
+    /// and the hostnames that did not resolve.
     fn parse_trusted_addrs(&self, list: &Option<String>) -> Result<(Vec<SocketAddr>, Vec<String>)> {
         // Split on an empty string returns an empty string.
         let Some(list) = list.as_deref().filter(|list| !list.is_empty()) else { return Ok(Default::default()) };
@@ -460,16 +467,13 @@ impl Start {
         for entry in list.split(',') {
             let entry = check_trusted_addr_format(entry)?;
             match resolve_trusted_addr(entry) {
-                Some(addr) => addrs.push(addr),
+                Ok(addr) => addrs.push(addr),
                 // An IP address needs no DNS, so its lookup would fail on every retry.
-                None if has_ip_host(entry) => {
+                Err(_) if has_ip_host(entry) => {
                     bail!("The supplied trusted IP ('{entry}') is malformed: it is not a valid IP address")
                 }
-                None => unresolved.push(entry.to_string()),
+                Err(_) => unresolved.push(entry.to_string()),
             }
-        }
-        if !unresolved.is_empty() {
-            warn!("Starting without {} trusted hostname(s) that did not resolve.", unresolved.len());
         }
         Ok((addrs, unresolved))
     }
@@ -1014,8 +1018,11 @@ impl Start {
             NodeType::BootstrapClient => Node::new_bootstrap_client(node_ip, account, *genesis.header(), genesis.hash(), self.dev).await,
         }?;
 
-        spawn_trusted_hostname_resolver(&node, unresolved_peers, "peer", Node::add_trusted_peer, self.dev.is_some());
-        // Only a validator connects to the trusted validators.
+        // A bootstrap client does not use trusted peers.
+        if node_type != NodeType::BootstrapClient {
+            spawn_trusted_hostname_resolver(&node, unresolved_peers, "peer", Node::add_trusted_peer, self.dev.is_some());
+        }
+        // Only a validator uses trusted validators.
         if node_type.is_validator() {
             spawn_trusted_hostname_resolver(
                 &node,
@@ -1297,7 +1304,7 @@ fn check_trusted_addr_format(ip_or_hostname: &str) -> Result<&str> {
             "The supplied trusted hostname or IP ('{trimmed}') is malformed: missing colon separating the host from the port"
         );
     };
-    // An invalid port must fail here, as `resolve_trusted_addr` retries every `to_socket_addrs` failure.
+    // An invalid port must fail here, as the caller retries every lookup failure.
     if port.parse::<u16>().is_err() {
         bail!("The supplied trusted hostname or IP ('{trimmed}') is malformed: '{port}' is not a valid port");
     }
@@ -1311,23 +1318,10 @@ fn has_ip_host(ip_or_hostname: &str) -> bool {
 }
 
 /// Returns the first address that the given trusted address resolves to.
-/// Logs a warning and returns `None` if it does not resolve.
-fn resolve_trusted_addr(ip_or_hostname: &str) -> Option<SocketAddr> {
-    match ip_or_hostname.to_socket_addrs() {
-        // A hostname might resolve to multiple IP addresses. We will use only the first one,
-        // assuming this aligns with the user's expectations.
-        Ok(mut addrs) => {
-            let addr = addrs.next();
-            if addr.is_none() {
-                warn!("The trusted hostname '{ip_or_hostname}' does not reference any IP");
-            }
-            addr
-        }
-        Err(error) => {
-            warn!("Could not resolve the trusted hostname '{ip_or_hostname}': {error}");
-            None
-        }
-    }
+fn resolve_trusted_addr(ip_or_hostname: &str) -> Result<SocketAddr> {
+    // A hostname might resolve to multiple IP addresses. We will use only the first one,
+    // assuming this aligns with the user's expectations.
+    ip_or_hostname.to_socket_addrs()?.next().context("the hostname does not reference any IP")
 }
 
 /// Removes the bootstrap peers from the given trusted addresses.
@@ -1339,6 +1333,13 @@ fn remove_bootstrap_peers<N: Network>(trusted: &mut Vec<SocketAddr>, is_dev: boo
     if num_removed != 0 {
         warn!("Removed some ({num_removed}) trusted peers due to them also being bootstrap peers.");
     }
+}
+
+/// Returns the waits between retries of a trusted hostname that did not resolve.
+fn trusted_hostname_retry_delays() -> impl Iterator<Item = Duration> {
+    std::iter::successors(Some(TRUSTED_HOSTNAME_INITIAL_RETRY_DELAY), |delay| {
+        Some((*delay * 2).min(TRUSTED_HOSTNAME_MAX_RETRY_DELAY))
+    })
 }
 
 /// Retries the given trusted hostnames, which did not resolve at startup, until each one resolves.
@@ -1354,25 +1355,35 @@ fn spawn_trusted_hostname_resolver<N: Network>(
         return;
     }
     warn!(
-        "Retrying {} trusted {kind} hostname(s) every {} seconds until they resolve.",
-        unresolved.len(),
-        TRUSTED_HOSTNAME_RETRY_INTERVAL.as_secs()
+        "Starting without the trusted {kind} hostname(s) that did not resolve, and retrying them: {}",
+        unresolved.join(", ")
     );
     let task_node = node.clone();
     node.spawn(async move {
-        while !unresolved.is_empty() {
-            sleep(TRUSTED_HOSTNAME_RETRY_INTERVAL).await;
+        let started = Instant::now();
+        for delay in trusted_hostname_retry_delays() {
+            sleep(delay).await;
             let mut resolved = Vec::new();
             let mut still_unresolved = Vec::new();
             for hostname in unresolved {
                 let lookup = hostname.clone();
-                // The panic hook reports a panicking lookup, and the hostname is retried.
                 match task::spawn_blocking(move || resolve_trusted_addr(&lookup)).await {
-                    Ok(Some(addr)) => {
+                    Ok(Ok(addr)) => {
                         info!("Resolved the trusted {kind} '{hostname}' to '{addr}'");
                         resolved.push(addr);
                     }
-                    _ => still_unresolved.push(hostname),
+                    Ok(Err(error)) => {
+                        let elapsed = started.elapsed();
+                        let secs = elapsed.as_secs();
+                        if elapsed < TRUSTED_HOSTNAME_ERROR_AFTER {
+                            warn!("The trusted {kind} '{hostname}' has not resolved in {secs} seconds: {error}");
+                        } else {
+                            error!("The trusted {kind} '{hostname}' has not resolved in {secs} seconds: {error}");
+                        }
+                        still_unresolved.push(hostname);
+                    }
+                    // The panic hook reports a panicking lookup, and the hostname is retried.
+                    Err(_) => still_unresolved.push(hostname),
                 }
             }
             remove_bootstrap_peers::<N>(&mut resolved, is_dev);
@@ -1380,6 +1391,9 @@ fn spawn_trusted_hostname_resolver<N: Network>(
                 add_trusted(&task_node, addr);
             }
             unresolved = still_unresolved;
+            if unresolved.is_empty() {
+                break;
+            }
         }
     });
 }
@@ -1863,6 +1877,12 @@ mod tests {
         let (addrs, unresolved) = config.parse_trusted_addrs(&config.peers).unwrap();
         assert_eq!(addrs, vec![SocketAddr::from_str("127.0.0.1:3030").unwrap()]);
         assert_eq!(unresolved, vec!["unresolvable.invalid:4130".to_string()]);
+    }
+
+    #[test]
+    fn trusted_hostname_retry_delays_back_off_to_the_maximum() {
+        let delays = trusted_hostname_retry_delays().take(7).map(|delay| delay.as_secs()).collect::<Vec<_>>();
+        assert_eq!(delays, vec![5, 10, 20, 40, 80, 120, 120]);
     }
 
     #[test]
