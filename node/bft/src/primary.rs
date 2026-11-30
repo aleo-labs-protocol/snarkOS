@@ -605,7 +605,7 @@ impl<N: Network> proposal_task::BatchPropose for Primary<N> {
         // Ensure the primary has not proposed a batch for this round before.
         if self.storage.contains_certificate_in_round_from(round, self.gateway.account().address()) {
             // If a BFT sender was provided, attempt to advance the current round.
-            if let Some(cb) = self.primary_callback.get_ref().as_ref().and_then(Weak::upgrade) {
+            if let Some(cb) = self.primary_callback.upgrade() {
                 match cb.try_advance_to_next_round(self.current_round()) {
                     true => (), // continue,
                     false => return Ok(false),
