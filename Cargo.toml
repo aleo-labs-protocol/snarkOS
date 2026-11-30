@@ -45,7 +45,7 @@ members = [
 [workspace.dependencies.snarkvm]
 #path = "../snarkVM"
 git = "https://github.com/aleo-labs-protocol/snarkVM.git"
-rev = "d861c38292224e104577985872610389afd6102a" #v5.0.0-rc.1
+rev = "67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b" #5.0.0 mainnet preparation
 #version = "=5.0.0"
 default-features = false
 
