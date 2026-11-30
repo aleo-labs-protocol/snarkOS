@@ -147,6 +147,8 @@ impl TestNetwork {
             balances.insert(account.address(), public_balance_per_validator);
         }
 
+        // Give each network its own data directory, so that no two primaries share a proposal cache file.
+        let node_data_root = tempfile::tempdir().unwrap().keep();
         let mut validators = HashMap::with_capacity(config.num_nodes as usize);
         for (id, account) in accounts.into_iter().enumerate() {
             let gen_ledger =
@@ -169,7 +171,7 @@ impl TestNetwork {
                     Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), MEMORY_POOL_PORT + id as u16)),
                     &[],
                     false,
-                    NodeDataDir::new_test(None),
+                    NodeDataDir::new(node_data_root.join(format!("node-{id}"))),
                     None,
                     1,
                 )
@@ -184,7 +186,7 @@ impl TestNetwork {
                     Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), MEMORY_POOL_PORT + id as u16)),
                     &[],
                     false,
-                    NodeDataDir::new_test(None),
+                    NodeDataDir::new(node_data_root.join(format!("node-{id}"))),
                     None,
                     1,
                 )
