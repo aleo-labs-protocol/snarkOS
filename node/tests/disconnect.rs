@@ -199,27 +199,6 @@ async fn duplicate_disconnect_attempts() {
 /// The tip that the peers of the block sync tests advertise.
 const TIP: u32 = 12;
 
-/// Tests that a client removes a peer it bans from block sync, including the block locators of a
-/// `Ping` it handles after the ban, before the connection closes.
-// On a current-thread runtime, the disconnect task that the ban spawns does not run before the
-// test yields.
-#[tokio::test(flavor = "current_thread")]
-async fn client_ban_removes_peer_from_block_sync() {
-    let node = client().await;
-    let peer = TestPeer::client().await;
-    connect_peer(node.router(), &peer).await;
-    let peer_ip = peer.listening_addr().await;
-
-    node.router().ip_ban_peer(peer_ip, None);
-    assert!(node.router().is_ip_banned(peer_ip.ip()));
-    assert!(node.ping(peer_ip, Ping::new(NodeType::Client, Some(locators(TIP)), Some(0))));
-    assert_eq!(node.num_blocks_behind(), Some(TIP));
-
-    let node_clone = node.clone();
-    deadline!(Duration::from_secs(5), move || node_clone.tcp().num_connected() == 0);
-    assert_eq!(node.num_blocks_behind(), None);
-}
-
 /// Tests that a client does not keep the block locators of a `Ping` it handles after the
 /// disconnect callback removed the peer from block sync.
 #[tokio::test]

@@ -1211,7 +1211,8 @@ impl<N: Network> Gateway<N> {
                     Ok(hdl) => Some(hdl),
                     Err(ConnectError::SelfConnect { .. })
                     | Err(ConnectError::AlreadyConnected { .. })
-                    | Err(ConnectError::AlreadyConnecting { .. }) => None,
+                    | Err(ConnectError::AlreadyConnecting { .. })
+                    | Err(ConnectError::BannedIp { .. }) => None,
                     Err(err) => {
                         warn!("Could not initiate connection to trusted validator at '{validator_ip}' - {err}");
                         None
@@ -2504,6 +2505,7 @@ mod prop_tests {
         let _ = callback.send(());
         assert_eq!(gateway.resolve_to_listener(&peer_addr), None);
         assert!(!gateway.is_connected_address(address));
+        assert!(gateway.peer_pool().read().get(&peer_ip).is_none());
     }
 
     #[proptest]

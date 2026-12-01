@@ -610,8 +610,8 @@ pub trait PeerPoolHandling<N: Network>: P2P {
 
         // Disconnect from the peer.
         self.disconnect(listener_addr);
-        // The disconnect callback of an open connection resolves the peer through its pool entry, and
-        // its call to `downgrade_peer_to_candidate` removes the entry. Any other entry goes here.
+        // The disconnect callback of an open connection calls `downgrade_peer_to_candidate`. No callback
+        // runs without an open connection, so this call does it.
         if !self.resolve_to_ambiguous(listener_addr).is_some_and(|addr| self.tcp().is_connected(addr)) {
             self.downgrade_peer_to_candidate(listener_addr);
         }
