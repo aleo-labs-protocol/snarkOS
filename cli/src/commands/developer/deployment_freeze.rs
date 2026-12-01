@@ -161,7 +161,7 @@ impl DeploymentFreeze {
 /// a valid action and duration.
 fn parse_vote<N: Network>(literal: &str) -> Result<FreezeVote> {
     let vote = FreezeVote::parse::<N>(literal)?;
-    ensure!(vote.network == N::ID, "The payload is for network {}, not {}", vote.network, N::ID);
+    ensure!(vote.network_id == N::ID, "The payload is for network {}, not {}", vote.network_id, N::ID);
     vote.validate()?;
     Ok(vote)
 }
@@ -301,12 +301,12 @@ fn payload<N: Network>(endpoint: &str, action: Action, duration: u32, expires_in
         Action::Thaw => (ACTION_THAW, 0),
     };
     // Check the action and duration before querying the node.
-    FreezeVote { network: N::ID, action, duration, nonce: 0, expires: 0 }.validate()?;
+    FreezeVote { network_id: N::ID, action, duration, nonce: 0, expires: 0 }.validate()?;
     let endpoint = endpoint_uri::<N>(endpoint)?;
     let nonce = fetch_nonce::<N>(&endpoint)?;
     let height = fetch_height::<N>(&endpoint)?;
     let expires = height.checked_add(expires_in).ok_or_else(|| anyhow!("--expires-in is too large"))?;
-    let vote = FreezeVote { network: N::ID, action, duration, nonce, expires };
+    let vote = FreezeVote { network_id: N::ID, action, duration, nonce, expires };
     Ok(payload_instructions(&vote.literal(), N::ID))
 }
 
@@ -425,7 +425,7 @@ mod tests {
 
     fn sample_vote() -> FreezeVote {
         FreezeVote {
-            network: CurrentNetwork::ID,
+            network_id: CurrentNetwork::ID,
             action: ACTION_FREEZE,
             duration: DEFAULT_FREEZE_DURATION,
             nonce: 3,
@@ -442,7 +442,7 @@ mod tests {
         let instructions = payload_instructions(&literal, CurrentNetwork::ID);
         assert!(instructions.contains(&format!("--message '{literal}'")));
         // Another network, or an action or duration the program refuses, is refused.
-        let testnet = FreezeVote { network: 1, ..vote }.literal();
+        let testnet = FreezeVote { network_id: 1, ..vote }.literal();
         assert!(parse_vote::<CurrentNetwork>(&testnet).is_err());
         let short = FreezeVote { duration: FREEZE_DELAY, ..vote }.literal();
         assert!(parse_vote::<CurrentNetwork>(&short).is_err());
@@ -524,7 +524,7 @@ mod tests {
         let inputs = submission_inputs(&result).unwrap();
         assert_eq!(inputs.len(), 5);
         assert_eq!(inputs[1], "5u32");
-        let mask = u128::from_str(inputs[2].trim_end_matches("u128")).unwrap();
+        let mask = u64::from_str(inputs[2].trim_end_matches("u64")).unwrap();
         let (list, _) = committee_list(addresses.iter().copied()).unwrap();
         for (slot, address) in list.iter().enumerate().take(5) {
             assert_eq!(mask & (1 << slot) != 0, *address != addresses[0], "slot {slot}");

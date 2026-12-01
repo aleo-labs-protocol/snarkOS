@@ -517,7 +517,7 @@ jobs:
               # Testnet (network 1), where the latest release and this build share a dev genesis.
               ./.ci/test_full_upgrade.sh 4 2 1
               ./.ci/test_partial_upgrade.sh 4 1
-          # Each `submit` synthesizes and proves `submit_votes` (1.37M constraints).
+          # Each `submit` synthesizes and proves `submit_votes` (693K constraints).
           - name: deployment-freeze
             timeout: 45
             runs: ./.ci/test_deployment_freeze.sh
