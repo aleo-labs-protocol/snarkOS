@@ -110,7 +110,8 @@ pub trait StorageService<N: Network>: Debug + Send + Sync {
     ///
     /// Note that this makes the implementation, rather than the caller, responsible for recognizing
     /// an already-aborted ID: only the implementation can decide it under the locks that
-    /// [`Self::remove_transmissions`] takes as well.
+    /// [`Self::remove_transmissions`] takes as well. See that method for the atomicity that a call
+    /// must have.
     fn insert_transmissions(
         &self,
         certificate_id: Field<N>,
@@ -124,8 +125,8 @@ pub trait StorageService<N: Network>: Debug + Send + Sync {
     /// If the transmission no longer references any certificate IDs, the entry is removed from storage.
     ///
     /// A call must be atomic with respect to the other calls to this method and to
-    /// [`Self::insert_transmissions`]: the caller removes the transmissions of a garbage collected
-    /// certificate while it inserts other certificates that can refer to the same transmissions.
+    /// [`Self::insert_transmissions`]: `Storage` removes the transmissions of a garbage collected
+    /// certificate while other threads insert certificates that can refer to the same transmissions.
     fn remove_transmissions(&self, certificate_id: &Field<N>, transmission_ids: &IndexSet<TransmissionID<N>>);
 
     /// Returns a HashMap over the `(transmission ID, (transmission, certificate IDs))` entries.

@@ -130,18 +130,19 @@ pub struct StorageInner<N: Network> {
     /// Serializes the sweeps of garbage collection. An insertion does not take it.
     ///
     /// A sweep holds it until it has removed the transmissions of the certificates that it swept.
-    /// A call to `garbage_collect_certificates` that advances the GC round thus returns only once
-    /// `transmissions` counts no certificate of a round at or below that GC round.
+    /// A call to `garbage_collect_certificates` that advances the GC round thus returns only after
+    /// the sweep of every round at or below that GC round is done. A call that does not advance
+    /// the GC round returns at once, even while a sweep runs.
     garbage_collection: Mutex<()>,
     /* Once per batch */
     /// Serializes the insertion and the removal of certificates, including garbage collection.
     ///
     /// An update holds it from the checks that it makes under it to its last write to `rounds`,
     /// `certificates` and `batch_ids`, which makes those checks hold until those maps are updated.
-    /// An insertion writes
-    /// to `transmissions` before those maps, and thus under it. A removal writes to `transmissions`
-    /// after those maps. It may do so after it releases the mutex only if the round of the
-    /// certificate is at or below the GC round, as no insertion can then store the certificate again.
+    /// An insertion writes to `transmissions` before those maps, and thus under it. A removal
+    /// writes to `transmissions` after those maps. It may do so after it releases the mutex only if
+    /// the round of the certificate is at or below the GC round, as no insertion can then store the
+    /// certificate again.
     /// The readers of those maps do not take it.
     ///
     /// Lock order, for any code that holds more than one of them: `garbage_collection`, then
@@ -2167,18 +2168,19 @@ pub(crate) mod tests {
 
     /// A storage service that panics unless a removal of transmissions runs under
     /// `garbage_collection` and without `certificate_updates`.
-    #[derive(Debug, Default)]
+    #[derive(Default)]
     struct UpdateLockProbe {
         transmissions: BFTMemoryService<CurrentNetwork>,
         storage: std::sync::OnceLock<std::sync::Weak<StorageInner<CurrentNetwork>>>,
         num_removals: std::sync::atomic::AtomicUsize,
-        /// A certificate, with its missing transmissions, to insert during the first removal.
-        insert_during_removal: std::sync::Mutex<
-            Option<(
-                BatchCertificate<CurrentNetwork>,
-                HashMap<TransmissionID<CurrentNetwork>, Transmission<CurrentNetwork>>,
-            )>,
-        >,
+        /// Runs during the first removal, before the transmissions are removed.
+        during_first_removal: std::sync::Mutex<Option<Box<dyn FnOnce(&Storage<CurrentNetwork>) + Send>>>,
+    }
+
+    impl std::fmt::Debug for UpdateLockProbe {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("UpdateLockProbe").finish_non_exhaustive()
+        }
     }
 
     impl StorageService<CurrentNetwork> for UpdateLockProbe {
@@ -2221,11 +2223,9 @@ pub(crate) mod tests {
             let storage = self.storage.get().and_then(|storage| storage.upgrade()).expect("the storage is set");
             assert!(storage.garbage_collection.try_lock().is_none(), "`garbage_collection` is not held");
             assert!(storage.certificate_updates.try_lock().is_some(), "`certificate_updates` is held");
-            let insertion = self.insert_during_removal.lock().expect("no thread panics with the lock").take();
-            if let Some((certificate, missing_transmissions)) = insertion {
-                Storage(storage)
-                    .insert_certificate_atomic(certificate, Default::default(), missing_transmissions, false)
-                    .unwrap();
+            let during_first_removal = self.during_first_removal.lock().expect("no thread panics with the lock").take();
+            if let Some(during_first_removal) = during_first_removal {
+                during_first_removal(&Storage(storage));
             }
             self.transmissions.remove_transmissions(certificate_id, transmission_ids)
         }
@@ -2314,7 +2314,10 @@ pub(crate) mod tests {
         .unwrap();
         let signatures = [private_keys[1].sign(&[batch_header.batch_id()], rng).unwrap()].into_iter().collect();
         let certificate = BatchCertificate::from(batch_header, signatures).unwrap();
-        *probe.insert_during_removal.lock().unwrap() = Some((certificate.clone(), Default::default()));
+        let certificate_ = certificate.clone();
+        *probe.during_first_removal.lock().unwrap() = Some(Box::new(move |storage| {
+            storage.insert_certificate_atomic(certificate_, Default::default(), Default::default(), false).unwrap();
+        }));
 
         // Garbage collect round 1.
         storage.garbage_collect_certificates(2).unwrap();
@@ -2325,6 +2328,57 @@ pub(crate) mod tests {
         let rounds = [(2, indexset! { (id, certificate.author()) })];
         let transmissions = [(shared_id, (shared_transmission, indexset! { id }))].into_iter().collect();
         assert_storage(&storage, &rounds, &[(id, certificate)], &[(id, 2)], &transmissions);
+    }
+
+    /// Verify that a garbage collection that advances the GC round does not return while another
+    /// one still removes the transmissions of a round that it swept.
+    #[test]
+    fn test_garbage_collect_certificates_waits_for_a_running_sweep() {
+        let rng = &mut TestRng::default();
+
+        // Sample a committee.
+        let (committee, private_keys) =
+            snarkvm::ledger::committee::test_helpers::sample_committee_and_keys_for_round(0, 10, rng);
+        // Initialize the ledger.
+        let ledger = Arc::new(MockLedgerService::new(committee));
+        // Initialize the storage.
+        let probe = Arc::new(UpdateLockProbe::default());
+        let storage = Storage::<CurrentNetwork>::new(ledger, probe.clone(), 1).unwrap();
+        probe.storage.set(Arc::downgrade(&storage.0)).unwrap();
+
+        // Insert a certificate for round 1 from each author.
+        for author in &private_keys {
+            let other_keys: Vec<_> = private_keys.iter().cloned().filter(|k| k != author).collect();
+            let certificate =
+                sample_batch_certificate_for_round_with_committee(1, Default::default(), author, &other_keys, rng);
+            let (transmissions, _) = sample_transmissions(&certificate, rng);
+            storage.insert_certificate(certificate, transmissions, Default::default()).unwrap();
+        }
+
+        // During the first removal of the sweep of round 1, start a garbage collection of round 2.
+        let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let second = Arc::new(std::sync::Mutex::new(None));
+        let (returned_, second_) = (returned.clone(), second.clone());
+        *probe.during_first_removal.lock().unwrap() = Some(Box::new(move |storage| {
+            let (storage, returned) = (storage.clone(), returned_.clone());
+            *second_.lock().unwrap() = Some(std::thread::spawn(move || {
+                storage.garbage_collect_certificates(3).unwrap();
+                returned.store(true, Ordering::SeqCst);
+            }));
+            // Give it the time to return, which it must not do.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!returned_.load(Ordering::SeqCst), "a garbage collection returned during a sweep");
+        }));
+
+        // Garbage collect round 1.
+        storage.garbage_collect_certificates(2).unwrap();
+        assert_eq!(probe.num_removals.load(Ordering::SeqCst), private_keys.len());
+
+        let second = second.lock().unwrap().take().expect("the second garbage collection started");
+        second.join().unwrap();
+        assert!(returned.load(Ordering::SeqCst));
+        assert_eq!(storage.gc_round(), 2);
+        assert_storage(&storage, &[], &[], &[], &Default::default());
     }
 
     /// Verify that inserting two distinct certificates from the same author in the same round
