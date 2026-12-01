@@ -16,7 +16,7 @@
 #![forbid(unsafe_code)]
 
 mod transactions_queue;
-use transactions_queue::{QueueInsertion, Queued, TransactionsQueue};
+use transactions_queue::{OnVerified, QueueInsertion, Queued, TransactionsQueue};
 
 #[macro_use]
 extern crate tracing;
@@ -468,6 +468,16 @@ impl<N: Network> Consensus<N> {
         transaction: Transaction<N>,
         on_verified: impl FnOnce() + Send + Sync + 'static,
     ) -> Result<()> {
+        self.admit_unconfirmed_transaction(transaction, Box::new(on_verified)).await?;
+        // Try to process the unconfirmed transactions in the memory pool. A task of its own does this, so that a
+        // caller that is cancelled cannot drop the transactions taken from the queue, or their callbacks.
+        let consensus = self.clone();
+        tokio::spawn(async move { consensus.process_unconfirmed_transactions().await }).await?
+    }
+
+    /// Adds the given unconfirmed transaction to the memory pool, or holds it back until this node knows
+    /// its global state root (see [`Self::add_unconfirmed_transaction`]).
+    async fn admit_unconfirmed_transaction(&self, transaction: Transaction<N>, on_verified: OnVerified) -> Result<()> {
         // Calculate the transmission checksum.
         let bytes = transaction.to_bytes_le()?;
         let size = bytes.len();
@@ -517,7 +527,7 @@ impl<N: Network> Consensus<N> {
             if !self.knows_state_roots(&transaction) {
                 #[cfg(feature = "metrics")]
                 metrics::record_mempool_transaction(kind, "awaiting_state_root");
-                self.await_state_root(Queued { transaction, on_verified: Box::new(on_verified) }, size);
+                self.await_state_root(Queued { transaction, on_verified }, size);
                 return Ok(());
             }
             // Check the fee before the transaction can displace a queued one. A transaction that fails stays
@@ -531,14 +541,10 @@ impl<N: Network> Consensus<N> {
                 }
             };
             // Add the transaction to the memory pool, with its callback. The queue decides capacity again.
-            let insertion = self.transactions_queue.write().insert(
-                transaction_id,
-                transaction,
-                priority_fee,
-                Box::new(on_verified),
-            );
-            // Forget a transaction the queue rejected or evicted, so it can be resubmitted: it was never
-            // checked. A transaction that failed the check, or that the BFT already had, stays seen.
+            let insertion =
+                self.transactions_queue.write().insert(transaction_id, transaction, priority_fee, on_verified);
+            // Forget a transaction the queue rejected or evicted, so it can be resubmitted: the BFT worker never
+            // checked it. A transaction that failed a check, or that the BFT already had, stays seen.
             match insertion {
                 Ok(QueueInsertion::InsertedWithEviction(evicted_id)) => {
                     self.seen_transactions.lock().pop(&evicted_id);
@@ -572,11 +578,7 @@ impl<N: Network> Consensus<N> {
             insertion?;
             trace!("Received unconfirmed transaction '{}' in the queue", fmt_id(transaction_id));
         }
-
-        // Try to process the unconfirmed transactions in the memory pool. A task of its own does this, so that a
-        // caller that is cancelled cannot drop the transactions taken from the queue, or their callbacks.
-        let consensus = self.clone();
-        tokio::spawn(async move { consensus.process_unconfirmed_transactions().await }).await?
+        Ok(())
     }
 
     /// Processes unconfirmed transactions in the mempool, and passes them to the BFT layer
@@ -1161,5 +1163,209 @@ impl<N: Network> Consensus<N> {
         self.bft.shut_down().await;
         // Abort the tasks.
         self.handles.lock().iter().for_each(|handle| handle.abort());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transactions_queue::tests::{
+        sample_execution_transaction,
+        sample_execution_transaction_with_priority_fee,
+    };
+
+    use snarkos_node_bft_ledger_service::MockLedgerService;
+    use snarkos_node_network::{ConnectionMode, NodeType};
+    use snarkos_node_router::test_helpers::sample_router;
+    use snarkvm::{
+        ledger::{committee::test_helpers::sample_committee, test_helpers::sample_execution_transaction_with_fee},
+        prelude::{MainnetV0, TestRng},
+    };
+
+    type CurrentNetwork = MainnetV0;
+
+    /// Returns a consensus instance over the given ledger. Its handlers are not started, so nothing reaches the BFT.
+    async fn sample_consensus(
+        ledger: Arc<MockLedgerService<CurrentNetwork>>,
+        rng: &mut TestRng,
+    ) -> Consensus<CurrentNetwork> {
+        let router = sample_router(NodeType::Validator, 0, 10, &[], false, rng).await;
+        let ping = Arc::new(Ping::new_nosync((*router).clone()));
+        let block_sync = Arc::new(BlockSync::new(ledger.clone(), ConnectionMode::Gateway));
+        Consensus::new(
+            Account::new(rng).unwrap(),
+            ledger,
+            block_sync,
+            None,
+            &[],
+            false,
+            StorageMode::new_test(None),
+            NodeDataDir::new_test(None),
+            ping,
+            None,
+            1,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn noop() -> OnVerified {
+        Box::new(|| {})
+    }
+
+    fn is_seen(
+        consensus: &Consensus<CurrentNetwork>,
+        transaction_id: &<CurrentNetwork as Network>::TransactionID,
+    ) -> bool {
+        consensus.seen_transactions.lock().contains(transaction_id)
+    }
+
+    #[tokio::test]
+    async fn an_invalid_fee_is_rejected_and_stays_seen() {
+        let mut rng = TestRng::default();
+        let invalid = sample_execution_transaction(&mut rng);
+        let valid = sample_execution_transaction(&mut rng);
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_invalid_fees([invalid.id()]));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        assert!(consensus.admit_unconfirmed_transaction(invalid.clone(), noop()).await.is_err());
+        assert!(!consensus.contains_transaction(&invalid.id()));
+        assert!(is_seen(&consensus, &invalid.id()));
+        assert_eq!(ledger.num_fee_checks(), 1);
+
+        // A resubmission is ignored without another fee check.
+        consensus.admit_unconfirmed_transaction(invalid.clone(), noop()).await.unwrap();
+        assert!(!consensus.contains_transaction(&invalid.id()));
+        assert_eq!(ledger.num_fee_checks(), 1);
+
+        consensus.admit_unconfirmed_transaction(valid.clone(), noop()).await.unwrap();
+        assert!(consensus.contains_transaction(&valid.id()));
+        assert_eq!(ledger.num_fee_checks(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_full_pool_rejects_before_the_fee_check_and_forgets_the_transaction() {
+        let mut rng = TestRng::default();
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        // Fill the execution queue with transactions without a priority fee.
+        let queued: Vec<_> = (0..CAPACITY_FOR_EXECUTIONS)
+            .map(|_| sample_execution_transaction_with_priority_fee(&mut rng, Some(0)))
+            .collect();
+        for transaction in &queued {
+            consensus.admit_unconfirmed_transaction(transaction.clone(), noop()).await.unwrap();
+        }
+        assert_eq!(ledger.num_fee_checks(), CAPACITY_FOR_EXECUTIONS);
+
+        // Another one without a priority fee is rejected before its fee check, and forgotten, so a
+        // resubmission is evaluated again.
+        let rejected = sample_execution_transaction_with_priority_fee(&mut rng, Some(0));
+        for _ in 0..2 {
+            assert!(consensus.admit_unconfirmed_transaction(rejected.clone(), noop()).await.is_err());
+            assert!(!is_seen(&consensus, &rejected.id()));
+        }
+        assert_eq!(ledger.num_fee_checks(), CAPACITY_FOR_EXECUTIONS);
+
+        // One with a priority fee evicts the oldest, which is forgotten too.
+        let priority = sample_execution_transaction_with_priority_fee(&mut rng, Some(1));
+        consensus.admit_unconfirmed_transaction(priority.clone(), noop()).await.unwrap();
+        assert!(consensus.contains_transaction(&priority.id()));
+        assert!(!consensus.contains_transaction(&queued[0].id()));
+        assert!(!is_seen(&consensus, &queued[0].id()));
+    }
+
+    #[tokio::test]
+    async fn a_spent_fee_record_is_rejected_before_the_fee_check() {
+        let mut rng = TestRng::default();
+        let transaction = sample_execution_transaction_with_fee(true, &mut rng, 0);
+        let fee = transaction.fee_transition().unwrap();
+        let ledger = Arc::new(
+            MockLedgerService::new(sample_committee(&mut rng)).with_spent_serial_numbers(fee.serial_numbers().copied()),
+        );
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        assert!(consensus.admit_unconfirmed_transaction(transaction.clone(), noop()).await.is_err());
+        assert!(!consensus.contains_transaction(&transaction.id()));
+        assert_eq!(ledger.num_fee_checks(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_transaction_with_an_unknown_state_root_waits_for_the_ledger() {
+        let mut rng = TestRng::default();
+        let waiting = sample_execution_transaction(&mut rng);
+        let state_root = waiting.fee_transition().unwrap().global_state_root();
+        let ledger =
+            Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        // The transaction is held back, without a fee check.
+        consensus.admit_unconfirmed_transaction(waiting.clone(), noop()).await.unwrap();
+        assert!(!consensus.contains_transaction(&waiting.id()));
+        assert_eq!(ledger.num_fee_checks(), 0);
+        assert_eq!(consensus.awaiting_state_root.lock().entries.len(), 1);
+
+        // It stays held back until the ledger advances and knows the root.
+        ledger.advance_height();
+        assert!(consensus.take_awaited_transactions(10).is_empty());
+        ledger.learn_state_root(&state_root);
+        assert!(consensus.take_awaited_transactions(10).is_empty(), "checked once per height");
+        ledger.advance_height();
+        let ready = consensus.take_awaited_transactions(10);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].transaction.id(), waiting.id());
+        assert!(consensus.awaiting_state_root.lock().entries.is_empty());
+        assert_eq!(consensus.awaiting_state_root.lock().num_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn held_back_transactions_are_limited_in_bytes() {
+        let mut rng = TestRng::default();
+        let waiting = sample_execution_transaction(&mut rng);
+        let size = waiting.to_bytes_le().unwrap().len();
+        let state_root = waiting.fee_transition().unwrap().global_state_root();
+        let ledger =
+            Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        // One byte too many: the transaction is dropped and forgotten.
+        consensus.awaiting_state_root.lock().num_bytes = MAX_AWAITING_STATE_ROOT_BYTES - size + 1;
+        consensus.admit_unconfirmed_transaction(waiting.clone(), noop()).await.unwrap();
+        assert!(consensus.awaiting_state_root.lock().entries.is_empty());
+        assert!(!is_seen(&consensus, &waiting.id()));
+
+        // Exactly enough room: the transaction is held back.
+        consensus.awaiting_state_root.lock().num_bytes = MAX_AWAITING_STATE_ROOT_BYTES - size;
+        consensus.admit_unconfirmed_transaction(waiting.clone(), noop()).await.unwrap();
+        assert_eq!(consensus.awaiting_state_root.lock().entries.len(), 1);
+        assert_eq!(consensus.awaiting_state_root.lock().num_bytes, MAX_AWAITING_STATE_ROOT_BYTES);
+
+        // Its bytes are released once it leaves.
+        ledger.learn_state_root(&state_root);
+        ledger.advance_height();
+        assert_eq!(consensus.take_awaited_transactions(10).len(), 1);
+        assert_eq!(consensus.awaiting_state_root.lock().num_bytes, MAX_AWAITING_STATE_ROOT_BYTES - size);
+    }
+
+    #[tokio::test]
+    async fn a_transaction_whose_state_root_stays_unknown_is_dropped_and_forgotten() {
+        let mut rng = TestRng::default();
+        let waiting = sample_execution_transaction(&mut rng);
+        let state_root = waiting.fee_transition().unwrap().global_state_root();
+        let ledger =
+            Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        consensus.admit_unconfirmed_transaction(waiting.clone(), noop()).await.unwrap();
+        for _ in 1..MAX_STATE_ROOT_WAIT_BLOCKS {
+            ledger.advance_height();
+            assert!(consensus.take_awaited_transactions(10).is_empty());
+            assert!(is_seen(&consensus, &waiting.id()));
+        }
+        ledger.advance_height();
+        assert!(consensus.take_awaited_transactions(10).is_empty());
+        assert!(consensus.awaiting_state_root.lock().entries.is_empty());
+        assert_eq!(consensus.awaiting_state_root.lock().num_bytes, 0);
+        assert!(!is_seen(&consensus, &waiting.id()));
     }
 }
