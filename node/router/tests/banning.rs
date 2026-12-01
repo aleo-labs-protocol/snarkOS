@@ -52,10 +52,13 @@ async fn ban_connected_peer(node0_initiates: bool) {
         let _ = node1.connect(node0.local_ip()).unwrap().await;
     }
 
-    // Ensure that everyone is fully connected.
+    // Ensure that everyone is fully connected. A handshake marks the peer connected before the TCP
+    // stack holds the connection, so wait for both.
     let (node0_, node1_) = (node0.clone(), node1.clone());
     deadline!(Duration::from_secs(5), move || node0_.number_of_connected_peers() == 1
-        && node1_.number_of_connected_peers() == 1);
+        && node1_.number_of_connected_peers() == 1
+        && node0_.tcp().num_connected() == 1
+        && node1_.tcp().num_connected() == 1);
     let node1_addr = node1.local_ip();
     let node1_connected_addr = node0.tcp().connected_addrs()[0];
     assert_eq!(node0.resolve_to_listener(node1_connected_addr), Some(node1_addr));

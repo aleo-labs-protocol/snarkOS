@@ -608,11 +608,15 @@ pub trait PeerPoolHandling<N: Network>: P2P {
         // Insert/update the low-level IP ban list.
         self.tcp().banned_peers().update_ip_ban(ip);
 
+        // The disconnect callback of an open connection calls `downgrade_peer_to_candidate`. No callback
+        // runs without an open connection, so this function calls it. The check comes before the
+        // disconnect, because a handshake marks the peer connected before the TCP stack holds the
+        // connection, and the connection can appear after the disconnect task found none.
+        let has_open_connection =
+            self.resolve_to_ambiguous(listener_addr).is_some_and(|addr| self.tcp().is_connected(addr));
         // Disconnect from the peer.
         self.disconnect(listener_addr);
-        // The disconnect callback of an open connection calls `downgrade_peer_to_candidate`. No callback
-        // runs without an open connection, so this call does it.
-        if !self.resolve_to_ambiguous(listener_addr).is_some_and(|addr| self.tcp().is_connected(addr)) {
+        if !has_open_connection {
             self.downgrade_peer_to_candidate(listener_addr);
         }
     }
