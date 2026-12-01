@@ -4211,7 +4211,7 @@ mod tests {
         primary.try_increment_to_the_next_round(round + 1).await.unwrap();
         assert_eq!(primary.current_round(), round + 1);
         assert!(signal.has_changed().unwrap());
-        signal.mark_unchanged();
+        drop(signal.borrow_and_update());
 
         // A callback whose target is gone: neither happens, also when fast-forwarding.
         primary.primary_callback.set(Weak::<BFT<CurrentNetwork>>::new()).unwrap();
