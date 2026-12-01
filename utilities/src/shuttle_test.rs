@@ -20,7 +20,7 @@ use crate::time::virtual_clock::IdleClock;
 use ::shuttle::{
     Config,
     Runner,
-    scheduler::{PctScheduler, RandomScheduler, ReplayScheduler, Scheduler},
+    scheduler::{PctScheduler, RandomScheduler, ReplayScheduler, Schedule, Scheduler, Task, TaskId},
 };
 use std::{
     future::Future,
@@ -105,11 +105,7 @@ pub fn check(iterations: usize, test: impl Fn() + Send + Sync + 'static) {
     }
     let _replay_hint = ReplayHint;
 
-    let (had_choice, took_random_data) = run(IdleClock::new(Box::new(RandomScheduler::new(1))));
-    // The PCT scheduler panics on a test that gives it no threads to choose from.
-    if had_choice {
-        run(IdleClock::new(Box::new(PctScheduler::new(PCT_DEPTH, iterations))));
-    }
+    let (had_choice, took_random_data) = run(IdleClock::new(Box::new(Pct::new(iterations))));
     if had_choice || took_random_data {
         run(IdleClock::new(Box::new(RandomScheduler::new(iterations))));
     }
@@ -120,11 +116,72 @@ pub fn check_async<F: Future<Output = ()>>(iterations: usize, test: impl Fn() ->
     check(iterations, move || ::shuttle::future::block_on(test()));
 }
 
+/// The PCT scheduler, for a test that does not give it a choice of threads in each execution.
+///
+/// Hazard: `PctScheduler` counts the steps of its first execution, and panics at its second one
+/// if the first one gave it no choice. Another scheduler cannot tell what that first execution
+/// holds: a test can take random data to decide whether it spawns a thread.
+struct Pct {
+    scheduler: PctScheduler,
+    /// The number of executions of the test that the run has.
+    iterations: usize,
+    /// The number of executions so far.
+    num_executions: usize,
+    /// Whether an execution gave `scheduler` more than one thread to choose from.
+    had_choice: bool,
+    /// Whether an execution took random data.
+    took_random_data: bool,
+}
+
+impl Pct {
+    fn new(iterations: usize) -> Self {
+        Self {
+            scheduler: PctScheduler::new(PCT_DEPTH, iterations),
+            iterations,
+            num_executions: 0,
+            had_choice: false,
+            took_random_data: false,
+        }
+    }
+}
+
+impl Scheduler for Pct {
+    fn new_execution(&mut self) -> Option<Schedule> {
+        if self.num_executions > 0 && !self.had_choice {
+            // A test with no choice and no random data has that one execution only.
+            if !self.took_random_data {
+                return None;
+            }
+            // Random data can give a later execution a choice. Each execution is the first one
+            // of a new scheduler, until one has a choice.
+            self.scheduler = PctScheduler::new(PCT_DEPTH, self.iterations - self.num_executions);
+        }
+        self.num_executions += 1;
+        self.scheduler.new_execution()
+    }
+
+    fn next_task(
+        &mut self,
+        runnable_tasks: &[&Task],
+        current_task: Option<TaskId>,
+        is_yielding: bool,
+    ) -> Option<TaskId> {
+        self.had_choice |= runnable_tasks.len() > 1;
+        self.scheduler.next_task(runnable_tasks, current_task, is_yielding)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.took_random_data = true;
+        self.scheduler.next_u64()
+    }
+}
+
 #[cfg(test)]
 mod shuttle_tests {
     use super::*;
     use crate::time::sleep;
 
+    use ::shuttle::rand::{RngCore, thread_rng};
     use std::{sync::atomic::AtomicUsize, time::Duration};
 
     const ITERATIONS: usize = 100;
@@ -150,6 +207,33 @@ mod shuttle_tests {
 
         let (num_runs, num_first) = (counts.0.load(Ordering::Relaxed), counts.1.load(Ordering::Relaxed));
         assert!(0 < num_first && num_first < num_runs, "the first branch won {num_first} of {num_runs} runs");
+    }
+
+    /// A test spawns a thread in about half of its executions. Each scheduler runs all of its
+    /// executions, whether its first one has that thread or not.
+    #[test]
+    fn choice_that_depends_on_random_data() {
+        const NUM_CHECKS: usize = 16;
+
+        let counts = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        for _ in 0..NUM_CHECKS {
+            let counts = counts.clone();
+            check(ITERATIONS, move || {
+                let (num_runs, num_spawns) = &*counts;
+                num_runs.fetch_add(1, Ordering::Relaxed);
+                if thread_rng().next_u64().is_multiple_of(2) {
+                    num_spawns.fetch_add(1, Ordering::Relaxed);
+                    let thread = ::shuttle::thread::spawn(|| {});
+                    // Both threads can run here.
+                    ::shuttle::thread::yield_now();
+                    thread.join().unwrap();
+                }
+            });
+        }
+
+        let (num_runs, num_spawns) = (counts.0.load(Ordering::Relaxed), counts.1.load(Ordering::Relaxed));
+        assert_eq!(num_runs, NUM_CHECKS * 2 * ITERATIONS);
+        assert!(0 < num_spawns && num_spawns < num_runs, "{num_spawns} of {num_runs} runs spawned a thread");
     }
 
     /// A task waits for an event that never comes, while another task keeps a timer.
