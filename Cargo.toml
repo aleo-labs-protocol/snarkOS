@@ -44,9 +44,7 @@ members = [
 
 [workspace.dependencies.snarkvm]
 #path = "../snarkVM"
-git = "https://github.com/aleo-labs-protocol/snarkVM.git"
-rev = "67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b" #5.0.0 mainnet preparation
-#version = "=5.0.0"
+version = "=5.0.0"
 default-features = false
 
 [workspace.dependencies.anyhow]
@@ -170,7 +168,7 @@ version = "0.13"
 version = "0.3"
 
 [workspace.dependencies.snow]
-version = "0.10.1"
+version = "0.10.3"
 
 [workspace.dependencies.tracing]
 version = "0.1"

@@ -5934,7 +5934,8 @@ dependencies = [
 [[package]]
 name = "snarkvm"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b1eb2a0a823aa37ef9dac0fe26bb114f23dbafb7e5a90f52da063dab1286296"
 dependencies = [
  "anyhow",
  "rand 0.10.3",
@@ -5953,7 +5954,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-algorithms"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8a033eff55665d73dda0a91383b57adba8f758d72d2efe730de9870a0085f88"
 dependencies = [
  "ahash",
  "anyhow",
@@ -5980,7 +5982,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-algorithms-cuda"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d54eb7ca1277b6629126e6627c1d7c06fe45ca1c637526e1ae1be58c3c04d66"
 dependencies = [
  "blst",
  "cc",
@@ -5993,7 +5996,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "149e1de6c9cd51d8ef77a2ae8e2307f062fdc539a45cc867214be38c4ea72b9a"
 dependencies = [
  "snarkvm-circuit-account",
  "snarkvm-circuit-algorithms",
@@ -6007,7 +6011,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-account"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7243ab0fedc7e673fc9f8d0f74e3e95ff295a766ce646bef427a43f7ef3f7419"
 dependencies = [
  "snarkvm-circuit-network",
  "snarkvm-circuit-types",
@@ -6017,7 +6022,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-algorithms"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11fc28381abb5fbaebf81367bbc664b69c6256c52dfbaf53f5e2eaf12b19c5b0"
 dependencies = [
  "snarkvm-circuit-types",
  "snarkvm-console-algorithms",
@@ -6027,7 +6033,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-collections"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "887a6ff436cc6bb70cbd0ee693e217912e572adb804478dd728cc5d6ed648346"
 dependencies = [
  "snarkvm-circuit-algorithms",
  "snarkvm-circuit-types",
@@ -6037,7 +6044,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-environment"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b93e77647c6bbc7e626c9168329787a02ec314e68c3b02734328290b0ee46265"
 dependencies = [
  "anyhow",
  "indexmap 2.14.2",
@@ -6057,12 +6065,14 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-environment-witness"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b8e500c520e1b8152fa4baf044e220c41597fa24af950287ca8514ace49786a"
 
 [[package]]
 name = "snarkvm-circuit-network"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "efb2ce4dfc1b2e8df400f17c4c04aec4d9feecb82bfa7b7c7989b0028a99bd68"
 dependencies = [
  "snarkvm-circuit-algorithms",
  "snarkvm-circuit-collections",
@@ -6073,7 +6083,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-program"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "591fbf1a57ecb84780866c32fc63ffd48e770c478f827f0220efe0b1e785128f"
 dependencies = [
  "snarkvm-circuit-account",
  "snarkvm-circuit-algorithms",
@@ -6087,7 +6098,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ddd17ef2747966b141a6abe4a3d2f01ab25fad16f91a213c735b52156fa7c80"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-address",
@@ -6102,7 +6114,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-address"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9061292b84a1274738ea36e948046902d5a18ee6c38a854b798361d917b4e531"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -6115,7 +6128,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-boolean"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f8dcfb952c1fe1c33488dbf24f644e4cb2f7be9bb3bd724d23aab568b6d3e9a"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-console-types-boolean",
@@ -6124,7 +6138,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-field"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1631f9168441480f4d50b0d61a9bfb930c80943e48715b23a1c674ac6d7d9cb"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -6134,7 +6149,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-group"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cbf269b877bd5d63115972022db5a88b621f8d62b700b4fb7d9f3e85f763081"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -6146,7 +6162,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-integers"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1dc776854125a5dfdafb1f5674a96cba11da605381fc027be11e612f5ca4208d"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -6158,7 +6175,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-scalar"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08c5e2aa91e8ee5b9933798b6197437b33dab13330b8e23eae92b340348e8db8"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -6169,7 +6187,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-string"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a40b4459d154df63295916ddec90b13833cc51d6bae7ed447e46c70445f4edf"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -6181,7 +6200,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-console"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4300e33a4b8befe61139eb7727894a19a1e280eb414b51a7e3f087ac470ba70"
 dependencies = [
  "snarkvm-console-account",
  "snarkvm-console-algorithms",
@@ -6194,7 +6214,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-account"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "551f6623dfb2f76016b4439612089eb4d5bdfeb98910ff8f65bdced5d8a9952c"
 dependencies = [
  "bs58",
  "snarkvm-console-network",
@@ -6206,7 +6227,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-algorithms"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c00fbd84eaa8a4e6246dce2c47c2f551c16d19ebb0806c10405e4ab60ccf7d9f"
 dependencies = [
  "blake2s_simd",
  "hex",
@@ -6222,7 +6244,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-collections"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0849abc971ab4f711ddb252c7e95175f32a2e0f23afa4798f1b83c827ce2e20b"
 dependencies = [
  "rayon",
  "serde",
@@ -6233,7 +6256,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-network"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8575bb26a1fe3181b01a20835ae5cdf5e80e211cc7d56260bfe96b30eeab7dc7"
 dependencies = [
  "anyhow",
  "enum-iterator",
@@ -6253,7 +6277,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-network-environment"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72fa8f758053367b9285cba4507a135326c9799bcad46b05bf3057e5fa7c3ce1"
 dependencies = [
  "anyhow",
  "bech32",
@@ -6271,7 +6296,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-program"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d51debc825fd10234acff966991e5cdd23a195c7c79f22089eef57fa322048ee"
 dependencies = [
  "enum-iterator",
  "indexmap 2.14.2",
@@ -6290,7 +6316,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ea85505a474bac1b5e4f021db2ff633257faaf9fbf10bd443cee32502c42307"
 dependencies = [
  "snarkvm-console-network-environment",
  "snarkvm-console-types-address",
@@ -6305,7 +6332,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-address"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "70f68fc9bf6a8e3c401b57bc565c71301998eac65d88e2b511893875fd7fd1f2"
 dependencies = [
  "snarkvm-console-network-environment",
  "snarkvm-console-types-boolean",
@@ -6316,7 +6344,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-boolean"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07c3a4b72005aa63b6e60726053fb16103f8aa984feb84acef33939edf9bc0bd"
 dependencies = [
  "snarkvm-console-network-environment",
 ]
@@ -6324,7 +6353,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-field"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17cf68ae36cd267e1b040b66e645b6f709ed393c899ce32621847944b345a917"
 dependencies = [
  "smallvec",
  "snarkvm-console-network-environment",
@@ -6335,7 +6365,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-group"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d293a6605910eadf9e653c93e5f6c6462e9f19dbd2acb94786c780485384aff"
 dependencies = [
  "snarkvm-console-network-environment",
  "snarkvm-console-types-boolean",
@@ -6346,7 +6377,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-integers"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b525752b48e3debb3f319d1aaa4fb1f1af908e85cf44ecfa56c27a7315984bde"
 dependencies = [
  "snarkvm-console-network-environment",
  "snarkvm-console-types-boolean",
@@ -6357,7 +6389,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-scalar"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4d36e3617ef7fa86d3f3483976743649bac92f62e20d8bc2cc53b7967318743"
 dependencies = [
  "snarkvm-console-network-environment",
  "snarkvm-console-types-boolean",
@@ -6368,7 +6401,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-string"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c92b804a1ab2b915da3c0edbe4a44eb56ec7f68bf83a5027e9488625db86688"
 dependencies = [
  "snarkvm-console-network-environment",
  "snarkvm-console-types-boolean",
@@ -6379,7 +6413,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-curves"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1016b1b71889d6e06a2403a79d86493882a732f97c605caae18eab4013f5d4ca"
 dependencies = [
  "rand 0.10.3",
  "serde",
@@ -6391,7 +6426,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-fields"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bcdd1e9b66ab7faa74e554fe0d36ca1595d3c3ac8e6fa3c551757cc90ebecec2"
 dependencies = [
  "anyhow",
  "itertools 0.15.0",
@@ -6407,7 +6443,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2bc9cfb51d36ebb6b48e41d05395ffb1b1e119fe7c37279c7394dd3624aa5bf"
 dependencies = [
  "anyhow",
  "cfg-if",
@@ -6437,7 +6474,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-authority"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9aa0fc9915dee9fbec53635204d7acdefb12d87ffc931f57ea4561188e215a8f"
 dependencies = [
  "anyhow",
  "rand 0.10.3",
@@ -6449,7 +6487,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-block"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e34bf4a614a439b93d30b1bc27745257eb21dd96976b02e2cfbcf51ef47aef6"
 dependencies = [
  "anyhow",
  "indexmap 2.14.2",
@@ -6473,7 +6512,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-committee"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65d600a6e3595a7152d50f2e6d6851f39d0b6e51fc46e4a16f023f8843697554"
 dependencies = [
  "anyhow",
  "indexmap 2.14.2",
@@ -6491,7 +6531,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67ff799df6df517b05faab1f1578f685b920f520b0ee56aeeeb6ebe295f035e5"
 dependencies = [
  "snarkvm-ledger-narwhal-batch-certificate",
  "snarkvm-ledger-narwhal-batch-header",
@@ -6504,7 +6545,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal-batch-certificate"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b96644bfe60123c4963ab7a840be7dc730603af39181c1bcc8b4bc4805e9a883"
 dependencies = [
  "indexmap 2.14.2",
  "rayon",
@@ -6517,7 +6559,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal-batch-header"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a8db8c78046ff34fae629f26452c480345baaa8e68b6b5d1e41b8ccc716cdbf"
 dependencies = [
  "indexmap 2.14.2",
  "serde_json",
@@ -6528,7 +6571,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal-data"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bdcde4da14cb40fb5493dc47f780d1f2f52cb89f1c4a03cd9f17652b69a08042"
 dependencies = [
  "bytes",
  "serde_json",
@@ -6539,7 +6583,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal-subdag"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edce420fcf635bf07f50fa8294b5a10aa532db3efe1fb505c5bdc7dc61c8153d"
 dependencies = [
  "indexmap 2.14.2",
  "rayon",
@@ -6554,7 +6599,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal-transmission"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9972cd394bacf0be3134373863fa1eeb373497f1fdfb106bd365d3d34409fac9"
 dependencies = [
  "bytes",
  "serde_json",
@@ -6567,7 +6613,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal-transmission-id"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc88a8401f57ed65b1c64766800061f38075fac87ceb6f5f93aa2ecf180f5a4e"
 dependencies = [
  "snarkvm-console",
  "snarkvm-ledger-puzzle",
@@ -6576,7 +6623,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-puzzle"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f50278c84850cb6d5c7beb9cd30a1cba3438d97fff66f52e485d8045ad8f6b9"
 dependencies = [
  "anyhow",
  "bincode",
@@ -6594,7 +6642,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-puzzle-epoch"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c139ae6b068955e4a4b2d5d014e0d1a705eb4d1715e7d37a94be1f3737387318"
 dependencies = [
  "anyhow",
  "colored",
@@ -6614,7 +6663,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-query"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93ce5d92dacfadd25656b25a13154cd2a0cff67965a482947c9bcfd140244352"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6631,7 +6681,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-store"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35fce93320656e497de34abe6b5cc688aedd8a61c8997b1161822eda81146f9c"
 dependencies = [
  "anyhow",
  "bincode",
@@ -6657,7 +6708,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-test-helpers"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f239566c92170b1f07db6b5d159fb93d309ee4e01b5a23da92da0aeb00667e9"
 dependencies = [
  "snarkvm-algorithms",
  "snarkvm-circuit",
@@ -6674,7 +6726,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-metrics"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9efa982b3cee58808045b096431d9c659d153b8e44f2d8be7f3f7bbf50fe4565"
 dependencies = [
  "metrics",
 ]
@@ -6682,7 +6735,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-parameters"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d15cd40dc456905ad51df8294759accd1f0bad7e8cf7745135287e2bda2e59bc"
 dependencies = [
  "anyhow",
  "cfg-if",
@@ -6701,7 +6755,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-synthesizer"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18cc72a45aa1a30b83284fe0edd4715ba1fa40d2fe3a494c6e5d39fd3b95f7c5"
 dependencies = [
  "anyhow",
  "indexmap 2.14.2",
@@ -6735,7 +6790,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-synthesizer-error"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1154b589d62e6f7c841207a537fb85fc676f694f4fd8b481e305df88d926c6b1"
 dependencies = [
  "anyhow",
  "snarkvm-circuit-environment",
@@ -6747,7 +6803,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-synthesizer-process"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee06088b7bded72c4244ec887f2d15dd552fdf8d288d2d24821bf03e52b7ca23"
 dependencies = [
  "colored",
  "indexmap 2.14.2",
@@ -6771,7 +6828,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-synthesizer-program"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7acde775ec042369706d59e5bf919b92fe20feb15ea4470496d023a2a35db88d"
 dependencies = [
  "enum-iterator",
  "indexmap 2.14.2",
@@ -6792,7 +6850,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-synthesizer-snark"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1acd0ff7cc1c22b664b127770d1813b13e9a9c9b7611081e975c0dc1f66467a4"
 dependencies = [
  "bincode",
  "serde_json",
@@ -6805,7 +6864,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-utilities"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47bbe73a280fb027ae84b10908e1b52f67aa070476ee34324506f96f3fdf2e23"
 dependencies = [
  "anyhow",
  "bincode",
@@ -6831,7 +6891,8 @@ dependencies = [
 [[package]]
 name = "snarkvm-utilities-derives"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b#67c50bb8a1dd4d3729f70e6c71a5efbfdcf14c7b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1743ede75af3136e6fe20cceb614e800016b4f2792c6f84fe9a4cf58d73ba156"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6840,9 +6901,9 @@ dependencies = [
 
 [[package]]
 name = "snow"
-version = "0.10.1"
+version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "faaced8128ef89096b19a87fe2dfc618570b8ef4ea9c6a34fb8a6ac3bcb654fa"
+checksum = "9cdc2f454d9ede9afabf52b058a4b871c856df58efb1ffa8ea1e67e32c40c42f"
 dependencies = [
  "aes-gcm",
  "blake2",
