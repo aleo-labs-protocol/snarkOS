@@ -170,7 +170,7 @@ version = "0.13"
 version = "0.3"
 
 [workspace.dependencies.snow]
-version = "0.10"
+version = "0.10.1"
 
 [workspace.dependencies.tracing]
 version = "0.1"
