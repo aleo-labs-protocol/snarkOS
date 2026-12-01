@@ -24,6 +24,7 @@ use common::{
 
 use snarkos_node_network::{NodeType, PeerPoolHandling};
 use snarkos_node_router::{
+    Inbound,
     Outbound,
     messages::{Message, Ping},
 };
@@ -58,5 +59,36 @@ async fn client_ban_removes_peer() {
     assert!(node.router().is_ip_banned(peer_ip.ip()));
     assert!(node.router().get_peers().iter().all(|peer| peer.listener_addr() != peer_ip));
     assert_eq!(node.router().resolve_to_listener(connected_addr), None);
+    assert_eq!(node.num_blocks_behind(), None);
+}
+
+/// Tests that a client does not keep the block locators of a `Ping` it handles after it banned
+/// the peer, before the connection closes.
+#[tokio::test]
+async fn client_ignores_locators_after_ban() {
+    let node = node::client().await;
+    let peer = TestPeer::client().await;
+    connect_peer(node.router(), &peer).await;
+    let peer_ip = peer.listening_addr().await;
+
+    // The disconnect that the ban starts cannot run before this task yields.
+    node.router().ip_ban_peer(peer_ip, None);
+    assert!(node.router().is_ip_banned(peer_ip.ip()));
+    assert!(node.ping(peer_ip, Ping::new(NodeType::Client, Some(locators(TIP)), Some(0))));
+    assert_eq!(node.num_blocks_behind(), None);
+}
+
+/// Tests that a client does not keep the block locators of a `Ping` it handles after the peer's
+/// disconnect removed the peer from block sync.
+#[tokio::test]
+async fn client_ignores_locators_after_disconnect() {
+    let node = node::client().await;
+    let peer = TestPeer::client().await;
+    connect_peer(node.router(), &peer).await;
+    let peer_ip = peer.listening_addr().await;
+
+    assert!(node.router().disconnect(peer_ip).await.unwrap());
+    assert_eq!(node.router().number_of_connected_peers(), 0);
+    assert!(node.ping(peer_ip, Ping::new(NodeType::Client, Some(locators(TIP)), Some(0))));
     assert_eq!(node.num_blocks_behind(), None);
 }
