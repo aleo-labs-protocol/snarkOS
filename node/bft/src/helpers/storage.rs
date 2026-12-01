@@ -127,19 +127,26 @@ pub struct StorageInner<N: Network> {
     gc_round: AtomicU64,
     /// The maximum number of rounds to keep in storage.
     max_gc_rounds: u64,
+    /// Serializes the sweeps of garbage collection. An insertion does not take it.
+    ///
+    /// A sweep holds it until it has removed the transmissions of the certificates that it swept.
+    /// A call to `garbage_collect_certificates` that advances the GC round thus returns only once
+    /// `transmissions` counts no certificate of a round at or below that GC round.
+    garbage_collection: Mutex<()>,
     /* Once per batch */
     /// Serializes the insertion and the removal of certificates, including garbage collection.
     ///
-    /// An update holds it from its checks to its last write to `rounds`, `certificates` and
-    /// `batch_ids`, which makes the checks hold until those maps are updated. An insertion writes
+    /// An update holds it from the checks that it makes under it to its last write to `rounds`,
+    /// `certificates` and `batch_ids`, which makes those checks hold until those maps are updated.
+    /// An insertion writes
     /// to `transmissions` before those maps, and thus under it. A removal writes to `transmissions`
     /// after those maps. It may do so after it releases the mutex only if the round of the
     /// certificate is at or below the GC round, as no insertion can then store the certificate again.
     /// The readers of those maps do not take it.
     ///
-    /// Lock order, for any code that holds more than one of them: `certificate_updates`, then
-    /// `rounds`, then `certificates`, then `batch_ids`. None of them is reentrant, so code that
-    /// holds one must not call a method of `Storage` that takes it again.
+    /// Lock order, for any code that holds more than one of them: `garbage_collection`, then
+    /// `certificate_updates`, then `rounds`, then `certificates`, then `batch_ids`. None of them is
+    /// reentrant, so code that holds one must not call a method of `Storage` that takes it again.
     certificate_updates: Mutex<()>,
     /// The map of `round` to a list of `(certificate ID, author)` entries.
     ///
@@ -180,6 +187,7 @@ impl<N: Network> Storage<N> {
             round_token: Mutex::new((current_round, CancellationToken::new())),
             gc_round: Default::default(),
             max_gc_rounds,
+            garbage_collection: Default::default(),
             certificate_updates: Default::default(),
             rounds: Default::default(),
             unprocessed_certificates: RwLock::new(LruCache::new(unprocessed_cache_size)),
@@ -356,6 +364,7 @@ impl<N: Network> Storage<N> {
         let previous_gc_round = self.gc_round.fetch_max(next_gc_round, Ordering::SeqCst);
         // Only the call that actually advanced the GC round performs the removal sweep.
         if next_gc_round > previous_gc_round {
+            let _sweep = self.garbage_collection.lock();
             // List the stored rounds to remove. An insertion that read the previous GC round holds
             // `certificate_updates` until its round is stored, and a later one is refused, so no
             // round at or below the GC round is stored after this.
@@ -382,6 +391,7 @@ impl<N: Network> Storage<N> {
                 // Remove their transmissions without `certificate_updates`, so that an insertion
                 // does not wait for the storage service to remove those of a whole round.
                 // These certificates cannot be stored again, as their round is at or below the GC round.
+                // Another sweep waits for `garbage_collection`, and thus for these removals.
                 for certificate in certificates {
                     self.transmissions.remove_transmissions(&certificate.id(), certificate.transmission_ids());
                 }
@@ -873,8 +883,9 @@ impl<N: Network> Storage<N> {
 
         let update = self.certificate_updates.lock();
 
-        // Garbage collection advances the GC round before it sweeps, and it sweeps under
-        // `certificate_updates`. A round above the GC round is thus not swept until this is done.
+        // Garbage collection advances the GC round before it sweeps, and it removes a round from
+        // the certificate maps under `certificate_updates`. A round above the GC round thus stays
+        // in those maps until this is done.
         let gc_round = self.gc_round();
         if round <= gc_round {
             return Err(CheckCertificateError::RoundTooLow { round, gc_round });
@@ -954,6 +965,7 @@ impl<N: Network> Storage<N> {
     /// `transmissions` holds its transmissions.
     ///
     /// If the certificate did not exist in storage, `None` is returned.
+    #[must_use = "the caller removes the transmissions of the certificate"]
     fn remove_certificate_locked(
         &self,
         _update: &MutexGuard<'_, ()>,
@@ -2153,13 +2165,20 @@ pub(crate) mod tests {
         }
     }
 
-    /// A storage service that panics if `certificate_updates` is held during a removal of
-    /// transmissions.
+    /// A storage service that panics unless a removal of transmissions runs under
+    /// `garbage_collection` and without `certificate_updates`.
     #[derive(Debug, Default)]
     struct UpdateLockProbe {
         transmissions: BFTMemoryService<CurrentNetwork>,
         storage: std::sync::OnceLock<std::sync::Weak<StorageInner<CurrentNetwork>>>,
         num_removals: std::sync::atomic::AtomicUsize,
+        /// A certificate, with its missing transmissions, to insert during the first removal.
+        insert_during_removal: std::sync::Mutex<
+            Option<(
+                BatchCertificate<CurrentNetwork>,
+                HashMap<TransmissionID<CurrentNetwork>, Transmission<CurrentNetwork>>,
+            )>,
+        >,
     }
 
     impl StorageService<CurrentNetwork> for UpdateLockProbe {
@@ -2200,7 +2219,14 @@ pub(crate) mod tests {
         ) {
             self.num_removals.fetch_add(1, Ordering::SeqCst);
             let storage = self.storage.get().and_then(|storage| storage.upgrade()).expect("the storage is set");
+            assert!(storage.garbage_collection.try_lock().is_none(), "`garbage_collection` is not held");
             assert!(storage.certificate_updates.try_lock().is_some(), "`certificate_updates` is held");
+            let insertion = self.insert_during_removal.lock().expect("no thread panics with the lock").take();
+            if let Some((certificate, missing_transmissions)) = insertion {
+                Storage(storage)
+                    .insert_certificate_atomic(certificate, Default::default(), missing_transmissions, false)
+                    .unwrap();
+            }
             self.transmissions.remove_transmissions(certificate_id, transmission_ids)
         }
 
@@ -2241,6 +2267,64 @@ pub(crate) mod tests {
         storage.garbage_collect_certificates(2).unwrap();
         assert_storage(&storage, &[], &[], &[], &Default::default());
         assert_eq!(probe.num_removals.load(Ordering::SeqCst), private_keys.len());
+    }
+
+    /// Verify that a certificate that is inserted while garbage collection removes the
+    /// transmissions of a swept round keeps a transmission that it shares with that round.
+    #[test]
+    fn test_garbage_collect_certificates_keeps_a_transmission_of_a_certificate_inserted_during_the_sweep() {
+        let rng = &mut TestRng::default();
+
+        // Sample a committee.
+        let (committee, private_keys) =
+            snarkvm::ledger::committee::test_helpers::sample_committee_and_keys_for_round(0, 10, rng);
+        let committee_id = committee.id();
+        // Initialize the ledger.
+        let ledger = Arc::new(MockLedgerService::new(committee));
+        // Initialize the storage.
+        let probe = Arc::new(UpdateLockProbe::default());
+        let storage = Storage::<CurrentNetwork>::new(ledger, probe.clone(), 1).unwrap();
+        probe.storage.set(Arc::downgrade(&storage.0)).unwrap();
+
+        // Insert a certificate for round 1 from each author, and keep a transmission of the last one.
+        let mut previous_certificate_ids = IndexSet::new();
+        let mut shared_transmission = None;
+        for author in &private_keys {
+            let other_keys: Vec<_> = private_keys.iter().cloned().filter(|k| k != author).collect();
+            let certificate =
+                sample_batch_certificate_for_round_with_committee(1, Default::default(), author, &other_keys, rng);
+            let (transmissions, _) = sample_transmissions(&certificate, rng);
+            previous_certificate_ids.insert(certificate.id());
+            shared_transmission = transmissions.iter().next().map(|(id, transmission)| (*id, transmission.clone()));
+            storage.insert_certificate(certificate, transmissions, Default::default()).unwrap();
+        }
+        let (shared_id, shared_transmission) = shared_transmission.unwrap();
+
+        // Construct a certificate for round 2 that refers to that transmission only. It does not
+        // provide the transmission, as storage holds it.
+        let batch_header = BatchHeader::new(
+            &private_keys[0],
+            2,
+            crate::helpers::now(),
+            committee_id,
+            [shared_id].into_iter().collect(),
+            previous_certificate_ids,
+            rng,
+        )
+        .unwrap();
+        let signatures = [private_keys[1].sign(&[batch_header.batch_id()], rng).unwrap()].into_iter().collect();
+        let certificate = BatchCertificate::from(batch_header, signatures).unwrap();
+        *probe.insert_during_removal.lock().unwrap() = Some((certificate.clone(), Default::default()));
+
+        // Garbage collect round 1.
+        storage.garbage_collect_certificates(2).unwrap();
+        assert_eq!(probe.num_removals.load(Ordering::SeqCst), private_keys.len());
+
+        // Storage holds the certificate of round 2, and the transmission for it alone.
+        let id = certificate.id();
+        let rounds = [(2, indexset! { (id, certificate.author()) })];
+        let transmissions = [(shared_id, (shared_transmission, indexset! { id }))].into_iter().collect();
+        assert_storage(&storage, &rounds, &[(id, certificate)], &[(id, 2)], &transmissions);
     }
 
     /// Verify that inserting two distinct certificates from the same author in the same round

@@ -122,6 +122,10 @@ pub trait StorageService<N: Network>: Debug + Send + Sync {
     /// Removes the certificate ID for the transmissions from storage.
     ///
     /// If the transmission no longer references any certificate IDs, the entry is removed from storage.
+    ///
+    /// A call must be atomic with respect to the other calls to this method and to
+    /// [`Self::insert_transmissions`]: the caller removes the transmissions of a garbage collected
+    /// certificate while it inserts other certificates that can refer to the same transmissions.
     fn remove_transmissions(&self, certificate_id: &Field<N>, transmission_ids: &IndexSet<TransmissionID<N>>);
 
     /// Returns a HashMap over the `(transmission ID, (transmission, certificate IDs))` entries.
