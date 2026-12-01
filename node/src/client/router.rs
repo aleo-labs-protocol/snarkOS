@@ -253,15 +253,14 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Client<N, C> {
                 warn!("{}", flatten_error(err.context(format!("Peer '{peer_ip}' sent invalid block locators"))));
                 return false;
             }
-            // A ban or a disconnect can remove the peer while its `Ping` is handled, and the
-            // disconnect callback may have removed the peer from block sync already.
-            if !self.router().is_connected(peer_ip) {
+
+            // The peer can disconnect while its `Ping` is handled, after the disconnect callback
+            // removed it from block sync.
+            let last_peer_height = Some(block_locators.latest_locator_height());
+            if !self.router().update_connected_peer(&peer_ip, |peer| peer.last_height_seen = last_peer_height) {
                 self.sync.remove_peer(&peer_ip);
                 return true;
             }
-
-            let last_peer_height = Some(block_locators.latest_locator_height());
-            self.router().update_connected_peer(&peer_ip, |peer| peer.last_height_seen = last_peer_height);
         }
 
         // Send a `Pong` message to the peer.
