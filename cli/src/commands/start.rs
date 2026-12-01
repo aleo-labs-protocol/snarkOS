@@ -828,10 +828,21 @@ impl Start {
             bail!("The 'dev' flag is set, but the 'dev-network' feature is not enabled");
         }
 
+        // Parse the node type.
+        let node_type = self.parse_node_type();
+
         // Parse the trusted peers to connect to.
         let (mut trusted_peers, unresolved_peers) = self.parse_trusted_addrs(&self.peers)?;
         // Parse the trusted validators to connect to.
         let (mut trusted_validators, unresolved_validators) = self.parse_trusted_addrs(&self.validators)?;
+
+        // The node retries these hostnames only once it is constructed, which can take a long time.
+        if node_type != NodeType::BootstrapClient && !unresolved_peers.is_empty() {
+            warn!("Starting without the trusted peer hostname(s) that did not resolve, and retrying them: {}", unresolved_peers.join(", "));
+        }
+        if node_type.is_validator() && !unresolved_validators.is_empty() {
+            warn!("Starting without the trusted validator hostname(s) that did not resolve, and retrying them: {}", unresolved_validators.join(", "));
+        }
 
         // Ensure there are no bootstrappers among the trusted peers and validators.
         remove_bootstrap_peers::<N>(&mut trusted_peers, self.dev.is_some());
@@ -848,8 +859,6 @@ impl Start {
         let genesis = task::spawn_blocking(move || start.parse_genesis::<N>()).await??;
         // Parse the private key of the node.
         let account = self.parse_private_key::<N>()?;
-        // Parse the node type.
-        let node_type = self.parse_node_type();
 
         // Parse the node IP or use the default IP/port.
         let node_ip = self.node.unwrap_or(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DEFAULT_NODE_PORT)));
@@ -1354,10 +1363,6 @@ fn spawn_trusted_hostname_resolver<N: Network>(
     if unresolved.is_empty() {
         return;
     }
-    warn!(
-        "Starting without the trusted {kind} hostname(s) that did not resolve, and retrying them: {}",
-        unresolved.join(", ")
-    );
     let task_node = node.clone();
     node.spawn(async move {
         let started = Instant::now();
