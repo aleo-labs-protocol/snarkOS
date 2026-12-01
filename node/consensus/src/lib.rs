@@ -95,6 +95,30 @@ const MAX_AWAITING_STATE_ROOT_BYTES: usize = 64 << 20;
 /// The number of blocks a transaction is held back for an unknown global state root before it is dropped.
 const MAX_STATE_ROOT_WAIT_BLOCKS: u32 = 3;
 
+/// What became of a transaction submitted with `Consensus::submit_unconfirmed_transaction`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransactionAdmission {
+    /// The transaction is now in the memory pool.
+    Inserted,
+    /// The transaction is already in the memory pool, or in the BFT on its way to a batch.
+    AlreadyQueued,
+    /// A transaction with this ID is in the ledger, as accepted, rejected or aborted.
+    InLedger,
+    /// The transaction is a standalone fee transaction, which is never queued.
+    FeeTransaction,
+    /// The memory pool is full, and the transaction's priority fee is too low to evict another.
+    PoolFull,
+}
+
+/// Where an unconfirmed transaction came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Via {
+    /// A peer, by gossip.
+    Gossip,
+    /// A client of this node, such as the REST API, that verified the transaction.
+    Client,
+}
+
 /// Transactions held back from the BFT worker until this node learns their global state root.
 struct AwaitingStateRoot<N: Network> {
     /// Each transaction whose global state root is unknown, with the block height at which it was held back and
@@ -484,118 +508,188 @@ impl<N: Network> Consensus<N> {
         .await?
     }
 
-    /// Adds the given unconfirmed transaction to the memory pool, or holds it back until this node knows
-    /// its global state root (see [`Self::add_unconfirmed_transaction`]).
+    /// Adds the given unconfirmed transaction from a peer to the memory pool, or holds it back until this
+    /// node knows its global state root (see [`Self::add_unconfirmed_transaction`]).
+    ///
+    /// This is the gossip path: a transaction seen recently is skipped without error, and every
+    /// outcome other than an insertion is an error.
     async fn admit_unconfirmed_transaction(&self, transaction: Transaction<N>, on_verified: OnVerified) -> Result<()> {
+        let transaction_id = transaction.id();
+        let Some(admission) = self.queue_unconfirmed_transaction(transaction, Via::Gossip, on_verified).await? else {
+            // The transaction was seen recently, or is held back.
+            return Ok(());
+        };
+        match admission {
+            TransactionAdmission::Inserted => {
+                trace!("Received unconfirmed transaction '{}' in the queue", fmt_id(transaction_id));
+                Ok(())
+            }
+            TransactionAdmission::AlreadyQueued => {
+                bail!("Transaction '{}' exists in the memory pool", fmt_id(transaction_id))
+            }
+            TransactionAdmission::InLedger => {
+                bail!("Transaction '{}' exists in the ledger (skipping)", fmt_id(transaction_id))
+            }
+            TransactionAdmission::FeeTransaction => {
+                bail!("Transaction '{}' is a fee transaction (skipping)", fmt_id(transaction_id))
+            }
+            TransactionAdmission::PoolFull => bail!("The memory pool is full"),
+        }
+    }
+
+    /// Submits a transaction that a client of this node sent, for example over REST, to the memory
+    /// pool, and returns what became of it.
+    ///
+    /// Unlike `add_unconfirmed_transaction`, this does not consult the recently-seen cache, which
+    /// deduplicates gossip: a resubmission gets the transaction's current state. Only an inserted
+    /// transaction is recorded in that cache, so a transaction rejected for a full pool is evaluated
+    /// again when it is resubmitted. It also reports a transaction that has already left the memory
+    /// pool for the BFT as `AlreadyQueued`.
+    ///
+    /// The caller must have verified the transaction in full; its fee is not checked again here.
+    pub async fn submit_unconfirmed_transaction(&self, transaction: Transaction<N>) -> Result<TransactionAdmission> {
+        let transaction_id = transaction.id();
+        let admission = self
+            .queue_unconfirmed_transaction(transaction, Via::Client, Box::new(|| {}))
+            .await?
+            .expect("only the gossip path consults the recently-seen cache or holds a transaction back");
+        if admission == TransactionAdmission::Inserted {
+            trace!("Received unconfirmed transaction '{}' from a client in the queue", fmt_id(transaction_id));
+            // The transaction is in the memory pool whether or not this succeeds.
+            if let Err(err) = self.process_unconfirmed_transactions().await {
+                warn!("Failed to process the unconfirmed transactions: {}", flatten_error(err));
+            }
+        }
+        Ok(admission)
+    }
+
+    /// Queues the given unconfirmed transaction, and returns what became of it.
+    ///
+    /// On the gossip path, returns `None` for a transaction seen recently, or held back until this node
+    /// knows its global state root. Before any proof work, a transaction the full pool would reject is
+    /// rejected and forgotten by the seen cache, so it can be resubmitted. Then the fee is checked, so a
+    /// transaction cannot displace another from the queue on an invalid fee; a transaction that fails
+    /// stays seen. A valid fee attached to an invalid deployment or execution is still queued, and fails
+    /// the BFT worker's full check when it is dequeued.
+    async fn queue_unconfirmed_transaction(
+        &self,
+        transaction: Transaction<N>,
+        via: Via,
+        on_verified: OnVerified,
+    ) -> Result<Option<TransactionAdmission>> {
+        let transaction_id = transaction.id();
         // Calculate the transmission checksum.
         let bytes = transaction.to_bytes_le()?;
         let size = bytes.len();
         let checksum = Data::<Transaction<N>>::Buffer(bytes.into()).to_checksum::<N>()?;
+        let transmission_id = TransmissionID::Transaction(transaction_id, checksum);
         #[cfg(feature = "metrics")]
         let kind = metrics::transaction_kind(&transaction);
-        // Queue the unconfirmed transaction.
-        {
-            let transaction_id = transaction.id();
 
-            // Check that the transaction is not a fee transaction.
-            if transaction.is_fee() {
-                #[cfg(feature = "metrics")]
-                metrics::record_mempool_transaction(kind, "rejected_fee_transaction");
-                bail!("Transaction '{}' is a fee transaction (skipping)", fmt_id(transaction_id));
-            }
-            // Check if the transaction was recently seen.
-            if self.seen_transactions.lock().put(transaction_id, ()).is_some() {
-                #[cfg(feature = "metrics")]
-                metrics::record_mempool_transaction(kind, "recently_seen");
-                // If the transaction was recently seen, return early.
-                return Ok(());
-            }
-            // Check if the transaction already exists in the ledger.
-            if self.ledger.contains_transmission(&TransmissionID::Transaction(transaction_id, checksum))? {
-                #[cfg(feature = "metrics")]
-                metrics::record_mempool_transaction(kind, "in_ledger");
-                bail!("Transaction '{}' exists in the ledger (skipping)", fmt_id(transaction_id));
-            }
-            // Check that the transaction is not in the mempool.
-            if self.contains_transaction(&transaction_id) {
-                #[cfg(feature = "metrics")]
-                metrics::record_mempool_transaction(kind, "already_queued");
-                bail!("Transaction '{}' exists in the memory pool", fmt_id(transaction_id));
-            }
-            let priority_fee = transaction.priority_fee_amount()?;
-            // Before any proof work, check that the memory pool would admit the transaction. A transaction
-            // rejected here is forgotten by the seen cache, so it can be resubmitted.
-            if !self.transactions_queue.read().would_admit(transaction.is_execute(), priority_fee) {
-                self.seen_transactions.lock().pop(&transaction_id);
-                #[cfg(feature = "metrics")]
-                metrics::record_mempool_transaction(kind, "rejected_pool_full");
-                bail!("The memory pool is full");
-            }
-            // Hold back a transaction whose global state root this node does not know yet: its fee check
-            // would fail. The BFT worker checks it in full once this node knows the root.
-            if !self.knows_state_roots(&transaction) {
-                #[cfg(feature = "metrics")]
-                metrics::record_mempool_transaction(kind, "awaiting_state_root");
-                self.await_state_root(Queued { transaction, on_verified }, size);
-                return Ok(());
-            }
-            // Reject the transaction if too many wait for a fee check. It is forgotten by the seen cache, so it can
-            // be resubmitted.
-            let Ok(_pending_fee_check) = self.pending_fee_checks.try_acquire() else {
-                self.seen_transactions.lock().pop(&transaction_id);
-                #[cfg(feature = "metrics")]
-                metrics::record_mempool_transaction(kind, "rejected_fee_checks_busy");
-                bail!("Too many transactions wait for a fee check");
-            };
-            // Check the fee before the transaction can displace a queued one. A transaction that fails stays
-            // seen, so an invalid fee cannot be replayed cheaply.
-            let transaction = match self.check_fee(transaction).await {
-                Ok(transaction) => transaction,
-                Err(err) => {
+        // Check that the transaction is not a fee transaction.
+        if transaction.is_fee() {
+            #[cfg(feature = "metrics")]
+            metrics::record_mempool_transaction(kind, "rejected_fee_transaction");
+            return Ok(Some(TransactionAdmission::FeeTransaction));
+        }
+        // Check if the transaction was recently seen.
+        if via == Via::Gossip && self.seen_transactions.lock().put(transaction_id, ()).is_some() {
+            #[cfg(feature = "metrics")]
+            metrics::record_mempool_transaction(kind, "recently_seen");
+            return Ok(None);
+        }
+        // Check if the transaction already exists in the ledger.
+        if self.ledger.contains_transmission(&transmission_id)? {
+            #[cfg(feature = "metrics")]
+            metrics::record_mempool_transaction(kind, "in_ledger");
+            return Ok(Some(TransactionAdmission::InLedger));
+        }
+        // Check that the transaction is not in the mempool, nor, for a client, already in the BFT.
+        if self.contains_transaction(&transaction_id)
+            || (via == Via::Client
+                && self.bft.primary().workers().iter().any(|worker| worker.contains_transmission(transmission_id)))
+        {
+            #[cfg(feature = "metrics")]
+            metrics::record_mempool_transaction(kind, "already_queued");
+            return Ok(Some(TransactionAdmission::AlreadyQueued));
+        }
+        let priority_fee = transaction.priority_fee_amount()?;
+        let transaction = match via {
+            Via::Client => transaction,
+            Via::Gossip => {
+                // Before any proof work, check that the memory pool would admit the transaction.
+                if !self.transactions_queue.read().would_admit(transaction.is_execute(), priority_fee) {
+                    self.seen_transactions.lock().pop(&transaction_id);
                     #[cfg(feature = "metrics")]
-                    metrics::record_mempool_transaction(kind, "rejected_invalid_fee");
-                    return Err(err);
+                    metrics::record_mempool_transaction(kind, "rejected_pool_full");
+                    return Ok(Some(TransactionAdmission::PoolFull));
                 }
-            };
-            // Add the transaction to the memory pool, with its callback. The queue decides capacity again.
-            let insertion =
-                self.transactions_queue.write().insert(transaction_id, transaction, priority_fee, on_verified);
-            // Forget a transaction the queue rejected or evicted, so it can be resubmitted: the BFT worker never
-            // checked it. A transaction that failed a check, or that the BFT already had, stays seen.
-            match insertion {
-                Ok(QueueInsertion::InsertedWithEviction(evicted_id)) => {
-                    self.seen_transactions.lock().pop(&evicted_id);
+                // Hold back a transaction whose global state root this node does not know yet: its fee check
+                // would fail. The BFT worker checks it in full once this node knows the root.
+                if !self.knows_state_roots(&transaction) {
+                    #[cfg(feature = "metrics")]
+                    metrics::record_mempool_transaction(kind, "awaiting_state_root");
+                    self.await_state_root(Queued { transaction, on_verified }, size);
+                    return Ok(None);
                 }
-                Err(_) => {
+                // Reject the transaction if too many wait for a fee check. It is forgotten by the seen cache, so it
+                // can be resubmitted.
+                let Ok(_pending_fee_check) = self.pending_fee_checks.try_acquire() else {
+                    self.seen_transactions.lock().pop(&transaction_id);
+                    #[cfg(feature = "metrics")]
+                    metrics::record_mempool_transaction(kind, "rejected_fee_checks_busy");
+                    bail!("Too many transactions wait for a fee check");
+                };
+                match self.check_fee(transaction).await {
+                    Ok(transaction) => transaction,
+                    Err(err) => {
+                        #[cfg(feature = "metrics")]
+                        metrics::record_mempool_transaction(kind, "rejected_invalid_fee");
+                        return Err(err);
+                    }
+                }
+            }
+        };
+        // Add the transaction to the memory pool, with its callback. The queue decides capacity again.
+        let insertion = self.transactions_queue.write().insert(transaction_id, transaction, priority_fee, on_verified);
+        #[cfg(feature = "metrics")]
+        metrics::record_mempool_transaction(kind, match insertion {
+            Ok(QueueInsertion::Inserted | QueueInsertion::InsertedWithEviction(_)) => "accepted",
+            Ok(QueueInsertion::Duplicate) => "already_queued",
+            // The queue returns an error only when it is full.
+            Err(_) => "rejected_pool_full",
+        });
+        // Forget an evicted transaction, so it can be resubmitted: the BFT worker never checked it.
+        if let Ok(QueueInsertion::InsertedWithEviction(evicted_id)) = insertion {
+            self.seen_transactions.lock().pop(&evicted_id);
+            #[cfg(feature = "metrics")]
+            metrics::untrack_transmissions(&self.transmissions_tracker, [metrics::TrackedId::Transaction(evicted_id)]);
+        }
+        match insertion {
+            Ok(QueueInsertion::Inserted | QueueInsertion::InsertedWithEviction(_)) => {
+                #[cfg(feature = "metrics")]
+                {
+                    metrics::increment_counter(metrics::consensus::UNCONFIRMED_TRANSACTIONS);
+                    metrics::track_transmission(
+                        &self.transmissions_tracker,
+                        metrics::TrackedId::Transaction(transaction_id),
+                    );
+                }
+                if via == Via::Client {
+                    self.seen_transactions.lock().put(transaction_id, ());
+                }
+                Ok(Some(TransactionAdmission::Inserted))
+            }
+            // A duplicate was counted and tracked when its first copy was queued.
+            Ok(QueueInsertion::Duplicate) => Ok(Some(TransactionAdmission::AlreadyQueued)),
+            // The queue returns an error only when it is full. Forget the transaction, so it can be resubmitted.
+            Err(_) => {
+                if via == Via::Gossip {
                     self.seen_transactions.lock().pop(&transaction_id);
                 }
-                Ok(QueueInsertion::Inserted | QueueInsertion::Duplicate) => {}
+                Ok(Some(TransactionAdmission::PoolFull))
             }
-            #[cfg(feature = "metrics")]
-            metrics::record_mempool_transaction(kind, match insertion {
-                Ok(QueueInsertion::Inserted | QueueInsertion::InsertedWithEviction(_)) => "accepted",
-                Ok(QueueInsertion::Duplicate) => "already_queued",
-                // The queue returns an error only when it is full.
-                Err(_) => "rejected_pool_full",
-            });
-            // A duplicate was counted and tracked when its first copy was queued.
-            #[cfg(feature = "metrics")]
-            if matches!(insertion, Ok(QueueInsertion::Inserted | QueueInsertion::InsertedWithEviction(_))) {
-                metrics::increment_counter(metrics::consensus::UNCONFIRMED_TRANSACTIONS);
-                // An evicted transaction can no longer reach a block from this node, so stop tracking it.
-                if let Ok(QueueInsertion::InsertedWithEviction(evicted_id)) = insertion {
-                    let evicted = metrics::TrackedId::Transaction(evicted_id);
-                    metrics::untrack_transmissions(&self.transmissions_tracker, [evicted]);
-                }
-                metrics::track_transmission(
-                    &self.transmissions_tracker,
-                    metrics::TrackedId::Transaction(transaction_id),
-                );
-            }
-            insertion?;
-            trace!("Received unconfirmed transaction '{}' in the queue", fmt_id(transaction_id));
         }
-        Ok(())
     }
 
     /// Processes unconfirmed transactions in the mempool, and passes them to the BFT layer
