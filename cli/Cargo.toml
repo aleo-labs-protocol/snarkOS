@@ -1,6 +1,6 @@
 [package]
 name = "snarkos-cli"
-version = "4.13.1"
+version = "5.0.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "Command-line interface for snarkOS"
 homepage = "https://aleo.org"
@@ -118,7 +118,7 @@ workspace = true
 
 [dependencies.snarkvm]
 workspace = true
-features = [ "parameters", "circuit", "package", "rocks" ]
+features = [ "parameters", "circuit", "package", "rocks", "utilities" ]
 
 [dependencies.sys-info]
 version = "0.9"
@@ -163,4 +163,4 @@ default-features = false
 features = [ "resource" ]
 
 [target.'cfg(unix)'.dependencies]
-rlimit = "0.11"
+rlimit = "0.12"
