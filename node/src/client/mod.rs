@@ -45,10 +45,11 @@ use snarkvm::{
     ledger::{
         Ledger,
         block::{Block, Header},
+        narwhal::Data,
         puzzle::{Puzzle, Solution, SolutionID},
         store::{ConsensusStorage, StorageMode},
     },
-    prelude::{VM, block::Transaction},
+    prelude::{ToBytes, VM, block::Transaction},
 };
 
 use anyhow::{Context, Result};
@@ -90,6 +91,11 @@ const STATE_ROOT_RETRIES: u32 = 3;
 /// A block spans at least one batch round, and a client that is one block behind has typically already
 /// requested the block from its peers, so one `MAX_BATCH_DELAY` is enough to receive it.
 const STATE_ROOT_RETRY_DELAY: Duration = MAX_BATCH_DELAY;
+/// The maximum number of unconfirmed transactions waiting for a re-check of their global state root.
+const MAX_STATE_ROOT_RETRIES_WAITING: usize = 1 << 10;
+/// The maximum total serialized size, in bytes, of the unconfirmed transactions waiting for a re-check of
+/// their global state root.
+const MAX_STATE_ROOT_RETRY_BYTES_WAITING: usize = 64 << 20;
 
 /// Transaction details needed for propagation, and the number of times the transaction was re-checked
 /// because its global state root was not yet known.
@@ -126,6 +132,10 @@ pub struct Client<N: Network, C: ConsensusStorage<N>> {
     num_verifying_deploys: Arc<AtomicUsize>,
     /// The amount of executions currently being verified.
     num_verifying_executions: Arc<AtomicUsize>,
+    /// The number of unconfirmed transactions waiting for a re-check of their global state root.
+    num_state_root_retries_waiting: Arc<AtomicUsize>,
+    /// The total serialized size of the unconfirmed transactions waiting for a re-check of their global state root.
+    num_state_root_retry_bytes_waiting: Arc<AtomicUsize>,
     /// The spawned handles.
     pub(crate) handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
     /// Keeps track of sending pings.
@@ -212,6 +222,8 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
             num_verifying_solutions: Default::default(),
             num_verifying_deploys: Default::default(),
             num_verifying_executions: Default::default(),
+            num_state_root_retries_waiting: Default::default(),
+            num_state_root_retry_bytes_waiting: Default::default(),
             handles: Default::default(),
             signal_handler: signal_handler.clone(),
         };
@@ -482,7 +494,7 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                             );
                             if !retried {
                                 debug!(
-                                    "Failed to find global state root for deployment from peer_ip {peer_ip} after {attempts} re-checks, dropping"
+                                    "Dropping deployment from peer_ip {peer_ip}: global state root unknown after {attempts} re-checks, or too many waiting"
                                 );
                             }
                             return;
@@ -571,7 +583,7 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                                 );
                                 if !retried {
                                     debug!(
-                                        "Failed to find global state root for execution from peer_ip {peer_ip} after {attempts} re-checks, dropping"
+                                        "Dropping execution from peer_ip {peer_ip}: global state root unknown after {attempts} re-checks, or too many waiting"
                                     );
                                 }
                                 return;
@@ -613,7 +625,9 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
     /// Puts a transaction whose global state root is not yet known back into its queue after
     /// `STATE_ROOT_RETRY_DELAY`, with its attempt count incremented, so the verification loop checks it
     /// again. Returns `false`, and leaves the transaction dropped, once it has been re-checked
-    /// `STATE_ROOT_RETRIES` times.
+    /// `STATE_ROOT_RETRIES` times, or if `MAX_STATE_ROOT_RETRIES_WAITING` transactions or
+    /// `MAX_STATE_ROOT_RETRY_BYTES_WAITING` bytes are waiting already.
+    /// A transaction that is due when its queue is full is dropped too, rather than evict a newer one.
     ///
     /// The caller has released its verification slot; the wait holds none.
     fn retry_unknown_state_root(
@@ -622,6 +636,26 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
         (peer_ip, serialized, transaction, attempts): TransactionContents<N>,
     ) -> bool {
         if attempts >= STATE_ROOT_RETRIES {
+            return false;
+        }
+        // A transaction that cannot be serialized counts as too large to wait.
+        let size = match &serialized.transaction {
+            Data::Buffer(bytes) => bytes.len(),
+            Data::Object(transaction) => transaction.to_bytes_le().map_or(usize::MAX, |bytes| bytes.len()),
+        };
+        let waiting = self.num_state_root_retries_waiting.clone();
+        let waiting_bytes = self.num_state_root_retry_bytes_waiting.clone();
+        let fits = waiting_bytes
+            .fetch_update(Relaxed, Relaxed, |num_bytes| {
+                num_bytes.checked_add(size).filter(|total| *total <= MAX_STATE_ROOT_RETRY_BYTES_WAITING)
+            })
+            .is_ok();
+        if !fits {
+            return false;
+        }
+        if waiting.fetch_add(1, Relaxed) >= MAX_STATE_ROOT_RETRIES_WAITING {
+            waiting.fetch_sub(1, Relaxed);
+            waiting_bytes.fetch_sub(size, Relaxed);
             return false;
         }
         let transaction_id = transaction.id();
@@ -635,10 +669,12 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
         let queue = queue.clone();
         tokio::spawn(async move {
             sleep(STATE_ROOT_RETRY_DELAY).await;
+            waiting.fetch_sub(1, Relaxed);
+            waiting_bytes.fetch_sub(size, Relaxed);
             let mut queue = queue.lock();
             // The transaction may have arrived again from another peer meanwhile; that entry is kept,
             // as it has fewer attempts behind it.
-            if !queue.contains(&transaction_id) {
+            if !queue.contains(&transaction_id) && queue.len() < queue.cap().get() {
                 queue.put(transaction_id, (peer_ip, serialized, transaction, attempts + 1));
             }
         });
