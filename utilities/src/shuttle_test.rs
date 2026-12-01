@@ -20,7 +20,7 @@ use crate::time::virtual_clock::IdleClock;
 use ::shuttle::{
     Config,
     Runner,
-    scheduler::{PctScheduler, RandomScheduler, Schedule, Scheduler, Task, TaskId},
+    scheduler::{DataSource, PctScheduler, RandomDataSource, RandomScheduler, Schedule, Scheduler, Task, TaskId},
 };
 use std::{
     future::Future,
@@ -81,6 +81,12 @@ pub fn check_async<F: Future<Output = ()>>(iterations: usize, test: impl Fn() ->
 /// holds: a test can take random data to decide whether it spawns a thread.
 struct Pct {
     scheduler: PctScheduler,
+    /// The random data of the test, which starts at the seed of the first `scheduler`.
+    ///
+    /// Hazard: the random data of a `PctScheduler` starts at its seed, and `SHUTTLE_RANDOM_SEED`
+    /// sets the seed of each one. A test that took the data of each new `scheduler` would
+    /// repeat one execution for as long as that execution has no choice.
+    data_source: Option<RandomDataSource>,
     /// The number of executions of the test that the run has.
     iterations: usize,
     /// The number of executions so far.
@@ -95,6 +101,7 @@ impl Pct {
     fn new(iterations: usize) -> Self {
         Self {
             scheduler: PctScheduler::new(PCT_DEPTH, iterations),
+            data_source: None,
             iterations,
             num_executions: 0,
             had_choice: false,
@@ -115,7 +122,9 @@ impl Scheduler for Pct {
             self.scheduler = PctScheduler::new(PCT_DEPTH, self.iterations - self.num_executions);
         }
         self.num_executions += 1;
-        self.scheduler.new_execution()
+        let schedule = self.scheduler.new_execution()?;
+        let data_source = self.data_source.get_or_insert_with(|| RandomDataSource::initialize(schedule.seed));
+        Some(Schedule::new(data_source.reinitialize()))
     }
 
     fn next_task(
@@ -130,7 +139,8 @@ impl Scheduler for Pct {
 
     fn next_u64(&mut self) -> u64 {
         self.took_random_data = true;
-        self.scheduler.next_u64()
+        // A test takes random data in an execution, and `new_execution` makes the data source.
+        self.data_source.as_mut().expect("random data outside of an execution").next_u64()
     }
 }
 
@@ -192,6 +202,23 @@ mod shuttle_tests {
         let (num_runs, num_spawns) = (counts.0.load(Ordering::Relaxed), counts.1.load(Ordering::Relaxed));
         assert_eq!(num_runs, NUM_CHECKS * 2 * ITERATIONS);
         assert!(0 < num_spawns && num_spawns < num_runs, "{num_spawns} of {num_runs} runs spawned a thread");
+    }
+
+    /// While no execution has a choice, the random data of the PCT scheduler goes on from one
+    /// execution to the next, as the data of one `PctScheduler` does.
+    #[test]
+    fn random_data_goes_on_without_a_choice() {
+        let mut scheduler = Pct::new(ITERATIONS);
+        let schedule = scheduler.new_execution().unwrap();
+        let mut data_source = RandomDataSource::initialize(schedule.seed);
+        assert_eq!(schedule.seed, data_source.reinitialize());
+
+        for _ in 1..ITERATIONS {
+            assert_eq!(scheduler.next_u64(), data_source.next_u64());
+            let schedule = scheduler.new_execution().unwrap();
+            assert_eq!(schedule.seed, data_source.reinitialize());
+        }
+        assert!(scheduler.new_execution().is_none());
     }
 
     /// A task waits for an event that never comes, while another task keeps a timer.
