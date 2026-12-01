@@ -534,6 +534,25 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
         spawn_blocking!(ledger.check_transaction_basic(&transaction, None, &mut rand::rng()))
     }
 
+    /// Checks the fee of the given transaction, or the whole transaction if it has no fee, on a blocking
+    /// thread, and returns the transaction.
+    async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
+        let ledger = self.ledger.clone();
+        spawn_blocking!({
+            let result = match transaction.fee_transition() {
+                // A transaction without a fee is checked in full: the VM applies its own fee exemption.
+                None => ledger.check_transaction_basic(&transaction, None, &mut rand::rng()),
+                Some(_) => ledger.vm().check_fee(&transaction, None, false),
+            };
+            result.map(|()| transaction)
+        })
+    }
+
+    /// Returns `true` if the ledger contains the given serial number.
+    fn contains_serial_number(&self, serial_number: &Field<N>) -> Result<bool> {
+        self.ledger.contains_serial_number(serial_number)
+    }
+
     fn check_block_subdag(
         &self,
         block: Block<N>,
