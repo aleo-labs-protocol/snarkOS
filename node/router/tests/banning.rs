@@ -16,7 +16,7 @@
 mod common;
 use common::*;
 
-use snarkos_node_network::{NodeType, PeerPoolHandling};
+use snarkos_node_network::PeerPoolHandling;
 use snarkos_node_tcp::{
     P2P,
     protocols::{Disconnect, Handshake},
@@ -26,19 +26,14 @@ use snarkvm::prelude::TestRng;
 use deadline::deadline;
 use std::time::Duration;
 
-/// Returns a client router outside development mode, so that `ip_ban_peer` bans.
-async fn banning_client(rng: &mut TestRng) -> TestRouter<snarkvm::prelude::MainnetV0> {
-    sample_router(NodeType::Client, 0, 1, &[], false, false, rng).await
-}
-
 /// Connects two clients, has `node0` ban `node1`, and checks that `node0` keeps no trace of
 /// the connection.
 async fn ban_connected_peer(node0_initiates: bool) {
     let mut rng = TestRng::default();
 
     // Create 2 client routers.
-    let node0 = banning_client(&mut rng).await;
-    let node1 = banning_client(&mut rng).await;
+    let node0 = non_dev_client(0, 1, &mut rng).await;
+    let node1 = non_dev_client(0, 1, &mut rng).await;
 
     // Start listening on both sides.
     node0.tcp().enable_listener().await.unwrap();
@@ -46,8 +41,10 @@ async fn ban_connected_peer(node0_initiates: bool) {
     // Enable handshake protocol in order to populate the peer pool.
     node0.enable_handshake().await;
     node1.enable_handshake().await;
-    // Enable disconnect protocol in order for the ban to update the peer pool.
+    // Enable the disconnect protocol, whose callback removes the banned peer from the peer pool
+    // and the resolver.
     node0.enable_disconnect().await;
+    node1.enable_disconnect().await;
 
     if node0_initiates {
         let _ = node0.connect(node1.local_ip()).unwrap().await;
@@ -75,6 +72,15 @@ async fn ban_connected_peer(node0_initiates: bool) {
     assert_eq!(node0.number_of_peers(), 0);
     assert_eq!(node0.resolve_to_listener(node1_connected_addr), None);
     assert!(!node0.is_connected_address(node1.address()));
+
+    // Once the ban expires, node0 can connect to node1 again. node1 does not read from the
+    // connection, so it does not notice the disconnect on its own.
+    assert!(node0.connect(node1_addr).is_err());
+    let _ = node1.disconnect(node0.local_ip()).await;
+    node0.tcp().banned_peers().remove_old_bans(0);
+    node0.connect(node1_addr).unwrap().await.unwrap().unwrap();
+    let node0_ = node0.clone();
+    deadline!(Duration::from_secs(5), move || node0_.is_connected(node1_addr));
 }
 
 #[tokio::test]

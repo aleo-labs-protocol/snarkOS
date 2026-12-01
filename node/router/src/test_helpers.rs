@@ -294,12 +294,27 @@ pub fn sample_genesis_block<N: Network>() -> Block<N> {
     Block::<N>::from_bytes_le(N::genesis_bytes()).unwrap()
 }
 
-/// Initializes a router of the given node type.
+/// Initializes a router of the given node type, in development mode.
 ///
 /// Setting `listening_port = 0` results in a random port being assigned. No listener is bound
 /// until `initialize_routing` is called, so a router built here does not touch the network.
-/// `ip_ban_peer` bans only on a router with `is_dev = false`.
 pub async fn sample_router(
+    node_type: NodeType,
+    listening_port: u16,
+    max_peers: u16,
+    trusted_peers: &[SocketAddr],
+    trusted_peers_only: bool,
+    rng: &mut TestRng,
+) -> TestRouter<CurrentNetwork> {
+    new_router(node_type, listening_port, max_peers, trusted_peers, trusted_peers_only, true, rng).await
+}
+
+/// Initializes a client router outside development mode, so that `ip_ban_peer` bans.
+pub async fn non_dev_client(listening_port: u16, max_peers: u16, rng: &mut TestRng) -> TestRouter<CurrentNetwork> {
+    new_router(NodeType::Client, listening_port, max_peers, &[], false, false, rng).await
+}
+
+async fn new_router(
     node_type: NodeType,
     listening_port: u16,
     max_peers: u16,
@@ -328,12 +343,12 @@ pub async fn sample_router(
 
 /// Initializes a client router. Setting the `listening_port = 0` will result in a random port being assigned.
 pub async fn client(listening_port: u16, max_peers: u16, rng: &mut TestRng) -> TestRouter<CurrentNetwork> {
-    sample_router(NodeType::Client, listening_port, max_peers, &[], false, true, rng).await
+    sample_router(NodeType::Client, listening_port, max_peers, &[], false, rng).await
 }
 
 /// Initializes a prover router. Setting the `listening_port = 0` will result in a random port being assigned.
 pub async fn prover(listening_port: u16, max_peers: u16, rng: &mut TestRng) -> TestRouter<CurrentNetwork> {
-    sample_router(NodeType::Prover, listening_port, max_peers, &[], false, true, rng).await
+    sample_router(NodeType::Prover, listening_port, max_peers, &[], false, rng).await
 }
 
 /// Initializes a validator router. Setting the `listening_port = 0` will result in a random port being assigned.
@@ -344,5 +359,5 @@ pub async fn validator(
     trusted_peers_only: bool,
     rng: &mut TestRng,
 ) -> TestRouter<CurrentNetwork> {
-    sample_router(NodeType::Validator, listening_port, max_peers, trusted_peers, trusted_peers_only, true, rng).await
+    sample_router(NodeType::Validator, listening_port, max_peers, trusted_peers, trusted_peers_only, rng).await
 }

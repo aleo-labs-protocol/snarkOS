@@ -76,15 +76,6 @@ impl<N: Network> Resolver<N> {
             self.address_peers.remove(&addr);
         }
     }
-
-    /// Removes every mapping to the given listener address.
-    /// Returns `true` if a connected address mapped to it.
-    pub fn remove_listener(&mut self, listener_addr: SocketAddr) -> bool {
-        let num_connections = self.to_listener.len();
-        self.to_listener.retain(|_, listener| *listener != listener_addr);
-        self.address_peers.retain(|_, listener| *listener != listener_addr);
-        self.to_listener.len() < num_connections
-    }
 }
 
 #[cfg(test)]
@@ -115,28 +106,5 @@ mod tests {
 
         assert!(resolver.get_listener(peer_addr).is_none());
         assert!(resolver.get_peer_ip_for_address(address).is_none());
-    }
-
-    #[test]
-    fn test_remove_listener() {
-        let mut resolver = Resolver::<CurrentNetwork>::new();
-        let mut rng = TestRng::default();
-        let listener_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
-        let peer_addr = SocketAddr::from(([127, 0, 0, 1], 4321));
-        let address = Address::<CurrentNetwork>::new(rng.random());
-        let other_listener_ip = SocketAddr::from(([127, 0, 0, 1], 1235));
-        let other_peer_addr = SocketAddr::from(([127, 0, 0, 1], 4322));
-        let other_address = Address::<CurrentNetwork>::new(rng.random());
-
-        resolver.insert_peer(listener_ip, peer_addr, Some(address));
-        resolver.insert_peer(other_listener_ip, other_peer_addr, Some(other_address));
-
-        assert!(resolver.remove_listener(listener_ip));
-        assert!(resolver.get_listener(peer_addr).is_none());
-        assert!(resolver.get_peer_ip_for_address(address).is_none());
-        assert_eq!(resolver.get_listener(other_peer_addr), Some(other_listener_ip));
-        assert_eq!(resolver.get_peer_ip_for_address(other_address), Some(other_listener_ip));
-
-        assert!(!resolver.remove_listener(listener_ip));
     }
 }
