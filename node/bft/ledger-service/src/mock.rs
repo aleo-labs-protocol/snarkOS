@@ -278,6 +278,18 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         Ok(())
     }
 
+    /// Returns the transaction.
+    async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
+        trace!("[MockLedgerService] Check fee {:?} - Ok", fmt_id(transaction.id()));
+        Ok(transaction)
+    }
+
+    /// Returns `false`.
+    fn contains_serial_number(&self, serial_number: &Field<N>) -> Result<bool> {
+        trace!("[MockLedgerService] Contains serial number {} - false", fmt_id(serial_number));
+        Ok(false)
+    }
+
     fn check_block_subdag(
         &self,
         _block: Block<N>,

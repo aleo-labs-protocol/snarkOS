@@ -178,6 +178,16 @@ impl<N: Network> LedgerService<N> for ProverLedgerService<N> {
         Ok(())
     }
 
+    /// Always succeeds.
+    async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
+        Ok(transaction)
+    }
+
+    /// Fails: the prover has no ledger.
+    fn contains_serial_number(&self, serial_number: &Field<N>) -> Result<bool> {
+        bail!("Serial number '{serial_number}' does not exist in prover")
+    }
+
     fn check_block_subdag(
         &self,
         _block: Block<N>,

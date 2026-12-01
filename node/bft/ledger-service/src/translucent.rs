@@ -189,6 +189,16 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for TranslucentLedgerS
         Ok(())
     }
 
+    /// Always succeeds.
+    async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
+        Ok(transaction)
+    }
+
+    /// Returns `true` if the ledger contains the given serial number.
+    fn contains_serial_number(&self, serial_number: &Field<N>) -> Result<bool> {
+        self.inner.contains_serial_number(serial_number)
+    }
+
     fn check_block_subdag(
         &self,
         _block: Block<N>,
