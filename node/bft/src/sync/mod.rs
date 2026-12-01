@@ -1894,6 +1894,8 @@ mod tests {
         primary_sender: PrimarySender<CurrentNetwork>,
         /// The receiver of the subdags that `bft` sends to consensus.
         consensus_receiver: ConsensusReceiver<CurrentNetwork>,
+        /// The callback of `sync`, which `sync` holds weakly.
+        _sync_callback: Arc<BFT<CurrentNetwork>>,
         /// The directory of the proposal cache of `bft`.
         _node_data_dir: tempfile::TempDir,
     }
@@ -1943,7 +1945,8 @@ mod tests {
             let (consensus_sender, consensus_receiver) = init_consensus_channels();
             bft.run(None, Some(consensus_sender), primary_sender.clone(), primary_receiver).await.unwrap();
 
-            sync.initialize(Some(Arc::new(bft.clone()))).unwrap();
+            let sync_callback = Arc::new(bft.clone());
+            sync.initialize(Some(Arc::downgrade(&sync_callback) as _)).unwrap();
 
             Self {
                 ledger,
@@ -1953,6 +1956,7 @@ mod tests {
                 bft,
                 primary_sender,
                 consensus_receiver,
+                _sync_callback: sync_callback,
                 _node_data_dir: node_data_dir,
             }
         }
