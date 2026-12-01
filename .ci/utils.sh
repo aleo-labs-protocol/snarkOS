@@ -824,7 +824,7 @@ function compute_throughput {
 # A node on the release binary that is catching up can log one of these ERRORs when block sync
 # races with the primary storing the same certificate, or with garbage collection. The node retries
 # and recovers. The current binary skips such a certificate and must not log the ERROR.
-# TODO Remove once the latest release skips such a certificate too.
+# TODO Remove once the latest release contains #4788.
 # shellcheck disable=SC2034
 RELEASE_CERTIFICATE_SYNC_RACE_ERROR="Failed to insert certificate '[0-9]+\\.\\.' from block [0-9]+ — Certificate (with this author in round [0-9]+ is already in storage|round [0-9]+ already exists in storage|round [0-9]+ is at or below the GC round [0-9]+)"
 
