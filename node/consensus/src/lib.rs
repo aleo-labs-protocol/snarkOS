@@ -67,7 +67,7 @@ use indexmap::IndexMap;
 use lru::LruCache;
 use std::{future::Future, net::SocketAddr, num::NonZeroUsize, sync::Arc};
 use tokio::{
-    sync::{Notify, oneshot},
+    sync::{Notify, Semaphore, oneshot},
     task::JoinHandle,
 };
 
@@ -83,6 +83,8 @@ const CAPACITY_FOR_SOLUTIONS: usize = 1 << 10;
 /// The **suggested** maximum number of deployments in each interval.
 /// Note: This is an inbound queue limit, not a Narwhal-enforced limit.
 const MAX_DEPLOYMENTS_PER_INTERVAL: usize = 1;
+/// The maximum number of fee checks that run at once when transactions are added to the memory pool.
+const MAX_PARALLEL_FEE_CHECKS: usize = 16;
 /// The maximum number of transactions held back until this node learns their global state root.
 const MAX_AWAITING_STATE_ROOT: usize = 1 << 10;
 /// The maximum total serialized size, in bytes, of the transactions held back until this node learns their
@@ -155,6 +157,8 @@ pub struct Consensus<N: Network> {
     seen_transactions: Arc<Mutex<LruCache<N::TransactionID, ()>>>,
     /// The transactions held back until this node learns their global state root.
     awaiting_state_root: Arc<Mutex<AwaitingStateRoot<N>>>,
+    /// Bounds the fee checks that run at once.
+    fee_check_slots: Arc<Semaphore>,
     #[cfg(feature = "metrics")]
     transmissions_tracker: Arc<Mutex<metrics::TransmissionTracker<N>>>,
     /// The spawned handles.
@@ -221,6 +225,7 @@ impl<N: Network> Consensus<N> {
             seen_solutions: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(1 << 16).unwrap()))),
             seen_transactions: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(1 << 16).unwrap()))),
             awaiting_state_root: Default::default(),
+            fee_check_slots: Arc::new(Semaphore::new(MAX_PARALLEL_FEE_CHECKS)),
             #[cfg(feature = "metrics")]
             // Cover the inbound queues plus transmissions already handed to the BFT: up to
             // `MAX_TRANSMISSIONS_TOLERANCE` in the workers, and as many again in certificates awaiting commit.
@@ -448,18 +453,25 @@ impl<N: Network> Consensus<N> {
     /// Adds the given unconfirmed transaction to the memory pool, which will then eventually be passed
     /// to the BFT layer for inclusion in a batch.
     ///
+    /// The fee is checked before the transaction is queued, so a transaction cannot displace another
+    /// from the queue on an invalid fee. A valid fee attached to an invalid deployment or execution is
+    /// still queued, and fails the BFT worker's full check when it is dequeued.
+    ///
     /// The callback runs once the BFT worker has checked the transaction and added it to its ready
     /// queue, so the caller may propagate the transaction. It is dropped if the transaction was
-    /// recently seen, is rejected or evicted by the queue, fails the check, or its global state root
-    /// stays unknown to this node. A transaction dropped before it was checked is forgotten by the
-    /// seen cache, so it can be resubmitted.
+    /// recently seen, is rejected or evicted by the queue, fails a check, or its global state root
+    /// stays unknown to this node. A transaction the queue rejects or evicts, or whose global state
+    /// root stays unknown, is forgotten by the seen cache, so it can be resubmitted; one that fails a
+    /// check stays seen.
     pub async fn add_unconfirmed_transaction(
         &self,
         transaction: Transaction<N>,
         on_verified: impl FnOnce() + Send + Sync + 'static,
     ) -> Result<()> {
         // Calculate the transmission checksum.
-        let checksum = Data::<Transaction<N>>::Buffer(transaction.to_bytes_le()?.into()).to_checksum::<N>()?;
+        let bytes = transaction.to_bytes_le()?;
+        let size = bytes.len();
+        let checksum = Data::<Transaction<N>>::Buffer(bytes.into()).to_checksum::<N>()?;
         #[cfg(feature = "metrics")]
         let kind = metrics::transaction_kind(&transaction);
         // Queue the unconfirmed transaction.
@@ -491,8 +503,34 @@ impl<N: Network> Consensus<N> {
                 metrics::record_mempool_transaction(kind, "already_queued");
                 bail!("Transaction '{}' exists in the memory pool", fmt_id(transaction_id));
             }
-            // Add the transaction to the memory pool, with its callback.
             let priority_fee = transaction.priority_fee_amount()?;
+            // Before any proof work, check that the memory pool would admit the transaction. A transaction
+            // rejected here is forgotten by the seen cache, so it can be resubmitted.
+            if !self.transactions_queue.read().would_admit(transaction.is_execute(), priority_fee) {
+                self.seen_transactions.lock().pop(&transaction_id);
+                #[cfg(feature = "metrics")]
+                metrics::record_mempool_transaction(kind, "rejected_pool_full");
+                bail!("The memory pool is full");
+            }
+            // Hold back a transaction whose global state root this node does not know yet: its fee check
+            // would fail. The BFT worker checks it in full once this node knows the root.
+            if !self.knows_state_roots(&transaction) {
+                #[cfg(feature = "metrics")]
+                metrics::record_mempool_transaction(kind, "awaiting_state_root");
+                self.await_state_root(Queued { transaction, on_verified: Box::new(on_verified) }, size);
+                return Ok(());
+            }
+            // Check the fee before the transaction can displace a queued one. A transaction that fails stays
+            // seen, so an invalid fee cannot be replayed cheaply.
+            let transaction = match self.check_fee(transaction).await {
+                Ok(transaction) => transaction,
+                Err(err) => {
+                    #[cfg(feature = "metrics")]
+                    metrics::record_mempool_transaction(kind, "rejected_invalid_fee");
+                    return Err(err);
+                }
+            };
+            // Add the transaction to the memory pool, with its callback. The queue decides capacity again.
             let insertion = self.transactions_queue.write().insert(
                 transaction_id,
                 transaction,
@@ -636,6 +674,23 @@ impl<N: Network> Consensus<N> {
             }
         }
         Ok(())
+    }
+
+    /// Checks the fee of the given transaction, or the whole transaction if it has no fee, and returns the
+    /// transaction. The record a private fee consumes must not be spent in the ledger; then the ledger
+    /// checks the fee (see [`LedgerService::check_fee`]), at most `MAX_PARALLEL_FEE_CHECKS` at a time. The
+    /// deployment or execution proof is left to the BFT worker.
+    async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
+        // The fee proof is valid for a record that is already spent.
+        if let Some(fee) = transaction.fee_transition() {
+            for serial_number in fee.serial_numbers() {
+                if self.ledger.contains_serial_number(serial_number)? {
+                    bail!("Transaction '{}' pays its fee with a spent record", fmt_id(transaction.id()));
+                }
+            }
+        }
+        let _slot = self.fee_check_slots.acquire().await?;
+        self.ledger.check_fee(transaction).await
     }
 
     /// Returns `false` if the ledger does not contain a global state root that the transaction refers to.

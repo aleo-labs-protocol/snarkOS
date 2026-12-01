@@ -65,6 +65,15 @@ impl<N: Network> TransactionsQueue<N> {
         self.executions.contains(transaction_id) || self.deployments.contains(transaction_id)
     }
 
+    /// Returns `true` if [`Self::insert`] would now admit a new transaction of the given kind and priority
+    /// fee: the queue has room, or the priority fee is at least the lowest queued one, which it evicts.
+    pub fn would_admit(&self, is_execute: bool, priority_fee: U64<N>) -> bool {
+        match is_execute {
+            true => self.executions.would_admit(priority_fee),
+            false => self.deployments.would_admit(priority_fee),
+        }
+    }
+
     pub fn insert(
         &mut self,
         transaction_id: N::TransactionID,
@@ -141,6 +150,18 @@ impl<N: Network> TransactionsQueueInner<N> {
             .iter()
             .chain(self.fifo_queue.iter())
             .map(|(id, queued)| (*id, queued.transaction.clone()))
+    }
+
+    /// Returns `true` if `insert` would admit a new transaction with the given priority fee.
+    fn would_admit(&self, priority_fee: U64<N>) -> bool {
+        if self.len() < self.capacity {
+            return true;
+        }
+        match (self.priority_queue.len() < self.capacity, *priority_fee) {
+            (_, 0) => false,
+            (true, _) => true,
+            (false, _) => self.priority_queue.would_admit(priority_fee),
+        }
     }
 
     fn insert(
@@ -254,6 +275,11 @@ impl<N: Network> PriorityQueue<N> {
             // Increment the counter.
             self.counter += 1;
         }
+    }
+
+    /// Returns `true` if `compare_insert` would accept the given fee.
+    fn would_admit(&self, fee: U64<N>) -> bool {
+        self.transaction_ids.last_key_value().is_none_or(|((Reverse(lowest_fee), _), _)| *lowest_fee <= fee)
     }
 
     fn compare_insert(
@@ -613,6 +639,47 @@ mod tests {
         assert_eq!(executions_queue.pop_transaction().unwrap(), executions[2]);
         assert_eq!(executions_queue.pop_transaction().unwrap(), executions[3]);
         assert!(executions_queue.pop_transaction().is_none());
+    }
+
+    #[test]
+    fn would_admit_mirrors_insert() {
+        let mut rng = TestRng::default();
+
+        let executions: Vec<_> = (0..7)
+            .map(|_| {
+                let execution_transaction = sample_execution_transaction(&mut rng);
+                (execution_transaction.id(), execution_transaction)
+            })
+            .collect();
+        // Checks that `would_admit` predicts the outcome of `insert`.
+        let check = |queue: &mut TransactionsQueueInner<CurrentNetwork>, i: usize, fee: u64| {
+            let expected = queue.would_admit(U64::new(fee));
+            let len = queue.len();
+            let admitted = queue.insert(executions[i].0, executions[i].1.clone(), U64::new(fee), noop()).is_ok();
+            assert_eq!(expected, admitted, "fee {fee} at length {len}");
+        };
+
+        // Not full: any fee is admitted.
+        let mut queue = TransactionsQueueInner::new(3);
+        check(&mut queue, 0, 0);
+        check(&mut queue, 1, 100);
+        check(&mut queue, 2, 0);
+        // Full, with zero-fee transactions: a zero fee is rejected, a priority fee evicts.
+        check(&mut queue, 3, 0);
+        check(&mut queue, 3, 50);
+        check(&mut queue, 4, 200);
+        // Full of priority transactions (50, 100, 200): a fee below the lowest is rejected, an equal one evicts.
+        assert_eq!(queue.priority_queue.len(), 3);
+        check(&mut queue, 5, 0);
+        check(&mut queue, 5, 49);
+        check(&mut queue, 5, 50);
+        check(&mut queue, 6, 300);
+        assert_eq!(queue.len(), 3);
+
+        // The outer queue routes by kind: a full execution queue does not reject a deployment.
+        let transactions_queue = TransactionsQueue::<CurrentNetwork> { executions: queue, ..Default::default() };
+        assert!(!transactions_queue.would_admit(true, U64::new(0)));
+        assert!(transactions_queue.would_admit(false, U64::new(0)));
     }
 
     #[test]
