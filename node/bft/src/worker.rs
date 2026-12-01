@@ -738,6 +738,7 @@ mod tests {
             fn get_committee_lookback_for_round(&self, round: u64) -> Result<Committee<N>>;
             fn contains_certificate(&self, certificate_id: &Field<N>) -> Result<bool>;
             fn contains_transmission(&self, transmission_id: &TransmissionID<N>) -> Result<bool>;
+            fn contains_state_root(&self, state_root: &N::StateRoot) -> Result<bool>;
             fn ensure_transmission_is_well_formed(
                 &self,
                 transmission_id: TransmissionID<N>,

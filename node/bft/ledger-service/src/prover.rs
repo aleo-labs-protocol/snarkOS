@@ -150,6 +150,11 @@ impl<N: Network> LedgerService<N> for ProverLedgerService<N> {
         bail!("Transmission '{transmission_id}' does not exist in prover")
     }
 
+    /// Fails: the prover has no ledger.
+    fn contains_state_root(&self, state_root: &N::StateRoot) -> Result<bool> {
+        bail!("State root '{state_root}' does not exist in prover")
+    }
+
     /// Ensures that the given transmission is not a fee and matches the given transmission ID.
     fn ensure_transmission_is_well_formed(
         &self,

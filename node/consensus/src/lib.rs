@@ -83,6 +83,44 @@ const CAPACITY_FOR_SOLUTIONS: usize = 1 << 10;
 /// The **suggested** maximum number of deployments in each interval.
 /// Note: This is an inbound queue limit, not a Narwhal-enforced limit.
 const MAX_DEPLOYMENTS_PER_INTERVAL: usize = 1;
+/// The maximum number of transactions held back until this node learns their global state root.
+const MAX_AWAITING_STATE_ROOT: usize = 1 << 10;
+/// The maximum total serialized size, in bytes, of the transactions held back until this node learns their
+/// global state root.
+const MAX_AWAITING_STATE_ROOT_BYTES: usize = 64 << 20;
+/// The number of blocks a transaction is held back for an unknown global state root before it is dropped.
+const MAX_STATE_ROOT_WAIT_BLOCKS: u32 = 3;
+
+/// Transactions held back from the BFT worker until this node learns their global state root.
+struct AwaitingStateRoot<N: Network> {
+    /// Each transaction, with the block height at which it was held back and its serialized size.
+    entries: Vec<(Queued<N>, u32, usize)>,
+    /// The total serialized size of the transactions held back, including any being checked.
+    num_bytes: usize,
+    /// The block height at which the entries were last checked.
+    checked_height: u32,
+}
+
+impl<N: Network> Default for AwaitingStateRoot<N> {
+    fn default() -> Self {
+        Self { entries: Vec::new(), num_bytes: 0, checked_height: 0 }
+    }
+}
+
+impl<N: Network> AwaitingStateRoot<N> {
+    /// Holds back the transaction and returns `true`, or drops it and returns `false` if the count or the byte
+    /// limit would be exceeded.
+    fn push(&mut self, queued: Queued<N>, height: u32, size: usize) -> bool {
+        match self.entries.len() < MAX_AWAITING_STATE_ROOT && size <= MAX_AWAITING_STATE_ROOT_BYTES - self.num_bytes {
+            true => {
+                self.num_bytes += size;
+                self.entries.push((queued, height, size));
+                true
+            }
+            false => false,
+        }
+    }
+}
 
 type BftRunArgs<N> = Arc<Mutex<Option<(ConsensusSender<N>, PrimaryReceiver<N>)>>>;
 
@@ -108,6 +146,8 @@ pub struct Consensus<N: Network> {
     seen_solutions: Arc<Mutex<LruCache<SolutionID<N>, ()>>>,
     /// The recently-seen unconfirmed transactions.
     seen_transactions: Arc<Mutex<LruCache<N::TransactionID, ()>>>,
+    /// The transactions held back until this node learns their global state root.
+    awaiting_state_root: Arc<Mutex<AwaitingStateRoot<N>>>,
     #[cfg(feature = "metrics")]
     transmissions_tracker: Arc<Mutex<metrics::TransmissionTracker<N>>>,
     /// The spawned handles.
@@ -173,6 +213,7 @@ impl<N: Network> Consensus<N> {
             transactions_queue: Default::default(),
             seen_solutions: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(1 << 16).unwrap()))),
             seen_transactions: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(1 << 16).unwrap()))),
+            awaiting_state_root: Default::default(),
             #[cfg(feature = "metrics")]
             // Cover the inbound queues plus transmissions already handed to the BFT: up to
             // `MAX_TRANSMISSIONS_TOLERANCE` in the workers, and as many again in certificates awaiting commit.
@@ -402,8 +443,9 @@ impl<N: Network> Consensus<N> {
     ///
     /// The callback runs once the BFT worker has checked the transaction and added it to its ready
     /// queue, so the caller may propagate the transaction. It is dropped if the transaction was
-    /// recently seen, is evicted from the queue, or fails the check. An evicted transaction is
-    /// forgotten by the seen cache, so it can be resubmitted.
+    /// recently seen, is rejected or evicted by the queue, fails the check, or its global state root
+    /// stays unknown to this node. A transaction dropped before it was checked is forgotten by the
+    /// seen cache, so it can be resubmitted.
     pub async fn add_unconfirmed_transaction(
         &self,
         transaction: Transaction<N>,
@@ -450,11 +492,16 @@ impl<N: Network> Consensus<N> {
                 priority_fee,
                 Box::new(on_verified),
             );
-            // Forget an evicted transaction, so it can be resubmitted: the queue dropped it, callback
-            // included, before it was checked. A transaction that failed the check, or that the BFT
-            // already had, stays seen.
-            if let Ok(QueueInsertion::InsertedWithEviction(evicted_id)) = insertion {
-                self.seen_transactions.lock().pop(&evicted_id);
+            // Forget a transaction the queue rejected or evicted, so it can be resubmitted: it was never
+            // checked. A transaction that failed the check, or that the BFT already had, stays seen.
+            match insertion {
+                Ok(QueueInsertion::InsertedWithEviction(evicted_id)) => {
+                    self.seen_transactions.lock().pop(&evicted_id);
+                }
+                Err(_) => {
+                    self.seen_transactions.lock().pop(&transaction_id);
+                }
+                Ok(QueueInsertion::Inserted | QueueInsertion::Duplicate) => {}
             }
             #[cfg(feature = "metrics")]
             metrics::record_mempool_transaction(kind, match insertion {
@@ -493,10 +540,12 @@ impl<N: Network> Consensus<N> {
         if num_unconfirmed_transmissions >= Primary::<N>::MAX_TRANSMISSIONS_TOLERANCE {
             return Ok(());
         }
-        // Retrieve the transactions.
-        let transactions = {
-            // Determine the available capacity.
-            let capacity = Primary::<N>::MAX_TRANSMISSIONS_TOLERANCE.saturating_sub(num_unconfirmed_transmissions);
+        // Determine the available capacity.
+        let capacity = Primary::<N>::MAX_TRANSMISSIONS_TOLERANCE.saturating_sub(num_unconfirmed_transmissions);
+        // Retrieve the held-back transactions whose global state root this node now knows, then the queued ones.
+        let mut transactions = self.take_awaited_transactions(capacity);
+        let capacity = capacity.saturating_sub(transactions.len());
+        transactions.extend({
             // Acquire the lock on the transactions queue.
             let mut tx_queue = self.transactions_queue.write();
             // Determine the number of deployments to send.
@@ -507,7 +556,7 @@ impl<N: Network> Consensus<N> {
             // Note: interleaving ensures we will never have consecutive invalid deployments blocking the queue.
             let selector_iter = (0..num_deployments).map(|_| true).interleave((0..num_executions).map(|_| false));
             // Drain the transactions from the queue, interleaving deployments and executions.
-            let transactions = selector_iter
+            let queued = selector_iter
                 .filter_map(
                     |select_deployment| {
                         if select_deployment { tx_queue.deployments.pop() } else { tx_queue.executions.pop() }
@@ -534,10 +583,19 @@ impl<N: Network> Consensus<N> {
                     tx_queue.executions.zero_fee_len() as f64,
                 );
             }
-            transactions
-        };
+            queued
+        });
         // Iterate over the transactions.
-        for Queued { transaction, on_verified } in transactions {
+        for queued in transactions {
+            // Hold back a transaction whose global state root this node does not know yet: the worker's
+            // check would fail on it.
+            if !self.knows_state_roots(&queued.transaction) {
+                // A transaction that cannot be serialized counts as too large to hold back.
+                let size = queued.transaction.to_bytes_le().map_or(usize::MAX, |bytes| bytes.len());
+                self.await_state_root(queued, size);
+                continue;
+            }
+            let Queued { transaction, on_verified } = queued;
             let transaction_id = transaction.id();
             // Determine the type of the transaction. The fee type is technically not possible here.
             let tx_type_str = match transaction {
@@ -566,6 +624,79 @@ impl<N: Network> Consensus<N> {
             }
         }
         Ok(())
+    }
+
+    /// Returns `false` if the ledger does not contain a global state root that the transaction refers to.
+    /// A failed lookup counts as known, so that the worker's check reports the error.
+    fn knows_state_roots(&self, transaction: &Transaction<N>) -> bool {
+        [
+            transaction.execution().map(|execution| execution.global_state_root()),
+            transaction.fee_transition().map(|fee| fee.global_state_root()),
+        ]
+        .into_iter()
+        .flatten()
+        .all(|state_root| self.ledger.contains_state_root(&state_root).unwrap_or(true))
+    }
+
+    /// Forgets a transaction dropped before the BFT worker checked it: the seen cache forgets it, so that
+    /// it can be resubmitted, and the metrics stop tracking it.
+    fn forget_unchecked_transaction(&self, transaction_id: N::TransactionID) {
+        self.seen_transactions.lock().pop(&transaction_id);
+        #[cfg(feature = "metrics")]
+        metrics::untrack_transmissions(&self.transmissions_tracker, [metrics::TrackedId::Transaction(transaction_id)]);
+    }
+
+    /// Holds back a transaction of the given serialized size until this node learns its global state root. If
+    /// too many transactions or bytes are held back already, drops it instead, and forgets it in the seen cache
+    /// so that it can be resubmitted.
+    fn await_state_root(&self, queued: Queued<N>, size: usize) {
+        let transaction_id = queued.transaction.id();
+        let height = self.ledger.latest_block_height();
+        if !self.awaiting_state_root.lock().push(queued, height, size) {
+            self.forget_unchecked_transaction(transaction_id);
+            debug!(
+                "Dropping transaction '{}': its global state root is unknown, and too many are waiting",
+                fmt_id(transaction_id)
+            );
+            return;
+        }
+        debug!("Holding back transaction '{}' until its global state root is known", fmt_id(transaction_id));
+    }
+
+    /// Takes up to `capacity` held-back transactions whose global state root this node now knows. Checks the
+    /// held-back transactions once per block height. Drops a transaction held back for
+    /// `MAX_STATE_ROOT_WAIT_BLOCKS`, and forgets it in the seen cache so that it can be resubmitted.
+    fn take_awaited_transactions(&self, capacity: usize) -> Vec<Queued<N>> {
+        let height = self.ledger.latest_block_height();
+        let entries = {
+            let mut awaiting = self.awaiting_state_root.lock();
+            if awaiting.entries.is_empty() || awaiting.checked_height == height {
+                return Vec::new();
+            }
+            awaiting.checked_height = height;
+            std::mem::take(&mut awaiting.entries)
+        };
+        // Check the state roots without holding the lock.
+        let mut ready = Vec::new();
+        let mut waiting = Vec::new();
+        let mut num_bytes_released = 0;
+        for (queued, since, size) in entries {
+            if ready.len() < capacity && self.knows_state_roots(&queued.transaction) {
+                num_bytes_released += size;
+                ready.push(queued);
+            } else if height.saturating_sub(since) < MAX_STATE_ROOT_WAIT_BLOCKS {
+                waiting.push((queued, since, size));
+            } else {
+                num_bytes_released += size;
+                let transaction_id = queued.transaction.id();
+                self.forget_unchecked_transaction(transaction_id);
+                debug!("Dropping transaction '{}': its global state root is still unknown", fmt_id(transaction_id));
+            }
+        }
+        let mut awaiting = self.awaiting_state_root.lock();
+        awaiting.entries.extend(waiting);
+        awaiting.num_bytes -= num_bytes_released;
+        ready
     }
 }
 

@@ -161,6 +161,11 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for TranslucentLedgerS
         self.inner.contains_transmission(transmission_id)
     }
 
+    /// Returns `true` if the ledger contains the given global state root.
+    fn contains_state_root(&self, state_root: &N::StateRoot) -> Result<bool> {
+        self.inner.contains_state_root(state_root)
+    }
+
     /// Always succeeds.
     fn ensure_transmission_is_well_formed(
         &self,
