@@ -130,8 +130,10 @@ pub struct StorageInner<N: Network> {
     /* Once per batch */
     /// Serializes the insertion and the removal of certificates, including garbage collection.
     ///
-    /// It is held across the updates to `rounds`, `certificates`, `batch_ids` and `transmissions`,
-    /// which makes the checks done under it hold until the update is complete.
+    /// An insertion holds it across the updates to `rounds`, `certificates`, `batch_ids` and
+    /// `transmissions`, which makes the checks done under it hold until the update is complete.
+    /// Garbage collection holds it across the updates to `rounds`, `certificates` and `batch_ids`
+    /// only, and removes the transmissions of a round after it releases it.
     /// The readers of those maps do not take it.
     ///
     /// Lock order, for any code that holds more than one of them: `certificate_updates`, then
@@ -363,13 +365,24 @@ impl<N: Network> Storage<N> {
             gc_rounds.sort_unstable();
             // Remove the GC round(s) from storage.
             for gc_round in gc_rounds {
-                let update = self.certificate_updates.lock();
-                // Iterate over the certificates for the GC round.
-                for id in self.get_certificate_ids_for_round(gc_round).into_iter() {
-                    trace!(
-                        "Garbage collecting certificate {id} at round {gc_round} (cut-off is round {next_gc_round})"
-                    );
-                    self.remove_certificate_locked(&update, id);
+                // Remove the certificates for the GC round.
+                let certificates: Vec<_> = {
+                    let update = self.certificate_updates.lock();
+                    self.get_certificate_ids_for_round(gc_round)
+                        .into_iter()
+                        .filter_map(|id| {
+                            trace!(
+                                "Garbage collecting certificate {id} at round {gc_round} (cut-off is round {next_gc_round})"
+                            );
+                            self.remove_certificate_locked(&update, id)
+                        })
+                        .collect()
+                };
+                // Remove their transmissions without `certificate_updates`, so that an insertion
+                // does not wait for the storage service to remove those of a whole round.
+                // These certificates cannot be stored again, as their round is at or below the GC round.
+                for certificate in certificates {
+                    self.transmissions.remove_transmissions(&certificate.id(), certificate.transmission_ids());
                 }
             }
         }
@@ -928,16 +941,21 @@ impl<N: Network> Storage<N> {
         Ok(())
     }
 
-    /// Removes the given `certificate ID` from storage. This method is used to garbage collect individual certificates once blocks are committed.
+    /// Removes the given `certificate ID` from the `rounds`, `certificates` and `batch_ids` maps, and
+    /// returns its certificate. This method is used to garbage collect individual certificates once
+    /// blocks are committed.
     ///
-    /// This method triggers updates to the `rounds`, `certificates`, `batch_ids`, and `transmissions` maps.
-    /// The transmissions are removed last. A reader that holds the read lock of `rounds` then sees
-    /// the certificate in `rounds`, `certificates` and `batch_ids`, or in none of them. If it sees
-    /// the certificate, then `transmissions` holds its transmissions.
+    /// The caller must then remove the transmissions of the certificate from `transmissions`.
+    /// A reader that holds the read lock of `rounds` sees the certificate in `rounds`,
+    /// `certificates` and `batch_ids`, or in none of them. If it sees the certificate, then
+    /// `transmissions` holds its transmissions.
     ///
-    /// If the certificate was successfully removed, `true` is returned.
-    /// If the certificate did not exist in storage, `false` is returned.
-    fn remove_certificate_locked(&self, _update: &MutexGuard<'_, ()>, certificate_id: Field<N>) -> bool {
+    /// If the certificate did not exist in storage, `None` is returned.
+    fn remove_certificate_locked(
+        &self,
+        _update: &MutexGuard<'_, ()>,
+        certificate_id: Field<N>,
+    ) -> Option<BatchCertificate<N>> {
         // TODO (howardwu): We may want to use `shift_remove` below, in order to align compatibility
         //  with tests written to for `remove_certificate`. However, this will come with performance hits.
         //  It will be better to write tests that compare the union of the sets.
@@ -947,7 +965,7 @@ impl<N: Network> Storage<N> {
             // Remove the certificate.
             let Some(certificate) = self.certificates.write().swap_remove(&certificate_id) else {
                 warn!("Certificate {certificate_id} does not exist in storage");
-                return false;
+                return None;
             };
             // Update the round.
             if let Entry::Occupied(mut entry) = rounds.entry(certificate.round()) {
@@ -964,10 +982,7 @@ impl<N: Network> Storage<N> {
         };
         // Remove the unprocessed certificate.
         self.unprocessed_certificates.write().pop(&certificate_id);
-        // Remove the transmission entries in the certificate from storage.
-        self.transmissions.remove_transmissions(&certificate_id, certificate.transmission_ids());
-        // Return successfully.
-        true
+        Some(certificate)
     }
 }
 
@@ -1168,10 +1183,17 @@ impl<N: Network> Storage<N> {
         self.insert_certificate_locked(&update, certificate, Default::default(), missing_transmissions);
     }
 
-    /// Removes the given `certificate ID` from storage; see [`Self::remove_certificate_locked`].
+    /// Removes the given `certificate ID` and its transmissions from storage; see
+    /// [`Self::remove_certificate_locked`].
+    ///
+    /// If the certificate did not exist in storage, `false` is returned.
     fn remove_certificate(&self, certificate_id: Field<N>) -> bool {
         let update = self.certificate_updates.lock();
-        self.remove_certificate_locked(&update, certificate_id)
+        let Some(certificate) = self.remove_certificate_locked(&update, certificate_id) else {
+            return false;
+        };
+        self.transmissions.remove_transmissions(&certificate_id, certificate.transmission_ids());
+        true
     }
 }
 
@@ -2126,6 +2148,100 @@ pub(crate) mod tests {
             }
             assert_storage(&storage, &[], &[], &[], &Default::default());
         }
+    }
+
+    /// A storage service that records whether `certificate_updates` was held during a removal of
+    /// transmissions.
+    #[derive(Debug, Default)]
+    struct UpdateLockProbe {
+        transmissions: BFTMemoryService<CurrentNetwork>,
+        storage: std::sync::OnceLock<std::sync::Weak<StorageInner<CurrentNetwork>>>,
+        num_removals: std::sync::atomic::AtomicUsize,
+        num_removals_under_lock: std::sync::atomic::AtomicUsize,
+    }
+
+    impl StorageService<CurrentNetwork> for UpdateLockProbe {
+        fn contains_retrievable_transmission(&self, transmission_id: TransmissionID<CurrentNetwork>) -> bool {
+            self.transmissions.contains_retrievable_transmission(transmission_id)
+        }
+
+        fn contains_aborted_transmission(&self, transmission_id: TransmissionID<CurrentNetwork>) -> bool {
+            self.transmissions.contains_aborted_transmission(transmission_id)
+        }
+
+        fn get_transmission(
+            &self,
+            transmission_id: TransmissionID<CurrentNetwork>,
+        ) -> Option<Transmission<CurrentNetwork>> {
+            self.transmissions.get_transmission(transmission_id)
+        }
+
+        fn insert_transmissions(
+            &self,
+            certificate_id: Field<CurrentNetwork>,
+            transmission_ids: IndexSet<TransmissionID<CurrentNetwork>>,
+            aborted_transmission_ids: HashSet<TransmissionID<CurrentNetwork>>,
+            missing_transmissions: HashMap<TransmissionID<CurrentNetwork>, Transmission<CurrentNetwork>>,
+        ) {
+            self.transmissions.insert_transmissions(
+                certificate_id,
+                transmission_ids,
+                aborted_transmission_ids,
+                missing_transmissions,
+            )
+        }
+
+        fn remove_transmissions(
+            &self,
+            certificate_id: &Field<CurrentNetwork>,
+            transmission_ids: &IndexSet<TransmissionID<CurrentNetwork>>,
+        ) {
+            self.num_removals.fetch_add(1, Ordering::SeqCst);
+            let storage = self.storage.get().and_then(|storage| storage.upgrade()).expect("the storage is set");
+            if storage.certificate_updates.try_lock().is_none() {
+                self.num_removals_under_lock.fetch_add(1, Ordering::SeqCst);
+            }
+            self.transmissions.remove_transmissions(certificate_id, transmission_ids)
+        }
+
+        fn as_hashmap(
+            &self,
+        ) -> HashMap<TransmissionID<CurrentNetwork>, (Transmission<CurrentNetwork>, IndexSet<Field<CurrentNetwork>>)>
+        {
+            self.transmissions.as_hashmap()
+        }
+    }
+
+    /// Verify that garbage collection does not hold `certificate_updates` while it removes the
+    /// transmissions of a certificate, so that an insertion does not wait for those removals.
+    #[test]
+    fn test_garbage_collect_certificates_removes_transmissions_without_the_update_lock() {
+        let rng = &mut TestRng::default();
+
+        // Sample a committee.
+        let (committee, private_keys) =
+            snarkvm::ledger::committee::test_helpers::sample_committee_and_keys_for_round(0, 10, rng);
+        // Initialize the ledger.
+        let ledger = Arc::new(MockLedgerService::new(committee));
+        // Initialize the storage.
+        let probe = Arc::new(UpdateLockProbe::default());
+        let storage = Storage::<CurrentNetwork>::new(ledger, probe.clone(), 1).unwrap();
+        probe.storage.set(Arc::downgrade(&storage.0)).unwrap();
+
+        // Insert a certificate for round 1 from each author.
+        for author in &private_keys {
+            let other_keys: Vec<_> = private_keys.iter().cloned().filter(|k| k != author).collect();
+            let certificate =
+                sample_batch_certificate_for_round_with_committee(1, Default::default(), author, &other_keys, rng);
+            let (transmissions, _) = sample_transmissions(&certificate, rng);
+            storage.insert_certificate(certificate, transmissions, Default::default()).unwrap();
+        }
+
+        // Garbage collect round 1.
+        storage.garbage_collect_certificates(2).unwrap();
+        assert_storage(&storage, &[], &[], &[], &Default::default());
+        assert_eq!(probe.num_removals.load(Ordering::SeqCst), private_keys.len());
+        assert_eq!(probe.num_removals_under_lock.load(Ordering::SeqCst), 0);
     }
 
     /// Verify that inserting two distinct certificates from the same author in the same round
