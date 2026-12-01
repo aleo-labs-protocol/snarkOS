@@ -196,10 +196,14 @@ pub trait PeerPoolHandling<N: Network>: P2P {
 
     /// Downgrades a connected peer to candidate status.
     ///
-    /// Returns true if the peer was fully connected.
+    /// Returns true if the peer was fully connected. This includes a connected peer whose entry
+    /// [`Self::ip_ban_peer`] has removed; this call then removes its resolver entries.
     fn downgrade_peer_to_candidate(&self, listener_addr: SocketAddr) -> bool {
         let mut peer_pool = self.peer_pool().write();
         let Some(peer) = peer_pool.get_mut(&listener_addr) else {
+            if self.resolver().write().remove_listener(listener_addr) {
+                return true;
+            }
             trace!("{} Downgrade peer to candidate failed - peer not found", Self::OWNER);
             return false;
         };
@@ -590,6 +594,9 @@ pub trait PeerPoolHandling<N: Network>: P2P {
 
     /// Temporarily IP-ban and disconnect from the peer with the given listener address and an
     /// optional reason for the ban. This also removes the peer from the candidate pool.
+    ///
+    /// The resolver keeps the peer's entries until its connection closes, so that the disconnect
+    /// callback can resolve the peer; its call to [`Self::downgrade_peer_to_candidate`] removes them.
     fn ip_ban_peer(&self, listener_addr: SocketAddr, reason: Option<&str>) {
         // Ignore IP-banning if we are in dev mode.
         if self.is_dev() {
@@ -876,5 +883,70 @@ mod tests {
 
         assert_eq!(pool.number_of_connected_validators(), Some(2));
         assert_eq!(pool.number_of_connected_peers(), 3);
+    }
+
+    /// Inserts a connected peer and its resolver entries, as a completed handshake does.
+    fn insert_connected_peer(
+        pool: &MockPeerPool<CurrentNetwork>,
+        port: u16,
+        rng: &mut TestRng,
+    ) -> (SocketAddr, SocketAddr, Address<CurrentNetwork>) {
+        let (listener_addr, peer) = make_connected_peer(port, NodeType::Client, rng);
+        let Peer::Connected(connected) = &peer else { unreachable!("make_connected_peer returns a connected peer") };
+        let (connected_addr, aleo_addr) = (connected.connected_addr, connected.aleo_addr);
+        pool.resolver().write().insert_peer(listener_addr, connected_addr, Some(aleo_addr));
+        pool.peer_pool().write().insert(listener_addr, peer);
+        (listener_addr, connected_addr, aleo_addr)
+    }
+
+    #[tokio::test]
+    async fn test_disconnect_after_ip_ban_removes_resolver_entries() {
+        let pool = MockPeerPool::<CurrentNetwork>::new();
+        let mut rng = TestRng::default();
+        let (listener_addr, connected_addr, aleo_addr) = insert_connected_peer(&pool, 3000, &mut rng);
+
+        pool.ip_ban_peer(listener_addr, None);
+        assert!(pool.is_ip_banned(listener_addr.ip()));
+        assert!(pool.peer_pool().read().get(&listener_addr).is_none());
+
+        // The disconnect callback runs once the connection closes.
+        assert!(pool.downgrade_peer_to_candidate(listener_addr));
+        assert!(pool.peer_pool().read().get(&listener_addr).is_none());
+        assert_eq!(pool.resolver().read().get_listener(connected_addr), None);
+        assert!(!pool.is_connected_address(aleo_addr));
+
+        // A second callback finds nothing left to tear down.
+        assert!(!pool.downgrade_peer_to_candidate(listener_addr));
+    }
+
+    #[tokio::test]
+    async fn test_ip_ban_after_disconnect_removes_candidate() {
+        let pool = MockPeerPool::<CurrentNetwork>::new();
+        let mut rng = TestRng::default();
+        let (listener_addr, connected_addr, aleo_addr) = insert_connected_peer(&pool, 3000, &mut rng);
+
+        assert!(pool.downgrade_peer_to_candidate(listener_addr));
+        pool.ip_ban_peer(listener_addr, None);
+        assert!(pool.is_ip_banned(listener_addr.ip()));
+        assert!(pool.peer_pool().read().get(&listener_addr).is_none());
+        assert_eq!(pool.resolver().read().get_listener(connected_addr), None);
+        assert!(!pool.is_connected_address(aleo_addr));
+
+        assert!(!pool.downgrade_peer_to_candidate(listener_addr));
+    }
+
+    #[tokio::test]
+    async fn test_disconnect_after_ip_ban_keeps_other_peers() {
+        let pool = MockPeerPool::<CurrentNetwork>::new();
+        let mut rng = TestRng::default();
+        let (banned_addr, _, _) = insert_connected_peer(&pool, 3000, &mut rng);
+        let (other_addr, other_connected_addr, other_aleo_addr) = insert_connected_peer(&pool, 3001, &mut rng);
+
+        pool.ip_ban_peer(banned_addr, None);
+        assert!(pool.downgrade_peer_to_candidate(banned_addr));
+
+        assert!(pool.is_connected(other_addr));
+        assert_eq!(pool.resolver().read().get_listener(other_connected_addr), Some(other_addr));
+        assert!(pool.is_connected_address(other_aleo_addr));
     }
 }

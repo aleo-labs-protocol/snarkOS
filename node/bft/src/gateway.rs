@@ -2466,6 +2466,37 @@ mod prop_tests {
         assert!(gateway.supports_status_replies(new_peer));
     }
 
+    /// Tests that a validator the gateway bans stops counting as connected once its connection
+    /// closes, so that the handshake accepts its Aleo address again after the ban.
+    #[tokio::test]
+    async fn test_disconnect_after_ip_ban_removes_aleo_address() {
+        use snarkos_node_tcp::{connections::DisconnectOrigin, protocols::Disconnect};
+        use snarkvm::prelude::{Address, Rng};
+
+        let rng = &mut TestRng::default();
+        let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+        let ledger = Arc::new(MockLedgerService::new(committee));
+        let storage = Storage::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 10).unwrap();
+        let account = Account::new(rng).unwrap();
+        // Outside development mode, so that `ip_ban_peer` bans.
+        let gateway =
+            Gateway::new(account, storage, ledger, None, &[], false, NodeDataDir::new_test(None), None).unwrap();
+
+        let peer_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5001);
+        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 15001);
+        let address = Address::<CurrentNetwork>::new(rng.random());
+        gateway.insert_connected_peer(peer_ip, peer_addr, address);
+        assert!(gateway.is_connected_address(address));
+
+        gateway.ip_ban_peer(peer_ip, None);
+        assert!(gateway.is_ip_banned(peer_ip.ip()));
+        // The TCP stack calls the disconnect callback once the connection closes.
+        gateway.handle_disconnect(peer_addr, DisconnectOrigin::User).await;
+
+        assert_eq!(gateway.resolve_to_listener(&peer_addr), None);
+        assert!(!gateway.is_connected_address(address));
+    }
+
     #[proptest]
     fn test_is_authorized_validator(#[strategy(any_valid_dev_gateway())] input: GatewayInput) {
         let rng = &mut TestRng::default();
