@@ -4289,6 +4289,8 @@ mod tests {
         });
 
         // The BFT handle is gone. Dropping the runtime drops the tasks that `run` spawned.
+        // The `Runtime` of shuttle's `tokio` has no `Drop`.
+        #[cfg_attr(shuttle, allow(clippy::drop_non_drop))]
         drop(runtime);
         assert!(ledger.upgrade().is_none(), "the ledger is still referenced after the BFT and its tasks were dropped");
     }
