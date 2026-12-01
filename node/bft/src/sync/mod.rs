@@ -1971,6 +1971,20 @@ mod tests {
             }
         }
 
+        /// Adds the certificate to the BFT, and panics if the BFT sends a subdag to consensus meanwhile.
+        ///
+        /// A BFT that sends a subdag waits for the answer, so `add_new_certificate` alone does not return then.
+        async fn add_certificate_without_commit(&mut self, certificate: BatchCertificate<CurrentNetwork>) {
+            let round = certificate.round();
+            tokio::select! {
+                result = self.bft.add_new_certificate(certificate) => result.unwrap(),
+                message = self.consensus_receiver.rx_consensus_subdag.recv() => {
+                    let (subdag, ..) = message.unwrap();
+                    panic!("A certificate of round {round} made the BFT commit round {}", subdag.anchor_round());
+                }
+            }
+        }
+
         /// Adds the certificate to the BFT, and passes every subdag that the BFT sends to consensus meanwhile to
         /// [`Self::process_bft_subdag`].
         async fn add_certificate_with_consensus(&mut self, certificate: BatchCertificate<CurrentNetwork>) {
@@ -1981,7 +1995,7 @@ mod tests {
                 tokio::select! {
                     result = &mut add_certificate => break result.unwrap(),
                     message = self.consensus_receiver.rx_consensus_subdag.recv() => {
-                        assert_eq!(self.process_bft_subdag(message.unwrap()).await, Ok(true));
+                        assert_eq!(self.process_bft_subdag(message.unwrap()).await.0, Ok(true));
                     }
                 }
             }
@@ -1990,8 +2004,12 @@ mod tests {
         /// Tries to advance the ledger with a subdag from the BFT, and answers the BFT, as
         /// `Consensus::process_bft_subdag` does.
         ///
-        /// Returns the answer, with the message of the error in place of the error.
-        async fn process_bft_subdag(&self, (subdag, transmissions, callback): ConsensusSubdag) -> Result<bool, String> {
+        /// Returns the answer, and the answer of the workers for each transmission that they get back. The
+        /// message of an error is in place of the error.
+        async fn process_bft_subdag(
+            &self,
+            (subdag, transmissions, callback): ConsensusSubdag,
+        ) -> (Result<bool, String>, Vec<Result<bool, String>>) {
             let ledger_service = self.ledger_service.clone();
             let transmissions_ = transmissions.clone();
             let result: Result<bool> = spawn_blocking!({
@@ -2015,20 +2033,24 @@ mod tests {
 
             // Consensus returns the transmissions of a subdag that did not become a block to the workers. It logs
             // the outcome and does not act on it.
+            let mut worker_answers = Vec::new();
             if !matches!(result, Ok(true)) {
+                worker_answers.reserve(transmissions.len());
                 for (transmission_id, transmission) in transmissions {
                     let (TransmissionID::Transaction(transaction_id, _), Transmission::Transaction(transaction)) =
                         (transmission_id, transmission)
                     else {
                         panic!("Expected a transaction")
                     };
-                    let _ = self.primary_sender.send_unconfirmed_transaction(transaction_id, transaction).await;
+                    let worker_answer =
+                        self.primary_sender.send_unconfirmed_transaction(transaction_id, transaction).await;
+                    worker_answers.push(worker_answer.map_err(|error| format!("{error:#}")));
                 }
             }
 
             let answer = result.as_ref().map(|is_advanced| *is_advanced).map_err(|error| format!("{error:#}"));
             callback.send(result).unwrap();
-            answer
+            (answer, worker_answers)
         }
     }
 
@@ -2161,10 +2183,9 @@ mod tests {
         validator.insert_certificates(&rounds, &transmissions);
         for certificate in rounds[..4].iter().flatten().chain([&round_5_first]) {
             if certificate.round() != 2 || certificate.author() != round_2_leader {
-                validator.bft.add_new_certificate(certificate.clone()).await.unwrap();
+                validator.add_certificate_without_commit(certificate.clone()).await;
             }
         }
-        assert!(validator.consensus_receiver.rx_consensus_subdag.try_recv().is_err());
 
         // The second certificate of round 5 makes the BFT commit round 4. Hold the subdag that the BFT ordered.
         let bft = validator.bft.clone();
@@ -2202,7 +2223,8 @@ mod tests {
         assert!(first_subdag.certificate_ids().all(|id| duplicate_certificate_ids.contains(&id)));
 
         // The ledger update rejects the stale subdag, and the BFT commits none of its certificates.
-        let answer = validator.process_bft_subdag((stale_subdag, stale_transmissions, stale_callback)).await;
+        let (answer, worker_answers) =
+            validator.process_bft_subdag((stale_subdag, stale_transmissions, stale_callback)).await;
         stale_commit.await.unwrap();
         let error = answer.expect_err("A subdag with committed certificates must not become a block");
         assert!(error.contains("is already in the ledger"), "Unexpected error: {error}");
@@ -2210,6 +2232,7 @@ mod tests {
         assert_eq!(validator.bft.testing_only_latest_committed_round(), 2);
         // The workers queue neither transaction: the ledger holds the first one, and the storage holds the second
         // one for a certificate that is not committed.
+        assert_eq!(worker_answers, [Ok(false), Ok(false)]);
         assert_eq!(validator.bft.num_unconfirmed_transmissions(), 0);
         assert!(validator.ledger_service.contains_transmission(&first_id).unwrap());
         assert!(!validator.ledger_service.contains_transmission(&second_id).unwrap());
@@ -2223,15 +2246,14 @@ mod tests {
         assert_eq!(&retried_subdag, second_subdag);
         assert_eq!(retried_transmissions.keys().copied().collect::<Vec<_>>(), [second_id]);
 
-        let answer = validator.process_bft_subdag((retried_subdag, retried_transmissions, retried_callback)).await;
+        let (answer, _) = validator.process_bft_subdag((retried_subdag, retried_transmissions, retried_callback)).await;
         retried_commit.await.unwrap();
         assert_eq!(answer, Ok(true));
         assert_eq!(validator.ledger_service.latest_block_height(), 2);
         assert_eq!(validator.bft.testing_only_latest_committed_round(), 4);
 
         // The last certificate of round 5 starts no further commit.
-        validator.bft.add_new_certificate(round_5_fourth).await.unwrap();
-        assert!(validator.consensus_receiver.rx_consensus_subdag.try_recv().is_err());
+        validator.add_certificate_without_commit(round_5_fourth).await;
 
         // Each transaction is in exactly one block, and the workers hold none.
         for (height, reference_block) in [(1, &first_block), (2, &second_block)] {
