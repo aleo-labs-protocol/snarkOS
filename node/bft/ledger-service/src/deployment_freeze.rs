@@ -72,34 +72,39 @@ impl<N: Network> Default for DeploymentFreezeCache<N> {
 impl<N: Network> DeploymentFreezeCache<N> {
     /// Returns the freeze window if deployments should be turned away for the block after `tip`.
     ///
-    /// `read` is called only when the tip has changed since the last call.
-    pub fn policy_at(&self, tip: N::BlockHash, read: impl FnOnce() -> Option<FreezeWindow>) -> Option<FreezeWindow> {
+    /// `read` is called only when the tip has changed since the last successful read. A failed read
+    /// is logged and treated as no freeze, since this is node policy and consensus still enforces the
+    /// freeze. It is not cached, so the next call reads again.
+    pub fn policy_at(
+        &self,
+        tip: N::BlockHash,
+        read: impl FnOnce() -> Result<Option<FreezeWindow>>,
+    ) -> Option<FreezeWindow> {
         if let Some((cached_tip, freeze)) = *self.cached.read().unwrap_or_else(|e| e.into_inner())
             && cached_tip == tip
         {
             return freeze;
         }
-        let freeze = read();
-        *self.cached.write().unwrap_or_else(|e| e.into_inner()) = Some((tip, freeze));
-        freeze
+        match read() {
+            Ok(freeze) => {
+                *self.cached.write().unwrap_or_else(|e| e.into_inner()) = Some((tip, freeze));
+                freeze
+            }
+            Err(error) => {
+                tracing::warn!("Failed to read the deployment freeze - {error}");
+                None
+            }
+        }
     }
 
     /// Returns the freeze window if the ledger's committed freeze applies to the next block.
-    ///
-    /// A failed read is logged and treated as no freeze: this is node policy, and consensus still
-    /// enforces the freeze.
     pub fn policy<C: snarkvm::ledger::store::ConsensusStorage<N>>(
         &self,
         ledger: &snarkvm::ledger::Ledger<N, C>,
     ) -> Option<FreezeWindow> {
         // Read the tip's hash and height together, so the policy is for the block after that tip.
         let (tip, height) = ledger.latest_hash_and_height();
-        self.policy_at(tip, || {
-            ledger.vm().deployment_freeze_policy_at(height.saturating_add(1)).unwrap_or_else(|error| {
-                tracing::warn!("Failed to read the deployment freeze - {error}");
-                None
-            })
-        })
+        self.policy_at(tip, || ledger.vm().deployment_freeze_policy_at(height.saturating_add(1)))
     }
 
     /// Records `freeze` as the policy for the block after `tip`, as a ledger read at `tip` would.
@@ -126,7 +131,7 @@ mod tests {
         assert_eq!(
             cache.policy_at(tip, || {
                 reads += 1;
-                Some(freeze)
+                Ok(Some(freeze))
             }),
             Some(freeze)
         );
@@ -135,6 +140,18 @@ mod tests {
         // A recorded value replaces the ledger read for its tip.
         cache.set_policy_at(tip, None);
         assert_eq!(cache.policy_at(tip, || panic!("the recorded value must be used")), None);
+    }
+
+    #[test]
+    fn test_policy_does_not_cache_a_failed_read() {
+        let cache = DeploymentFreezeCache::<CurrentNetwork>::default();
+        let tip = Default::default();
+        let freeze = FreezeWindow { start: 20, end: 30 };
+        // A failed read is treated as no freeze, and is not cached.
+        assert_eq!(cache.policy_at(tip, || Err(anyhow!("storage error"))), None);
+        // The next call for the same tip reads again, and caches what it reads.
+        assert_eq!(cache.policy_at(tip, || Ok(Some(freeze))), Some(freeze));
+        assert_eq!(cache.policy_at(tip, || panic!("the cached value must be used")), Some(freeze));
     }
 
     #[test]
