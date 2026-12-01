@@ -324,13 +324,13 @@ impl<N: Network> PriorityQueue<N> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use snarkos_utilities::test_fixture::cached_fixture;
     use snarkvm::{
         ledger::{
-            block::{Fee, Transition},
+            block::{Fee, Input, Transition},
             test_helpers,
         },
         prelude::{MainnetV0, TestRng},
@@ -371,16 +371,30 @@ mod tests {
     ///
     /// Only the commitment of the fee transition is sampled; the rest is the same for every call. The
     /// fee proof is not made for that commitment and does not verify, which the queue never checks.
-    fn sample_execution_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+    pub(crate) fn sample_execution_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+        sample_execution_transaction_with_priority_fee(rng, None)
+    }
+
+    /// Samples an execution transaction with an ID of its own, as [`sample_execution_transaction`] does,
+    /// with the given priority fee in microcredits instead of the sample's.
+    pub(crate) fn sample_execution_transaction_with_priority_fee(
+        rng: &mut TestRng,
+        priority_fee: Option<u64>,
+    ) -> Transaction<CurrentNetwork> {
         let Transaction::Execute(_, _, execution, Some(fee)) = &samples(rng).0 else {
             unreachable!("the sample is an execution with a fee")
         };
 
         let transition = fee.transition();
+        let mut inputs = transition.inputs().to_vec();
+        if let Some(priority_fee) = priority_fee {
+            // The priority fee is the second input of a public fee.
+            inputs[1] = Input::Public(Field::rand(rng), Some(Plaintext::from(Literal::U64(U64::new(priority_fee)))));
+        }
         let transition = Transition::new(
             *transition.program_id(),
             *transition.function_name(),
-            transition.inputs().to_vec(),
+            inputs,
             transition.outputs().to_vec(),
             *transition.tpk(),
             Field::rand(rng),

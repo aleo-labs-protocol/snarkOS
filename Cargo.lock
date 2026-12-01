@@ -5892,6 +5892,8 @@ dependencies = [
  "snarkos-node-bft-ledger-service",
  "snarkos-node-bft-storage-service",
  "snarkos-node-metrics",
+ "snarkos-node-network",
+ "snarkos-node-router",
  "snarkos-node-sync",
  "snarkos-utilities",
  "snarkvm",

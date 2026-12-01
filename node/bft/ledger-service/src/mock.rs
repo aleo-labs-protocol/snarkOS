@@ -32,6 +32,7 @@ use snarkos_utilities::locks::parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, HashSet},
     ops::Range,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 use tracing::*;
 
@@ -50,6 +51,14 @@ pub struct MockLedgerService<N: Network> {
     /// The hashes of the blocks for which `advance_to_next_block` returns an error, as a failed ledger write
     /// would.
     unwritable_block_hashes: HashSet<N::BlockHash>,
+    /// The IDs of the transactions whose fee check fails.
+    invalid_fee_transaction_ids: HashSet<N::TransactionID>,
+    /// The serial numbers the ledger contains.
+    spent_serial_numbers: HashSet<Field<N>>,
+    /// The global state roots the ledger does not contain.
+    unknown_state_roots: Mutex<HashSet<N::StateRoot>>,
+    /// The number of fee checks run.
+    num_fee_checks: AtomicUsize,
 }
 
 impl<N: Network> MockLedgerService<N> {
@@ -62,6 +71,10 @@ impl<N: Network> MockLedgerService<N> {
             unreadable_transmission_ids: Default::default(),
             valid_block_hashes: Default::default(),
             unwritable_block_hashes: Default::default(),
+            invalid_fee_transaction_ids: Default::default(),
+            spent_serial_numbers: Default::default(),
+            unknown_state_roots: Default::default(),
+            num_fee_checks: Default::default(),
         }
     }
 
@@ -102,6 +115,41 @@ impl<N: Network> MockLedgerService<N> {
     ) -> Self {
         self.unreadable_transmission_ids.extend(unreadable_transmission_ids);
         self
+    }
+
+    /// Makes the fee check fail for the transactions with the given IDs.
+    pub fn with_invalid_fees(mut self, transaction_ids: impl IntoIterator<Item = N::TransactionID>) -> Self {
+        self.invalid_fee_transaction_ids.extend(transaction_ids);
+        self
+    }
+
+    /// Makes the ledger contain the given serial numbers.
+    pub fn with_spent_serial_numbers(mut self, serial_numbers: impl IntoIterator<Item = Field<N>>) -> Self {
+        self.spent_serial_numbers.extend(serial_numbers);
+        self
+    }
+
+    /// Makes the ledger not contain the given global state roots, until [`Self::learn_state_root`].
+    pub fn with_unknown_state_roots(self, state_roots: impl IntoIterator<Item = N::StateRoot>) -> Self {
+        self.unknown_state_roots.lock().extend(state_roots);
+        self
+    }
+
+    /// Makes the ledger contain the given global state root.
+    pub fn learn_state_root(&self, state_root: &N::StateRoot) {
+        self.unknown_state_roots.lock().remove(state_root);
+    }
+
+    /// Advances the latest block height by one.
+    pub fn advance_height(&self) {
+        let mut heights = self.height_to_round_and_hash.lock();
+        let height = heights.last_key_value().map_or(1, |(height, _)| height + 1);
+        heights.insert(height, (height as u64 * 2, Field::<N>::from_u32(height).into()));
+    }
+
+    /// Returns the number of fee checks run.
+    pub fn num_fee_checks(&self) -> usize {
+        self.num_fee_checks.load(Ordering::Relaxed)
     }
 }
 
@@ -243,9 +291,9 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         Ok(contains)
     }
 
-    /// Returns `true`: the mock knows every global state root.
-    fn contains_state_root(&self, _state_root: &N::StateRoot) -> Result<bool> {
-        Ok(true)
+    /// Returns `true`, unless the mock was configured not to know the global state root.
+    fn contains_state_root(&self, state_root: &N::StateRoot) -> Result<bool> {
+        Ok(!self.unknown_state_roots.lock().contains(state_root))
     }
 
     /// Ensures that the given transmission is not a fee and matches the given transmission ID.
@@ -278,16 +326,19 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         Ok(())
     }
 
-    /// Returns the transaction.
+    /// Returns the transaction, unless the mock was configured to fail its fee check.
     async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
+        self.num_fee_checks.fetch_add(1, Ordering::Relaxed);
+        if self.invalid_fee_transaction_ids.contains(&transaction.id()) {
+            bail!("[MockLedgerService] Invalid fee in transaction {}", fmt_id(transaction.id()));
+        }
         trace!("[MockLedgerService] Check fee {:?} - Ok", fmt_id(transaction.id()));
         Ok(transaction)
     }
 
-    /// Returns `false`.
+    /// Returns `false`, unless the mock was configured to contain the serial number.
     fn contains_serial_number(&self, serial_number: &Field<N>) -> Result<bool> {
-        trace!("[MockLedgerService] Contains serial number {} - false", fmt_id(serial_number));
-        Ok(false)
+        Ok(self.spent_serial_numbers.contains(serial_number))
     }
 
     fn check_block_subdag(
