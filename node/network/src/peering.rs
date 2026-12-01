@@ -194,7 +194,8 @@ pub trait PeerPoolHandling<N: Network>: P2P {
         }
     }
 
-    /// Downgrades a peer to candidate status, or removes it from the pool if its IP is banned.
+    /// Downgrades a peer to candidate status, or removes it from the pool if its IP is banned and
+    /// it is not trusted.
     ///
     /// Returns true if the peer was fully connected.
     fn downgrade_peer_to_candidate(&self, listener_addr: SocketAddr) -> bool {
@@ -222,7 +223,7 @@ pub trait PeerPoolHandling<N: Network>: P2P {
             false
         };
 
-        if self.is_ip_banned(listener_addr.ip()) {
+        if self.is_ip_banned(listener_addr.ip()) && !peer.is_trusted() {
             peer_pool.remove(&listener_addr);
         } else {
             peer.downgrade_to_candidate(listener_addr);
@@ -594,7 +595,7 @@ pub trait PeerPoolHandling<N: Network>: P2P {
     }
 
     /// Temporarily IP-ban and disconnect from the peer with the given listener address and an
-    /// optional reason for the ban. This also removes the peer from the pool.
+    /// optional reason for the ban. This also removes the peer from the pool, unless it is trusted.
     fn ip_ban_peer(&self, listener_addr: SocketAddr, reason: Option<&str>) {
         // Ignore IP-banning if we are in dev mode.
         if self.is_dev() {
@@ -945,5 +946,19 @@ mod tests {
         assert!(pool.peer_pool().read().get(&listener_addr).is_none());
         assert_eq!(pool.resolver().read().get_listener(connected_addr), None);
         assert!(!pool.is_connected_address(aleo_addr));
+    }
+
+    #[test]
+    fn test_disconnect_keeps_trusted_peer_on_banned_ip() {
+        let pool = MockPeerPool::<CurrentNetwork>::new();
+        let mut rng = TestRng::default();
+        let listener_addr = SocketAddr::from(([127, 0, 0, 1], 3000));
+        let connected_addr = SocketAddr::from(([127, 0, 0, 1], 13000));
+        insert_connected_peer(&pool, listener_addr, connected_addr, true, &mut rng);
+
+        pool.update_ip_ban(listener_addr.ip());
+        assert!(pool.downgrade_peer_to_candidate(listener_addr));
+        assert!(pool.is_trusted(listener_addr));
+        assert!(!pool.is_connected(listener_addr));
     }
 }
