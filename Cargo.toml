@@ -45,7 +45,7 @@ members = [
 [workspace.dependencies.snarkvm]
 #path = "../snarkVM"
 git = "https://github.com/aleo-labs-protocol/snarkVM.git"
-rev = "33911311b801f43312a68cca57a66d1d9143fb56" # aleo-labs-protocol/snarkVM#3717
+rev = "e5b6cc49e5ad2bfe7f20392494bd1ec52df2976c" # TEST ONLY: test/mainnet-v23-for-prune-4662
 #version = "=4.12.0"
 default-features = false
 
