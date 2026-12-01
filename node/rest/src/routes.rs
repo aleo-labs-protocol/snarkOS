@@ -287,6 +287,12 @@ const ADMISSION_IN_LEDGER: &str = "in_ledger";
 /// How long a submitter should wait after a full memory pool before retrying.
 const POOL_FULL_RETRY_AFTER: Duration = Duration::from_secs(5);
 
+/// How long `transaction_broadcast` waits for this node to learn a transaction's global state root
+/// before verifying it. A node one block behind typically receives the block within a few seconds.
+pub(crate) const STATE_ROOT_WAIT: Duration = Duration::from_secs(5);
+/// How often `transaction_broadcast` checks for the global state root while it waits.
+const STATE_ROOT_POLL: Duration = Duration::from_millis(250);
+
 /// The success response of `transaction_broadcast`: the transaction ID as the body, and how it was
 /// admitted as the `x-snarkos-admission` header.
 pub(crate) struct BroadcastResponse<N: Network> {
@@ -1420,6 +1426,10 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// | 422    | `invalid_transaction`, `fee_transaction`|
     /// | 429    | `verification_busy`                     |
     /// | 503    | `node_syncing`, `pool_full` (with `Retry-After`), `no_peers` |
+    ///
+    /// If this node does not know the transaction's global state root yet, the route waits up to
+    /// `STATE_ROOT_WAIT` for it before verifying, since the node may be a block behind the transaction's
+    /// author.
     pub(crate) async fn transaction_broadcast(
         State(rest): State<Self>,
         json_result: Result<Json<Transaction<N>>, JsonRejection>,
@@ -1451,6 +1461,18 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         // answer from the ledger first.
         if let Some(admission) = rest.transaction_in_ledger(&tx_id)? {
             return Ok(admission);
+        }
+
+        // Wait a little for a global state root this node does not know yet; verification fails without it.
+        let state_roots = [
+            tx.execution().map(|execution| execution.global_state_root()),
+            tx.fee_transition().map(|fee| fee.global_state_root()),
+        ];
+        let deadline = tokio::time::Instant::now() + STATE_ROOT_WAIT;
+        while state_roots.iter().flatten().any(|root| !rest.ledger.contains_state_root(root).unwrap_or(true))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(STATE_ROOT_POLL).await;
         }
 
         // Check if the node is within sync leniency.

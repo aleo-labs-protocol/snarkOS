@@ -1674,6 +1674,31 @@ mod route_tests {
     }
 
     #[tokio::test]
+    async fn broadcasting_waits_for_an_unknown_state_root_then_verifies() {
+        let rest = sample_rest().await;
+        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let execution = genesis
+            .transactions()
+            .iter()
+            .find_map(|confirmed| match confirmed.transaction() {
+                Transaction::Execute(_, _, execution, _) => Some(execution.clone()),
+                _ => None,
+            })
+            .unwrap();
+        // The same transitions under a global state root that the ledger does not contain.
+        let state_root = Field::<CurrentNetwork>::from_u64(1).into();
+        let execution =
+            Execution::from(execution.transitions().cloned(), state_root, execution.proof().cloned()).unwrap();
+        let transaction = Transaction::from_execution(execution, None).unwrap();
+
+        let start = std::time::Instant::now();
+        let (status, _, body) = broadcast(&rest, "", serde_json::to_string(&transaction).unwrap()).await;
+        assert!(start.elapsed() >= routes::STATE_ROOT_WAIT);
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
+    }
+
+    #[tokio::test]
     async fn broadcasting_a_malformed_body_is_a_bad_request_with_a_code() {
         let rest = sample_rest().await;
         let (status, _, body) = broadcast(&rest, "", "{ not json".to_string()).await;
