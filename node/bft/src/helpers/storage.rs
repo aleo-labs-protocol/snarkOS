@@ -130,10 +130,11 @@ pub struct StorageInner<N: Network> {
     /* Once per batch */
     /// Serializes the insertion and the removal of certificates, including garbage collection.
     ///
-    /// An insertion holds it across the updates to `rounds`, `certificates`, `batch_ids` and
-    /// `transmissions`, which makes the checks done under it hold until the update is complete.
-    /// Garbage collection holds it across the updates to `rounds`, `certificates` and `batch_ids`
-    /// only, and removes the transmissions of a round after it releases it.
+    /// An update holds it from its checks to its last write to `rounds`, `certificates` and
+    /// `batch_ids`, which makes the checks hold until those maps are updated. An insertion writes
+    /// to `transmissions` before those maps, and thus under it. A removal writes to `transmissions`
+    /// after those maps. It may do so after it releases the mutex only if the round of the
+    /// certificate is at or below the GC round, as no insertion can then store the certificate again.
     /// The readers of those maps do not take it.
     ///
     /// Lock order, for any code that holds more than one of them: `certificate_updates`, then
@@ -366,17 +367,17 @@ impl<N: Network> Storage<N> {
             // Remove the GC round(s) from storage.
             for gc_round in gc_rounds {
                 // Remove the certificates for the GC round.
-                let certificates: Vec<_> = {
+                let certificates = {
                     let update = self.certificate_updates.lock();
-                    self.get_certificate_ids_for_round(gc_round)
-                        .into_iter()
-                        .filter_map(|id| {
-                            trace!(
-                                "Garbage collecting certificate {id} at round {gc_round} (cut-off is round {next_gc_round})"
-                            );
-                            self.remove_certificate_locked(&update, id)
-                        })
-                        .collect()
+                    let ids = self.get_certificate_ids_for_round(gc_round);
+                    let mut certificates = Vec::with_capacity(ids.len());
+                    for id in ids {
+                        trace!(
+                            "Garbage collecting certificate {id} at round {gc_round} (cut-off is round {next_gc_round})"
+                        );
+                        certificates.extend(self.remove_certificate_locked(&update, id));
+                    }
+                    certificates
                 };
                 // Remove their transmissions without `certificate_updates`, so that an insertion
                 // does not wait for the storage service to remove those of a whole round.
@@ -945,7 +946,9 @@ impl<N: Network> Storage<N> {
     /// returns its certificate. This method is used to garbage collect individual certificates once
     /// blocks are committed.
     ///
-    /// The caller must then remove the transmissions of the certificate from `transmissions`.
+    /// The caller must then remove the transmissions of the certificate from `transmissions`. It
+    /// may release `certificate_updates` first only if the round of the certificate is at or below
+    /// the GC round.
     /// A reader that holds the read lock of `rounds` sees the certificate in `rounds`,
     /// `certificates` and `batch_ids`, or in none of them. If it sees the certificate, then
     /// `transmissions` holds its transmissions.
@@ -2150,14 +2153,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// A storage service that records whether `certificate_updates` was held during a removal of
+    /// A storage service that panics if `certificate_updates` is held during a removal of
     /// transmissions.
     #[derive(Debug, Default)]
     struct UpdateLockProbe {
         transmissions: BFTMemoryService<CurrentNetwork>,
         storage: std::sync::OnceLock<std::sync::Weak<StorageInner<CurrentNetwork>>>,
         num_removals: std::sync::atomic::AtomicUsize,
-        num_removals_under_lock: std::sync::atomic::AtomicUsize,
     }
 
     impl StorageService<CurrentNetwork> for UpdateLockProbe {
@@ -2198,9 +2200,7 @@ pub(crate) mod tests {
         ) {
             self.num_removals.fetch_add(1, Ordering::SeqCst);
             let storage = self.storage.get().and_then(|storage| storage.upgrade()).expect("the storage is set");
-            if storage.certificate_updates.try_lock().is_none() {
-                self.num_removals_under_lock.fetch_add(1, Ordering::SeqCst);
-            }
+            assert!(storage.certificate_updates.try_lock().is_some(), "`certificate_updates` is held");
             self.transmissions.remove_transmissions(certificate_id, transmission_ids)
         }
 
@@ -2241,7 +2241,6 @@ pub(crate) mod tests {
         storage.garbage_collect_certificates(2).unwrap();
         assert_storage(&storage, &[], &[], &[], &Default::default());
         assert_eq!(probe.num_removals.load(Ordering::SeqCst), private_keys.len());
-        assert_eq!(probe.num_removals_under_lock.load(Ordering::SeqCst), 0);
     }
 
     /// Verify that inserting two distinct certificates from the same author in the same round
