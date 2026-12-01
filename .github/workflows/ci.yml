@@ -487,7 +487,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        name: [dev-on-prod-restart, chaotic-minority-reset, chaotic-majority-restart, upgrade]
+        name: [dev-on-prod-restart, chaotic-minority-reset, chaotic-majority-restart, upgrade, deployment-freeze]
         include:
           # `--dev-on-prod` needs production network parameters, so it runs
           # a binary of its own, built without `dev-network`.
@@ -517,6 +517,10 @@ jobs:
               # Testnet (network 1), where the latest release and this build share a dev genesis.
               ./.ci/test_full_upgrade.sh 4 2 1
               ./.ci/test_partial_upgrade.sh 4 1
+          # Each `submit` synthesizes and proves `submit_votes` (1.37M constraints).
+          - name: deployment-freeze
+            timeout: 45
+            runs: ./.ci/test_deployment_freeze.sh
     # No expression: GitHub shows a skipped job's `name` unevaluated.
     name: devnet-merge
     steps: *devnet-steps
