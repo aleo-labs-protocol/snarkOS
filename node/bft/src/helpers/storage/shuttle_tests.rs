@@ -308,7 +308,7 @@ fn insertion_during_garbage_collection_of_its_transmissions() {
     let certificate = (certificate, Transmissions::new());
     let committee = fixture.committee;
 
-    check(move || {
+    check(ITERATIONS, move || {
         let storage = new_storage(&committee, 1);
         for (previous_certificate, transmissions) in &previous_certificates {
             storage
