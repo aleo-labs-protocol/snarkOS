@@ -1094,7 +1094,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         })))
     }
 
-    /// Returns a built-in program that the deployment store does not hold. `aleo_deployment_freeze.aleo`
+    /// Returns a built-in program that the deployment store does not hold. `aleo_protocol_controls.aleo`
     /// is loaded by every process but never deployed, so the ledger does not have it; `credits.aleo`
     /// is in the store.
     fn built_in_program(&self, id: &ProgramID<N>) -> Option<Program<N>> {

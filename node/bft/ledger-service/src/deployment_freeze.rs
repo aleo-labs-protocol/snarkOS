@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Node policy for the deployment freeze (`aleo_deployment_freeze.aleo`).
+//! Node policy for the deployment freeze (`aleo_protocol_controls.aleo`).
 //!
 //! From the block after a freeze passes until its `end`, a node turns every deployment away before it
 //! checks the fee or the proofs, before it admits the deployment to its mempool, and before it
@@ -37,7 +37,7 @@ const FAILURE_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 /// Returns the error for a deployment that arrives while deployments are frozen.
 fn deployment_frozen_error(freeze: FreezeWindow) -> anyhow::Error {
     anyhow!(
-        "Deployments are frozen by validator vote (aleo_deployment_freeze.aleo) until block {}; from that block, create the deployment transaction again and send the new one",
+        "Deployments are frozen by validator vote (aleo_protocol_controls.aleo) until block {}; from that block, create the deployment transaction again and send the new one",
         freeze.end
     )
 }

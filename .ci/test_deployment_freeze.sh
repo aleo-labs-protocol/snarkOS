@@ -129,7 +129,7 @@ function collect_votes() {
 function pass_vote() {
   local payload votes
   payload=$(vote_payload "$@")
-  [[ "$payload" == "{ aleo_deployment_freeze: true,"* ]] || fail "Unexpected payload: $payload"
+  [[ "$payload" == "{ aleo_protocol_controls: true,"* ]] || fail "Unexpected payload: $payload"
   votes="$work_dir/votes"
   collect_votes "$payload" "$votes" 0 1 2
   freeze_cli tally --signatures "$votes" --payload "$payload" --endpoint "$endpoint"

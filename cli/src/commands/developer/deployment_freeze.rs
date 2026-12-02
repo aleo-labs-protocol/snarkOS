@@ -23,12 +23,12 @@ use snarkvm::{
         ACTION_FREEZE,
         ACTION_THAW,
         DEPLOYMENT_FREEZE_CONSENSUS_VERSION,
-        DEPLOYMENT_FREEZE_PROGRAM_ID,
         FREEZE_DELAY,
         FREEZE_MAPPING,
         FreezeVote,
         FreezeWindow,
         NONCE_MAPPING,
+        PROTOCOL_CONTROLS_PROGRAM_ID,
         SUBMIT_VOTES_FUNCTION,
         committee_list,
         is_deployment_freeze_enforced,
@@ -51,7 +51,7 @@ pub const DEFAULT_EXPIRES_IN: u32 = 28_800;
 /// submitted before the payload expires.
 pub const MIN_EXPIRES_IN: u32 = 100;
 
-/// Prepares, tallies and submits signed votes on the deployment freeze (`aleo_deployment_freeze.aleo`),
+/// Prepares, tallies and submits signed votes on the deployment freeze (`aleo_protocol_controls.aleo`),
 /// or shows it.
 ///
 /// Validators do not send transactions. Each signs the payload printed by `payload` with
@@ -152,7 +152,7 @@ impl DeploymentFreeze {
                 let inputs = submission_inputs(&tally)?;
                 let (wait, endpoint) = (options.wait, options.endpoint.clone());
                 let execution = Execute::new(
-                    DEPLOYMENT_FREEZE_PROGRAM_ID.to_string(),
+                    PROTOCOL_CONTROLS_PROGRAM_ID.to_string(),
                     SUBMIT_VOTES_FUNCTION.to_string(),
                     inputs,
                     *options,
@@ -355,9 +355,9 @@ fn fetch_committee<N: Network>(endpoint: &Uri) -> Result<Committee<N>> {
         .ok_or_else(|| anyhow!("The node returned 404 for the latest committee"))
 }
 
-/// Reads `aleo_deployment_freeze.aleo/{mapping}[{key}]`.
+/// Reads `aleo_protocol_controls.aleo/{mapping}[{key}]`.
 fn get_mapping_value<N: Network>(endpoint: &Uri, mapping: &str, key: &str) -> Result<Option<Value<N>>> {
-    Developer::get_mapping_value(endpoint, DEPLOYMENT_FREEZE_PROGRAM_ID, mapping, key)
+    Developer::get_mapping_value(endpoint, PROTOCOL_CONTROLS_PROGRAM_ID, mapping, key)
 }
 
 fn fetch_height<N: Network>(endpoint: &Uri) -> Result<u32> {
@@ -390,7 +390,7 @@ fn ensure_submissions_accepted<N: Network>(endpoint: &str) -> Result<()> {
     let height = fetch_height::<N>(&endpoint_uri::<N>(endpoint)?)?;
     ensure!(
         is_deployment_freeze_enforced::<N>(height),
-        "{DEPLOYMENT_FREEZE_PROGRAM_ID} accepts submissions from the block after the freeze version activates ({}); the latest block is {height}",
+        "{PROTOCOL_CONTROLS_PROGRAM_ID} accepts submissions from the block after the freeze version activates ({}); the latest block is {height}",
         activation::<N>()
     );
     Ok(())

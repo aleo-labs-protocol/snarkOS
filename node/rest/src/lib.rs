@@ -867,7 +867,7 @@ mod route_tests {
         },
         prelude::{Address, Identifier, MainnetV0, Plaintext, PrivateKey, Program, Transaction, Value},
         synthesizer::{
-            process::deployment_freeze::{DEPLOYMENT_FREEZE_PROGRAM_ID, FreezeWindow},
+            process::deployment_freeze::{FreezeWindow, PROTOCOL_CONTROLS_PROGRAM_ID},
             program::FinalizeStoreTrait,
         },
         utilities::TestRng,
@@ -1009,7 +1009,7 @@ mod route_tests {
     #[tokio::test]
     async fn program_routes_serve_the_built_in_freeze_program() {
         let rest = sample_rest().await;
-        let id = DEPLOYMENT_FREEZE_PROGRAM_ID;
+        let id = PROTOCOL_CONTROLS_PROGRAM_ID;
 
         // The program is built in and never deployed, so the routes serve the VM's copy at edition 0.
         let (status, body) = get(&rest, &format!("/program/{id}")).await;

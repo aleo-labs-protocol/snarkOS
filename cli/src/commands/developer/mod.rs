@@ -87,7 +87,7 @@ pub enum DeveloperCommand {
     Decrypt(Decrypt),
     /// Deploy a program.
     Deploy(Deploy),
-    /// Vote on, or show, the deployment freeze (`aleo_deployment_freeze.aleo`).
+    /// Vote on, or show, the deployment freeze (`aleo_protocol_controls.aleo`).
     DeploymentFreeze(DeploymentFreeze),
     /// Execute a program function.
     Execute(Execute),
