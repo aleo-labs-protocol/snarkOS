@@ -85,11 +85,13 @@ fn parse_historical_mapping_keys<N: Network>(keys: &[String]) -> Result<Vec<Plai
 }
 
 /// Returns the number of keys that a mapping history page visits.
-fn history_page_limit(limit: Option<usize>) -> Result<usize, RestError> {
-    match limit {
-        None => Ok(MAX_HISTORY_PAGE_KEYS),
-        Some(limit) if (1..=MAX_HISTORY_PAGE_KEYS).contains(&limit) => Ok(limit),
-        Some(limit) => Err(RestError::unprocessable_entity(anyhow!(
+fn history_page_limit(limit: Option<&str>) -> Result<usize, RestError> {
+    let Some(limit) = limit else {
+        return Ok(MAX_HISTORY_PAGE_KEYS);
+    };
+    match limit.parse::<usize>() {
+        Ok(keys) if (1..=MAX_HISTORY_PAGE_KEYS).contains(&keys) => Ok(keys),
+        _ => Err(RestError::unprocessable_entity(anyhow!(
             "Invalid page limit (min: 1, max: {MAX_HISTORY_PAGE_KEYS}, got: {limit})"
         ))),
     }
@@ -381,8 +383,9 @@ pub(crate) struct HistoricalKeys {
 pub(crate) struct HistoricalPage {
     /// The key to resume after, as the previous page returned it in `next`.
     after: Option<String>,
-    /// The number of keys to visit.
-    limit: Option<usize>,
+    /// The number of keys to visit. A typed number would make the query extractor answer a
+    /// malformed value with `400`, before `history_page_limit` can answer with `422`.
+    limit: Option<String>,
 }
 
 /// The return value for a transaction metadata query.
@@ -1475,7 +1478,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         Path((program_id, mapping_name, height)): Path<HistoricalMappingRoute<N>>,
         Query(page): Query<HistoricalPage>,
     ) -> Result<ErasedJson, RestError> {
-        let limit = history_page_limit(page.limit)?;
+        let limit = history_page_limit(page.limit.as_deref())?;
         let after = page
             .after
             .map(|key| {
@@ -2137,11 +2140,13 @@ mod tests {
 
     #[test]
     fn history_page_limit_accepts_only_the_allowed_range() {
+        let max = MAX_HISTORY_PAGE_KEYS.to_string();
+        let above_max = (MAX_HISTORY_PAGE_KEYS + 1).to_string();
         assert_eq!(history_page_limit(None).unwrap(), MAX_HISTORY_PAGE_KEYS);
-        assert_eq!(history_page_limit(Some(1)).unwrap(), 1);
-        assert_eq!(history_page_limit(Some(MAX_HISTORY_PAGE_KEYS)).unwrap(), MAX_HISTORY_PAGE_KEYS);
-        for limit in [0, MAX_HISTORY_PAGE_KEYS + 1] {
-            assert_eq!(history_page_limit(Some(limit)).unwrap_err(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(history_page_limit(Some("1")).unwrap(), 1);
+        assert_eq!(history_page_limit(Some(&max)).unwrap(), MAX_HISTORY_PAGE_KEYS);
+        for limit in ["0", &above_max, "", "abc", "-1", "1.5", "99999999999999999999999999"] {
+            assert_eq!(history_page_limit(Some(limit)).unwrap_err(), StatusCode::UNPROCESSABLE_ENTITY, "{limit}");
         }
     }
 
