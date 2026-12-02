@@ -444,7 +444,7 @@ impl Start {
         // snarkVM reads each MSM cutoff once, at the first call, and replaces an invalid value with the default.
         // Keep these calls before anything that can prove or verify, so that an invalid value stops the node.
         log_msm_cutoff("bucket", BUCKET_MIN_BASES_VAR, VariableBase::bucket_min_bases())?;
-        #[cfg(feature = "cuda")]
+        #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
         log_msm_cutoff("CUDA", snarkvm::algorithms::msm::CUDA_MIN_BASES_VAR, VariableBase::cuda_min_bases())?;
 
         // Initialize the runtime.
