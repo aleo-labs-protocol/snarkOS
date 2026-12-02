@@ -93,11 +93,15 @@ const MAX_STATE_ROOT_WAIT_BLOCKS: u32 = 3;
 
 /// Transactions held back from the BFT worker until this node learns their global state root.
 struct AwaitingStateRoot<N: Network> {
-    /// Each transaction, with the block height at which it was held back and its serialized size.
+    /// Each transaction whose global state root is unknown, with the block height at which it was held back and
+    /// its serialized size.
     entries: Vec<(Queued<N>, u32, usize)>,
-    /// The number of transactions held back, including any being checked.
+    /// Each transaction whose global state root is now known, with its serialized size, in the order the roots
+    /// became known. It waits for room in the BFT worker.
+    resolved: Vec<(Queued<N>, usize)>,
+    /// The number of transactions held back in either list, including any being checked.
     num_entries: usize,
-    /// The total serialized size of the transactions held back, including any being checked.
+    /// The total serialized size of the transactions held back in either list, including any being checked.
     num_bytes: usize,
     /// The block height at which the entries were last checked.
     checked_height: u32,
@@ -105,7 +109,7 @@ struct AwaitingStateRoot<N: Network> {
 
 impl<N: Network> Default for AwaitingStateRoot<N> {
     fn default() -> Self {
-        Self { entries: Vec::new(), num_entries: 0, num_bytes: 0, checked_height: 0 }
+        Self { entries: Vec::new(), resolved: Vec::new(), num_entries: 0, num_bytes: 0, checked_height: 0 }
     }
 }
 
@@ -531,8 +535,10 @@ impl<N: Network> Consensus<N> {
             trace!("Received unconfirmed transaction '{}' in the queue", fmt_id(transaction_id));
         }
 
-        // Try to process the unconfirmed transactions in the memory pool.
-        self.process_unconfirmed_transactions().await
+        // Try to process the unconfirmed transactions in the memory pool. A task of its own does this, so that a
+        // caller that is cancelled cannot drop the transactions taken from the queue, or their callbacks.
+        let consensus = self.clone();
+        tokio::spawn(async move { consensus.process_unconfirmed_transactions().await }).await?
     }
 
     /// Processes unconfirmed transactions in the mempool, and passes them to the BFT layer
@@ -670,36 +676,32 @@ impl<N: Network> Consensus<N> {
     }
 
     /// Takes up to `capacity` held-back transactions whose global state root this node now knows, and at most
-    /// `MAX_DEPLOYMENTS_PER_INTERVAL` deployments among them. Checks the held-back transactions once per block
-    /// height. A transaction whose root is known but that does not fit stays held back, however long it has
-    /// waited. Drops a transaction whose root is still unknown after `MAX_STATE_ROOT_WAIT_BLOCKS`, and forgets it
-    /// in the seen cache so that it can be resubmitted.
+    /// `MAX_DEPLOYMENTS_PER_INTERVAL` deployments among them. Checks the unknown roots once per block height. A
+    /// transaction whose root is known but that does not fit stays held back, however long it has waited, and can
+    /// be taken by any later call. Drops a transaction whose root is still unknown after
+    /// `MAX_STATE_ROOT_WAIT_BLOCKS`, and forgets it in the seen cache so that it can be resubmitted.
     fn take_awaited_transactions(&self, capacity: usize) -> Vec<Queued<N>> {
         let height = self.ledger.latest_block_height();
         let entries = {
             let mut awaiting = self.awaiting_state_root.lock();
-            if awaiting.entries.is_empty() || awaiting.checked_height == height {
+            if awaiting.entries.is_empty() && awaiting.resolved.is_empty() {
                 return Vec::new();
             }
-            awaiting.checked_height = height;
-            std::mem::take(&mut awaiting.entries)
+            match awaiting.checked_height == height {
+                true => Vec::new(),
+                false => {
+                    awaiting.checked_height = height;
+                    std::mem::take(&mut awaiting.entries)
+                }
+            }
         };
-        // Check the state roots without holding the lock.
-        let mut ready = Vec::new();
+        // Check the unknown state roots without holding the lock.
         let mut waiting = Vec::new();
-        let mut num_deployments = 0;
+        let mut resolved = Vec::new();
         let (mut num_entries_released, mut num_bytes_released) = (0, 0);
         for (queued, since, size) in entries {
             if self.knows_state_roots(&queued.transaction) {
-                let is_deployment = queued.transaction.is_deploy();
-                if ready.len() < capacity && (!is_deployment || num_deployments < MAX_DEPLOYMENTS_PER_INTERVAL) {
-                    num_deployments += usize::from(is_deployment);
-                    num_entries_released += 1;
-                    num_bytes_released += size;
-                    ready.push(queued);
-                } else {
-                    waiting.push((queued, since, size));
-                }
+                resolved.push((queued, size));
             } else if height.saturating_sub(since) < MAX_STATE_ROOT_WAIT_BLOCKS {
                 waiting.push((queued, since, size));
             } else {
@@ -712,6 +714,21 @@ impl<N: Network> Consensus<N> {
         }
         let mut awaiting = self.awaiting_state_root.lock();
         awaiting.entries.extend(waiting);
+        awaiting.resolved.extend(resolved);
+        // Take the transactions that fit, in the order their roots became known.
+        let mut ready = Vec::new();
+        let mut num_deployments = 0;
+        for (queued, size) in std::mem::take(&mut awaiting.resolved) {
+            let is_deployment = queued.transaction.is_deploy();
+            if ready.len() < capacity && (!is_deployment || num_deployments < MAX_DEPLOYMENTS_PER_INTERVAL) {
+                num_deployments += usize::from(is_deployment);
+                num_entries_released += 1;
+                num_bytes_released += size;
+                ready.push(queued);
+            } else {
+                awaiting.resolved.push((queued, size));
+            }
+        }
         awaiting.num_entries -= num_entries_released;
         awaiting.num_bytes -= num_bytes_released;
         ready

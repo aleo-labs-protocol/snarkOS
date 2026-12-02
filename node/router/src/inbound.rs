@@ -31,11 +31,15 @@ use crate::{
     },
 };
 use snarkos_node_tcp::protocols::Reading;
-use snarkvm::prelude::{
-    ConsensusVersion,
-    Network,
-    block::{Block, Header, Transaction},
-    puzzle::Solution,
+use snarkvm::{
+    ledger::narwhal::Data,
+    prelude::{
+        ConsensusVersion,
+        FromBytes,
+        Network,
+        block::{Block, Header, Transaction},
+        puzzle::Solution,
+    },
 };
 
 use anyhow::{Result, anyhow, bail};
@@ -318,15 +322,13 @@ pub trait Inbound<N: Network>: Reading + Outbound<N> {
                     trace!("Skipping 'UnconfirmedTransaction' from '{peer_ip}'");
                     return Ok(true);
                 }
-                // Clone the serialized message.
-                let serialized = message.clone();
                 // Perform the deferred non-blocking deserialization of the transaction.
-                let transaction = match message.transaction.deserialize().await {
-                    Ok(transaction) => transaction,
+                let (transaction, serialized) = match deserialize_unconfirmed_transaction(message).await {
+                    Ok(deserialized) => deserialized,
                     Err(error) => bail!("[UnconfirmedTransaction] {error}"),
                 };
                 // Check that the transaction parameters match.
-                if message.transaction_id != transaction.id() {
+                if serialized.transaction_id != transaction.id() {
                     bail!("Peer '{peer_ip}' is not following the 'UnconfirmedTransaction' protocol")
                 }
                 #[cfg(feature = "metrics")]
@@ -412,4 +414,59 @@ pub trait Inbound<N: Network>: Reading + Outbound<N> {
         serialized: UnconfirmedTransaction<N>,
         _transaction: Transaction<N>,
     ) -> bool;
+}
+
+/// Deserializes the transaction in an `UnconfirmedTransaction` message. Returns it with a copy of the message that
+/// holds only the transaction's bytes: the message is relayed later, so bytes that follow the transaction would
+/// otherwise stay in memory and be relayed with it.
+async fn deserialize_unconfirmed_transaction<N: Network>(
+    message: UnconfirmedTransaction<N>,
+) -> Result<(Transaction<N>, UnconfirmedTransaction<N>)> {
+    let UnconfirmedTransaction { transaction_id, transaction } = message;
+    let bytes = match transaction {
+        Data::Object(transaction) => {
+            return Ok((transaction.clone(), UnconfirmedTransaction {
+                transaction_id,
+                transaction: Data::Object(transaction),
+            }));
+        }
+        Data::Buffer(bytes) => bytes,
+    };
+    spawn_blocking(move || {
+        let mut reader = &bytes[..];
+        let transaction = Transaction::read_le(&mut reader)?;
+        let bytes = match reader.len() {
+            0 => bytes,
+            num_trailing_bytes => bytes[..bytes.len() - num_trailing_bytes].to_vec().into(),
+        };
+        Ok((transaction, UnconfirmedTransaction { transaction_id, transaction: Data::Buffer(bytes) }))
+    })
+    .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use snarkvm::{
+        ledger::test_helpers::sample_execution_transaction_with_fee,
+        prelude::{TestRng, ToBytes},
+    };
+
+    #[tokio::test]
+    async fn bytes_after_an_unconfirmed_transaction_are_dropped() {
+        let transaction = sample_execution_transaction_with_fee(false, &mut TestRng::default(), 0);
+        let bytes = transaction.to_bytes_le().unwrap();
+        let mut padded = bytes.clone();
+        padded.extend([0u8; 1024]);
+        let message =
+            UnconfirmedTransaction { transaction_id: transaction.id(), transaction: Data::Buffer(padded.into()) };
+
+        let (deserialized, serialized) = deserialize_unconfirmed_transaction(message).await.unwrap();
+        assert_eq!(deserialized, transaction);
+        match serialized.transaction {
+            Data::Buffer(relayed) => assert_eq!(relayed, bytes),
+            Data::Object(_) => panic!("The message should hold the transaction's bytes"),
+        }
+    }
 }
