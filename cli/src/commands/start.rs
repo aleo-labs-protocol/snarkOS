@@ -1361,9 +1361,9 @@ fn describe_msm_bucket_cutoff(min_bases: usize, source: BucketMinBasesSource, ra
             Ok(format!("MSM bucket cutoff: {min_bases} bases ({BUCKET_MIN_BASES_VAR})"))
         }
         BucketMinBasesSource::InvalidEnvironment => bail!(
-            "{BUCKET_MIN_BASES_VAR} is set to {:?}, which is not a decimal number of bases from 0 to {}",
+            "{BUCKET_MIN_BASES_VAR} is set to {:?}, which is not a decimal number of bases from 0 to 2^{} - 1",
             raw.unwrap_or_default(),
-            usize::MAX
+            usize::BITS
         ),
     }
 }
@@ -2118,8 +2118,8 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "SNARKVM_MSM_BUCKET_MIN_BASES is set to \"abc\", which is not a decimal number of bases from 0 to {}",
-                usize::MAX
+                "SNARKVM_MSM_BUCKET_MIN_BASES is set to \"abc\", which is not a decimal number of bases from 0 to 2^{} - 1",
+                usize::BITS
             )
         );
         Ok(())
@@ -2136,8 +2136,8 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "SNARKVM_MSM_BUCKET_MIN_BASES is set to \"12\\xFF\", which is not a decimal number of bases from 0 to {}",
-                usize::MAX
+                "SNARKVM_MSM_BUCKET_MIN_BASES is set to \"12\\xFF\", which is not a decimal number of bases from 0 to 2^{} - 1",
+                usize::BITS
             )
         );
     }
