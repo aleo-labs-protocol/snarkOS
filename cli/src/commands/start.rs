@@ -445,7 +445,8 @@ impl Start {
         // Keep this call before anything that can verify a proof, so that an invalid value stops the node.
         let (min_bases, source) = VariableBase::bucket_min_bases();
         let raw = std::env::var_os(BUCKET_MIN_BASES_VAR);
-        info!("{}", describe_msm_bucket_cutoff(min_bases, source, raw.as_deref())?);
+        let msm_bucket_cutoff = describe_msm_bucket_cutoff(min_bases, source, raw.as_deref())?;
+        info!("{msm_bucket_cutoff}");
 
         // Initialize the runtime.
         let runtime = Self::runtime();
