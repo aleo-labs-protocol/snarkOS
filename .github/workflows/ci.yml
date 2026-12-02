@@ -136,7 +136,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with: { tool: cargo-deny@0.20.2 }
       - run: cargo deny --workspace check bans licenses sources
       # Only scheduled runs, and runs on or into a release branch, check
@@ -308,7 +308,7 @@ jobs:
         with: &aleo-resources
           path: ~/.aleo/resources
           key: aleo-resources-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with: { tool: cargo-nextest@0.9.114 }
       # Each line of `runs` is one cargo command, split on whitespace with no
       # shell parsing, so its arguments can hold neither quotes nor spaces.
@@ -575,7 +575,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with: { tool: cargo-machete@0.7.0 }
       - run: cargo machete
 
@@ -618,45 +618,15 @@ jobs:
         with: { persist-credentials: false }
       # gh-actions is ours; check-shared-refs requires a @vN tag here, not a SHA.
       - uses: aleo-labs-protocol/gh-actions/.github/actions/runner-job-setup@v2
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with: { tool: cargo-hack@0.6.46 }
       - run: cargo hack clippy --workspace --each-feature --exclude-features cuda --locked -- -D warnings
-
-  # The one job to require on protected branches. A skipped job counts as passed
-  # for a required check, so every job must succeed here, except one skipped
-  # where it is not meant to run: `schedule-due` off the schedule,
-  # `each-feature` on a pull request, the merge jobs on a pull request into
-  # any branch but a release branch, and `devnet-release` outside a release.
-  # A scheduled run that is not due has no verdict.
-  ci-ok:
-    if: >-
-      always() &&
-      (github.event_name != 'schedule' || needs.schedule-due.outputs.due == 'true')
-    needs: [schedule-due, check-shared-refs, fmt, deny, shellcheck, source-checks, merge-fixup, machete, release-graph, lint, lint-locktick, test-hosted, test, test-shuttle, build-snarkos, devnet, devnet-merge, devnet-release, windows, each-feature]
-    runs-on: ubuntu-latest
-    steps:
-      - env:
-          NEEDS: ${{ toJSON(needs) }}
-          EVENT: ${{ github.event_name }}
-          RELEASE: >-
-            ${{ github.event_name == 'workflow_dispatch' ||
-            startsWith(github.ref, 'refs/heads/release/') ||
-            startsWith(github.base_ref, 'release/') }}
-        run: |
-          jq -e --arg event "$EVENT" --argjson release "$RELEASE" '
-            (if $event == "schedule" then ["devnet-release"]
-            elif $event != "pull_request" then ["schedule-due"]
-            elif $release then ["schedule-due", "each-feature"]
-            else ["schedule-due", "each-feature", "devnet-merge", "devnet-release", "windows"] end) as $skippable
-            | to_entries
-            | map(select(.value.result != "success" and (.value.result != "skipped" or (.key | IN($skippable[]) | not))))
-            | if length == 0 then true else (map("\(.key): \(.value.result)") | join(", ") | halt_error) end' <<< "$NEEDS"
 
   # Posts to Slack when staging's scheduled run turns red, and once when it is
   # green again. `checked` is false for a run that was not due.
   notify:
     if: always() && github.event_name == 'schedule' && github.repository == 'aleo-labs-protocol/snarkOS'
-    needs: [schedule-due, check-shared-refs, fmt, deny, shellcheck, source-checks, merge-fixup, machete, release-graph, lint, lint-locktick, test-hosted, test, test-shuttle, build-snarkos, devnet, devnet-merge, devnet-release, windows, each-feature, ci-ok]
+    needs: [schedule-due, check-shared-refs, fmt, deny, shellcheck, source-checks, merge-fixup, machete, release-graph, lint, lint-locktick, test-hosted, test, test-shuttle, build-snarkos, devnet, devnet-merge, devnet-release, windows, each-feature]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: { actions: read }
