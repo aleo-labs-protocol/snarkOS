@@ -308,6 +308,12 @@ impl<N: Network> axum::response::IntoResponse for BroadcastResponse<N> {
     }
 }
 
+/// The query object for `transaction_broadcast`.
+#[derive(Copy, Clone, Deserialize, Serialize)]
+pub(crate) struct CheckTransaction {
+    check_transaction: Option<bool>,
+}
+
 /// The query object for `solution_broadcast`.
 #[derive(Copy, Clone, Deserialize, Serialize)]
 pub(crate) struct CheckSolution {
@@ -1405,7 +1411,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
 
     /// POST /<network>/transaction/broadcast
     ///
-    /// Every transaction is verified. The `check_transaction` query parameter is ignored.
+    /// Every transaction is verified. The `check_transaction` query parameter only selects the 203 below.
     ///
     /// A 2xx means the transaction is valid against this node's state and this node took custody of
     /// it. The `x-snarkos-admission` header says how:
@@ -1417,7 +1423,8 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// | `relayed`        | client    | sent to at least one peer, validators first              |
     /// | `in_ledger`      | any       | already accepted in a block; nothing was done            |
     ///
-    /// A syncing node answers 203 instead of 200, because it verified against an older state.
+    /// With `check_transaction=true`, a node outside sync leniency answers 203 instead of 200, because it
+    /// verified against an older state.
     ///
     /// | status | `code`                                  |
     /// |--------|-----------------------------------------|
@@ -1432,6 +1439,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// author.
     pub(crate) async fn transaction_broadcast(
         State(rest): State<Self>,
+        check_transaction: Query<CheckTransaction>,
         json_result: Result<Json<Transaction<N>>, JsonRejection>,
     ) -> Result<impl axum::response::IntoResponse, RestError> {
         let Json(tx) = match json_result {
@@ -1465,7 +1473,8 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
 
         // The rest runs in a task of its own, so a client that disconnects cannot cancel the relay of a
         // transaction this node has verified.
-        tokio::spawn(rest.admit_broadcast(tx, tx_id, bytes))
+        let check_transaction = check_transaction.check_transaction.unwrap_or(false);
+        tokio::spawn(rest.admit_broadcast(tx, tx_id, bytes, check_transaction))
             .await
             .map_err(|err| RestError::internal_server_error(anyhow!(err).context("Tokio error")))?
     }
@@ -1477,6 +1486,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         tx: Transaction<N>,
         tx_id: N::TransactionID,
         bytes: Vec<u8>,
+        check_transaction: bool,
     ) -> Result<BroadcastResponse<N>, RestError> {
         // Wait a little for a global state root this node does not know yet; verification fails without it.
         let state_roots = [
@@ -1578,10 +1588,10 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         #[cfg(feature = "metrics")]
         metrics::increment_counter_1(metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED, "site", "rest");
 
-        // A syncing node verified against an older state.
-        let status = match is_within_sync_leniency {
-            true => StatusCode::OK,
-            false => StatusCode::NON_AUTHORITATIVE_INFORMATION,
+        // A syncing node verified against an older state; only a caller that asked for the check is told so.
+        let status = match !is_within_sync_leniency && check_transaction {
+            true => StatusCode::NON_AUTHORITATIVE_INFORMATION,
+            false => StatusCode::OK,
         };
         Ok(BroadcastResponse { status, admission, transaction_id: tx_id })
     }
