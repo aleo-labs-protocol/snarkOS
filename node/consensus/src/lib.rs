@@ -1170,6 +1170,7 @@ impl<N: Network> Consensus<N> {
 mod tests {
     use super::*;
     use crate::transactions_queue::tests::{
+        sample_deployment_transaction,
         sample_execution_transaction,
         sample_execution_transaction_with_priority_fee,
     };
@@ -1367,5 +1368,66 @@ mod tests {
         assert!(consensus.awaiting_state_root.lock().entries.is_empty());
         assert_eq!(consensus.awaiting_state_root.lock().num_bytes, 0);
         assert!(!is_seen(&consensus, &waiting.id()));
+    }
+
+    #[tokio::test]
+    async fn a_held_back_transaction_whose_root_is_known_waits_for_room() {
+        let mut rng = TestRng::default();
+        let waiting = sample_execution_transaction(&mut rng);
+        let state_root = waiting.fee_transition().unwrap().global_state_root();
+        let ledger =
+            Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        consensus.admit_unconfirmed_transaction(waiting.clone(), noop()).await.unwrap();
+        ledger.learn_state_root(&state_root);
+        // There is no room until long past the deadline, and the transaction stays held back.
+        for _ in 0..=MAX_STATE_ROOT_WAIT_BLOCKS {
+            ledger.advance_height();
+            assert!(consensus.take_awaited_transactions(0).is_empty());
+            assert!(is_seen(&consensus, &waiting.id()));
+        }
+        ledger.advance_height();
+        let ready = consensus.take_awaited_transactions(10);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].transaction.id(), waiting.id());
+        let awaiting = consensus.awaiting_state_root.lock();
+        assert_eq!((awaiting.entries.len(), awaiting.num_entries, awaiting.num_bytes), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn the_count_limit_includes_transactions_being_rechecked() {
+        let mut rng = TestRng::default();
+        let waiting = sample_execution_transaction(&mut rng);
+        let state_root = waiting.fee_transition().unwrap().global_state_root();
+        let ledger =
+            Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        // A full count, with every entry taken out for a recheck: the transaction is dropped and forgotten.
+        consensus.awaiting_state_root.lock().num_entries = MAX_AWAITING_STATE_ROOT;
+        consensus.admit_unconfirmed_transaction(waiting.clone(), noop()).await.unwrap();
+        assert!(consensus.awaiting_state_root.lock().entries.is_empty());
+        assert!(!is_seen(&consensus, &waiting.id()));
+    }
+
+    #[tokio::test]
+    async fn held_back_deployments_count_against_the_deployment_budget() {
+        let mut rng = TestRng::default();
+        let deployment = sample_deployment_transaction(&mut rng);
+        let size = deployment.to_bytes_le().unwrap().len();
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        {
+            let mut awaiting = consensus.awaiting_state_root.lock();
+            for _ in 0..=MAX_DEPLOYMENTS_PER_INTERVAL {
+                assert!(awaiting.push(Queued { transaction: deployment.clone(), on_verified: noop() }, 0, size));
+            }
+        }
+        ledger.advance_height();
+        assert_eq!(consensus.take_awaited_transactions(10).len(), MAX_DEPLOYMENTS_PER_INTERVAL);
+        let awaiting = consensus.awaiting_state_root.lock();
+        assert_eq!((awaiting.entries.len(), awaiting.resolved.len(), awaiting.num_entries), (0, 1, 1));
     }
 }

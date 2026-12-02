@@ -408,7 +408,7 @@ pub(crate) mod tests {
 
     /// Returns the sample deployment transaction, as snarkVM built it. Every call returns the same
     /// transaction, whatever `rng` is.
-    fn sample_deployment_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+    pub(crate) fn sample_deployment_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
         samples(rng).1.clone()
     }
 
