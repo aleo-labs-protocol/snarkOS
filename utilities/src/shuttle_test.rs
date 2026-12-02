@@ -57,7 +57,7 @@ impl Drop for ReplayHint {
     fn drop(&mut self) {
         if std::thread::panicking() {
             eprintln!(
-                "to replay the failure: save the schedule in a file, name the file in {REPLAY_FILE}, and run this test with `--exact`"
+                "to replay the failure: save the schedule in a file, put the absolute path of the file in {REPLAY_FILE}, and run this test with `--exact`"
             );
         }
     }
@@ -66,10 +66,13 @@ impl Drop for ReplayHint {
 /// Runs `test` under two schedulers, each with new seeds and for `iterations` orders of the
 /// steps of its threads and tasks.
 ///
-/// A failure prints the schedule that replays it. To replay it, save it in a file, name the file
-/// in `SHUTTLE_REPLAY_FILE`, and run that test only. If the failure prints two schedules, the
-/// last one is the full one. The random scheduler also prints its seed, which
-/// `SHUTTLE_RANDOM_SEED` takes.
+/// A failure prints the schedule that replays it. To replay it, save it in a file, put the
+/// absolute path of the file in `SHUTTLE_REPLAY_FILE`, and run that test only. If the failure
+/// prints two schedules, the last one is the full one. The random scheduler also prints its seed,
+/// which `SHUTTLE_RANDOM_SEED` takes.
+///
+/// Hazard: cargo runs a test in the directory of its package, so a relative path does not start
+/// at the directory in which cargo ran.
 ///
 /// Hazard: every test that runs takes the schedule in the file, and the filter of `cargo test`
 /// is a part of a name. Give the full path of the test, with `--exact`.
@@ -103,7 +106,7 @@ pub fn check(iterations: usize, test: impl Fn() + Send + Sync + 'static) {
 
     if let Ok(path) = std::env::var(REPLAY_FILE) {
         let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("could not read the schedule in '{path}': {error}"));
+            .unwrap_or_else(|error| panic!("could not read the schedule in '{path}' (give an absolute path): {error}"));
         // Shuttle prints the schedule between two lines that hold a quotation mark.
         let schedule: String = text.chars().filter(|c| !c.is_whitespace() && *c != '"').collect();
         assert!(
@@ -124,6 +127,24 @@ pub fn check(iterations: usize, test: impl Fn() + Send + Sync + 'static) {
 /// Runs the future that `test` makes; see [`check`].
 pub fn check_async<F: Future<Output = ()>>(iterations: usize, test: impl Fn() -> F + Send + Sync + 'static) {
     check(iterations, move || ::shuttle::future::block_on(test()));
+}
+
+/// Panics with `message` if `num_executions` is zero. A test calls it after [`check`], with the
+/// number of executions that took one of the paths that the test must cover.
+///
+/// A replay has one execution, which takes one path, so a replay skips the check.
+///
+/// Hazard: shuttle prints a "failing schedule" at each panic of the test. At this panic, that
+/// schedule is the one of the last execution, which passed.
+#[track_caller]
+pub fn assert_occurred(num_executions: usize, message: &str) {
+    if std::env::var_os(REPLAY_FILE).is_some() {
+        return;
+    }
+    assert!(
+        num_executions > 0,
+        "{message}. No execution failed: the schedule that shuttle printed is the one of the last execution"
+    );
 }
 
 /// The PCT scheduler, for a test that does not give it a choice of threads in each execution.
