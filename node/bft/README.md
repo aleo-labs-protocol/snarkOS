@@ -33,9 +33,8 @@ This keeps proposal on a single execution path and avoids concurrent proposal at
 **Stage 1 — Wait until ready to propose**
 
 The task blocks until all of the following conditions are satisfied:
-1. The node is synced. If it is currently syncing, the task waits via `wait_for_synced_if_syncing()` before continuing.
-2. `MIN_BATCH_DELAY` has elapsed since the last proposal, enforcing a minimum inter-proposal interval.
-3. One of two events fires:
+1. `MIN_BATCH_DELAY` has elapsed since the last proposal, enforcing a minimum inter-proposal interval.
+2. One of two events fires:
    - **Ready signal** — `ProposalTask::signal(round)` is called from `try_increment_to_the_next_round()` when the primary successfully advances to the new round `round` (e.g. after a leader certificate is committed). This is delivered via a `watch` channel that holds the highest signalled round. The task is ready when that round is above the round of its last proposal, so it keeps a signal that arrives while it proposes.
    - **`MAX_BATCH_DELAY` timeout** — If no signal arrives within `MAX_BATCH_DELAY` of the round start, the task proceeds anyway. This handles the case where the elected leader's certificate never arrives.
 
@@ -44,6 +43,8 @@ A short `CREATE_BATCH_INTERVAL` heartbeat keeps the round-change check alive whi
 **Stage 2 — Propose**
 
 The task calls `propose_batch()` in a loop until it returns `Ok(Some(round))` (batch submitted for `round`). On `Ok(None)` or a transient error it retries, first after `CREATE_BATCH_INTERVAL` and then with a backoff of at most `MAX_BATCH_DELAY`. If the round advances during retries, the task restarts from Stage 1.
+
+The task does not check the sync state of the node. `propose_batch()` returns `Ok(None)` while the previous round has no quorum of certificates in storage, which is the local guard against a proposal on a DAG that is behind. Block sync also advances the round (`Storage::sync_round_with_block`), so a node that catches up restarts from Stage 1.
 
 **Stage 3 — Wait for signatures**
 
