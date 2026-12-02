@@ -1631,6 +1631,21 @@ mod route_tests {
         serde_json::from_str::<SerializedRestError>(body).ok()?.code
     }
 
+    /// Returns a transaction that is not in the genesis ledger and whose proof cannot verify: the transitions
+    /// of two genesis transactions under one proof.
+    fn sample_unverifiable_transaction() -> Transaction<CurrentNetwork> {
+        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let mut executions = genesis.transactions().iter().filter_map(|confirmed| match confirmed.transaction() {
+            Transaction::Execute(_, _, execution, _) => Some(execution.clone()),
+            _ => None,
+        });
+        let (first, second) = (executions.next().unwrap(), executions.next().unwrap());
+        let transitions = first.transitions().chain(second.transitions()).cloned().collect::<Vec<_>>();
+        let execution =
+            Execution::from(transitions.into_iter(), first.global_state_root(), first.proof().cloned()).unwrap();
+        Transaction::from_execution(execution, None).unwrap()
+    }
+
     #[tokio::test]
     async fn broadcasting_an_accepted_transaction_is_an_idempotent_success() {
         let rest = sample_rest().await;
@@ -1650,17 +1665,7 @@ mod route_tests {
     #[tokio::test]
     async fn broadcasting_an_invalid_transaction_is_unprocessable_even_without_check_transaction() {
         let rest = sample_rest().await;
-        let genesis = sample_genesis_block::<CurrentNetwork>();
-        let mut executions = genesis.transactions().iter().filter_map(|confirmed| match confirmed.transaction() {
-            Transaction::Execute(_, _, execution, _) => Some(execution.clone()),
-            _ => None,
-        });
-        let (first, second) = (executions.next().unwrap(), executions.next().unwrap());
-        // The transitions of two transactions under one proof: a new ID, and a proof that cannot verify.
-        let transitions = first.transitions().chain(second.transitions()).cloned().collect::<Vec<_>>();
-        let execution =
-            Execution::from(transitions.into_iter(), first.global_state_root(), first.proof().cloned()).unwrap();
-        let transaction = Transaction::from_execution(execution, None).unwrap();
+        let transaction = sample_unverifiable_transaction();
 
         for query in ["", "?check_transaction=false"] {
             let (status, headers, body) = broadcast(&rest, query, serde_json::to_string(&transaction).unwrap()).await;
@@ -1696,6 +1701,39 @@ mod route_tests {
         assert!(start.elapsed() >= routes::STATE_ROOT_WAIT);
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_runs_to_the_end_after_its_client_disconnects() {
+        let rest = sample_rest().await;
+        let queued = rest.verification_slots.executions.queued.available_permits();
+        let wait_for_queued = |permits: usize| {
+            let rest = rest.clone();
+            tokio::time::timeout(Duration::from_secs(120), async move {
+                while rest.verification_slots.executions.queued.available_permits() != permits {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+
+        // Hold the only concurrent permit, so the broadcast queues for it.
+        let held = rest.verification_slots.executions.acquire().await.unwrap();
+        let body = serde_json::to_string(&sample_unverifiable_transaction()).unwrap();
+        let client = tokio::spawn({
+            let rest = rest.clone();
+            async move { broadcast(&rest, "", body).await }
+        });
+        wait_for_queued(queued - 2).await.expect("the broadcast never queued to verify");
+
+        // The client disconnects, but the broadcast stays queued.
+        client.abort();
+        assert!(client.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(rest.verification_slots.executions.queued.available_permits(), queued - 2);
+
+        // It verifies, and then gives its permit back.
+        drop(held);
+        wait_for_queued(queued).await.expect("the broadcast did not finish after its client disconnected");
     }
 
     #[tokio::test]

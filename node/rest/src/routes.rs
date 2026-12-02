@@ -1463,29 +1463,44 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             return Ok(admission);
         }
 
+        // The rest runs in a task of its own, so a client that disconnects cannot cancel the relay of a
+        // transaction this node has verified.
+        tokio::spawn(rest.admit_broadcast(tx, tx_id, bytes))
+            .await
+            .map_err(|err| RestError::internal_server_error(anyhow!(err).context("Tokio error")))?
+    }
+
+    /// Waits for the transaction's global state roots, verifies the transaction, admits it to the memory
+    /// pool of a validator, and relays it.
+    async fn admit_broadcast(
+        self,
+        tx: Transaction<N>,
+        tx_id: N::TransactionID,
+        bytes: Vec<u8>,
+    ) -> Result<BroadcastResponse<N>, RestError> {
         // Wait a little for a global state root this node does not know yet; verification fails without it.
         let state_roots = [
             tx.execution().map(|execution| execution.global_state_root()),
             tx.fee_transition().map(|fee| fee.global_state_root()),
         ];
         let deadline = tokio::time::Instant::now() + STATE_ROOT_WAIT;
-        while state_roots.iter().flatten().any(|root| !rest.ledger.contains_state_root(root).unwrap_or(true))
+        while state_roots.iter().flatten().any(|root| !self.ledger.contains_state_root(root).unwrap_or(true))
             && tokio::time::Instant::now() < deadline
         {
             tokio::time::sleep(STATE_ROOT_POLL).await;
         }
 
         // Check if the node is within sync leniency.
-        let is_within_sync_leniency = rest.routing.is_within_sync_leniency();
+        let is_within_sync_leniency = self.routing.is_within_sync_leniency();
 
         let verification_slot = if tx.is_execute() {
-            rest.verification_slots.executions.acquire().await?
+            self.verification_slots.executions.acquire().await?
         } else {
-            rest.verification_slots.deploys.acquire().await?
+            self.verification_slots.deploys.acquire().await?
         };
 
         // Perform the check in a blocking task, handing the transaction back on success.
-        let ledger = rest.ledger.clone();
+        let ledger = self.ledger.clone();
         let tx = match tokio::task::spawn_blocking(move || {
             // Hold the slot until verification finishes, even if the client disconnects.
             let _verification_slot = verification_slot;
@@ -1520,7 +1535,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             transaction: Data::Buffer(bytes.into()),
         });
 
-        let admission = match &rest.consensus {
+        let admission = match &self.consensus {
             // A validator admits the transaction to its memory pool, then gossips it.
             Some(consensus) => {
                 let admission = match consensus.submit_unconfirmed_transaction(tx).await? {
@@ -1528,7 +1543,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                     TransactionAdmission::AlreadyQueued => ADMISSION_ALREADY_QUEUED,
                     TransactionAdmission::InLedger => {
                         // The transaction reached the ledger after the check above.
-                        return rest
+                        return self
                             .transaction_in_ledger(&tx_id)?
                             .ok_or_else(|| anyhow!("Transaction '{tx_id}' left the ledger").into());
                     }
@@ -1546,12 +1561,12 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                         .with_retry_after(POOL_FULL_RETRY_AFTER));
                     }
                 };
-                rest.routing.propagate_submission(message);
+                self.routing.propagate_submission(message);
                 admission
             }
             // A client relays the transaction, and must reach at least one peer.
             None => {
-                if rest.routing.propagate_submission(message) == 0 {
+                if self.routing.propagate_submission(message) == 0 {
                     return Err(RestError::service_unavailable(anyhow!(
                         "Transaction '{tx_id}' is valid, but this node has no peer to relay it to"
                     ))
