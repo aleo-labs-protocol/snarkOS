@@ -345,8 +345,11 @@ pub struct Start {
     #[clap(long, verbatim_doc_comment)]
     pub node_data_storage: Option<PathBuf>,
 
-    /// If specified, the node will automatically save database checkpoints.
-    #[clap(long)]
+    /// If specified, the node will automatically save database checkpoints to the given directory.
+    ///
+    /// Each checkpoint is a subdirectory named `checkpoint_<height>`. The node keeps only the few with the highest heights and deletes the others.
+    /// It never deletes a subdirectory with any other name, e.g., a checkpoint renamed to `checkpoint_<height>_keep`.
+    #[clap(long, verbatim_doc_comment)]
     pub auto_db_checkpoints: Option<PathBuf>,
 
     /// Enables the node to prefetch initial blocks from a CDN, also with `--dev` (which otherwise disables it)

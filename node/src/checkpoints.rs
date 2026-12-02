@@ -21,9 +21,9 @@ use snarkvm::prelude::{
 };
 use std::{
     cmp,
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
-    str::FromStr,
     time::Duration,
 };
 use tokio::task;
@@ -34,8 +34,22 @@ const CHECKPOINT_BLOCK_FREQUENCY: u32 = 1000;
 /// The maximum number of automatic database checkpoints kept at any time.
 const MAX_AUTO_CHECKPOINTS: usize = 5;
 
+/// Returns the name of the directory holding the automatic checkpoint at the given height.
+fn checkpoint_dir_name(height: u32) -> String {
+    format!("checkpoint_{height}")
+}
+
+/// Returns the height of the automatic checkpoint held by a directory with the given name, or
+/// `None` unless the name is exactly the one `checkpoint_dir_name` returns for that height.
+fn checkpoint_dir_height(dir_name: &OsStr) -> Option<u32> {
+    let dir_name = dir_name.to_str()?;
+    let height = dir_name.strip_prefix("checkpoint_")?.parse().ok()?;
+    // Parsing is laxer than formatting: it also accepts a leading `+` and leading zeros.
+    (checkpoint_dir_name(height) == dir_name).then_some(height)
+}
+
 fn existing_startup_checkpoint_height(auto_checkpoint_path: &Path, startup_height: u32) -> Option<u32> {
-    let checkpoint_path = auto_checkpoint_path.join(format!("checkpoint_{startup_height}"));
+    let checkpoint_path = auto_checkpoint_path.join(checkpoint_dir_name(startup_height));
     checkpoint_path.is_dir().then_some(startup_height)
 }
 
@@ -75,7 +89,7 @@ pub(crate) fn spawn_auto_checkpoints<N: Network>(
             let auto_checkpoint_path = auto_checkpoint_path.clone();
             let block_tree_path = block_tree_path.clone();
             match task::spawn_blocking(move || {
-                let checkpoint_path = auto_checkpoint_path.join(format!("checkpoint_{current_height}"));
+                let checkpoint_path = auto_checkpoint_path.join(checkpoint_dir_name(current_height));
                 if let Err(e) = ledger.backup_database(&checkpoint_path) {
                     warn!("Couldn't automatically store a checkpoint at {}: {e}", checkpoint_path.display());
                     return false;
@@ -131,16 +145,9 @@ fn prune_auto_checkpoints(auto_checkpoint_path: &Path) {
             continue;
         }
 
-        // Recognize checkpoints by the "checkpoint_height" name.
-        let file_name = entry.file_name().into_string().unwrap(); // can't fail - we create Unicode filenames
-        let mut name_iter = file_name.split("_");
-        if name_iter.next() != Some("checkpoint") {
-            continue;
-        }
-        let Some(height) = name_iter.next() else {
-            continue;
-        };
-        let Ok(height) = u32::from_str(height) else {
+        // Skip directories that don't carry the exact name of an automatic checkpoint;
+        // the folder may hold directories that the node didn't create.
+        let Some(height) = checkpoint_dir_height(&entry.file_name()) else {
             continue;
         };
         existing_checkpoints.push((path, height));
@@ -160,8 +167,14 @@ fn prune_auto_checkpoints(auto_checkpoint_path: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::existing_startup_checkpoint_height;
-    use std::fs;
+    use super::{
+        MAX_AUTO_CHECKPOINTS,
+        checkpoint_dir_height,
+        checkpoint_dir_name,
+        existing_startup_checkpoint_height,
+        prune_auto_checkpoints,
+    };
+    use std::{ffi::OsStr, fs};
 
     #[test]
     fn seeds_last_checkpoint_height_when_startup_checkpoint_directory_exists() {
@@ -180,5 +193,71 @@ mod tests {
 
         let seeded_height = existing_startup_checkpoint_height(base_dir.path(), startup_height);
         assert_eq!(seeded_height, None);
+    }
+
+    #[test]
+    fn recognizes_only_exact_checkpoint_dir_names() {
+        assert_eq!(checkpoint_dir_height(OsStr::new("checkpoint_0")), Some(0));
+        assert_eq!(checkpoint_dir_height(OsStr::new("checkpoint_120000")), Some(120_000));
+        assert_eq!(checkpoint_dir_height(OsStr::new(&checkpoint_dir_name(u32::MAX))), Some(u32::MAX));
+
+        for name in [
+            "checkpoint_120000_keep",
+            "checkpoint_",
+            "checkpoint_abc",
+            "checkpoint_+5",
+            "checkpoint_007",
+            "checkpoints_5",
+            "checkpoint_4294967296",
+        ] {
+            assert_eq!(checkpoint_dir_height(OsStr::new(name)), None, "'{name}' must not be recognized");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn does_not_recognize_non_utf8_dir_names() {
+        use std::os::unix::ffi::OsStrExt;
+
+        assert_eq!(checkpoint_dir_height(OsStr::from_bytes(b"checkpoint_5\xff")), None);
+    }
+
+    #[test]
+    fn prunes_only_the_surplus_dirs_with_exact_checkpoint_names() {
+        let base_dir = tempfile::tempdir().unwrap();
+
+        let checkpoints: Vec<_> = (1..=MAX_AUTO_CHECKPOINTS as u32 + 1)
+            .map(|i| base_dir.path().join(checkpoint_dir_name(i * 1000)))
+            .collect();
+        for checkpoint in &checkpoints {
+            fs::create_dir(checkpoint).unwrap();
+        }
+
+        let renamed_checkpoint = base_dir.path().join("checkpoint_1_keep");
+        fs::create_dir(&renamed_checkpoint).unwrap();
+        let plain_file = base_dir.path().join("checkpoint_2");
+        fs::write(&plain_file, b"").unwrap();
+        // Some file systems (e.g. APFS) reject names that aren't valid UTF-8.
+        #[cfg(unix)]
+        let non_utf8_dir = {
+            use std::os::unix::ffi::OsStrExt;
+
+            let path = base_dir.path().join(OsStr::from_bytes(b"checkpoint_3\xff"));
+            fs::create_dir(&path).is_ok().then_some(path)
+        };
+
+        prune_auto_checkpoints(base_dir.path());
+
+        let (lowest_checkpoint, kept_checkpoints) = checkpoints.split_first().unwrap();
+        assert!(!lowest_checkpoint.exists());
+        for checkpoint in kept_checkpoints {
+            assert!(checkpoint.is_dir());
+        }
+        assert!(renamed_checkpoint.is_dir());
+        assert!(plain_file.is_file());
+        #[cfg(unix)]
+        if let Some(non_utf8_dir) = non_utf8_dir {
+            assert!(non_utf8_dir.is_dir());
+        }
     }
 }
