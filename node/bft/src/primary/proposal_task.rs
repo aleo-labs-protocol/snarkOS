@@ -94,6 +94,12 @@ impl<N: Network> ProposalTask<N> {
         });
     }
 
+    /// Returns a receiver that observes [`Self::signal`] (only used in unit tests).
+    #[cfg(test)]
+    pub(super) fn subscribe(&self) -> watch::Receiver<u64> {
+        self.inner.ready_round.subscribe()
+    }
+
     /// Runs the batch proposal loop. This is intended to be spawned as a long-running task.
     ///
     /// Each iteration waits for a round to be ready, proposes a batch, and waits for its
