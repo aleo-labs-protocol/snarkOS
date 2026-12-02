@@ -1215,7 +1215,10 @@ mod tests {
     #[cfg(shuttle)]
     mod shuttle_tests {
         use super::*;
-        use snarkos_utilities::{shuttle_test::check_async, time::sleep};
+        use snarkos_utilities::{
+            shuttle_test::{assert_occurred, check_async},
+            time::sleep,
+        };
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         /// The number of task orders that each test runs with each scheduler.
@@ -1281,8 +1284,8 @@ mod tests {
             });
 
             // Both orders must occur, or the test does not cover the race.
-            assert!(NUM_FETCHED.load(Ordering::Relaxed) > 0, "the response never came first");
-            assert!(NUM_TIMED_OUT.load(Ordering::Relaxed) > 0, "the timeout never came first");
+            assert_occurred(NUM_FETCHED.load(Ordering::Relaxed), "the response never came first");
+            assert_occurred(NUM_TIMED_OUT.load(Ordering::Relaxed), "the timeout never came first");
         }
 
         /// A second request for a transmission starts at the instant at which the response to the
@@ -1362,8 +1365,8 @@ mod tests {
             });
 
             // Both orders must occur, or the test does not cover the race.
-            assert!(NUM_FETCHED.load(Ordering::Relaxed) > 0, "the second request never came first");
-            assert!(NUM_SENT.load(Ordering::Relaxed) > 0, "the response never came first");
+            assert_occurred(NUM_FETCHED.load(Ordering::Relaxed), "the second request never came first");
+            assert_occurred(NUM_SENT.load(Ordering::Relaxed), "the response never came first");
         }
 
         #[test]

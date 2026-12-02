@@ -4319,8 +4319,8 @@ mod tests {
         use crate::helpers::init_primary_channels;
         use snarkos_utilities::{
             shuttle::future::block_on,
-            shuttle_test::{check, check_async},
-            time::sleep,
+            shuttle_test::{assert_occurred, check, check_async},
+            time::{Instant, sleep},
         };
         use std::{
             sync::atomic::{AtomicUsize, Ordering},
@@ -4454,10 +4454,13 @@ mod tests {
                     map_account_addresses(&primary, &accounts);
                     primary.workers()[0].process_unconfirmed_solution(solution_id, solution).await.unwrap();
                     let (sender, receiver) = init_primary_channels();
+                    let start = Instant::now();
                     primary.start_handlers(receiver);
 
-                    // The proposal task proposes the batch of round 1.
+                    // The proposal task proposes the batch of round 1. The delays of the callers
+                    // count from this instant.
                     primary.wait_for_proposal().await;
+                    assert_eq!(start.elapsed(), MIN_BATCH_DELAY);
                     let batch_id = primary.proposed_batch.read().as_proposal().unwrap().batch_id();
                     let signatures: Vec<_> = accounts
                         .iter()
@@ -4537,8 +4540,8 @@ mod tests {
         #[test]
         fn peers_answer_with_the_proposal() {
             let (num_certified, num_expired) = peers_answer_the_proposal(Duration::ZERO, Duration::ZERO);
-            assert!(num_certified > 0, "the signatures never came first");
-            assert!(num_expired > 0, "the certificates never came first");
+            assert_occurred(num_certified, "the signatures never came first");
+            assert_occurred(num_expired, "the certificates never came first");
         }
 
         /// The signatures and the certificates of the peers arrive at the instant at which the
@@ -4548,8 +4551,8 @@ mod tests {
             // The proposal task proposes `MIN_BATCH_DELAY` after the start of the round.
             let delay = MAX_BATCH_DELAY - MIN_BATCH_DELAY;
             let (num_certified, num_expired) = peers_answer_the_proposal(delay, delay);
-            assert!(num_certified > 0, "the signatures never came first");
-            assert!(num_expired > 0, "the certificates never came first");
+            assert_occurred(num_certified, "the signatures never came first");
+            assert_occurred(num_expired, "the certificates never came first");
         }
 
         /// The signatures and the certificates of the peers arrive at the instant at which the
@@ -4557,8 +4560,8 @@ mod tests {
         #[test]
         fn peers_answer_at_the_rebroadcast() {
             let (num_certified, num_expired) = peers_answer_the_proposal(MAX_BATCH_DELAY, MAX_BATCH_DELAY);
-            assert!(num_certified > 0, "the signatures never came first");
-            assert!(num_expired > 0, "the certificates never came first");
+            assert_occurred(num_certified, "the signatures never came first");
+            assert_occurred(num_expired, "the certificates never came first");
         }
 
         /// The primary has certified its batch. The certificates of the peers arrive at the
@@ -4616,8 +4619,8 @@ mod tests {
             });
 
             // Both orders must occur, or the two events are not at the same instant.
-            assert!(NUM_PROPOSED_FIRST.load(Ordering::Relaxed) > 0, "the proposal never came first");
-            assert!(NUM_CERTIFICATES_FIRST.load(Ordering::Relaxed) > 0, "the certificates never came first");
+            assert_occurred(NUM_PROPOSED_FIRST.load(Ordering::Relaxed), "the proposal never came first");
+            assert_occurred(NUM_CERTIFICATES_FIRST.load(Ordering::Relaxed), "the certificates never came first");
         }
     }
 }
