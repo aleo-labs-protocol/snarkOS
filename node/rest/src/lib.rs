@@ -1773,6 +1773,95 @@ mod route_tests {
         assert!(body.contains("No program history"), "{body}");
     }
 
+    #[tokio::test]
+    async fn program_history_routes_serve_recorded_values() {
+        use snarkvm::prelude::{Address, Identifier, Plaintext, ProgramID, Value};
+        type Recorded = Vec<Option<Value<CurrentNetwork>>>;
+
+        /// Selects the recorded programs and prepares the baseline at the ledger tip.
+        async fn record(
+            ledger: &Ledger<CurrentNetwork, ConsensusMemory<CurrentNetwork>>,
+            programs: Vec<ProgramID<CurrentNetwork>>,
+        ) {
+            let ledger = ledger.clone();
+            tokio::task::spawn_blocking(move || {
+                let store = ledger.vm().finalize_store();
+                store.configure_history(programs, false).unwrap();
+                store.prepare_history_baseline(ledger.latest_height()).unwrap();
+            })
+            .await
+            .expect("the ledger task panicked");
+        }
+
+        let (ledger, private_key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        let credits = ProgramID::<CurrentNetwork>::from_str("credits.aleo").unwrap();
+        let mapping = Identifier::<CurrentNetwork>::from_str("bonded").unwrap();
+        let key = Plaintext::<CurrentNetwork>::from_str(&Address::try_from(&private_key).unwrap().to_string()).unwrap();
+        // The latest value of the key, which is its value at the latest height.
+        let latest = |recorded: &mut Recorded| {
+            recorded.push(ledger.vm().finalize_store().get_value_confirmed(credits, mapping, &key).unwrap());
+        };
+
+        // Record blocks 0 and 1, skip block 2, then record blocks 3 and 4.
+        let mut recorded = Recorded::new();
+        record(&ledger, vec![credits]).await;
+        latest(&mut recorded);
+        advance(&ledger, &private_key, vec![]).await;
+        latest(&mut recorded);
+        record(&ledger, vec![]).await;
+        advance(&ledger, &private_key, vec![]).await;
+        latest(&mut recorded);
+        advance(&ledger, &private_key, vec![]).await;
+        record(&ledger, vec![credits]).await;
+        latest(&mut recorded);
+        advance(&ledger, &private_key, vec![]).await;
+        latest(&mut recorded);
+        assert!(recorded.iter().all(Option::is_some), "the genesis committee member is bonded");
+        assert_ne!(recorded[0], recorded[1], "a block reward changes the bonded amount");
+
+        let (status, body) = get(&rest, "/program/credits.aleo/history/ranges").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, "[[0,1],[3,4]]");
+
+        for height in [0, 1, 3, 4] {
+            let (status, body) =
+                get(&rest, &format!("/program/credits.aleo/mapping/bonded/{key}/history/{height}")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body, serde_json::to_string(&recorded[height]).unwrap(), "block {height}");
+        }
+
+        // A covered height answers `null` for a key that the mapping does not hold.
+        let absent = Address::<CurrentNetwork>::try_from(&PrivateKey::new(&mut TestRng::default()).unwrap()).unwrap();
+        let (status, body) = get(&rest, &format!("/program/credits.aleo/mapping/bonded/{absent}/history/1")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, "null");
+
+        // The batch route keeps the order and the spelling of the requested keys.
+        let (status, body) =
+            get(&rest, &format!("/program/credits.aleo/mapping/bonded/history/1?keys={absent},{key}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let expected = serde_json::json!([
+            { "key": absent.to_string(), "value": null },
+            { "key": key.to_string(), "value": recorded[1] },
+        ]);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), expected);
+
+        // Block 2 was not recorded.
+        for uri in [
+            format!("/program/credits.aleo/mapping/bonded/{key}/history/2"),
+            format!("/program/credits.aleo/mapping/bonded/history/2?keys={key}"),
+        ] {
+            let (status, body) = get(&rest, &uri).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert!(body.contains("No program history"), "{body}");
+        }
+
+        let (status, body) = get(&rest, &format!("/program/credits.aleo/mapping/absent/{key}/history/1")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("No mapping"), "{body}");
+    }
+
     /// The routes of the removed `history` feature, in history compatibility mode.
     mod history_compat {
         use super::*;
