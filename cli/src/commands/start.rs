@@ -31,7 +31,7 @@ use snarkos_node::{
 use snarkos_utilities::{DevHotswapConfig, NodeDataDir, SignalHandler, jwt_secret_file, node_data};
 
 use snarkvm::{
-    algorithms::msm::{BUCKET_MIN_BASES_VAR, BucketMinBasesSource, VariableBase},
+    algorithms::msm::{BUCKET_MIN_BASES_VAR, MinBasesConfigSource, VariableBase},
     console::{
         account::{Address, PrivateKey},
         algorithms::Hash,
@@ -441,12 +441,11 @@ impl Start {
             );
         }
 
-        // snarkVM reads the MSM bucket cutoff once, at the first call, and replaces an invalid value with the default.
-        // Keep this call before anything that can verify a proof, so that an invalid value stops the node.
-        let (min_bases, source) = VariableBase::bucket_min_bases();
-        let raw = std::env::var_os(BUCKET_MIN_BASES_VAR);
-        let msm_bucket_cutoff = describe_msm_bucket_cutoff(min_bases, source, raw.as_deref())?;
-        info!("{msm_bucket_cutoff}");
+        // snarkVM reads each MSM cutoff once, at the first call, and replaces an invalid value with the default.
+        // Keep these calls before anything that can prove or verify, so that an invalid value stops the node.
+        log_msm_cutoff("bucket", BUCKET_MIN_BASES_VAR, VariableBase::bucket_min_bases())?;
+        #[cfg(feature = "cuda")]
+        log_msm_cutoff("CUDA", snarkvm::algorithms::msm::CUDA_MIN_BASES_VAR, VariableBase::cuda_min_bases())?;
 
         // Initialize the runtime.
         let runtime = Self::runtime();
@@ -1353,16 +1352,30 @@ fn load_or_compute_genesis<N: Network>(
     Ok(block)
 }
 
-/// Returns the log line for the MSM bucket cutoff `min_bases` from `source`, or an error if `source` is
-/// `InvalidEnvironment`. `raw` is the value of `BUCKET_MIN_BASES_VAR`, which the error quotes.
-fn describe_msm_bucket_cutoff(min_bases: usize, source: BucketMinBasesSource, raw: Option<&OsStr>) -> Result<String> {
+/// Logs the MSM cutoff `name` that snarkVM resolved from the environment variable `var`, or returns an
+/// error if its value is invalid.
+fn log_msm_cutoff(name: &str, var: &str, (min_bases, source): (usize, MinBasesConfigSource)) -> Result<()> {
+    let raw = std::env::var_os(var);
+    let line = describe_msm_cutoff(name, var, min_bases, source, raw.as_deref())?;
+    info!("{line}");
+    Ok(())
+}
+
+/// Returns the log line for the MSM cutoff `name`, which is `min_bases` from `source`, or an error if
+/// `source` is `InvalidEnvironment`. `raw` is the value of the environment variable `var`, which the error
+/// quotes.
+fn describe_msm_cutoff(
+    name: &str,
+    var: &str,
+    min_bases: usize,
+    source: MinBasesConfigSource,
+    raw: Option<&OsStr>,
+) -> Result<String> {
     match source {
-        BucketMinBasesSource::Default => Ok(format!("MSM bucket cutoff: {min_bases} bases (default)")),
-        BucketMinBasesSource::Environment => {
-            Ok(format!("MSM bucket cutoff: {min_bases} bases ({BUCKET_MIN_BASES_VAR})"))
-        }
-        BucketMinBasesSource::InvalidEnvironment => bail!(
-            "{BUCKET_MIN_BASES_VAR} is set to {:?}, which is not a decimal number of bases from 0 to 2^{} - 1",
+        MinBasesConfigSource::Default => Ok(format!("MSM {name} cutoff: {min_bases} bases (default)")),
+        MinBasesConfigSource::Environment => Ok(format!("MSM {name} cutoff: {min_bases} bases ({var})")),
+        MinBasesConfigSource::InvalidEnvironment => bail!(
+            "{var} is set to {:?}, which is not a decimal number of bases from 0 to 2^{} - 1",
             raw.unwrap_or_default(),
             usize::BITS
         ),
@@ -2105,16 +2118,22 @@ mod tests {
     }
 
     #[test]
-    fn test_describe_msm_bucket_cutoff() -> Result<()> {
-        let default = describe_msm_bucket_cutoff(4096, BucketMinBasesSource::Default, None)?;
-        assert_eq!(default, "MSM bucket cutoff: 4096 bases (default)");
-        let empty = describe_msm_bucket_cutoff(64, BucketMinBasesSource::Default, Some(OsStr::new("")))?;
-        assert_eq!(empty, "MSM bucket cutoff: 64 bases (default)");
+    fn test_describe_msm_cutoff() -> Result<()> {
+        const VAR: &str = "SNARKVM_MSM_BUCKET_MIN_BASES";
+        let describe = |min_bases, source, raw: Option<&str>| {
+            describe_msm_cutoff("bucket", VAR, min_bases, source, raw.map(OsStr::new))
+        };
+        assert_eq!(describe(4096, MinBasesConfigSource::Default, None)?, "MSM bucket cutoff: 4096 bases (default)");
+        assert_eq!(describe(64, MinBasesConfigSource::Default, Some(""))?, "MSM bucket cutoff: 64 bases (default)");
+        assert_eq!(
+            describe(768, MinBasesConfigSource::Environment, Some("768"))?,
+            "MSM bucket cutoff: 768 bases (SNARKVM_MSM_BUCKET_MIN_BASES)"
+        );
+        let cuda =
+            describe_msm_cutoff("CUDA", "SNARKVM_MSM_CUDA_MIN_BASES", 8192, MinBasesConfigSource::Environment, None)?;
+        assert_eq!(cuda, "MSM CUDA cutoff: 8192 bases (SNARKVM_MSM_CUDA_MIN_BASES)");
 
-        let environment = describe_msm_bucket_cutoff(768, BucketMinBasesSource::Environment, Some(OsStr::new("768")))?;
-        assert_eq!(environment, "MSM bucket cutoff: 768 bases (SNARKVM_MSM_BUCKET_MIN_BASES)");
-
-        let error = describe_msm_bucket_cutoff(4096, BucketMinBasesSource::InvalidEnvironment, Some(OsStr::new("abc")))
+        let error = describe(4096, MinBasesConfigSource::InvalidEnvironment, Some("abc"))
             .expect_err("an invalid value must stop the node");
         assert_eq!(
             error.to_string(),
@@ -2128,16 +2147,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_describe_msm_bucket_cutoff_not_utf8() {
+    fn test_describe_msm_cutoff_not_utf8() {
         use std::os::unix::ffi::OsStrExt;
 
         let raw = OsStr::from_bytes(b"12\xff");
-        let error = describe_msm_bucket_cutoff(64, BucketMinBasesSource::InvalidEnvironment, Some(raw))
-            .expect_err("an invalid value must stop the node");
+        let error = describe_msm_cutoff(
+            "CUDA",
+            "SNARKVM_MSM_CUDA_MIN_BASES",
+            4096,
+            MinBasesConfigSource::InvalidEnvironment,
+            Some(raw),
+        )
+        .expect_err("an invalid value must stop the node");
         assert_eq!(
             error.to_string(),
             format!(
-                "SNARKVM_MSM_BUCKET_MIN_BASES is set to \"12\\xFF\", which is not a decimal number of bases from 0 to 2^{} - 1",
+                "SNARKVM_MSM_CUDA_MIN_BASES is set to \"12\\xFF\", which is not a decimal number of bases from 0 to 2^{} - 1",
                 usize::BITS
             )
         );
