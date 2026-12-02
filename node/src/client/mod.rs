@@ -179,11 +179,12 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
         if let Some(warning) = warning {
             warn!("{warning}");
         }
-        ledger
-            .vm()
-            .finalize_store()
-            .prepare_history_baseline(ledger.latest_height())
-            .with_context(|| "Failed to prepare program history")?;
+        // The baseline copies every mapping value of each newly covered program.
+        {
+            let ledger = ledger.clone();
+            spawn_blocking!(ledger.vm().finalize_store().prepare_history_baseline(ledger.latest_height()))
+        }
+        .with_context(|| "Failed to prepare program history")?;
 
         // Initialize the ledger service.
         let ledger_service = Arc::new(CoreLedgerService::<N, C>::new(ledger.clone(), signal_handler.clone()));
