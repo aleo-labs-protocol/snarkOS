@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use crate::{
+    AuthorityRetention,
     BootstrapClient,
     Client,
     Prover,
@@ -96,6 +97,7 @@ impl<N: Network> Node<N> {
         history_api_url: Option<String>,
         history_json: bool,
         allow_history_change: bool,
+        authority_retention: AuthorityRetention,
         account: Account<N>,
         trusted_peers: &[SocketAddr],
         trusted_validators: &[SocketAddr],
@@ -121,6 +123,7 @@ impl<N: Network> Node<N> {
                 history_api_url,
                 history_json,
                 allow_history_change,
+                authority_retention,
                 account,
                 trusted_peers,
                 trusted_validators,
@@ -192,6 +195,7 @@ impl<N: Network> Node<N> {
         history_programs: Vec<ProgramID<N>>,
         archival: bool,
         allow_history_change: bool,
+        authority_retention: AuthorityRetention,
         account: Account<N>,
         trusted_peers: &[SocketAddr],
         genesis: Block<N>,
@@ -214,6 +218,7 @@ impl<N: Network> Node<N> {
                 history_programs,
                 archival,
                 allow_history_change,
+                authority_retention,
                 account,
                 trusted_peers,
                 genesis,
@@ -314,6 +319,38 @@ impl<N: Network> Node<N> {
             Self::Prover(prover) => prover.router().peer_pool(),
             Self::Client(client) => client.router().peer_pool(),
             Self::BootstrapClient(client) => client.peer_pool(),
+        }
+    }
+
+    /// Marks the given listener address as a trusted peer of the router.
+    /// A bootstrap client does not use trusted peers, so it ignores the address.
+    pub fn add_trusted_peer(&self, listener_addr: SocketAddr) {
+        match self {
+            Self::Validator(validator) => validator.router().add_trusted_peer(listener_addr),
+            Self::Prover(prover) => prover.router().add_trusted_peer(listener_addr),
+            Self::Client(client) => client.router().add_trusted_peer(listener_addr),
+            Self::BootstrapClient(_) => {}
+        }
+    }
+
+    /// Marks the given listener address as a trusted validator.
+    /// Only a validator connects to other validators, so other node types ignore the address.
+    pub fn add_trusted_validator(&self, listener_addr: SocketAddr) {
+        if let Self::Validator(validator) = self {
+            validator.add_trusted_validator(listener_addr);
+        }
+    }
+
+    /// Spawns a long-running task, which the node aborts when it shuts down.
+    /// A bootstrap client does not track its tasks, so the task runs until the process exits.
+    pub fn spawn<T: Future<Output = ()> + Send + 'static>(&self, future: T) {
+        match self {
+            Self::Validator(validator) => validator.spawn(future),
+            Self::Prover(prover) => prover.router().spawn(future),
+            Self::Client(client) => client.spawn(future),
+            Self::BootstrapClient(_) => {
+                tokio::spawn(future);
+            }
         }
     }
 

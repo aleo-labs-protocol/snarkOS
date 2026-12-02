@@ -121,6 +121,16 @@ function log_lines_since() {
   ' "$log_file"
 }
 
+# Succeeds if the log file has an ERROR line that matches the extended regex, at or after the
+# given Unix epoch timestamp. Prints the matching lines.
+function log_has_error_since() {
+  local log_file=$1
+  local since_epoch=$2
+  local pattern=$3
+
+  log_lines_since "$log_file" "$since_epoch" | grep -E "ERROR.*($pattern)"
+}
+
 # Determine network name based on network_id
 function get_network_name() {
   local network_id=$1
@@ -810,6 +820,13 @@ function compute_throughput {
 ######################################################################
 # Helper functions to download and build latest stable snarkOS release
 ######################################################################
+
+# A node on the release binary that is catching up can log one of these ERRORs when block sync
+# races with the primary storing the same certificate, or with garbage collection. The node retries
+# and recovers. The current binary skips such a certificate and must not log the ERROR.
+# TODO Remove once the latest release contains #4788.
+# shellcheck disable=SC2034
+RELEASE_CERTIFICATE_SYNC_RACE_ERROR="Failed to insert certificate '[0-9]+\\.\\.' from block [0-9]+ — Certificate (with this author in round [0-9]+ is already in storage|round [0-9]+ already exists in storage|round [0-9]+ is at or below the GC round [0-9]+)"
 
 # Release binary will be installed here via `cargo install --root`.
 SNARKOS_RELEASE_DIR="${SNARKOS_RELEASE_DIR:-$PWD/.ci/release-snarkos}"

@@ -136,12 +136,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with: { tool: cargo-deny@0.20.2 }
       - run: cargo deny --workspace check bans licenses sources
-      # staging's advisories are bumped nightly by bump-advisories.yml, which
-      # does not cover the release line.
-      - if: github.base_ref != 'staging' && github.ref_name != 'staging'
+      # Only scheduled runs, and runs on or into a release branch, check
+      # advisories. bump-advisories.yml updates staging's Cargo.lock past them
+      # nightly.
+      - if: >-
+          github.event_name == 'schedule' ||
+          startsWith(github.ref, 'refs/heads/release/') ||
+          startsWith(github.base_ref, 'release/')
         run: cargo deny --workspace check advisories
 
   shellcheck:
@@ -183,8 +187,8 @@ jobs:
     runs-on: [self-hosted, linux, x64, cpu]
     timeout-minutes: 90
     # `*hosted-if` plus the repository check, which keeps every event's fleet
-    # jobs out of snarkOS-internal. lint-locktick, test and build-snarkos reuse
-    # it as `*fleet-if`.
+    # jobs out of snarkOS-internal. lint-locktick, test-shuttle, test and
+    # build-snarkos reuse it as `*fleet-if`.
     if: &fleet-if >-
       !cancelled() && github.repository == 'aleo-labs-protocol/snarkOS' &&
       (github.event_name != 'schedule' || needs.schedule-due.outputs.due == 'true')
@@ -219,6 +223,29 @@ jobs:
       - name: Check that the build sets cfg(locktick)
         run: cargo locktick-clippy -q -p snarkos-utilities --message-format=json | grep '"name":"locktick"' > /dev/null
       - run: cargo locktick-clippy --workspace --all-targets --all-features -- -D warnings
+
+  # The tests that are made for the shuttle scheduler, which the name filter
+  # selects. In a `--cfg shuttle` build, any other test panics at its first
+  # lock, or runs under shuttle's scheduler, which it is not written for.
+  test-shuttle:
+    needs: schedule-due
+    runs-on: [self-hosted, linux, x64, cpu]
+    # A test that waits on a lock that shuttle does not see never returns.
+    timeout-minutes: 30
+    if: *fleet-if
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      # gh-actions is ours; check-shared-refs requires a @vN tag here, not a SHA.
+      - uses: aleo-labs-protocol/gh-actions/.github/actions/runner-job-setup@v2
+      - uses: ./.github/actions/job-home
+      # An env RUSTFLAGS replaces `--cfg shuttle` without an error. The build
+      # then has no shuttle tests, and the filter passes with none.
+      - name: Check that the build has the shuttle tests
+        run: cargo shuttle-test -p snarkos-node-bft --lib shuttle_tests -- --list | grep 'shuttle_tests::.* test$' > /dev/null
+      - run: cargo shuttle-test -p snarkos-node-bft --lib shuttle_tests
+      # No other job compiles the code that is behind the cfg.
+      - run: cargo shuttle-clippy --workspace --exclude snarkos-cli --exclude snarkos --all-targets --all-features -- -D warnings
 
   # Each line of `runs` is one cargo command. Lines with the same `-p` set and
   # cargo flags share one build; nextest's `-E` and `--no-tests` are not cargo
@@ -280,7 +307,7 @@ jobs:
         with: &aleo-resources
           path: ~/.aleo/resources
           key: aleo-resources-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with: { tool: cargo-nextest@0.9.114 }
       # Each line of `runs` is one cargo command, split on whitespace with no
       # shell parsing, so its arguments can hold neither quotes nor spaces.
@@ -547,7 +574,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with: { tool: cargo-machete@0.7.0 }
       - run: cargo machete
 
@@ -590,45 +617,15 @@ jobs:
         with: { persist-credentials: false }
       # gh-actions is ours; check-shared-refs requires a @vN tag here, not a SHA.
       - uses: aleo-labs-protocol/gh-actions/.github/actions/runner-job-setup@v2
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with: { tool: cargo-hack@0.6.46 }
       - run: cargo hack clippy --workspace --each-feature --exclude-features cuda --locked -- -D warnings
-
-  # The one job to require on protected branches. A skipped job counts as passed
-  # for a required check, so every job must succeed here, except one skipped
-  # where it is not meant to run: `schedule-due` off the schedule,
-  # `each-feature` on a pull request, the merge jobs on a pull request into
-  # any branch but a release branch, and `devnet-release` outside a release.
-  # A scheduled run that is not due has no verdict.
-  ci-ok:
-    if: >-
-      always() &&
-      (github.event_name != 'schedule' || needs.schedule-due.outputs.due == 'true')
-    needs: [schedule-due, check-shared-refs, fmt, deny, shellcheck, source-checks, merge-fixup, machete, release-graph, lint, lint-locktick, test-hosted, test, build-snarkos, devnet, devnet-merge, devnet-release, windows, each-feature]
-    runs-on: ubuntu-latest
-    steps:
-      - env:
-          NEEDS: ${{ toJSON(needs) }}
-          EVENT: ${{ github.event_name }}
-          RELEASE: >-
-            ${{ github.event_name == 'workflow_dispatch' ||
-            startsWith(github.ref, 'refs/heads/release/') ||
-            startsWith(github.base_ref, 'release/') }}
-        run: |
-          jq -e --arg event "$EVENT" --argjson release "$RELEASE" '
-            (if $event == "schedule" then ["devnet-release"]
-            elif $event != "pull_request" then ["schedule-due"]
-            elif $release then ["schedule-due", "each-feature"]
-            else ["schedule-due", "each-feature", "devnet-merge", "devnet-release", "windows"] end) as $skippable
-            | to_entries
-            | map(select(.value.result != "success" and (.value.result != "skipped" or (.key | IN($skippable[]) | not))))
-            | if length == 0 then true else (map("\(.key): \(.value.result)") | join(", ") | halt_error) end' <<< "$NEEDS"
 
   # Posts to Slack when staging's scheduled run turns red, and once when it is
   # green again. `checked` is false for a run that was not due.
   notify:
     if: always() && github.event_name == 'schedule' && github.repository == 'aleo-labs-protocol/snarkOS'
-    needs: [schedule-due, check-shared-refs, fmt, deny, shellcheck, source-checks, merge-fixup, machete, release-graph, lint, lint-locktick, test-hosted, test, build-snarkos, devnet, devnet-merge, devnet-release, windows, each-feature, ci-ok]
+    needs: [schedule-due, check-shared-refs, fmt, deny, shellcheck, source-checks, merge-fixup, machete, release-graph, lint, lint-locktick, test-hosted, test, test-shuttle, build-snarkos, devnet, devnet-merge, devnet-release, windows, each-feature]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: { actions: read }

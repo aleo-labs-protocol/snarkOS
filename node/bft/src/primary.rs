@@ -75,7 +75,7 @@ use snarkvm::{
         narwhal::{BatchCertificate, BatchHeader, Data, Transmission, TransmissionID},
         puzzle::{Solution, SolutionID},
     },
-    prelude::{Signature, committee::Committee},
+    prelude::Signature,
     utilities::flatten_error,
 };
 
@@ -88,7 +88,7 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, Weak},
     time::Instant,
 };
 use tokio::{sync::Notify, task::JoinHandle};
@@ -163,7 +163,8 @@ pub struct Primary<N: Network> {
     workers: Arc<OnceLock<Vec<Worker<N>>>>,
 
     /// The primary callback (used by [`BFT`]).
-    primary_callback: Arc<CallbackHandle<Arc<dyn PrimaryCallback<N>>>>,
+    /// Held weakly, as the callback owns a clone of this primary.
+    primary_callback: Arc<CallbackHandle<Weak<dyn PrimaryCallback<N>>>>,
 
     /// The batch proposal, if the primary is currently proposing a batch.
     proposed_batch: Arc<ProposedBatch<N>>,
@@ -309,8 +310,8 @@ impl<N: Network> Primary<N> {
     pub async fn run(
         &self,
         ping: Option<Arc<Ping<N>>>,
-        primary_callback: Option<Arc<dyn PrimaryCallback<N>>>,
-        sync_callback: Option<Arc<dyn SyncCallback<N>>>,
+        primary_callback: Option<Weak<dyn PrimaryCallback<N>>>,
+        sync_callback: Option<Weak<dyn SyncCallback<N>>>,
         primary_sender: PrimarySender<N>,
         primary_receiver: PrimaryReceiver<N>,
     ) -> Result<()> {
@@ -604,7 +605,7 @@ impl<N: Network> proposal_task::BatchPropose for Primary<N> {
         // Ensure the primary has not proposed a batch for this round before.
         if self.storage.contains_certificate_in_round_from(round, self.gateway.account().address()) {
             // If a BFT sender was provided, attempt to advance the current round.
-            if let Some(cb) = &*self.primary_callback.get_ref() {
+            if let Some(cb) = self.primary_callback.upgrade() {
                 match cb.try_advance_to_next_round(self.current_round()) {
                     true => (), // continue,
                     false => return Ok(false),
@@ -1314,11 +1315,11 @@ impl<N: Network> Primary<N> {
 
         info!("Quorum threshold reached - Preparing to certify our batch for round {}...", proposal.round());
 
-        // Retrieve the committee lookback for the round.
-        let committee_lookback = self.ledger.get_committee_lookback_for_round(proposal.round())?;
         // Store the certified batch and broadcast it to all validators.
-        // If there was an error storing the certificate, reinsert the transmissions back into the ready queue.
-        if let Err(e) = self.store_and_broadcast_certificate(&proposal, &committee_lookback).await {
+        if let Err(e) = self.store_and_broadcast_certificate(&proposal).await {
+            // Clear `Certified` if it still holds this batch, as `propose_batch` does not run while it is set.
+            let batch_id = proposal.batch_id();
+            self.take_proposed_batch_if(|state| matches!(state, ProposedBatchState::Certified(id) if *id == batch_id));
             // Reinsert the transmissions back into the ready queue for the next proposal.
             self.reinsert_transmissions_into_workers(proposal.into_transmissions())?;
             return Err(e);
@@ -1730,28 +1731,18 @@ impl<N: Network> Primary<N> {
     }
 
     /// Checks if the proposed batch is expired, and clears the proposed batch if it has expired.
-    ///
-    /// The proposal is inspected and cleared under a single write lock, so that the proposal which
-    /// is discarded is exactly the one that was found to be expired.
     fn check_proposed_batch_for_expiration(&self) -> Result<()> {
-        // Read the current round before taking the lock below, so that no other lock is acquired
-        // while it is held. The round only ever increases, so reading it early is conservative: at
-        // worst a proposal that just expired is left for the next call to clear.
+        // Read the current round before taking the lock in `take_proposed_batch_if`, so that no
+        // other lock is acquired while it is held. The round only ever increases, so reading it early
+        // is conservative: at worst a proposal that just expired is left for the next call to clear.
         let current_round = self.current_round();
 
-        // Take the proposed batch only if it has expired; taking it leaves the state cleared.
         // A batch being certified is not considered expired.
-        let expired = {
-            let mut proposed_batch = self.proposed_batch.write();
-            let is_expired = matches!(
-                &*proposed_batch,
-                ProposedBatchState::Certifying(proposal) if proposal.round() < current_round
-            );
-            is_expired.then(|| std::mem::take(&mut *proposed_batch))
-        };
+        let expired = self.take_proposed_batch_if(
+            |state| matches!(state, ProposedBatchState::Certifying(proposal) if proposal.round() < current_round),
+        );
 
-        // Reinsert the transmissions once the lock above has been released, since this acquires the
-        // workers' locks in turn.
+        // The lock is released at this point, which matters since reinserting acquires the workers' locks.
         if let Some(ProposedBatchState::Certifying(proposal)) = expired {
             debug!("Cleared expired proposal for round {}", proposal.round());
             self.reinsert_transmissions_into_workers(proposal.into_transmissions())?;
@@ -1759,8 +1750,28 @@ impl<N: Network> Primary<N> {
         Ok(())
     }
 
+    /// Takes the proposed batch if `should_take` holds for it, leaving the state cleared.
+    ///
+    /// The state is inspected and taken under a single write lock, so that the state which is
+    /// taken is exactly the one that `should_take` accepted.
+    fn take_proposed_batch_if(
+        &self,
+        should_take: impl FnOnce(&ProposedBatchState<N>) -> bool,
+    ) -> Option<ProposedBatchState<N>> {
+        let mut proposed_batch = self.proposed_batch.write();
+        should_take(&proposed_batch).then(|| std::mem::take(&mut *proposed_batch))
+    }
+
     /// Increments to the next round.
     async fn try_increment_to_the_next_round(&self, next_round: u64) -> Result<()> {
+        let callback = match self.primary_callback.get().map(|cb| cb.upgrade()) {
+            // No BFT callback was set (the Narwhal case).
+            None => None,
+            // A BFT callback was set and the BFT is gone, so the node is exiting: do nothing.
+            Some(None) => return Ok(()),
+            Some(callback) => callback,
+        };
+
         // If the next round is within GC range, then iterate to the penultimate round.
         if self.current_round() + self.storage.max_gc_rounds() >= next_round {
             let mut fast_forward_round = self.current_round();
@@ -1768,8 +1779,13 @@ impl<N: Network> Primary<N> {
             while fast_forward_round < next_round.saturating_sub(1) {
                 // Update to the next round in storage.
                 fast_forward_round = self.storage.increment_to_next_round(fast_forward_round)?;
-                // Clear the proposed batch.
-                *self.proposed_batch.write() = ProposedBatchState::None;
+            }
+            // Clear a proposal for a round that has now passed.
+            if let Err(err) = self
+                .check_proposed_batch_for_expiration()
+                .with_context(|| "Failed to clear the expired proposal while fast-forwarding")
+            {
+                error!("{}", flatten_error(&err));
             }
         }
 
@@ -1778,7 +1794,7 @@ impl<N: Network> Primary<N> {
         // Attempt to advance to the next round.
         if current_round < next_round {
             // If a BFT sender was provided, send the current round to the BFT.
-            let is_ready = if let Some(cb) = self.primary_callback.get() {
+            let is_ready = if let Some(cb) = callback {
                 cb.try_advance_to_next_round(current_round)
             }
             // Otherwise, handle the Narwhal case.
@@ -1871,9 +1887,11 @@ impl<N: Network> Primary<N> {
     }
 
     /// Stores the certified batch and broadcasts it to all validators, returning the certificate.
-    async fn store_and_broadcast_certificate(&self, proposal: &Proposal<N>, committee: &Committee<N>) -> Result<()> {
+    async fn store_and_broadcast_certificate(&self, proposal: &Proposal<N>) -> Result<()> {
+        // Retrieve the committee lookback for the round.
+        let committee_lookback = self.ledger.get_committee_lookback_for_round(proposal.round())?;
         // Create the batch certificate and transmissions.
-        let (certificate, transmissions) = tokio::task::block_in_place(|| proposal.to_certificate(committee))?;
+        let (certificate, transmissions) = crate::block_in_place(|| proposal.to_certificate(&committee_lookback))?;
 
         // Convert the transmissions into a HashMap.
         // Note: Do not change the `Proposal` to use a HashMap. The ordering there is necessary for safety.
@@ -1891,14 +1909,15 @@ impl<N: Network> Primary<N> {
         .await??;
         debug!("Stored a batch certificate for round {}", certificate.round());
         // The batch is now in storage, so late-arriving signatures can find it via contains_batch.
-        // Transition from Certified back to None.
-        *self.proposed_batch.write() = ProposedBatchState::None;
+        // Transition from Certified back to None, unless the state already holds a newer proposal.
+        let batch_id = proposal.batch_id();
+        self.take_proposed_batch_if(|state| matches!(state, ProposedBatchState::Certified(id) if *id == batch_id));
 
         // Broadcast the certified batch to all validators.
         self.gateway.broadcast(Event::BatchCertified(certificate.clone().into()));
 
         // If a BFT sender was provided, send the certificate to the BFT.
-        if let Some(cb) = self.primary_callback.get() {
+        if let Some(cb) = self.primary_callback.upgrade() {
             // Await the callback to continue.
             cb.add_new_certificate(certificate).await.with_context(|| {
                 format!("Failed to insert our newly certified batch for round {round} into the DAG")
@@ -1996,7 +2015,7 @@ impl<N: Network> Primary<N> {
 
         debug!("Stored a batch certificate for round {batch_round} from '{peer_ip}'");
         // If a BFT sender was provided, send the round and certificate to the BFT.
-        if let Some(cb) = self.primary_callback.get() {
+        if let Some(cb) = self.primary_callback.upgrade() {
             cb.add_new_certificate(certificate).await.with_context(|| "Failed to update the DAG from sync")?;
         }
         // Wake the round-increment task to re-check quorum.
@@ -2227,6 +2246,10 @@ impl<N: Network> Primary<N> {
 
     /// Shuts down the primary.
     pub async fn shut_down(&self) {
+        // A primary that never ran (no workers) has nothing to stop or persist.
+        if self.workers.get().is_none() {
+            return;
+        }
         info!("Shutting down the primary...");
         // Remove the callback.
         self.primary_callback.clear();
@@ -2264,13 +2287,22 @@ impl<N: Network> Primary<N> {
 #[cfg(test)]
 mod tests {
     use super::{proposal_task::BatchPropose as _, *};
-    use crate::test_helpers::sample_transaction;
+    use crate::{
+        BFT,
+        helpers::init_primary_channels,
+        test_helpers::{sample_genesis_block, sample_transaction},
+    };
 
-    use snarkos_node_bft_ledger_service::MockLedgerService;
+    use snarkos_node_bft_ledger_service::{CoreLedgerService, MockLedgerService};
     use snarkos_node_bft_storage_service::BFTMemoryService;
     use snarkos_node_sync::BlockSync;
+    use snarkos_utilities::SimpleStoppable;
     use snarkvm::{
-        ledger::committee::{Committee, MIN_VALIDATOR_STAKE},
+        ledger::{
+            Ledger,
+            committee::{Committee, MIN_VALIDATOR_STAKE},
+            store::{StorageMode, helpers::memory::ConsensusMemory},
+        },
         prelude::{Address, Signature},
     };
 
@@ -3042,6 +3074,92 @@ mod tests {
         }
     }
 
+    /// Fast-forwarding several rounds clears a pending proposal and returns its transmissions to the workers.
+    #[test_log::test(tokio::test)]
+    async fn test_fast_forward_reinserts_proposed_batch() {
+        let mut rng = TestRng::default();
+        let (primary, accounts) = primary_without_handlers(&mut rng);
+
+        // Propose a batch for the current round.
+        let round = 3;
+        let previous_certificates = store_certificate_chain(&primary, &accounts, round, &mut rng);
+        let proposal = create_test_proposal(
+            &accounts[0].1,
+            primary.ledger.current_committee().unwrap(),
+            round,
+            previous_certificates,
+            now(),
+            1,
+            &mut rng,
+        );
+        let transmission_ids: Vec<_> = proposal.transmissions().keys().copied().collect();
+        assert!(!transmission_ids.is_empty());
+        *primary.proposed_batch.write() = ProposedBatchState::Certifying(Box::new(proposal));
+
+        // Fast-forward past the proposal's round.
+        let next_round = round + 3;
+        primary.try_increment_to_the_next_round(next_round).await.unwrap();
+        assert_eq!(primary.current_round(), next_round);
+
+        // The proposal is cleared and its transmissions are back in the ready queue.
+        assert!(primary.proposed_batch.read().is_none());
+        let ready = primary.workers()[0].transmission_ids();
+        for transmission_id in transmission_ids {
+            assert!(ready.contains(&transmission_id));
+        }
+    }
+
+    /// Fast-forwarding keeps a proposal for a round that has not been reached yet, such as one
+    /// restored from the proposal cache. Peers that signed it reject a different batch for that round.
+    #[test_log::test(tokio::test)]
+    async fn test_fast_forward_keeps_proposal_for_later_round() {
+        let mut rng = TestRng::default();
+        let (primary, accounts) = primary_without_handlers(&mut rng);
+
+        // Propose a batch for a round ahead of storage.
+        let round = 3;
+        let previous_certificates = store_certificate_chain(&primary, &accounts, round, &mut rng);
+        let proposal = create_test_proposal(
+            primary.gateway.account(),
+            primary.ledger.current_committee().unwrap(),
+            round + 3,
+            previous_certificates,
+            now(),
+            1,
+            &mut rng,
+        );
+        let batch_id = proposal.batch_id();
+        *primary.proposed_batch.write() = ProposedBatchState::Certifying(Box::new(proposal));
+
+        // Fast-forward to a round below the proposal's round.
+        let next_round = round + 2;
+        primary.try_increment_to_the_next_round(next_round).await.unwrap();
+        assert_eq!(primary.current_round(), next_round);
+
+        // The proposal is left in place.
+        assert_eq!(primary.proposed_batch.read().as_proposal().unwrap().batch_id(), batch_id);
+    }
+
+    /// Fast-forwarding leaves a batch that is being certified alone, so that the certification
+    /// task resets the state only for its own batch.
+    #[test_log::test(tokio::test)]
+    async fn test_fast_forward_keeps_certified_batch() {
+        let mut rng = TestRng::default();
+        let (primary, accounts) = primary_without_handlers(&mut rng);
+
+        let round = 3;
+        store_certificate_chain(&primary, &accounts, round, &mut rng);
+        let batch_id = Field::rand(&mut rng);
+        *primary.proposed_batch.write() = ProposedBatchState::Certified(batch_id);
+
+        // Fast-forward several rounds.
+        let next_round = round + 3;
+        primary.try_increment_to_the_next_round(next_round).await.unwrap();
+        assert_eq!(primary.current_round(), next_round);
+
+        assert_eq!(*primary.proposed_batch.read(), ProposedBatchState::Certified(batch_id));
+    }
+
     /// Each recheck of a pending proposal cancels the resends of the previous recheck, and the
     /// latest resends are cancelled once the round is over.
     #[test_log::test(tokio::test)]
@@ -3648,6 +3766,114 @@ mod tests {
         assert!(primary.process_batch_signature_from_peer(*socket_addr, batch_signature).await.is_ok());
     }
 
+    /// Storing a certified batch resets the state only if it still holds that batch, so a newer
+    /// proposal made while the certificate was being stored is kept.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_store_certificate_keeps_newer_proposal() {
+        let mut rng = TestRng::default();
+        let (primary, accounts) = primary_without_handlers(&mut rng);
+        map_account_addresses(&primary, &accounts);
+
+        // Collect a quorum of signatures for a batch.
+        let round = 1;
+        let timestamp = now() + MIN_BATCH_DELAY.as_secs() as i64;
+        let proposal = create_test_proposal(
+            primary.gateway.account(),
+            primary.ledger.current_committee().unwrap(),
+            round,
+            Default::default(),
+            timestamp,
+            1,
+            &mut rng,
+        );
+        let batch_id = proposal.batch_id();
+        let mut state = ProposedBatchState::Certifying(Box::new(proposal));
+        let mut certified = None;
+        for (peer_ip, peer_account) in
+            accounts.iter().filter(|(_, account)| account.address() != primary.gateway.account().address())
+        {
+            let signature = peer_account.sign(&[batch_id], &mut rng).unwrap();
+            let (result, new_state) = primary.add_signature_to_batch(state, *peer_ip, batch_id, signature);
+            state = new_state;
+            if let Some(proposal) = result.unwrap() {
+                certified = Some(proposal);
+                break;
+            }
+        }
+        let certified = certified.expect("quorum should be reached");
+        assert_eq!(state, ProposedBatchState::Certified(batch_id));
+
+        // A newer proposal replaces the state before the certificate is stored.
+        let newer_proposal = create_test_proposal(
+            primary.gateway.account(),
+            primary.ledger.current_committee().unwrap(),
+            round,
+            Default::default(),
+            timestamp,
+            1,
+            &mut rng,
+        );
+        let newer_batch_id = newer_proposal.batch_id();
+        assert_ne!(newer_batch_id, batch_id);
+        *primary.proposed_batch.write() = ProposedBatchState::Certifying(Box::new(newer_proposal));
+
+        // Store the certified batch.
+        primary.store_and_broadcast_certificate(&certified).await.unwrap();
+        assert!(primary.storage.contains_certificate_in_round_from(round, primary.gateway.account().address()));
+
+        // The newer proposal is kept.
+        assert_eq!(primary.proposed_batch.read().as_proposal().unwrap().batch_id(), newer_batch_id);
+    }
+
+    /// If storing a certified batch fails, its transmissions go back to the workers and the state is
+    /// reset, so the primary can propose again.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_batch_signature_from_peer_store_failure_resets_state() {
+        let mut rng = TestRng::default();
+        let (primary, accounts) = primary_without_handlers(&mut rng);
+        map_account_addresses(&primary, &accounts);
+
+        // Store a certificate from the primary for the round, so storing a second one fails.
+        let round = 1;
+        let (certificate, transmissions) = create_batch_certificate(
+            primary.gateway.account().address(),
+            &accounts,
+            round,
+            Default::default(),
+            &mut rng,
+        );
+        primary.storage.insert_certificate(certificate, transmissions, Default::default()).unwrap();
+
+        // Propose another batch for the same round.
+        let timestamp = now() + MIN_BATCH_DELAY.as_secs() as i64;
+        let proposal = create_test_proposal(
+            primary.gateway.account(),
+            primary.ledger.current_committee().unwrap(),
+            round,
+            Default::default(),
+            timestamp,
+            1,
+            &mut rng,
+        );
+        let transmission_ids: Vec<_> = proposal.transmissions().keys().copied().collect();
+        assert!(!transmission_ids.is_empty());
+        *primary.proposed_batch.write() = ProposedBatchState::Certifying(Box::new(proposal));
+
+        // The signature that reaches quorum fails to store the certificate.
+        let mut results = Vec::new();
+        for (socket_addr, signature) in peer_signatures_for_proposal(&primary, &accounts, &mut rng) {
+            results.push(primary.process_batch_signature_from_peer(socket_addr, signature).await);
+        }
+        assert!(results.iter().any(|result| result.is_err()));
+
+        // The state is reset and the transmissions are back in the ready queue.
+        assert!(primary.proposed_batch.read().is_none());
+        let ready = primary.workers()[0].transmission_ids();
+        for transmission_id in transmission_ids {
+            assert!(ready.contains(&transmission_id));
+        }
+    }
+
     #[test_log::test(tokio::test)]
     async fn test_insert_certificate_with_aborted_transmissions() {
         let round = 3;
@@ -3970,5 +4196,176 @@ mod tests {
         let proposal = final_result.expect("quorum should be reached").unwrap().unwrap();
         assert_eq!(proposal.batch_id(), batch_id);
         assert_eq!(state, ProposedBatchState::Certified(batch_id));
+    }
+
+    /// Without a BFT callback the primary advances the round by itself. With a callback whose
+    /// target is gone, it must not: the BFT that decides was dropped.
+    #[tokio::test]
+    async fn test_increment_round_does_nothing_once_the_callback_target_is_gone() {
+        let mut rng = TestRng::default();
+        let (primary, _) = primary_without_handlers(&mut rng);
+        let mut signal = primary.proposal_task.subscribe();
+
+        // No callback: the round advances and the proposal task is signalled.
+        let round = primary.current_round();
+        primary.try_increment_to_the_next_round(round + 1).await.unwrap();
+        assert_eq!(primary.current_round(), round + 1);
+        assert!(signal.has_changed().unwrap());
+        drop(signal.borrow_and_update());
+
+        // A callback whose target is gone: neither happens, also when fast-forwarding.
+        primary.primary_callback.set(Weak::<BFT<CurrentNetwork>>::new()).unwrap();
+        primary.try_increment_to_the_next_round(round + 4).await.unwrap();
+        assert_eq!(primary.current_round(), round + 1);
+        assert!(!signal.has_changed().unwrap());
+    }
+
+    /// Shutting down a primary that never ran must not panic, and must not write a proposal cache.
+    #[tokio::test]
+    async fn test_shut_down_before_run() {
+        let rng = &mut TestRng::default();
+        let (_, committee) = sample_committee(rng);
+        let ledger = Arc::new(MockLedgerService::new(committee));
+        let storage = Storage::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 10).unwrap();
+        let block_sync = Arc::new(BlockSync::new(ledger.clone(), ConnectionMode::Gateway));
+        let dir = tempfile::tempdir().unwrap();
+        let node_data_dir = NodeDataDir::new(dir.path().to_path_buf());
+        let account = Account::new(rng).unwrap();
+        let primary =
+            Primary::new(account, storage, ledger, block_sync, None, &[], false, node_data_dir.clone(), None, 1)
+                .unwrap();
+
+        primary.shut_down().await;
+
+        assert!(!ProposalCache::<CurrentNetwork>::exists(&node_data_dir));
+    }
+
+    /// After `BFT::run`, the primary and the sync module must reach the BFT through their callbacks,
+    /// and a BFT that is dropped without `shut_down` must release the ledger once its tasks are gone.
+    #[test]
+    fn test_bft_callbacks_do_not_keep_the_ledger_alive() {
+        type CurrentLedger = Ledger<CurrentNetwork, ConsensusMemory<CurrentNetwork>>;
+
+        let rng = &mut TestRng::default();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        let ledger = runtime.block_on(async {
+            let genesis = sample_genesis_block(rng);
+            let ledger = Arc::new(CoreLedgerService::new(
+                spawn_blocking!(CurrentLedger::load(genesis, StorageMode::new_test(None))).unwrap(),
+                SimpleStoppable::new(),
+            ));
+            let max_gc_rounds = BatchHeader::<CurrentNetwork>::MAX_GC_ROUNDS as u64;
+            let storage = Storage::new(ledger.clone(), Arc::new(BFTMemoryService::new()), max_gc_rounds).unwrap();
+            let block_sync = Arc::new(BlockSync::new(ledger.clone(), ConnectionMode::Gateway));
+            let bft = BFT::new(
+                Account::new(rng).unwrap(),
+                storage,
+                ledger.clone(),
+                block_sync,
+                Some("127.0.0.1:0".parse().unwrap()),
+                &[],
+                false,
+                NodeDataDir::new(dir.path().to_path_buf()),
+                None,
+                1,
+            )
+            .unwrap();
+
+            // Run a clone and keep the original, as `Consensus` does.
+            let (primary_sender, primary_receiver) = init_primary_channels();
+            bft.clone().run(None, None, primary_sender, primary_receiver).await.unwrap();
+
+            // The primary still reaches the BFT, which has no quorum and keeps the round.
+            let primary = bft.primary();
+            assert!(primary.primary_callback.upgrade().is_some(), "the callback target is gone after `BFT::run`");
+            assert!(primary.sync.has_live_callback(), "the sync callback is unset or dead after `BFT::run`");
+            let round = primary.current_round();
+            primary.try_increment_to_the_next_round(round + 1).await.unwrap();
+            assert_eq!(primary.current_round(), round, "the primary advanced the round without the BFT");
+
+            Arc::downgrade(&ledger)
+        });
+
+        // The BFT handle is gone. Dropping the runtime drops the tasks that `run` spawned.
+        // The `Runtime` of shuttle's `tokio` has no `Drop`.
+        #[cfg_attr(shuttle, allow(clippy::drop_non_drop))]
+        drop(runtime);
+        assert!(ledger.upgrade().is_none(), "the ledger is still referenced after the BFT and its tasks were dropped");
+    }
+
+    /// Tests of the primary under the `shuttle` scheduler, which also picks the order in which
+    /// the tasks of a test run; see `snarkos_utilities::locks` for that build and its hazards.
+    /// Run them with `cargo shuttle-test -p snarkos-node-bft --lib shuttle_tests`.
+    #[cfg(shuttle)]
+    mod shuttle_tests {
+        use super::*;
+        use crate::helpers::storage::shuttle_tests::check;
+        use snarkos_utilities::shuttle::future::block_on;
+
+        /// The number of task orders that each test runs with each scheduler.
+        const ITERATIONS: usize = 500;
+
+        /// The signatures of all peers for the batch of the primary arrive at the same time.
+        /// The primary certifies the batch once, and every handler succeeds.
+        #[test]
+        fn signatures_of_all_peers_arrive_together() {
+            let round = 1;
+            let mut rng = TestRng::default();
+            let (accounts, committee) = sample_committee(&mut rng);
+            let author = accounts[0].1.address();
+            let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V1).unwrap();
+
+            // Sign once: the batch of the primary, and the signature of each peer for it.
+            let timestamp = now() + MIN_BATCH_DELAY.as_secs() as i64;
+            let proposal = create_test_proposal(
+                &accounts[0].1,
+                committee.clone(),
+                round,
+                Default::default(),
+                timestamp,
+                1,
+                &mut rng,
+            );
+            let batch_id = proposal.batch_id();
+            let batch_header = proposal.batch_header().clone();
+            let transmissions = proposal.transmissions().clone();
+            let signatures: Vec<_> = accounts
+                .iter()
+                .skip(1)
+                .map(|(peer_ip, account)| {
+                    (*peer_ip, BatchSignature::new(batch_id, account.sign(&[batch_id], &mut rng).unwrap()))
+                })
+                .collect();
+
+            check(ITERATIONS, move || {
+                block_on(async {
+                    let primary = primary_with_committee(0, &accounts, committee.clone(), height);
+                    map_account_addresses(&primary, &accounts);
+                    let proposal = Proposal::new(committee.clone(), batch_header.clone(), transmissions.clone());
+                    *primary.proposed_batch.write() = ProposedBatchState::Certifying(Box::new(proposal.unwrap()));
+
+                    let handlers: Vec<_> = signatures
+                        .iter()
+                        .cloned()
+                        .map(|(peer_ip, signature)| {
+                            let primary = primary.clone();
+                            tokio::spawn(
+                                async move { primary.process_batch_signature_from_peer(peer_ip, signature).await },
+                            )
+                        })
+                        .collect();
+                    for handler in handlers {
+                        handler.await.unwrap().unwrap();
+                    }
+
+                    let certificates = primary.storage.get_certificates_for_round(round);
+                    assert_eq!(certificates.len(), 1);
+                    assert_eq!((certificates[0].author(), certificates[0].batch_id()), (author, batch_id));
+                    assert_eq!(*primary.proposed_batch.read(), ProposedBatchState::None);
+                });
+            });
+        }
     }
 }
