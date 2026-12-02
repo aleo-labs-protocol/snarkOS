@@ -14,11 +14,8 @@
 // limitations under the License.
 
 use anyhow::{Result, bail};
-use snarkvm::prelude::{
-    Ledger,
-    Network,
-    store::{aleo_ledger_dir, helpers::rocksdb::ConsensusDB},
-};
+use snarkos_node_rest::checkpoint_ledger;
+use snarkvm::prelude::{Ledger, Network, store::helpers::rocksdb::ConsensusDB};
 use std::{
     cmp,
     fs,
@@ -54,8 +51,6 @@ pub(crate) fn spawn_auto_checkpoints<N: Network>(
 
     let startup_height = ledger.vm().block_store().current_block_height();
     let mut last_checkpoint_height = existing_startup_checkpoint_height(&auto_checkpoint_path, startup_height);
-    let mut block_tree_path = aleo_ledger_dir(N::ID, ledger.vm().block_store().storage_mode());
-    block_tree_path.push("block_tree");
 
     let handle = tokio::spawn(async move {
         info!("The automatic ledger checkpoint routine started");
@@ -73,18 +68,11 @@ pub(crate) fn spawn_auto_checkpoints<N: Network>(
 
             let ledger = ledger.clone();
             let auto_checkpoint_path = auto_checkpoint_path.clone();
-            let block_tree_path = block_tree_path.clone();
             match task::spawn_blocking(move || {
                 let checkpoint_path = auto_checkpoint_path.join(format!("checkpoint_{current_height}"));
-                if let Err(e) = ledger.backup_database(&checkpoint_path) {
+                if let Err(e) = checkpoint_ledger(&ledger, &checkpoint_path) {
                     warn!("Couldn't automatically store a checkpoint at {}: {e}", checkpoint_path.display());
                     return false;
-                }
-
-                if let Err(e) = ledger.cache_block_tree() {
-                    warn!("The block tree cache failed: {e}");
-                } else if let Err(e) = fs::copy(&block_tree_path, checkpoint_path.join("block_tree")) {
-                    warn!("The checkpoint block tree copy failed: {e}");
                 }
 
                 prune_auto_checkpoints(&auto_checkpoint_path);
