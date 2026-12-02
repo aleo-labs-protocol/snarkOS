@@ -115,7 +115,7 @@ pub enum TransactionAdmission {
 enum Via {
     /// A peer, by gossip.
     Gossip,
-    /// A client of this node, such as the REST API, that verified the transaction.
+    /// A client of this node, such as the REST API, that checked the transaction's fee.
     Client,
 }
 
@@ -546,7 +546,8 @@ impl<N: Network> Consensus<N> {
     /// again when it is resubmitted. It also reports a transaction that has already left the memory
     /// pool for the BFT as `AlreadyQueued`.
     ///
-    /// The caller must have verified the transaction in full; its fee is not checked again here.
+    /// The caller must have checked the transaction's fee; it is not checked again here. The BFT worker checks
+    /// the transaction in full before it enters a batch.
     pub async fn submit_unconfirmed_transaction(&self, transaction: Transaction<N>) -> Result<TransactionAdmission> {
         let transaction_id = transaction.id();
         let admission = self

@@ -1411,9 +1411,12 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
 
     /// POST /<network>/transaction/broadcast
     ///
-    /// Every transaction is verified. The `check_transaction` query parameter only selects the 203 below.
+    /// The route checks each transaction's fee, as gossip does; a validator's BFT worker checks the transaction
+    /// in full before it enters a batch. A transaction without a fee, or whose global state root this node still
+    /// does not know after the wait below, is checked in full. The `check_transaction` query parameter only
+    /// selects the 203 below.
     ///
-    /// A 2xx means the transaction is valid against this node's state and this node took custody of
+    /// A 2xx means the transaction passed that check against this node's state and this node took custody of
     /// it. The `x-snarkos-admission` header says how:
     ///
     /// | header           | node      | meaning                                                  |
@@ -1472,15 +1475,15 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         }
 
         // The rest runs in a task of its own, so a client that disconnects cannot cancel the relay of a
-        // transaction this node has verified.
+        // transaction this node has checked.
         let check_transaction = check_transaction.check_transaction.unwrap_or(false);
         tokio::spawn(rest.admit_broadcast(tx, tx_id, bytes, check_transaction))
             .await
             .map_err(|err| RestError::internal_server_error(anyhow!(err).context("Tokio error")))?
     }
 
-    /// Waits for the transaction's global state roots, verifies the transaction, admits it to the memory
-    /// pool of a validator, and relays it.
+    /// Waits for the transaction's global state roots, checks the transaction, admits it to the memory pool of a
+    /// validator, and relays it.
     async fn admit_broadcast(
         self,
         tx: Transaction<N>,
@@ -1488,7 +1491,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         bytes: Vec<u8>,
         check_transaction: bool,
     ) -> Result<BroadcastResponse<N>, RestError> {
-        // Wait a little for a global state root this node does not know yet; verification fails without it.
+        // Wait a little for a global state root this node does not know yet; the check fails without it.
         let state_roots = [
             tx.execution().map(|execution| execution.global_state_root()),
             tx.fee_transition().map(|fee| fee.global_state_root()),
@@ -1499,6 +1502,8 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         {
             tokio::time::sleep(STATE_ROOT_POLL).await;
         }
+        let knows_state_roots =
+            state_roots.iter().flatten().all(|root| self.ledger.contains_state_root(root).unwrap_or(false));
 
         // Check if the node is within sync leniency.
         let is_within_sync_leniency = self.routing.is_within_sync_leniency();
@@ -1512,11 +1517,21 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         // Perform the check in a blocking task, handing the transaction back on success.
         let ledger = self.ledger.clone();
         let tx = match tokio::task::spawn_blocking(move || {
-            // Hold the slot until verification finishes, even if the client disconnects.
+            // Hold the slot until the check finishes, even if the client disconnects.
             let _verification_slot = verification_slot;
             #[cfg(feature = "metrics")]
             let timer = metrics::TransactionCheckTimer::start("rest", &tx);
-            let result = ledger.check_transaction_basic(&tx, None, &mut rand::rng());
+            let result = match tx.fee_transition() {
+                Some(fee) if knows_state_roots => fee
+                    .serial_numbers()
+                    .try_for_each(|serial_number| match ledger.contains_serial_number(serial_number)? {
+                        true => Err(anyhow!("Transaction '{tx_id}' pays its fee with a spent record")),
+                        false => Ok(()),
+                    })
+                    .and_then(|()| ledger.vm().check_fee(&tx, None, false)),
+                // The VM applies its own fee exemption, and reports a global state root it does not know.
+                _ => ledger.check_transaction_basic(&tx, None, &mut rand::rng()),
+            };
             #[cfg(feature = "metrics")]
             timer.finish(&result);
             result.map(|()| tx)

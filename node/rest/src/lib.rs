@@ -835,7 +835,7 @@ mod route_tests {
             store::{StorageMode, helpers::memory::ConsensusMemory},
             test_helpers::sample_genesis_committee,
         },
-        prelude::{MainnetV0, PrivateKey, Program},
+        prelude::{Address, MainnetV0, PrivateKey, Program, Value},
         utilities::TestRng,
     };
 
@@ -1734,6 +1734,46 @@ mod route_tests {
         // It verifies, and then gives its permit back.
         drop(held);
         wait_for_queued(queued).await.expect("the broadcast did not finish after its client disconnected");
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_is_admitted_on_its_fee() {
+        let (ledger, private_key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        let transaction = tokio::task::spawn_blocking(move || {
+            let rng = &mut TestRng::default();
+            let inputs = [
+                Value::from_str(&Address::try_from(&private_key).unwrap().to_string()).unwrap(),
+                Value::from_str("1u64").unwrap(),
+            ];
+            let valid = ledger
+                .vm()
+                .execute(&private_key, ("credits.aleo", "transfer_public"), inputs.into_iter(), None, 0, None, rng)
+                .unwrap();
+            // The proof of a genesis execution: the fee stays valid, and the execution proof cannot verify.
+            let proof = ledger
+                .get_block(0)
+                .unwrap()
+                .transactions()
+                .iter()
+                .find_map(|confirmed| {
+                    confirmed.transaction().execution().and_then(|execution| execution.proof().cloned())
+                })
+                .unwrap();
+            let execution = valid.execution().unwrap();
+            let execution =
+                Execution::from(execution.transitions().cloned(), execution.global_state_root(), Some(proof)).unwrap();
+            let transaction = Transaction::from_execution(execution, valid.fee_transition()).unwrap();
+            assert!(ledger.check_transaction_basic(&transaction, None, rng).is_err());
+            transaction
+        })
+        .await
+        .expect("the transaction task panicked");
+
+        // The fee check passes, and the test client has no peer to relay to.
+        let (status, _, body) = broadcast(&rest, "", serde_json::to_string(&transaction).unwrap()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::NO_PEERS), "{body}");
     }
 
     #[tokio::test]
