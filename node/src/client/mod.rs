@@ -524,6 +524,15 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                     let _node = node.clone();
                     // For each deployment, spawn a task to verify it.
                     tokio::task::spawn_blocking(move || {
+                        // A freeze may have passed since the queue was checked. Check again before
+                        // verifying the deployment or relaying it.
+                        let check_not_frozen =
+                            || check_deployment_not_frozen(_node.deployment_freeze.policy(&_node.ledger));
+                        if let Err(error) = check_not_frozen() {
+                            debug!("Dropping a deployment from peer_ip {peer_ip} - {error}");
+                            _node.num_verifying_deploys.fetch_sub(1, Relaxed);
+                            return;
+                        }
                         // First collect the state root.
                         let Some(state_root) = transaction.fee_transition().map(|t| t.global_state_root()) else {
                             debug!("Failed to access global state root for deployment from peer_ip {peer_ip}");
@@ -551,6 +560,10 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                         #[cfg(feature = "metrics")]
                         timer.finish(&result);
                         match result {
+                            // A freeze that passed during verification stops the relay.
+                            Ok(_) if let Err(error) = check_not_frozen() => {
+                                debug!("Not relaying the deployment from peer_ip {peer_ip} - {error}");
+                            }
                             Ok(_) => {
                                 // Propagate the `UnconfirmedTransaction`.
                                 _node.propagate(Message::UnconfirmedTransaction(serialized), &[peer_ip]);

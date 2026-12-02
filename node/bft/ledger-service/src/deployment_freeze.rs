@@ -80,8 +80,9 @@ impl<N: Network> Default for DeploymentFreezeCache<N> {
 impl<N: Network> DeploymentFreezeCache<N> {
     /// Returns the freeze window if deployments should be turned away for the block after `tip`.
     ///
-    /// `read` is called only when the tip has changed since the last successful read. A failed read
-    /// is logged and treated as no freeze, since this is node policy and consensus still enforces the
+    /// `read` is called only when the tip has changed since the last successful read. Callers that
+    /// miss at the same time wait for one read, which is made under the write lock. A failed read is
+    /// logged and treated as no freeze, since this is node policy and consensus still enforces the
     /// freeze. It is not cached, so the next call reads again, and it is logged as a warning at most once
     /// every `FAILURE_WARNING_INTERVAL`.
     pub fn policy_at(
@@ -94,12 +95,20 @@ impl<N: Network> DeploymentFreezeCache<N> {
         {
             return freeze;
         }
+        let mut cached = self.cached.write().unwrap_or_else(|e| e.into_inner());
+        // Another caller may have read the policy for this tip while this one waited for the lock.
+        if let Some((cached_tip, freeze)) = *cached
+            && cached_tip == tip
+        {
+            return freeze;
+        }
         match read() {
             Ok(freeze) => {
-                *self.cached.write().unwrap_or_else(|e| e.into_inner()) = Some((tip, freeze));
+                *cached = Some((tip, freeze));
                 freeze
             }
             Err(error) => {
+                drop(cached);
                 let now = Instant::now();
                 let mut last_warning = self.last_failure_warning.write().unwrap_or_else(|e| e.into_inner());
                 if last_warning.is_none_or(|last| now.duration_since(last) >= FAILURE_WARNING_INTERVAL) {
@@ -156,6 +165,29 @@ mod tests {
         // A recorded value replaces the ledger read for its tip.
         cache.set_policy_at(tip, None);
         assert_eq!(cache.policy_at(tip, || panic!("the recorded value must be used")), None);
+    }
+
+    #[test]
+    fn test_policy_concurrent_misses_read_once() {
+        let cache = DeploymentFreezeCache::<CurrentNetwork>::default();
+        let tip = Default::default();
+        let freeze = FreezeWindow { start: 20, end: 30 };
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let policy = cache.policy_at(tip, || {
+                        reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        Ok(Some(freeze))
+                    });
+                    assert_eq!(policy, Some(freeze));
+                });
+            }
+        });
+        assert_eq!(reads.into_inner(), 1);
     }
 
     #[test]

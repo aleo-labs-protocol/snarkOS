@@ -194,7 +194,10 @@ log "✅ The freeze passed at block $passed: deployments are frozen from block $
 
 # 2. Deployments are turned away during FREEZE_DELAY, and once the freeze is in force.
 expect_deployment_refused "during FREEZE_DELAY, at block $(height)"
-(( $(height) < start )) || log "⚠️ Block $start was reached before the deployment was broadcast"
+# The node applies the policy for the block after its tip, so the refusal tests FREEZE_DELAY only if
+# the block after the tip was still before the start when the response came back.
+after=$(height)
+(( after + 1 < start )) || fail "The policy for block $((after + 1)) was in force before the refusal could test FREEZE_DELAY (start $start)"
 wait_for_height "$start"
 [[ "$(freeze_status)" == "Deployments are frozen from block $start until block $end (exclusive)" ]] \
   || fail "Unexpected status at block $start: $(freeze_status)"

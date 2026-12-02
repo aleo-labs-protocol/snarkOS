@@ -736,9 +736,6 @@ impl<N: Network> Primary<N> {
         // provided by one worker (FIFO) is no longer guaranteed with multiple workers.
         debug_assert_eq!(MAX_WORKERS, 1);
 
-        // Read the deployment freeze policy once for the proposal.
-        let deployment_freeze = self.ledger.deployment_freeze_policy();
-
         // Note: a drained transmission is held only in `transmissions` or the local variables below,
         // so an early return (e.g. `?`) in this loop drops every transmission drained so far.
         'outer: for worker in self.workers().iter() {
@@ -762,10 +759,11 @@ impl<N: Network> Primary<N> {
                 // Do not propose a deployment while deployments are frozen. It is dropped from the
                 // ready queue, before any other check and before its spend is computed (which would
                 // build its stack). Consensus forgets having seen it, so it can be sent again after the
-                // freeze.
+                // freeze. The policy is read for each deployment (it is cached per tip), so a freeze or
+                // thaw that commits while the proposal is built applies to the deployments after it.
                 if let Transmission::Transaction(transaction) = &transmission
                     && is_deployment(transaction)
-                    && let Err(e) = check_deployment_not_frozen(deployment_freeze)
+                    && let Err(e) = check_deployment_not_frozen(self.ledger.deployment_freeze_policy())
                 {
                     trace!("Proposing - Skipping and discarding transaction '{}' - {e}", fmt_id(id));
                     continue;

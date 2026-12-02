@@ -17,13 +17,14 @@ use super::{DEFAULT_ENDPOINT, Developer, Execute, ExecuteOptions};
 use crate::commands::aleo_literal_to_fields;
 
 use snarkvm::{
-    ledger::committee::Committee,
+    ledger::{block::ConfirmedTransaction, committee::Committee},
     prelude::{Address, Literal, Network, Plaintext, Signature, Value},
     synthesizer::process::deployment_freeze::{
         ACTION_FREEZE,
         ACTION_THAW,
         DEPLOYMENT_FREEZE_CONSENSUS_VERSION,
         DEPLOYMENT_FREEZE_PROGRAM_ID,
+        FREEZE_DELAY,
         FREEZE_MAPPING,
         FreezeVote,
         FreezeWindow,
@@ -42,7 +43,7 @@ use indexmap::IndexMap;
 use std::str::FromStr;
 use ureq::http::Uri;
 
-/// The default freeze duration, in blocks (about one day).
+/// The default freeze duration, in blocks (about one day), counted from the block that passes the vote.
 pub const DEFAULT_FREEZE_DURATION: u32 = 28_800;
 /// The default number of blocks a signed vote stays valid for (about one day).
 pub const DEFAULT_EXPIRES_IN: u32 = 28_800;
@@ -65,7 +66,7 @@ pub struct DeploymentFreeze {
 /// The action of a vote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Action {
-    /// Freeze deployments for `--duration` blocks.
+    /// Freeze deployments until `--duration` blocks after the block that passes the vote.
     Freeze,
     /// End the current freeze.
     Thaw,
@@ -102,7 +103,9 @@ enum DeploymentFreezeCommand {
         /// The action to vote on.
         #[clap(long, value_enum)]
         action: Action,
-        /// The length of the freeze, in blocks. Ignored for a thaw.
+        /// The number of blocks from the block that passes the vote to the end of the freeze. A new freeze
+        /// takes effect 60 blocks after that block, so it is in force for `duration - 60` blocks; a vote
+        /// that renews a freeze already in force keeps its start. More than 60. Ignored for a thaw.
         #[clap(long, default_value_t = DEFAULT_FREEZE_DURATION)]
         duration: u32,
         /// The number of blocks, from the latest block, for which the signatures stay valid. At least 100.
@@ -147,6 +150,7 @@ impl DeploymentFreeze {
                     "{report}\nThe signatures do not reach the quorum threshold; nothing was submitted"
                 );
                 let inputs = submission_inputs(&tally)?;
+                let (wait, endpoint) = (options.wait, options.endpoint.clone());
                 let execution = Execute::new(
                     DEPLOYMENT_FREEZE_PROGRAM_ID.to_string(),
                     SUBMIT_VOTES_FUNCTION.to_string(),
@@ -154,6 +158,12 @@ impl DeploymentFreeze {
                     *options,
                 )
                 .parse::<N>()?;
+                // `--wait` returns once the transaction is in a block, which is also the case when the
+                // execution was rejected and only its fee was paid (for example, when another vote
+                // changed the nonce first). Fail unless the vote was accepted.
+                if wait {
+                    ensure_accepted::<N>(&endpoint, &execution)?;
+                }
                 Ok(format!("{report}\n{execution}"))
             }
         }
@@ -172,7 +182,11 @@ fn parse_vote<N: Network>(literal: &str) -> Result<FreezeVote> {
 /// Describes a vote's action.
 fn describe(vote: &FreezeVote) -> String {
     match vote.action {
-        ACTION_FREEZE => format!("freeze deployments for {} blocks", vote.duration),
+        ACTION_FREEZE => format!(
+            "freeze deployments until {} blocks after the vote passes (a new freeze takes effect after {FREEZE_DELAY} blocks, so it is in force for {})",
+            vote.duration,
+            vote.duration.saturating_sub(FREEZE_DELAY)
+        ),
         _ => "thaw".to_string(),
     }
 }
@@ -382,6 +396,21 @@ fn ensure_submissions_accepted<N: Network>(endpoint: &str) -> Result<()> {
     Ok(())
 }
 
+/// Fails unless the confirmed transaction `transaction_id` was accepted.
+fn ensure_accepted<N: Network>(endpoint: &str, transaction_id: &str) -> Result<()> {
+    let endpoint = endpoint_uri::<N>(endpoint)?;
+    let confirmed = Developer::http_get_json::<N, ConfirmedTransaction<N>>(
+        &endpoint,
+        &format!("transaction/confirmed/{transaction_id}"),
+    )?
+    .ok_or_else(|| anyhow!("The node returned 404 for the confirmed transaction {transaction_id}"))?;
+    ensure!(
+        confirmed.is_accepted(),
+        "The vote in transaction {transaction_id} was rejected, and only its fee was paid. Check the nonce with `status`; if a vote changed it, collect signatures on a new payload"
+    );
+    Ok(())
+}
+
 /// Prints the freeze, the nonce, and the committee's quorum threshold.
 fn status<N: Network>(endpoint: &str) -> Result<String> {
     let endpoint = endpoint_uri::<N>(endpoint)?;
@@ -425,7 +454,7 @@ mod tests {
     use super::*;
     use snarkvm::{
         prelude::{MainnetV0, PrivateKey, TestRng},
-        synthesizer::process::deployment_freeze::{COMMITTEE_LIST_LENGTH, FREEZE_DELAY},
+        synthesizer::process::deployment_freeze::COMMITTEE_LIST_LENGTH,
     };
 
     type CurrentNetwork = MainnetV0;

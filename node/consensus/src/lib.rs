@@ -733,8 +733,7 @@ impl<N: Network> Consensus<N> {
     async fn process_unconfirmed_transactions(&self) -> Result<()> {
         // While deployments are frozen, drop the queued deployments instead of sending them to the BFT,
         // even when the memory pool is full. Nothing is charged, and their owners can send them again
-        // after the freeze. The worker also refuses them, so this only saves the capacity they would
-        // take up on the way.
+        // after the freeze. The worker also refuses them.
         if let Some(freeze) = self.ledger.deployment_freeze_policy() {
             // Drop the queued deployments. The queue lock is released before the seen cache is locked.
             let dropped = self.transactions_queue.write().deployments.clear();
@@ -769,8 +768,16 @@ impl<N: Network> Consensus<N> {
         transactions.extend({
             // Acquire the lock on the transactions queue.
             let mut tx_queue = self.transactions_queue.write();
-            // Determine the number of deployments to send.
-            let num_deployments = tx_queue.deployments.len().min(capacity).min(deployment_budget);
+            // Determine the number of deployments to send. None are sent while deployments are frozen.
+            // A deployment queued after the drop above stays queued: the next call drops and forgets it
+            // during the freeze, or sends it after the thaw. Sending it would have the worker refuse it
+            // while consensus still records it as seen. The policy is read under the queue lock, so a
+            // deployment sent here was queued, and recorded as seen, before the freeze, and the first
+            // forget for the freeze forgets it.
+            let num_deployments = match self.ledger.deployment_freeze_policy() {
+                Some(_) => 0,
+                None => tx_queue.deployments.len().min(capacity).min(deployment_budget),
+            };
             // Determine the number of executions to send.
             let num_executions = tx_queue.executions.len().min(capacity.saturating_sub(num_deployments));
             // Create an iterator which will select interleaved deployments and executions within the capacity.

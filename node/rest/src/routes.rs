@@ -1679,12 +1679,15 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         };
 
         // Turn deployments away while they are frozen, before any other check, and before the
-        // transaction reaches the memory pool or is broadcast.
-        if tx.is_deploy()
-            && let Err(error) = check_deployment_not_frozen(rest.deployment_freeze.policy(&rest.ledger))
-        {
-            return Err(RestError::unprocessable_entity(error));
-        }
+        // transaction reaches the memory pool or is broadcast. A freeze can pass while the transaction
+        // waits for a verification slot or is verified, so this is checked again after each.
+        let is_deploy = tx.is_deploy();
+        let check_not_frozen = || match is_deploy {
+            true => check_deployment_not_frozen(rest.deployment_freeze.policy(&rest.ledger))
+                .map_err(RestError::unprocessable_entity),
+            false => Ok(()),
+        };
+        check_not_frozen()?;
 
         // If the transaction exceeds the transaction size limit, return an error.
         // The buffer is initially roughly sized to hold a `transfer_public`,
@@ -1802,6 +1805,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                 };
             }
         };
+        check_not_frozen()?;
 
         // Prepare the unconfirmed transaction message, reusing the serialized bytes.
         let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
