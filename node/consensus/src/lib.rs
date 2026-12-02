@@ -468,11 +468,15 @@ impl<N: Network> Consensus<N> {
         transaction: Transaction<N>,
         on_verified: impl FnOnce() + Send + Sync + 'static,
     ) -> Result<()> {
-        self.admit_unconfirmed_transaction(transaction, Box::new(on_verified)).await?;
-        // Try to process the unconfirmed transactions in the memory pool. A task of its own does this, so that a
-        // caller that is cancelled cannot drop the transactions taken from the queue, or their callbacks.
+        // Admit the transaction, then try to process the unconfirmed transactions in the memory pool. A task of its
+        // own does this, so that a caller that is cancelled cannot leave the transaction seen but not queued, or drop
+        // the transactions taken from the queue, or their callbacks.
         let consensus = self.clone();
-        tokio::spawn(async move { consensus.process_unconfirmed_transactions().await }).await?
+        tokio::spawn(async move {
+            consensus.admit_unconfirmed_transaction(transaction, Box::new(on_verified)).await?;
+            consensus.process_unconfirmed_transactions().await
+        })
+        .await?
     }
 
     /// Adds the given unconfirmed transaction to the memory pool, or holds it back until this node knows
@@ -1182,6 +1186,7 @@ mod tests {
         ledger::{committee::test_helpers::sample_committee, test_helpers::sample_execution_transaction_with_fee},
         prelude::{MainnetV0, TestRng},
     };
+    use std::time::Duration;
 
     type CurrentNetwork = MainnetV0;
 
@@ -1427,7 +1432,65 @@ mod tests {
         }
         ledger.advance_height();
         assert_eq!(consensus.take_awaited_transactions(10).len(), MAX_DEPLOYMENTS_PER_INTERVAL);
+        {
+            let awaiting = consensus.awaiting_state_root.lock();
+            assert_eq!((awaiting.entries.len(), awaiting.resolved.len(), awaiting.num_entries), (0, 1, 1));
+        }
+        // The next pass takes the remaining deployment without waiting for another block.
+        assert_eq!(consensus.take_awaited_transactions(10).len(), 1);
         let awaiting = consensus.awaiting_state_root.lock();
-        assert_eq!((awaiting.entries.len(), awaiting.resolved.len(), awaiting.num_entries), (0, 1, 1));
+        assert_eq!((awaiting.resolved.len(), awaiting.num_entries, awaiting.num_bytes), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_held_back_transaction_whose_root_is_known_is_taken_without_waiting_for_a_block() {
+        let mut rng = TestRng::default();
+        let waiting = sample_execution_transaction(&mut rng);
+        let state_root = waiting.fee_transition().unwrap().global_state_root();
+        let ledger =
+            Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        consensus.admit_unconfirmed_transaction(waiting.clone(), noop()).await.unwrap();
+        ledger.learn_state_root(&state_root);
+        ledger.advance_height();
+        // This pass finds the root, but there is no room.
+        assert!(consensus.take_awaited_transactions(0).is_empty());
+        // A later pass at the same height takes the transaction.
+        let ready = consensus.take_awaited_transactions(10);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].transaction.id(), waiting.id());
+    }
+
+    #[tokio::test]
+    async fn a_caller_cancelled_during_the_fee_check_does_not_lose_the_transaction() {
+        let mut rng = TestRng::default();
+        let transaction = sample_execution_transaction(&mut rng);
+        let consensus = sample_consensus(Arc::new(MockLedgerService::new(sample_committee(&mut rng))), &mut rng).await;
+
+        // Hold every fee check slot, so that the admission waits in the fee check.
+        let slots = consensus.fee_check_slots.acquire_many(MAX_PARALLEL_FEE_CHECKS as u32).await.unwrap();
+        let caller = {
+            let (consensus, transaction) = (consensus.clone(), transaction.clone());
+            tokio::spawn(async move { consensus.add_unconfirmed_transaction(transaction, || {}).await })
+        };
+        wait_until(|| is_seen(&consensus, &transaction.id())).await;
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        drop(slots);
+        // The admission finishes, and the transaction reaches the memory pool. The drain that follows panics,
+        // because the primary does not run in this test.
+        wait_until(|| consensus.contains_transaction(&transaction.id())).await;
+    }
+
+    /// Waits up to 10 s for the condition to hold.
+    async fn wait_until(condition: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }
