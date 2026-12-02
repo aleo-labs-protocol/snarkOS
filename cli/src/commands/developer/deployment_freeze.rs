@@ -46,6 +46,9 @@ use ureq::http::Uri;
 pub const DEFAULT_FREEZE_DURATION: u32 = 28_800;
 /// The default number of blocks a signed vote stays valid for (about one day).
 pub const DEFAULT_EXPIRES_IN: u32 = 28_800;
+/// The smallest `--expires-in`, in blocks (a few minutes): the signatures have to be collected and
+/// submitted before the payload expires.
+pub const MIN_EXPIRES_IN: u32 = 100;
 
 /// Prepares, tallies and submits signed votes on the deployment freeze (`aleo_deployment_freeze.aleo`),
 /// or shows it.
@@ -102,7 +105,7 @@ enum DeploymentFreezeCommand {
         /// The length of the freeze, in blocks. Ignored for a thaw.
         #[clap(long, default_value_t = DEFAULT_FREEZE_DURATION)]
         duration: u32,
-        /// The number of blocks, from the latest block, for which the signatures stay valid.
+        /// The number of blocks, from the latest block, for which the signatures stay valid. At least 100.
         #[clap(long, default_value_t = DEFAULT_EXPIRES_IN)]
         expires_in: u32,
         #[clap(flatten)]
@@ -300,8 +303,12 @@ fn payload<N: Network>(endpoint: &str, action: Action, duration: u32, expires_in
         Action::Freeze => (ACTION_FREEZE, duration),
         Action::Thaw => (ACTION_THAW, 0),
     };
-    // Check the action and duration before querying the node.
+    // Check the action, duration and expiry before querying the node.
     FreezeVote { network_id: N::ID, action, duration, nonce: 0, expires: 0 }.validate()?;
+    ensure!(
+        expires_in >= MIN_EXPIRES_IN,
+        "--expires-in must be at least {MIN_EXPIRES_IN} blocks, to leave time to collect and submit the signatures"
+    );
     let endpoint = endpoint_uri::<N>(endpoint)?;
     let nonce = fetch_nonce::<N>(&endpoint)?;
     let height = fetch_height::<N>(&endpoint)?;
@@ -575,5 +582,18 @@ mod tests {
         let DeploymentFreezeCommand::Submit { options, .. } = freeze.command else { panic!("expected submit") };
         assert_eq!(options.private_key_file.as_deref(), Some("key"));
         assert!(parse(&["status"]).is_ok());
+    }
+
+    /// A payload that expires too soon is refused before the node is queried.
+    #[test]
+    fn test_payload_refuses_a_short_expiry() {
+        let error = payload::<CurrentNetwork>(
+            "http://127.0.0.1:1",
+            Action::Freeze,
+            DEFAULT_FREEZE_DURATION,
+            MIN_EXPIRES_IN - 1,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("--expires-in"), "{error}");
     }
 }

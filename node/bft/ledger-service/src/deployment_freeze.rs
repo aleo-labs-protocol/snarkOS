@@ -26,12 +26,18 @@ use snarkvm::{
     synthesizer::process::deployment_freeze::FreezeWindow,
 };
 
-use std::sync::RwLock;
+use std::{
+    sync::RwLock,
+    time::{Duration, Instant},
+};
+
+/// How often a failed read of the deployment freeze is logged as a warning. Others are logged at debug.
+const FAILURE_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Returns the error for a deployment that arrives while deployments are frozen.
 fn deployment_frozen_error(freeze: FreezeWindow) -> anyhow::Error {
     anyhow!(
-        "Deployments are frozen by validator vote (aleo_deployment_freeze.aleo) until block {}; send the deployment again from that block",
+        "Deployments are frozen by validator vote (aleo_deployment_freeze.aleo) until block {}; from that block, create the deployment transaction again and send the new one",
         freeze.end
     )
 }
@@ -61,11 +67,13 @@ pub fn is_deployment<N: Network>(transaction: &Data<Transaction<N>>) -> bool {
 pub struct DeploymentFreezeCache<N: Network> {
     /// The tip the cached value was read at, and the value.
     cached: RwLock<Option<(N::BlockHash, Option<FreezeWindow>)>>,
+    /// When a failed read was last logged as a warning.
+    last_failure_warning: RwLock<Option<Instant>>,
 }
 
 impl<N: Network> Default for DeploymentFreezeCache<N> {
     fn default() -> Self {
-        Self { cached: RwLock::new(None) }
+        Self { cached: RwLock::new(None), last_failure_warning: RwLock::new(None) }
     }
 }
 
@@ -74,7 +82,8 @@ impl<N: Network> DeploymentFreezeCache<N> {
     ///
     /// `read` is called only when the tip has changed since the last successful read. A failed read
     /// is logged and treated as no freeze, since this is node policy and consensus still enforces the
-    /// freeze. It is not cached, so the next call reads again.
+    /// freeze. It is not cached, so the next call reads again, and it is logged as a warning at most once
+    /// every `FAILURE_WARNING_INTERVAL`.
     pub fn policy_at(
         &self,
         tip: N::BlockHash,
@@ -91,7 +100,14 @@ impl<N: Network> DeploymentFreezeCache<N> {
                 freeze
             }
             Err(error) => {
-                tracing::warn!("Failed to read the deployment freeze - {error}");
+                let now = Instant::now();
+                let mut last_warning = self.last_failure_warning.write().unwrap_or_else(|e| e.into_inner());
+                if last_warning.is_none_or(|last| now.duration_since(last) >= FAILURE_WARNING_INTERVAL) {
+                    *last_warning = Some(now);
+                    tracing::warn!("Failed to read the deployment freeze - {error}");
+                } else {
+                    tracing::debug!("Failed to read the deployment freeze - {error}");
+                }
                 None
             }
         }
@@ -147,8 +163,12 @@ mod tests {
         let cache = DeploymentFreezeCache::<CurrentNetwork>::default();
         let tip = Default::default();
         let freeze = FreezeWindow { start: 20, end: 30 };
-        // A failed read is treated as no freeze, and is not cached.
+        // A failed read is treated as no freeze, and is not cached. It is logged as a warning at most
+        // once every FAILURE_WARNING_INTERVAL.
         assert_eq!(cache.policy_at(tip, || Err(anyhow!("storage error"))), None);
+        let warned_at = cache.last_failure_warning.read().unwrap().unwrap();
+        assert_eq!(cache.policy_at(tip, || Err(anyhow!("storage error"))), None);
+        assert_eq!(*cache.last_failure_warning.read().unwrap(), Some(warned_at));
         // The next call for the same tip reads again, and caches what it reads.
         assert_eq!(cache.policy_at(tip, || Ok(Some(freeze))), Some(freeze));
         assert_eq!(cache.policy_at(tip, || panic!("the cached value must be used")), Some(freeze));

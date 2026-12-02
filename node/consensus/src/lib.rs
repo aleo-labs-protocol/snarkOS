@@ -731,6 +731,28 @@ impl<N: Network> Consensus<N> {
     /// Processes unconfirmed transactions in the mempool, and passes them to the BFT layer
     /// (if sufficient space is available).
     async fn process_unconfirmed_transactions(&self) -> Result<()> {
+        // While deployments are frozen, drop the queued deployments instead of sending them to the BFT,
+        // even when the memory pool is full. Nothing is charged, and their owners can send them again
+        // after the freeze. The worker also refuses them, so this only saves the capacity they would
+        // take up on the way.
+        if let Some(freeze) = self.ledger.deployment_freeze_policy() {
+            // Drop the queued deployments. The queue lock is released before the seen cache is locked.
+            let dropped = self.transactions_queue.write().deployments.clear();
+            // Forget the deployments seen so far (once per freeze), including those dropped from the
+            // BFT's ready queue, and the ones just dropped, which may have been recorded after the
+            // first forget. So a resend after the freeze is not ignored as recently seen.
+            let mut seen_transactions = self.seen_transactions.lock();
+            seen_transactions.forget_deployments(freeze);
+            seen_transactions.forget(&dropped);
+            drop(seen_transactions);
+            if !dropped.is_empty() {
+                debug!(
+                    "Dropped {} queued deployments - deployments are frozen until block {}",
+                    dropped.len(),
+                    freeze.end
+                );
+            }
+        }
         // If the memory pool of this node is full, return early.
         let num_unconfirmed_transmissions = self.num_unconfirmed_transmissions();
         if num_unconfirmed_transmissions >= Primary::<N>::MAX_TRANSMISSIONS_TOLERANCE {
@@ -738,14 +760,6 @@ impl<N: Network> Consensus<N> {
         }
         // Determine the available capacity.
         let capacity = Primary::<N>::MAX_TRANSMISSIONS_TOLERANCE.saturating_sub(num_unconfirmed_transmissions);
-        // Read the deployment freeze policy before taking the locks below.
-        let deployment_freeze = self.ledger.deployment_freeze_policy();
-        // Forget the deployments seen so far, including those dropped below and from the BFT's
-        // ready queue, so that a resend after the freeze is not ignored as recently seen. This
-        // scans the seen cache once per freeze, so do it before taking the queue lock.
-        if let Some(freeze) = deployment_freeze {
-            self.seen_transactions.lock().forget_deployments(freeze);
-        }
         // Retrieve the held-back transactions whose global state root this node now knows, then the queued ones.
         let mut transactions = self.take_awaited_transactions(capacity);
         let capacity = capacity.saturating_sub(transactions.len());
@@ -755,18 +769,6 @@ impl<N: Network> Consensus<N> {
         transactions.extend({
             // Acquire the lock on the transactions queue.
             let mut tx_queue = self.transactions_queue.write();
-            // While deployments are frozen, drop the queued deployments instead of sending them to the BFT.
-            // Nothing is charged, and their owners can send them again after the freeze. The worker
-            // also refuses them, so this only saves the capacity they would take up on the way.
-            if let Some(freeze) = deployment_freeze {
-                let num_dropped = tx_queue.deployments.clear();
-                if num_dropped > 0 {
-                    debug!(
-                        "Dropped {num_dropped} queued deployments - deployments are frozen until block {}",
-                        freeze.end
-                    );
-                }
-            }
             // Determine the number of deployments to send.
             let num_deployments = tx_queue.deployments.len().min(capacity).min(deployment_budget);
             // Determine the number of executions to send.

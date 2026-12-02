@@ -244,12 +244,13 @@ impl<N: Network> TransactionsQueueInner<N> {
         self.pop().map(|(id, queued)| (id, queued.transaction))
     }
 
-    /// Removes every transaction, and returns how many were removed.
-    pub fn clear(&mut self) -> usize {
-        let num_transactions = self.len();
+    /// Removes every transaction, and returns the IDs of those removed.
+    pub fn clear(&mut self) -> Vec<N::TransactionID> {
+        let mut transaction_ids: Vec<_> = self.fifo_queue.iter().map(|(transaction_id, _)| *transaction_id).collect();
+        transaction_ids.extend(self.priority_queue.transactions.keys().copied());
         self.fifo_queue.clear();
         self.priority_queue = Default::default();
-        num_transactions
+        transaction_ids
     }
 }
 

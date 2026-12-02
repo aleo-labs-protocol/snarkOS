@@ -2773,7 +2773,9 @@ mod tests {
     /// `test_propose_batch_drops_frozen_deployments`). So when the certificate of the peer's batch
     /// arrives, `fetch_missing_transmissions` asks the peer that sent it for the deployment again, as
     /// for any transmission this node no longer holds. That is one extra fetch, not a stall: the
-    /// certificate's sender holds every transmission of a batch it certified.
+    /// certificate's sender holds every transmission of a batch it certified. If the sender withholds
+    /// it, this node does not store the certificate, so only the sender's own batch is lost; once the
+    /// sender serves it, the certificate is stored with the deployment, which storage then serves.
     #[test_log::test(tokio::test)]
     async fn test_batch_propose_from_peer_with_frozen_deployment() {
         let mut rng = TestRng::default();
@@ -2794,7 +2796,7 @@ mod tests {
         let execution_transmission_id =
             TransmissionID::Transaction(execution_id, execution.to_checksum::<CurrentNetwork>().unwrap());
         let transmissions = IndexMap::from([
-            (deployment_transmission_id, Transmission::Transaction(deployment)),
+            (deployment_transmission_id, Transmission::Transaction(deployment.clone())),
             (execution_transmission_id, Transmission::Transaction(execution)),
         ]);
         let round = 1;
@@ -2825,11 +2827,35 @@ mod tests {
 
         // The primary's own proposal leaves the deployment out, and drops it from the ready queue.
         assert!(primary.propose_batch().await.unwrap());
-        let proposed_batch = primary.proposed_batch.read();
-        let transmissions = proposed_batch.as_proposal().unwrap().transmissions();
-        assert!(!transmissions.contains_key(&deployment_transmission_id));
-        assert!(transmissions.contains_key(&execution_transmission_id));
+        {
+            let proposed_batch = primary.proposed_batch.read();
+            let transmissions = proposed_batch.as_proposal().unwrap().transmissions();
+            assert!(!transmissions.contains_key(&deployment_transmission_id));
+            assert!(transmissions.contains_key(&execution_transmission_id));
+        }
         assert!(!primary.workers()[0].contains_transmission(deployment_transmission_id));
+
+        // The certificate of the peer's batch arrives. While its author withholds the deployment, the
+        // fetch fails and the certificate is not stored.
+        let signatures = peer_signatures_for_batch(
+            peer_account.1.address(),
+            &accounts,
+            proposal.batch_header().batch_id(),
+            &mut rng,
+        );
+        let certificate = BatchCertificate::from(proposal.batch_header().clone(), signatures).unwrap();
+        assert!(primary.sync_with_certificate_from_peer(peer_ip, certificate.clone()).await.is_err());
+        assert!(!primary.storage.contains_certificate(certificate.id()));
+        // Once the author serves it, the certificate is stored with the deployment, which this node can
+        // then serve to others from storage.
+        primary.workers()[0].process_transmission_from_peer(
+            peer_ip,
+            deployment_transmission_id,
+            Transmission::Transaction(deployment),
+        );
+        primary.sync_with_certificate_from_peer(peer_ip, certificate.clone()).await.unwrap();
+        assert!(primary.storage.contains_certificate(certificate.id()));
+        assert!(primary.storage.get_transmission(deployment_transmission_id).is_some());
     }
 
     /// A transmission that storage only knows as aborted was already decided by a block, and storage

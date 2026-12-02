@@ -53,7 +53,9 @@ impl<N: Network> SeenTransactions<N> {
     /// A freeze drops the queued deployments, both here and in the BFT's ready queue. Forgetting them
     /// lets their owners send the same transactions again after the freeze, instead of having them
     /// ignored as recently seen. A freeze refuses new deployments before they are recorded, so after
-    /// the first call for a freeze there is nothing new to forget.
+    /// the first call for a freeze there is nothing new to forget, except a deployment that was
+    /// checked just before the freeze and recorded just after; the caller forgets those with
+    /// [`Self::forget`] as it drops them from the queue.
     pub fn forget_deployments(&mut self, freeze: FreezeWindow) {
         if self.forgotten_for == Some(freeze) {
             return;
@@ -98,7 +100,7 @@ mod tests {
 
         // A freeze passes: the queued deployment is dropped and forgotten.
         let freeze = FreezeWindow { start: 20, end: 30 };
-        assert_eq!(queue.deployments.clear(), 1);
+        assert_eq!(queue.deployments.clear(), vec![deployment.id()]);
         seen.forget_deployments(freeze);
 
         // After the thaw, the same deployment is not recently seen, and is queued again.
@@ -110,9 +112,13 @@ mod tests {
         // The execution is still recently seen.
         assert!(seen.insert(execution.id(), false));
 
-        // The same freeze does not forget again; a new freeze does.
+        // The same freeze does not forget again, but a deployment recorded after the first forget (one
+        // checked just before the freeze passed) is forgotten when it is dropped from the queue.
         seen.forget_deployments(freeze);
         assert!(seen.insert(deployment.id(), true));
+        seen.forget(&queue.deployments.clear());
+        assert!(!seen.insert(deployment.id(), true));
+        // A new freeze forgets the deployments again.
         seen.forget_deployments(FreezeWindow { start: 40, end: 50 });
         assert!(!seen.insert(deployment.id(), true));
     }
