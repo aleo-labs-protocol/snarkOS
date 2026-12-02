@@ -18,8 +18,8 @@
 #[allow(dead_code)]
 mod common;
 use common::{
+    locators,
     node,
-    sample_genesis_block,
     test_peer::{TestPeer, connect_peer},
 };
 
@@ -29,8 +29,7 @@ use snarkos_node_router::{
     Router,
     messages::{BlockRequest, BlockResponse, BlockResponseStatus, Message, Ping},
 };
-use snarkos_node_sync::locators::{BlockLocators, CHECKPOINT_INTERVAL};
-use snarkvm::prelude::{Field, MainnetV0 as CurrentNetwork, TestRng, store::helpers::memory::ConsensusMemory};
+use snarkvm::prelude::{MainnetV0 as CurrentNetwork, TestRng, store::helpers::memory::ConsensusMemory};
 
 use deadline::deadline;
 use pea2pea::protocols::Writing;
@@ -79,17 +78,6 @@ fn first_block_response(peer: &TestPeer) -> Option<BlockResponse<CurrentNetwork>
 /// Returns how often the peer received `request`.
 fn times_requested(peer: &TestPeer, request: BlockRequest) -> usize {
     peer.received_messages().iter().filter(|m| matches!(m, Message::BlockRequest(r) if *r == request)).count()
-}
-
-/// Returns block locators up to `tip` that agree with the node's genesis block.
-fn locators(tip: u32) -> BlockLocators<CurrentNetwork> {
-    assert!(tip < CHECKPOINT_INTERVAL);
-    let genesis_hash = sample_genesis_block().hash();
-    let hash = |height: u32| match height {
-        0 => (0, genesis_hash),
-        _ => (height, Field::<CurrentNetwork>::from_u32(height).into()),
-    };
-    BlockLocators::new((0..=tip).map(hash).collect(), [hash(0)].into_iter().collect()).unwrap()
 }
 
 macro_rules! test_block_status_gating {

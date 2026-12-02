@@ -254,8 +254,13 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Client<N, C> {
                 return false;
             }
 
+            // The peer can disconnect while its `Ping` is handled, after the disconnect callback
+            // removed it from block sync.
             let last_peer_height = Some(block_locators.latest_locator_height());
-            self.router().update_connected_peer(&peer_ip, |peer| peer.last_height_seen = last_peer_height);
+            if !self.router().update_connected_peer(&peer_ip, |peer| peer.last_height_seen = last_peer_height) {
+                self.sync.remove_peer(&peer_ip);
+                return true;
+            }
         }
 
         // Send a `Pong` message to the peer.
