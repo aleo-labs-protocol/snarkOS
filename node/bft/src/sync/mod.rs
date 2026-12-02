@@ -2370,8 +2370,8 @@ mod tests {
             });
 
             // Both orders must occur, or the test does not cover the race.
-            assert!(NUM_FETCHED.load(Ordering::Relaxed) > 0, "the request never came first");
-            assert!(NUM_SENT.load(Ordering::Relaxed) > 0, "the response never came first");
+            assert_occurred(NUM_FETCHED.load(Ordering::Relaxed), "the request never came first");
+            assert_occurred(NUM_SENT.load(Ordering::Relaxed), "the response never came first");
         }
     }
 }
