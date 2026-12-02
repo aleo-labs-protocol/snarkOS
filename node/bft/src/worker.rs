@@ -1502,6 +1502,11 @@ mod tests {
         }
 
         #[test]
+        fn test_deployments_frozen() {
+            check_async(ITERATIONS, super::test_deployments_frozen);
+        }
+
+        #[test]
         fn test_flood_transmission_requests() {
             check_async(ITERATIONS, super::test_flood_transmission_requests);
         }
