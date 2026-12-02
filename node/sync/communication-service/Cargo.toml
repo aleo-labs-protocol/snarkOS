@@ -1,6 +1,6 @@
 [package]
 name = "snarkos-node-sync-communication-service"
-version = "4.13.1"
+version = "5.0.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "A communication service for the sync module in a decentralized operating system"
 homepage = "https://aleo.org"
@@ -19,8 +19,13 @@ edition = "2024"
 [dependencies.async-trait]
 version = "0.1"
 
-[dependencies.tokio]
+[target.'cfg(not(shuttle))'.dependencies.tokio]
 workspace = true
+features = [ "sync" ]
+
+[target.'cfg(shuttle)'.dependencies.tokio]
+package = "shuttle-tokio-impl"
+version = "0.1.2"
 features = [ "sync" ]
 
 [features]
