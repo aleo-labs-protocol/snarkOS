@@ -1,6 +1,6 @@
 [package]
 name = "snarkos"
-version = "4.13.1"
+version = "5.0.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "A decentralized operating system"
 homepage = "https://aleo.org"
@@ -42,10 +42,14 @@ members = [
   "utilities",
 ]
 
+# The cfgs of `snarkos_utilities::locks`. A crate with code behind one of them inherits this table.
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [ 'cfg(locktick)', 'cfg(shuttle)' ] }
+
 [workspace.dependencies.snarkvm]
 #path = "../snarkVM"
 git = "https://github.com/aleo-labs-protocol/snarkVM.git"
-rev = "801b74545f749611f2fe3ffc66f6894866888997"
+rev = "37f7623f14fd8336ad97b960bfcd5b5061934b2c"
 #version = "=4.12.0"
 default-features = false
 
@@ -68,7 +72,7 @@ version = "0.23"
 version = "1"
 
 [workspace.dependencies.built]
-version = "0.8"
+version = "0.9"
 features = ["git2"]
 
 [workspace.dependencies.bytes]
@@ -126,6 +130,8 @@ version = "2"
 [workspace.dependencies.time]
 version = "0.3"
 
+# Hazard: a crate that exchanges `tokio` types with other workspace crates must also name the
+# package `shuttle-tokio-impl` for `cfg(shuttle)`; see `snarkos_utilities::locks`.
 [workspace.dependencies.tokio]
 version = "1.48"
 
@@ -190,84 +196,84 @@ version = "0.2"
 
 [workspace.dependencies.snarkos-account]
 path = "account"
-version = "=4.13.1"
+version = "=5.0.0"
 
 [workspace.dependencies.snarkos-cli]
 path = "cli"
-version = "=4.13.1"
+version = "=5.0.0"
 
 [workspace.dependencies.snarkos-display]
 path = "display"
-version = "=4.13.1"
+version = "=5.0.0"
 
 [workspace.dependencies.snarkos-node]
 path = "node"
-version = "=4.13.1"
+version = "=5.0.0"
 
 [workspace.dependencies.snarkos-node-bft]
 path = "node/bft"
-version = "=4.13.1"
+version = "=5.0.0"
 
 [workspace.dependencies.snarkos-node-bft-events]
 path = "node/bft/events"
-version = "=4.13.1"
+version = "=5.0.0"
 
 [workspace.dependencies.snarkos-node-bft-storage-service]
 path = "node/bft/storage-service"
-version = "=4.13.1"
+version = "=5.0.0"
 
 [workspace.dependencies.snarkos-node-bft-ledger-service]
 path = "node/bft/ledger-service"
-version = "=4.13.1"
+version = "=5.0.0"
 default-features = false
 
 [workspace.dependencies.snarkos-node-consensus]
 path = "node/consensus"
-version = "=4.13.1"
+version = "=5.0.0"
 
 [workspace.dependencies.snarkos-node-cdn]
 path = "node/cdn"
-version = "=4.13.1"
+version = "=5.0.0"
 
 [workspace.dependencies.snarkos-node-metrics]
 path = "node/metrics"
-version = "=4.13.1"
+version = "=5.0.0"
 
 [workspace.dependencies.snarkos-node-network]
 path = "node/network"
-version = "=4.13.1"
+version = "=5.0.0"
 
 [workspace.dependencies.snarkos-node-router]
 path = "node/router"
-version = "=4.13.1"
+version = "=5.0.0"
 
 [workspace.dependencies.snarkos-node-router-messages]
 path = "node/router/messages"
-version = "=4.13.1"
+version = "=5.0.0"
 
 [workspace.dependencies.snarkos-node-rest]
 path = "node/rest"
-version = "=4.13.1"
+version = "=5.0.0"
 
 [workspace.dependencies.snarkos-node-sync]
 path = "node/sync"
-version = "=4.13.1"
+version = "=5.0.0"
 
 [workspace.dependencies.snarkos-node-sync-communication-service]
 path = "node/sync/communication-service"
-version = "=4.13.1"
+version = "=5.0.0"
 
 [workspace.dependencies.snarkos-node-sync-locators]
 path = "node/sync/locators"
-version = "=4.13.1"
+version = "=5.0.0"
 
 [workspace.dependencies.snarkos-node-tcp]
 path = "node/tcp"
-version = "=4.13.1"
+version = "=5.0.0"
 
 [workspace.dependencies.snarkos-utilities]
 path = "utilities"
-version = "=4.13.1"
+version = "=5.0.0"
 
 [[bin]]
 name = "snarkos"
@@ -353,7 +359,8 @@ lto = "thin"
 debug = "line-tables-only"
 
 [profile.test]
-opt-level = 2
+# At 0 the snarkVM code in the tests runs 4-8x slower.
+opt-level = 1
 
 [package.metadata.cargo-machete]
 ignored = [

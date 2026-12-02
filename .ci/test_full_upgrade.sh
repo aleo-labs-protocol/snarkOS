@@ -67,6 +67,9 @@ SNARKOS_CURRENT_BIN="${SNARKOS_CURRENT_BIN:-snarkos}"
 network_name=$(get_network_name "$network_id")
 log "Using network: $network_name (ID: $network_id)"
 
+# When each node started on the PR binary, as a Unix epoch timestamp.
+declare -a UPGRADED_AT=()
+
 # Handler that stops all nodes on shutdown.
 # shellcheck disable=SC2329
 exit_handler() {
@@ -560,6 +563,7 @@ for node_index in $(seq 0 $((total_validators+total_clients-1))); do
   log "=============================="
 
   stop_node "$node_index"
+  UPGRADED_AT[node_index]=$(epoch_now)
   start_node "$SNARKOS_CURRENT_BIN" "$node_index" "$role" "$log_file"
 
   description="upgraded ${role} ${idx_label} (node index ${node_index})"
@@ -631,10 +635,18 @@ done
 
 log "Upgrade test passed: all nodes upgraded to PR snarkos, the network kept advancing, and every node's consensus version matches the configured schedule."
 
+# Only the release binary may log the certificate sync race error. Clients do not sync certificates.
+for ((node_index = 0; node_index < total_validators; node_index++)); do
+  if log_has_error_since "$log_dir/validator-$node_index.log" "${UPGRADED_AT[node_index]}" "$RELEASE_CERTIFICATE_SYNC_RACE_ERROR"; then
+    log "❌ Test failed! Upgraded validator #${node_index} logged a certificate sync race as an error."
+    exit 1
+  fi
+done
+
+expected_errors="$RELEASE_CERTIFICATE_SYNC_RACE_ERROR"
 # A release validator logs this ERROR once two upgraded validators schedule the new version.
-expected_errors=""
 if [ -n "$NEW_VERSION_HEIGHT" ]; then
-  expected_errors="This node stops before building block [0-9]+, [0-9]+ blocks before that height; upgrade snarkOS before then"
+  expected_errors="$expected_errors|This node stops before building block [0-9]+, [0-9]+ blocks before that height; upgrade snarkOS before then"
 fi
 
 if check_logs "$log_dir" "$total_validators" "$total_clients" "$MAX_VALIDATOR_LOG_SIZE_BYTES" "$MAX_CLIENT_LOG_SIZE_BYTES" "" "$expected_errors"; then

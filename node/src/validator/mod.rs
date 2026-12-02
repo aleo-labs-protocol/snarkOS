@@ -15,7 +15,7 @@
 
 mod router;
 
-use crate::traits::NodeInterface;
+use crate::{AuthorityRetention, traits::NodeInterface};
 
 use snarkos_account::Account;
 #[cfg(feature = "dev-committee-override")]
@@ -49,7 +49,6 @@ use snarkvm::prelude::{
 };
 
 use anyhow::{Context, Result, ensure};
-use cfg_if::cfg_if;
 use core::future::Future;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::task::JoinHandle;
@@ -84,6 +83,7 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
         history_api_url: Option<String>,
         history_json: bool,
         allow_history_change: bool,
+        authority_retention: AuthorityRetention,
         account: Account<N>,
         trusted_peers: &[SocketAddr],
         trusted_validators: &[SocketAddr],
@@ -105,18 +105,13 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
             let storage_mode = storage_mode.clone();
             let genesis = genesis.clone();
 
-            cfg_if! {
-                if #[cfg(feature = "dev-committee-override")] {
-                    if let Some(config) = dev_hotswap_config
-                        .map(|cfg| prepare_dev_committee_options(&node_data_dir, cfg)) {
-                            spawn_blocking!(Ledger::<N, C>::load_with_dev_committee(genesis, storage_mode, config?))
-                    } else {
-                         spawn_blocking!(Ledger::<N, C>::load(genesis, storage_mode))
-                    }
-                }  else {
-                    spawn_blocking!(Ledger::<N, C>::load(genesis, storage_mode))
-                }
+            #[cfg_attr(not(feature = "dev-committee-override"), allow(unused_mut))]
+            let mut options = authority_retention.load_options();
+            #[cfg(feature = "dev-committee-override")]
+            if let Some(cfg) = dev_hotswap_config {
+                options = options.with_dev_committee(prepare_dev_committee_options(&node_data_dir, cfg)?);
             }
+            spawn_blocking!(Ledger::<N, C>::load_with_options(genesis, storage_mode, options))
         }
         .with_context(|| "Failed to initialize the ledger")?;
 
@@ -201,6 +196,7 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
         node.initialize_upgrade_check(signal_handler.clone());
 
         // Perform sync with CDN (if enabled).
+        let stuck_signal_handler = signal_handler.clone();
         let cdn_sync = cdn.map(|base_url| Arc::new(CdnBlockSync::new(base_url, ledger.clone(), signal_handler)));
 
         // Initialize the transaction pool.
@@ -225,19 +221,21 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
         }
 
         // Set up everything else after CDN sync is done.
-        if let Some(cdn_sync) = cdn_sync
-            && let Err(error) = cdn_sync.wait().await.with_context(|| "Failed to synchronize from the CDN")
-        {
-            crate::log_clean_error(&storage_mode);
-            node.shut_down().await;
-            return Err(error);
-        }
+        let cdn_fallback = match crate::finish_cdn_sync(cdn_sync, &ledger, &node.sync, &node.ping).await {
+            Ok(cdn_fallback) => cdn_fallback,
+            Err(error) => {
+                crate::log_clean_error(&storage_mode);
+                node.shut_down().await;
+                return Err(error);
+            }
+        };
 
         // Start the BFT and consensus handlers now that CDN sync is complete. This ensures that
         // committed subdags are only processed after the initial sync from the CDN has finished.
         node.start_consensus_handlers().await?;
         // Initialize the routing.
         node.initialize_routing().await;
+        node.spawn(crate::monitor_stuck_sync(node.sync.clone(), stuck_signal_handler, cdn_fallback));
         // Initialize the notification message loop.
         node.handles.lock().push(crate::start_notification_message_loop());
 
@@ -263,6 +261,11 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
     /// Starts the BFT and consensus handlers.
     async fn start_consensus_handlers(&self) -> Result<()> {
         self.consensus.start_consensus_handlers().await
+    }
+
+    /// Marks the given listener address as a trusted validator of the BFT gateway.
+    pub fn add_trusted_validator(&self, listener_addr: SocketAddr) {
+        self.consensus.bft().primary().gateway().add_trusted_peer(listener_addr);
     }
 
     /// Returns the upgrade monitor.
@@ -635,6 +638,7 @@ mod tests {
             None,
             false,
             false,
+            Default::default(),
             account,
             &[],
             &[],
@@ -688,6 +692,7 @@ mod tests {
             None,
             false,
             false,
+            Default::default(),
             account,
             &[],
             &[],

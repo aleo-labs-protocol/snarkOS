@@ -1,6 +1,6 @@
 [package]
 name = "snarkos-utilities"
-version = "4.13.1"
+version = "5.0.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "Utilities for a decentralized operating system"
 homepage = "https://aleo.org"
@@ -22,8 +22,13 @@ test-helpers = [ ]
 [dependencies.anyhow]
 workspace = true
 
-[dependencies.tokio]
+[target.'cfg(not(shuttle))'.dependencies.tokio]
 workspace = true
+features = [ "macros", "rt", "signal", "sync" ]
+
+[target.'cfg(shuttle)'.dependencies.tokio]
+package = "shuttle-tokio-impl"
+version = "0.1.2"
 features = [ "macros", "rt", "signal", "sync" ]
 
 [dependencies.tracing]
@@ -36,9 +41,21 @@ workspace = true
 workspace = true
 features = [ "utilities" ]
 
-[dev-dependencies.tokio]
+[target.'cfg(shuttle)'.dependencies.shuttle]
+version = "0.9.10"
+
+[target.'cfg(shuttle)'.dependencies.shuttle-parking_lot]
+version = "0.12.5"
+features = [ "shuttle" ]
+
+[target.'cfg(not(shuttle))'.dev-dependencies.tokio]
 workspace = true
 features = [ "macros", "rt", "time" ]
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = [ 'cfg(locktick)' ] }
+[target.'cfg(shuttle)'.dev-dependencies.tokio]
+package = "shuttle-tokio-impl"
+version = "0.1.2"
+features = [ "macros", "rt", "time" ]
+
+[lints]
+workspace = true

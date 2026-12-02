@@ -60,6 +60,8 @@ pub trait LedgerUpdateService<N: Network> {
     /// Checks the given block is a valid next block for the ledger.
     fn check_next_block(&self, block: Block<N>) -> Result<Block<N>, CheckBlockError<N>>;
     /// Prepares the next block in the ledger, using a committed subdag and its transmissions.
+    ///
+    /// Returns an error if a certificate of the subdag is already in the ledger.
     fn prepare_advance_to_next_quorum_block(
         &self,
         subdag: Subdag<N>,
@@ -107,6 +109,10 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     /// Returns the blocks in the given block range.
     /// The range is inclusive of the start and exclusive of the end.
     fn get_blocks(&self, heights: Range<u32>) -> Result<Vec<Block<N>>>;
+
+    /// Returns the authority-pruning watermark `W`: the blocks at heights `1..W` have had their
+    /// authority pruned and cannot be served. `None` if nothing has been pruned.
+    fn authority_pruned_below(&self) -> Result<Option<u32>>;
 
     /// Returns the solution for the given solution ID, or `None` if no such solution exists.
     fn get_solution(&self, solution_id: &SolutionID<N>) -> Result<Option<Solution<N>>>;

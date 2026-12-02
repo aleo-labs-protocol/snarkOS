@@ -229,8 +229,6 @@ pub trait PeerPoolHandling<N: Network>: P2P {
     /// limit on the number of peers in the pool. The listener addresses may be paired with
     /// the last known block height of the associated peer.
     fn insert_candidate_peers(&self, mut listener_addrs: Vec<(SocketAddr, Option<u32>)>) {
-        let trusted_peers = self.trusted_peers();
-
         // Hold a write guard from now on, so as not to accidentally slash multiple times
         // based on multiple batches of candidate peers, and to not overwrite any entries.
         let mut peer_pool = self.peer_pool().write();
@@ -265,7 +263,8 @@ pub trait PeerPoolHandling<N: Network>: P2P {
             let mut peers_to_slash = peer_pool
                 .iter()
                 .filter_map(|(addr, peer)| match peer {
-                    Peer::Candidate(candidate) if !trusted_peers.contains(addr) => {
+                    // Read trust under the write guard, as `add_trusted_peer` may trust a candidate at any time.
+                    Peer::Candidate(candidate) if !candidate.trusted => {
                         Some((*addr, candidate.total_connection_attempts, candidate.last_connection_attempt))
                     }
                     _ => None,
@@ -305,6 +304,16 @@ pub trait PeerPoolHandling<N: Network>: P2P {
                 }
             }
         }
+    }
+
+    /// Marks the given listener address as trusted.
+    /// If the peer pool does not contain it, it is added as a candidate peer.
+    fn add_trusted_peer(&self, listener_addr: SocketAddr) {
+        self.peer_pool()
+            .write()
+            .entry(listener_addr)
+            .or_insert_with(|| Peer::new_candidate(listener_addr, true))
+            .set_trusted();
     }
 
     /// Completely removes an entry from the peer pool.
@@ -625,12 +634,13 @@ mod tests {
         tcp: Tcp,
         peer_pool: RwLock<HashMap<SocketAddr, Peer<N>>>,
         resolver: RwLock<Resolver<N>>,
+        is_dev: bool,
     }
 
     impl<N: Network> MockPeerPool<N> {
         fn new() -> Self {
             let config = Config { listener_ip: None, ..Default::default() };
-            Self { tcp: Tcp::new(config), peer_pool: Default::default(), resolver: Default::default() }
+            Self { tcp: Tcp::new(config), peer_pool: Default::default(), resolver: Default::default(), is_dev: false }
         }
     }
 
@@ -654,7 +664,7 @@ mod tests {
         }
 
         fn is_dev(&self) -> bool {
-            false
+            self.is_dev
         }
 
         fn trusted_peers_only(&self) -> bool {
@@ -761,6 +771,55 @@ mod tests {
         assert!(!pool.is_connecting(listener_addr));
         assert_eq!(pool.number_of_candidate_peers(), 1);
         let _connecting = pool.add_connecting_peer(listener_addr).unwrap();
+    }
+
+    #[test]
+    fn test_add_trusted_peer() {
+        let pool = MockPeerPool::<CurrentNetwork>::new();
+        let mut rng = TestRng::default();
+
+        // A new address becomes a trusted candidate.
+        let new_addr = SocketAddr::from(([192, 0, 2, 1], 4000));
+        pool.add_trusted_peer(new_addr);
+        assert_eq!(pool.number_of_candidate_peers(), 1);
+        assert_eq!(pool.get_trusted_candidate_peers().len(), 1);
+        assert!(pool.is_trusted(new_addr));
+
+        // A known untrusted peer keeps its state and becomes trusted.
+        let (connected_addr, connected_peer) = make_connected_peer(4001, NodeType::Validator, &mut rng);
+        pool.peer_pool().write().insert(connected_addr, connected_peer);
+        assert!(!pool.is_trusted(connected_addr));
+        pool.add_trusted_peer(connected_addr);
+        assert!(pool.is_connected(connected_addr));
+        assert!(pool.is_trusted(connected_addr));
+        assert_eq!(pool.number_of_peers(), 2);
+    }
+
+    #[test]
+    fn test_slashing_spares_peer_marked_trusted() {
+        type Pool = MockPeerPool<CurrentNetwork>;
+        // Outside dev mode, inserting candidates needs the TCP listener, which the mock does not have.
+        let pool = Pool { is_dev: true, ..Pool::new() };
+
+        // Fill the pool to one short of its limit with untrusted candidates.
+        let addrs = (0..Pool::MAXIMUM_POOL_SIZE as u16 - 1)
+            .map(|port| (SocketAddr::from(([192, 0, 2, 1], 4000 + port)), None))
+            .collect::<Vec<_>>();
+        pool.insert_candidate_peers(addrs);
+        assert_eq!(pool.number_of_peers(), Pool::MAXIMUM_POOL_SIZE - 1);
+
+        // Give one candidate the most failed attempts, so that it ranks first for slashing, then trust it.
+        let trusted_addr = SocketAddr::from(([192, 0, 2, 1], 4000));
+        match pool.peer_pool().write().get_mut(&trusted_addr) {
+            Some(Peer::Candidate(peer)) => peer.total_connection_attempts = 100,
+            _ => panic!("Expected a candidate peer at {trusted_addr}"),
+        }
+        pool.add_trusted_peer(trusted_addr);
+
+        // Reaching the limit slashes untrusted candidates only.
+        pool.insert_candidate_peers(vec![(SocketAddr::from(([192, 0, 2, 2], 4000)), None)]);
+        assert_eq!(pool.number_of_peers(), Pool::MAXIMUM_POOL_SIZE - Pool::PEER_SLASHING_COUNT);
+        assert!(pool.is_trusted(trusted_addr));
     }
 
     #[test]

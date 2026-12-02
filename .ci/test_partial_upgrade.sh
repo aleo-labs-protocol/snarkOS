@@ -83,6 +83,8 @@ function wait_for_no_sync() {
 }
 
 declare -a PIDS
+# When each upgraded node started on the current binary, as a Unix epoch timestamp.
+declare -a UPGRADED_AT=()
 
 # Handler that stops all nodes on shutdown.
 # shellcheck disable=SC2329
@@ -263,6 +265,7 @@ log "Clearing ledger for node $last_node and starting with updated binary..."
 stop_node "$last_node"
 "$SNARKOS_RELEASE_BIN" clean "--dev=$last_node" "--network=$network_id"
 log_file="$log_dir/validator-$last_node.log"
+UPGRADED_AT[last_node]=$(epoch_now)
 start_node "$SNARKOS_CURRENT_BIN" "$last_node" "validator" "$log_file"
 
 # Wait and verify the node does NOT sync beyond the new consensus height.
@@ -277,6 +280,7 @@ log "✅ Confirmed: Node #$last_node correctly did not sync beyond new consensus
 #    up to the new consensus version's activation height.
 log "Starting node #$penultimate_index with updated binary..."
 log_file="$log_dir/validator-$penultimate_index.log"
+UPGRADED_AT[penultimate_index]=$(epoch_now)
 start_node "$SNARKOS_CURRENT_BIN" "$penultimate_index" "validator" "$log_file"
 
 # Wait for the last node to sync up to the new consensus version's activation height.
@@ -297,12 +301,17 @@ upgrade_stop="Validators holding at least a third of the stake run ConsensusVers
 outdated_peer="The peer's consensus version for height [0-9]+ is behind ours"
 # The release binary leaves a task running when it shuts down this way.
 surplus_tasks="There are [0-9]+ surplus live tasks"
-expected_errors="$upgrade_stop|$outdated_peer|$surplus_tasks"
+expected_errors="$upgrade_stop|$outdated_peer|$surplus_tasks|$RELEASE_CERTIFICATE_SYNC_RACE_ERROR"
 
-# Only the release validators may log the surplus task error.
+# Only the release validators may log the surplus task error, and only the release binary may log
+# the certificate sync race error.
 for ((node_index = penultimate_index; node_index < total_validators; node_index++)); do
   if grep -E "ERROR.*$surplus_tasks" "$log_dir/validator-$node_index.log"; then
     log "❌ Test failed! Upgraded validator #${node_index} left surplus live tasks."
+    exit 1
+  fi
+  if log_has_error_since "$log_dir/validator-$node_index.log" "${UPGRADED_AT[node_index]}" "$RELEASE_CERTIFICATE_SYNC_RACE_ERROR"; then
+    log "❌ Test failed! Upgraded validator #${node_index} logged a certificate sync race as an error."
     exit 1
   fi
 done

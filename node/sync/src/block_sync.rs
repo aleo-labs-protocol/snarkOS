@@ -32,7 +32,7 @@ use snarkos_utilities::locks::{
 
 use snarkvm::{
     console::network::{ConsensusVersion, Network},
-    ledger::{Block, CheckBlockError},
+    ledger::Block,
     utilities::flatten_error,
 };
 
@@ -95,6 +95,10 @@ const STUCK_SYNC_GRACE: Duration = Duration::from_secs(60);
 /// How often to warn while block sync stays stuck.
 const STUCK_SYNC_WARNING_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
+/// How long block sync may be stuck (see [`BlockSync::stuck_for`]) before a node that can recover
+/// from the CDN shuts down.
+pub const STUCK_SYNC_SHUTDOWN_THRESHOLD: Duration = Duration::from_secs(5 * 60);
+
 /// This is a dummy IP address that is used to represent the local node.
 /// Note: This here does not need to be a real IP address, but it must be unique/distinct from all other connections.
 pub const DUMMY_SELF_IP: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 0);
@@ -108,9 +112,9 @@ type FailedRequests<H> = BTreeMap<u32, (Option<H>, Option<H>)>;
 struct OutstandingRequest<N: Network> {
     request: SyncRequest<N>,
     timestamp: Instant,
-    /// The corresponding response (if any).
+    /// The corresponding response (if any), and the peer that sent it.
     /// This is guaranteed to be Some if sync_ips for the given request are empty.
-    response: Option<Block<N>>,
+    response: Option<(Block<N>, SocketAddr)>,
 }
 
 /// A peer's block locators, and which of the blocks they advertise it serves.
@@ -152,6 +156,22 @@ pub struct BlockRequestInfo {
 pub struct BlockRequestsSummary {
     outstanding: String,
     completed: String,
+}
+
+/// Why [`BlockSync::try_advancing_block_synchronization`] stopped at a block.
+#[derive(thiserror::Error, Debug)]
+pub enum AdvanceBlockSyncError {
+    /// The block that `peer_ip` sent is invalid whatever the state of this node: it is a Beacon
+    /// block after genesis.
+    #[error("Peer '{peer_ip}' sent an invalid block at height {height} - {error}")]
+    InvalidBlock { height: u32, peer_ip: SocketAddr, error: anyhow::Error },
+    /// The check of the block that `peer_ip` sent failed or stopped. The cause can be the block or
+    /// this node, e.g. a failed ledger read or a slow clock.
+    #[error("The block at height {height} from peer '{peer_ip}' failed the ledger check - {error}")]
+    FailedCheck { height: u32, peer_ip: SocketAddr, error: anyhow::Error },
+    /// The ledger update did not start, or the ledger did not store a block that passed the check.
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -311,6 +331,12 @@ pub struct BlockSync<N: Network> {
 }
 
 impl<N: Network> BlockSync<N> {
+    /// The maximum number of block requests that await a response.
+    const MAX_OUTSTANDING_BLOCK_REQUESTS: u32 =
+        (MAX_BLOCK_REQUESTS as u32) * (DataBlocks::<N>::MAXIMUM_NUMBER_OF_BLOCKS as u32);
+    /// The maximum number of block requests, including the answered ones that are not processed yet.
+    const MAX_TOTAL_BLOCK_REQUESTS: u32 = 4 * Self::MAX_OUTSTANDING_BLOCK_REQUESTS;
+
     /// Initializes a new block sync module.
     pub fn new(ledger: Arc<dyn LedgerService<N>>, connection_mode: ConnectionMode) -> Self {
         // Make sync state aware of the blocks that already exist on disk at startup.
@@ -750,16 +776,11 @@ impl<N: Network> BlockSync<N> {
         let mut next_request_slot = None;
 
         if batches.is_empty() {
-            let total_requests = self.num_total_block_requests();
-            let num_outstanding = self.num_outstanding_block_requests();
-            if total_requests == 0 {
+            // Failed requests that wait for a peer are reported by `prepare_block_requests`.
+            if self.num_total_block_requests() == 0 && self.failed_requests.lock().is_empty() {
                 debug!(
                     "Not block synced yet, and there are no outstanding block requests or \
                  new block requests to send"
-                );
-            } else if !self.requested_all_served() {
-                trace!(
-                    "Not block synced yet, but there are still {total_requests} in-flight requests. {num_outstanding} are still awaiting responses."
                 );
             }
         } else {
@@ -884,6 +905,11 @@ impl<N: Network> BlockSync<N> {
     /// or `None` otherwise. This does not remove the block from the `responses` map.
     #[inline]
     pub fn peek_next_block(&self, next_height: u32) -> Option<Block<N>> {
+        self.peek_next_response(next_height).map(|(block, _)| block)
+    }
+
+    /// Returns the next block (see [`Self::peek_next_block`]) and the peer that sent it.
+    fn peek_next_response(&self, next_height: u32) -> Option<(Block<N>, SocketAddr)> {
         // Determine if the request is complete:
         // either there is no request for `next_height`, or the request has no peer socket addresses left.
         if let Some(entry) = self.requests.read().get(&next_height) {
@@ -906,12 +932,16 @@ impl<N: Network> BlockSync<N> {
     ///
     /// Returns true, if new blocks were added to the ledger.
     ///
+    /// A block that fails is removed, so that its height is requested again. If the block is invalid
+    /// or fails the ledger check, the peer that sent it is removed with its other blocks, and the
+    /// error names it.
+    ///
     /// # Usage
     /// This is only called in [`Client::try_block_sync`] and should not be called concurrently by multiple tasks.
     /// Validators do not call this function, and instead invoke
     /// [`snarkos_node_bft::Sync::try_advancing_block_synchronization`] which also updates the BFT state.
     #[inline]
-    pub async fn try_advancing_block_synchronization(&self) -> Result<bool> {
+    pub async fn try_advancing_block_synchronization(&self) -> Result<bool, AdvanceBlockSyncError> {
         // Acquire the lock to ensure this function is called only once at a time.
         // If the lock is already acquired, return early.
         //
@@ -934,7 +964,7 @@ impl<N: Network> BlockSync<N> {
         loop {
             let next_height = current_height + 1;
 
-            let Some(block) = self.peek_next_block(next_height) else {
+            let Some((block, peer_ip)) = self.peek_next_response(next_height) else {
                 break;
             };
 
@@ -946,7 +976,7 @@ impl<N: Network> BlockSync<N> {
 
             let ledger = self.ledger.clone();
 
-            let (advanced, stop) = tokio::task::spawn_blocking(move || {
+            let result = tokio::task::spawn_blocking(move || {
                 let ledger_update = match ledger.begin_ledger_update() {
                     Ok(update) => update,
                     Err(BeginLedgerUpdateError::ShuttingDown) => {
@@ -954,24 +984,25 @@ impl<N: Network> BlockSync<N> {
                         return Ok((false, true));
                     }
                     Err(err) => {
-                        return Err(anyhow!("Unexpected error when beginning ledger update: {err}"));
+                        return Err(anyhow!("Unexpected error when beginning ledger update: {err}").into());
                     }
                 };
 
+                if ledger.latest_block_height() >= next_height {
+                    debug!("Skipping a block at height {next_height}. The ledger already advanced",);
+                    return Ok((false, false));
+                }
+
+                // `check_next_block` rejects every Beacon block after genesis.
+                if block.authority().is_beacon() {
+                    let error = anyhow!("The block is a Beacon block");
+                    return Err(AdvanceBlockSyncError::InvalidBlock { height: next_height, peer_ip, error });
+                }
+
                 // Try to check the next block and advance to it.
-                let block = match ledger_update.check_next_block(block) {
-                    Ok(block) => block,
-                    Err(CheckBlockError::InvalidHeight { .. })
-                    | Err(CheckBlockError::BlockAlreadyExists { .. })
-                    | Err(CheckBlockError::InvalidRound { .. }) => {
-                        debug!("Skipping a block at height {next_height}. The ledger already advanced",);
-                        return Ok((false, false));
-                    }
-                    Err(err) => {
-                        warn!("{err}");
-                        return Err(err.into_anyhow());
-                    }
-                };
+                let block = ledger_update.check_next_block(block).map_err(|err| {
+                    AdvanceBlockSyncError::FailedCheck { height: next_height, peer_ip, error: err.into_anyhow() }
+                })?;
 
                 ledger_update.advance_to_next_block(&block).with_context(|| {
                     format!(
@@ -983,7 +1014,27 @@ impl<N: Network> BlockSync<N> {
 
                 Ok((true, false))
             })
-            .await??;
+            .await
+            .unwrap_or_else(|err| {
+                let error = anyhow!("The check of the block stopped: {err}");
+                Err(AdvanceBlockSyncError::FailedCheck { height: next_height, peer_ip, error })
+            });
+
+            let (advanced, stop) = match result {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    warn!("{error}");
+                    self.remove_block_response(next_height);
+                    if let AdvanceBlockSyncError::InvalidBlock { peer_ip, .. }
+                    | AdvanceBlockSyncError::FailedCheck { peer_ip, .. } = &error
+                    {
+                        self.remove_peer(peer_ip);
+                        self.remove_block_responses_from(*peer_ip);
+                    }
+                    self.set_sync_height(current_height);
+                    return Err(error);
+                }
+            };
 
             // Only count successful advances.
             // We may not always advance, for example, if the block was already added to the ledger.
@@ -1249,6 +1300,7 @@ impl<N: Network> BlockSync<N> {
 
         // Do not hold lock here as, currently, `find_sync_peers_inner` can take a while.
         let current_height = self.retention_height();
+        let tips = self.peer_tips();
 
         // Determine if there are any failed requests that need to be re-issued.
         //
@@ -1261,11 +1313,13 @@ impl<N: Network> BlockSync<N> {
         {
             failed_requests.pop_first();
         }
+        // Drop the failed requests above every height a peer advertises. A peer that advertises
+        // those heights brings them back as new requests.
+        let advertised_tip = tips.map_or(0, |(_, advertised_tip)| advertised_tip);
+        failed_requests.split_off(&advertised_tip.saturating_add(1));
 
         // Re-issue the remaining failed requests.
         if !failed_requests.is_empty() {
-            trace!("There are {} failed requests that need to be re-issued.", failed_requests.len());
-
             // Convert the set of failed requests into one or multiple continuous ranges.
             let iter = failed_requests.iter();
             let mut batches: VecDeque<Vec<(u32, _, _)>> = VecDeque::new();
@@ -1303,6 +1357,11 @@ impl<N: Network> BlockSync<N> {
                 if max_new_blocks_to_request == 0 {
                     continue;
                 }
+                // No peer serves `start`, so `find_sync_peers_inner` would find no sync peers.
+                if tips.is_some_and(|(served_tip, _)| served_tip < start) {
+                    continue;
+                }
+                trace!("Trying to re-issue failed block requests {start}..{end_height}");
 
                 let Some((sync_peers, min_common_ancestor)) = self.find_sync_peers_inner(current_height, Some(start))
                 else {
@@ -1347,11 +1406,10 @@ impl<N: Network> BlockSync<N> {
         }
 
         // Ensure to not exceed the maximum number of outstanding block requests.
-        let max_outstanding_block_requests =
-            (MAX_BLOCK_REQUESTS as u32) * (DataBlocks::<N>::MAXIMUM_NUMBER_OF_BLOCKS as u32);
+        let max_outstanding_block_requests = Self::MAX_OUTSTANDING_BLOCK_REQUESTS;
 
         // Ensure there is a finite bound on the number of block respnoses we receive, that have not been processed yet.
-        let max_total_requests = 4 * max_outstanding_block_requests;
+        let max_total_requests = Self::MAX_TOTAL_BLOCK_REQUESTS;
 
         let max_new_blocks_to_request =
             max_outstanding_block_requests.saturating_sub(self.num_outstanding_block_requests() as u32);
@@ -1359,9 +1417,12 @@ impl<N: Network> BlockSync<N> {
         // The first height to request: the next one this node needs, or the first above it not
         // already requested.
         let start_height = self.first_unrequested_height(current_height.saturating_add(1));
+        // The total request cap does not apply to a gap below a requested height: the answered
+        // requests above the gap leave the map only once the gap is filled.
+        let fills_gap = self.requests.read().last_key_value().is_some_and(|(height, _)| start_height < *height);
 
         // Prepare the block requests and sync peers, or returns an empty result if there is nothing to request.
-        if self.num_total_block_requests() >= max_total_requests as usize {
+        if !fills_gap && self.num_total_block_requests() >= max_total_requests as usize {
             trace!(
                 "We are already requested at least {max_total_requests} blocks that have not been fully processed yet. Will not issue more."
             );
@@ -1375,9 +1436,18 @@ impl<N: Network> BlockSync<N> {
 
             print_requests();
             vec![]
-        } else if self.requested_all_served() {
-            // Nothing to request until a peer serves more blocks, e.g. at the tip while the tip
-            // block is in flight.
+        } else if let Some((served_tip, advertised_tip)) = tips.filter(|&(served_tip, advertised_tip)| {
+            served_tip < start_height && (current_height < served_tip || served_tip < advertised_tip)
+        }) {
+            // Every block a peer serves is in the ledger or requested, and a peer is ahead of this
+            // node, e.g. at the tip while the tip block is in flight. This check must precede
+            // `find_sync_peers_inner`: no peer serves `start_height`, so it finds no sync peers, and
+            // the final branch logs on every call.
+            if served_tip < advertised_tip {
+                trace!(
+                    "Every block up to {served_tip}, the latest any peer serves, is in the ledger or requested, but peers advertise blocks up to {advertised_tip}"
+                );
+            }
             vec![]
         } else if let Some((sync_peers, min_common_ancestor)) =
             self.find_sync_peers_inner(current_height, Some(start_height))
@@ -1411,7 +1481,8 @@ impl<N: Network> BlockSync<N> {
 
             vec![]
         } else {
-            // No sync peers serve the next height to request.
+            // No sync peers were found for the next height to request: no peer ahead serves it, or
+            // too few of them share a common ancestor above the ledger height.
             trace!("No new blocks can be requested, but there are still outstanding requests.");
 
             print_requests();
@@ -1607,13 +1678,13 @@ impl<N: Network> BlockSync<N> {
         // Remove the peer IP from the request entry.
         entry.sync_ips_mut().swap_remove(&peer_ip);
 
-        if let Some(existing_block) = &entry.response {
+        if let Some((existing_block, _)) = &entry.response {
             // If the candidate block was already present, ensure it is the same block.
             if block != *existing_block {
                 return Err(InsertBlockResponseError::MalformedBlock { height, peer_ip });
             }
         } else {
-            entry.response = Some(block.clone());
+            entry.response = Some((block.clone(), peer_ip));
         }
 
         trace!("Received a new and valid block response for height {height}");
@@ -1648,6 +1719,13 @@ impl<N: Network> BlockSync<N> {
         }
 
         Ok(())
+    }
+
+    /// Removes the block responses that `peer_ip` sent and that are not processed yet, with their
+    /// requests. The request loop then requests those heights as new requests.
+    fn remove_block_responses_from(&self, peer_ip: SocketAddr) {
+        self.requests.write().retain(|_, request| !matches!(request.response, Some((_, sender)) if sender == peer_ip));
+        self.peer_notify.notify_one();
     }
 
     /// Removes the block request and response for the given height
@@ -1943,13 +2021,15 @@ impl<N: Network> BlockSync<N> {
         height
     }
 
-    /// Returns `true` if a peer is ahead of this node, and every block any peer serves is in the
-    /// ledger or requested.
-    fn requested_all_served(&self) -> bool {
-        let current_height = self.retention_height();
-        let start_height = self.first_unrequested_height(current_height.saturating_add(1));
-        let max_tip = self.locators.read().values().map(|peer| peer.serving_tip()).max();
-        max_tip.is_some_and(|tip| current_height < tip && tip < start_height)
+    /// Returns the greatest height any peer serves and the greatest height any peer advertises, or
+    /// `None` without peers. A `NotYet` reply caps the height a peer serves below the one it
+    /// advertises (see [`PeerLocators::tip_cap`]).
+    fn peer_tips(&self) -> Option<(u32, u32)> {
+        self.locators
+            .read()
+            .values()
+            .map(|peer| (peer.serving_tip(), peer.locators.latest_locator_height()))
+            .reduce(|(served, advertised), (s, a)| (served.max(s), advertised.max(a)))
     }
 
     /// Given the sync peers and their minimum common ancestor, return a list of block requests
@@ -2944,23 +3024,246 @@ mod tests {
         assert!(sync_peers.contains_key(&sample_peer_ip(2)));
     }
 
-    /// Tests when block sync has requested every block its peers serve.
+    /// Returns the number of log lines the enclosing `traced_test` has captured.
+    macro_rules! num_log_lines {
+        () => {{
+            let count = std::cell::Cell::new(0);
+            logs_assert(|lines| {
+                count.set(lines.len());
+                Ok(())
+            });
+            count.get()
+        }};
+    }
+
+    /// Tests that block sync prepares no requests and logs nothing once it has requested every
+    /// block its peers serve.
     #[test]
+    #[tracing_test::traced_test]
     fn test_quiet_while_tip_block_in_flight() {
         let sync = sample_sync_at_height(1_000);
         add_peers(&sync, 1, 1, 1_001, 0);
         insert_requests_to(&sync, sample_peer_ip(1), 1_001..1_002);
-        assert!(sync.requested_all_served());
+        let before = num_log_lines!();
+        assert!(sync.prepare_block_requests().is_empty());
+        assert_eq!(num_log_lines!(), before);
 
         // A peer ahead whose floor is above the next height to request.
         add_peers(&sync, 2, 1, 1_100, 1_050);
-        assert!(!sync.requested_all_served());
+        assert!(sync.prepare_block_requests().is_empty());
+        assert!(logs_contain("No new blocks can be requested"));
+    }
 
-        // No peer ahead, but requests are outstanding.
+    /// Tests that block sync logs when requests are outstanding, but no peer is ahead.
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_not_quiet_without_peer_ahead() {
         let sync = sample_sync_at_height(1_000);
         add_peers(&sync, 1, 1, 1_000, 0);
         insert_requests_to(&sync, sample_peer_ip(1), 1_001..1_002);
-        assert!(!sync.requested_all_served());
+        assert!(sync.prepare_block_requests().is_empty());
+        assert!(logs_contain("No new blocks can be requested"));
+    }
+
+    /// Tests that the request pass sends and logs nothing once block sync has requested every
+    /// block its peers serve.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_request_pass_quiet_while_tip_block_in_flight() {
+        let sync = sample_sync_at_height(1_000);
+        add_peers(&sync, 1, 1, 1_001, 0);
+        insert_requests_to(&sync, sample_peer_ip(1), 1_001..1_002);
+        let service = RecordingService::default();
+        let before = num_log_lines!();
+        assert!(sync.try_issuing_block_requests(&service).await.is_none());
+        assert_eq!(num_log_lines!(), before);
+        assert!(service.sent.lock().unwrap().is_empty());
+    }
+
+    /// Tests that block sync prepares no requests once it has requested every block its peers
+    /// serve, and logs only the higher height a peer advertises after a `NotYet` reply caps it.
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_requested_all_served_below_advertised_tip() {
+        let sync = sample_sync_at_height(1_000);
+        let peer_ip = sample_peer_ip(1);
+        add_peers(&sync, 1, 1, 1_010, 0);
+        insert_requests_to(&sync, peer_ip, 1_001..1_006);
+        sync.insert_block_unavailable(peer_ip, BlockRequest::new(1_002, 1_006).unwrap(), not_yet(1_001));
+        assert_eq!(tip_cap_of(&sync, peer_ip), Some(1_001));
+        let before = num_log_lines!();
+        assert!(sync.prepare_block_requests().is_empty());
+        assert_eq!(num_log_lines!(), before + 1);
+        assert!(logs_contain("Every block up to 1001, the latest any peer serves, is in the ledger or requested"));
+        assert!(logs_contain("advertise blocks up to 1010"));
+
+        // New locators clear the cap, and the released requests are issued again.
+        add_peers(&sync, 1, 1, 1_011, 0);
+        let (requests, _) = sync.prepare_block_requests().pop().unwrap();
+        assert_eq!(requests.first().unwrap().0, 1_002);
+    }
+
+    /// Tests that the request pass logs only the higher height a peer advertises when a `NotYet`
+    /// reply caps the peer at this node's height.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_request_pass_explains_cap_at_node_height() {
+        let sync = sample_sync_at_height(1_000);
+        let peer_ip = sample_peer_ip(1);
+        add_peers(&sync, 1, 1, 1_010, 0);
+        insert_requests_to(&sync, peer_ip, 1_001..1_006);
+        sync.insert_block_unavailable(peer_ip, BlockRequest::new(1_001, 1_006).unwrap(), not_yet(1_000));
+        assert_eq!(tip_cap_of(&sync, peer_ip), Some(1_000));
+        let service = RecordingService::default();
+        let before = num_log_lines!();
+        assert!(sync.try_issuing_block_requests(&service).await.is_none());
+        assert_eq!(num_log_lines!(), before + 1);
+        assert!(logs_contain("Every block up to 1000, the latest any peer serves, is in the ledger or requested"));
+        assert!(service.sent.lock().unwrap().is_empty());
+    }
+
+    /// Tests that failed requests above every height a peer advertises are dropped, and that the
+    /// request pass then finds nothing to sync.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_failed_requests_above_advertised_tip_are_dropped() {
+        let sync = sample_sync_at_height(1_000);
+        let peer_ahead = sample_peer_ip(1);
+        add_peers(&sync, 1, 1, 1_100, 0);
+        add_peers(&sync, 2, 1, 1_020, 0);
+        insert_requests_to(&sync, peer_ahead, 1_001..1_051);
+        sync.remove_peer(&peer_ahead);
+        assert_eq!(sync.failed_requests.lock().len(), 50);
+
+        // The remaining peer serves the failed requests up to its tip.
+        let (requests, _) = sync.prepare_block_requests().pop().unwrap();
+        assert_eq!(heights_of(&requests), (1_001..=1_020).collect::<Vec<_>>());
+        assert!(sync.failed_requests.lock().is_empty());
+
+        // Without a peer ahead, none of the failed requests remain.
+        let sync = sample_sync_at_height(1_000);
+        add_peers(&sync, 1, 1, 1_100, 0);
+        add_peers(&sync, 2, 1, 1_000, 0);
+        insert_requests_to(&sync, peer_ahead, 1_001..1_051);
+        sync.remove_peer(&peer_ahead);
+        assert_eq!(sync.failed_requests.lock().len(), 50);
+        let service = RecordingService::default();
+        assert!(sync.try_issuing_block_requests(&service).await.is_none());
+        assert!(sync.failed_requests.lock().is_empty());
+        assert!(!logs_contain("Nothing to sync"));
+        assert!(sync.try_issuing_block_requests(&service).await.is_none());
+        assert!(logs_contain("Nothing to sync"));
+        assert!(service.sent.lock().unwrap().is_empty());
+    }
+
+    /// Fills the response buffer to the total request cap with answered requests from `start`.
+    fn fill_response_buffer(sync: &BlockSync<CurrentNetwork>, start: u32) {
+        let genesis = {
+            use snarkvm::prelude::FromBytes;
+            Block::<CurrentNetwork>::from_bytes_le(CurrentNetwork::genesis_bytes()).unwrap()
+        };
+        let mut requests = sync.requests.write();
+        for height in start..start + BlockSync::<CurrentNetwork>::MAX_TOTAL_BLOCK_REQUESTS {
+            requests.insert(height, OutstandingRequest {
+                request: (None, None, IndexSet::new()),
+                timestamp: Instant::now(),
+                response: Some((genesis.clone(), sample_peer_ip(1))),
+            });
+        }
+    }
+
+    /// Runs the request pass a few times, and returns the block requests it sent.
+    async fn sent_by_request_passes(sync: &BlockSync<CurrentNetwork>) -> Vec<(SocketAddr, u32, u32)> {
+        let service = RecordingService::default();
+        for _ in 0..3 {
+            sync.try_issuing_block_requests(&service).await;
+        }
+        service.sent.into_inner().unwrap()
+    }
+
+    /// Tests that a gap below a full response buffer is requested from a peer that connects after
+    /// the only peer ahead disconnected.
+    #[tokio::test]
+    async fn test_gap_below_full_buffer_is_requested_after_disconnect() {
+        let sync = sample_sync_at_height(1_000);
+        let (peer_ahead, new_peer) = (sample_peer_ip(1), sample_peer_ip(2));
+        add_peers(&sync, 1, 1, 3_000, 0);
+        insert_requests_to(&sync, peer_ahead, 1_001..1_006);
+        fill_response_buffer(&sync, 1_006);
+        sync.remove_peer(&peer_ahead);
+        assert_eq!(sync.failed_requests.lock().len(), 5);
+
+        // Without a peer, nothing is sent.
+        assert!(sent_by_request_passes(&sync).await.is_empty());
+
+        add_peers(&sync, 2, 1, 3_000, 0);
+        assert_eq!(sent_by_request_passes(&sync).await, vec![(new_peer, 1_001, 1_006)]);
+    }
+
+    /// Tests that a gap below a full response buffer is requested again after the node removes the
+    /// only peer ahead for not answering it, and the peer's locators arrive again.
+    #[tokio::test]
+    async fn test_gap_below_full_buffer_is_requested_after_timeout() {
+        let sync = sample_sync_at_height(1_000);
+        let peer_ip = sample_peer_ip(1);
+        add_peers(&sync, 1, 1, 3_000, 0);
+        let timestamp = Instant::now() - BLOCK_REQUEST_TIMEOUT - Duration::from_secs(1);
+        for height in 1_001..1_006 {
+            sync.requests.write().insert(height, OutstandingRequest {
+                request: (None, None, indexset![peer_ip]),
+                timestamp,
+                response: None,
+            });
+        }
+        fill_response_buffer(&sync, 1_006);
+
+        assert!(sent_by_request_passes(&sync).await.is_empty());
+        assert!(!sync.locators.read().contains_key(&peer_ip));
+
+        add_peers(&sync, 1, 1, 3_000, 0);
+        assert_eq!(sent_by_request_passes(&sync).await, vec![(peer_ip, 1_001, 1_006)]);
+    }
+
+    /// Tests that a gap below a full response buffer is requested again after the only peer ahead
+    /// advertises a lower height for a while.
+    #[tokio::test]
+    async fn test_gap_below_full_buffer_is_requested_after_lower_locators() {
+        let sync = sample_sync_at_height(1_000);
+        let peer_ip = sample_peer_ip(1);
+        add_peers(&sync, 1, 1, 3_000, 0);
+        insert_requests_to(&sync, peer_ip, 1_001..1_006);
+        fill_response_buffer(&sync, 1_006);
+        sync.insert_block_unavailable(peer_ip, BlockRequest::new(1_001, 1_006).unwrap(), not_yet(1_000));
+        assert_eq!(sync.failed_requests.lock().len(), 5);
+
+        add_peers(&sync, 1, 1, 1_000, 0);
+        assert!(sent_by_request_passes(&sync).await.is_empty());
+
+        add_peers(&sync, 1, 1, 3_000, 0);
+        assert_eq!(sent_by_request_passes(&sync).await, vec![(peer_ip, 1_001, 1_006)]);
+    }
+
+    /// Tests that a gap below a full response buffer is requested when it is in neither the
+    /// requests nor the failed requests, e.g. after [`BlockSync::remove_block_response`].
+    #[tokio::test]
+    async fn test_untracked_gap_below_full_buffer_is_requested() {
+        let sync = sample_sync_at_height(1_000);
+        add_peers(&sync, 1, 1, 3_000, 0);
+        fill_response_buffer(&sync, 1_002);
+        assert_eq!(sent_by_request_passes(&sync).await, vec![(sample_peer_ip(1), 1_001, 1_002)]);
+    }
+
+    /// Tests that a gap below a full response buffer is requested when answered requests remain
+    /// below it, between the ledger height and the sync height.
+    #[tokio::test]
+    async fn test_untracked_gap_above_sync_height_is_requested() {
+        let sync = sample_sync_at_height(1_000);
+        add_peers(&sync, 1, 1, 3_000, 0);
+        fill_response_buffer(&sync, 1_001);
+        sync.requests.write().retain(|height, _| *height <= 1_010);
+        sync.set_sync_height(1_010);
+        fill_response_buffer(&sync, 1_012);
+        assert_eq!(sent_by_request_passes(&sync).await, vec![(sample_peer_ip(1), 1_011, 1_012)]);
     }
 
     /// Tests that a `Pruned` reply raises the floor, releases the whole chunk at once, and that the
@@ -3181,10 +3484,12 @@ mod tests {
             response,
         };
 
-        sync.requests.write().insert(6, request(indexset![sample_peer_ip(1)], Some(genesis.clone())));
+        sync.requests
+            .write()
+            .insert(6, request(indexset![sample_peer_ip(1)], Some((genesis.clone(), sample_peer_ip(2)))));
         assert!(is_stuck(&sync));
 
-        sync.requests.write().insert(1, request(IndexSet::new(), Some(genesis)));
+        sync.requests.write().insert(1, request(IndexSet::new(), Some((genesis, sample_peer_ip(2)))));
         assert!(!is_stuck(&sync));
         sync.requests.write().remove(&1);
 
@@ -3414,10 +3719,10 @@ mod tests {
         sync.stuck_since.lock().map(|since| since.at)
     }
 
-    /// Tests that the stuck clock keeps running while a peer leaves and returns every half grace
-    /// period, and that block sync counts as stuck once the stuck predicate has held for the grace
-    /// period in total. Tests that the clock restarts when a peer ahead serves the next block, when a
-    /// request can progress, or when the height changes.
+    /// Tests that block sync reaches the shutdown threshold while a peer leaves and returns every
+    /// half grace period, so that the stuck predicate holds half of the time, and counts as stuck
+    /// once the predicate has held for the grace period in total. Tests that the clock restarts when
+    /// a peer ahead serves the next block, when a request can progress, or when the height changes.
     #[test]
     fn test_stuck_clock_survives_peer_churn() {
         let sync = sample_sync_at_height(1_000);
@@ -3426,7 +3731,9 @@ mod tests {
         let step = STUCK_SYNC_GRACE / 2;
         let mut now = start;
         assert_eq!(sync.stuck_for_at(now), None);
-        for round in 1..=4 {
+        let mut round = 0;
+        while now < start + STUCK_SYNC_SHUTDOWN_THRESHOLD {
+            round += 1;
             now += step;
             sync.remove_peer(&sample_peer_ip(3));
             assert_eq!(sync.stuck_for_at(now), None);
@@ -3434,6 +3741,7 @@ mod tests {
             add_peers(&sync, 3, 1, 1_100, 1_050);
             assert_eq!(sync.stuck_for_at(now), (round * step >= STUCK_SYNC_GRACE).then(|| now - start));
         }
+        assert!(sync.stuck_for_at(now).unwrap() >= STUCK_SYNC_SHUTDOWN_THRESHOLD);
         sync.warn_if_stuck(now);
         assert_eq!(sync.stuck_since.lock().unwrap().warned_at, Some(now));
 
@@ -3755,5 +4063,182 @@ mod tests {
         sync.try_issuing_block_requests(&service).await;
         assert!(service.sent.lock().unwrap().contains(&(sample_peer_ip(3), 1_001, 1_006)));
         assert_eq!(service.num_sent_to(sample_peer_ip(1)) + service.num_sent_to(sample_peer_ip(2)), 0);
+    }
+
+    /// Returns a block at `height` with `round` that links to the mock ledger's block at
+    /// `height - 1`: a Beacon block signed by a fresh key, or a Quorum block on `subdag`. The block
+    /// goes through the block response encoding, so it passes the checks a peer's block passes on
+    /// arrival.
+    fn sample_block(
+        height: u32,
+        round: u64,
+        subdag: Option<snarkvm::ledger::narwhal::Subdag<CurrentNetwork>>,
+        rng: &mut TestRng,
+    ) -> Block<CurrentNetwork> {
+        use snarkvm::{
+            ledger::block::{Header, Metadata, Ratifications, Transactions},
+            prelude::{FromBytes, PrivateKey, ToBytes, Zero},
+        };
+        let genesis = Block::<CurrentNetwork>::from_bytes_le(CurrentNetwork::genesis_bytes()).unwrap();
+        let g = genesis.header();
+        let metadata = Metadata::new(
+            CurrentNetwork::ID,
+            round,
+            height,
+            g.cumulative_weight(),
+            g.cumulative_proof_target(),
+            g.coinbase_target(),
+            g.proof_target(),
+            g.last_coinbase_target(),
+            g.last_coinbase_timestamp(),
+            g.timestamp() + height as i64,
+        )
+        .unwrap();
+        let one = Field::<CurrentNetwork>::from_u32(1);
+        let subdag_root = subdag.as_ref().map_or(Field::zero(), |subdag| subdag.to_subdag_root().unwrap());
+        let header = Header::from(one.into(), one, one, one, g.solutions_root(), subdag_root, metadata).unwrap();
+        let previous_hash = Field::<CurrentNetwork>::from_u32(height - 1).into();
+        let (ratifications, solutions) = (Ratifications::try_from(vec![]).unwrap(), genesis.solutions().clone());
+        let transactions = Transactions::from(&[]);
+        let block = match subdag {
+            Some(subdag) => {
+                Block::new_quorum(previous_hash, header, subdag, ratifications, solutions, vec![], transactions, vec![])
+            }
+            None => {
+                let private_key = PrivateKey::new(rng).unwrap();
+                let (aborted_solutions, aborted_transactions) = (vec![], vec![]);
+                Block::new_beacon(
+                    &private_key,
+                    previous_hash,
+                    header,
+                    ratifications,
+                    solutions,
+                    aborted_solutions,
+                    transactions,
+                    aborted_transactions,
+                    rng,
+                )
+            }
+        }
+        .unwrap();
+        let bytes = DataBlocks(vec![block]).to_bytes_le().unwrap();
+        DataBlocks::<CurrentNetwork>::read_le(&bytes[..]).unwrap().0.pop().unwrap()
+    }
+
+    /// Returns a Quorum block at `height` with `round` (see [`sample_block`]). Its subdag is one
+    /// certificate without transmissions, from fresh keys.
+    fn sample_quorum_block(height: u32, round: u64, rng: &mut TestRng) -> Block<CurrentNetwork> {
+        use snarkvm::{
+            ledger::narwhal::{BatchCertificate, BatchHeader, Subdag},
+            prelude::PrivateKey,
+        };
+        let private_key = PrivateKey::new(rng).unwrap();
+        let previous_certificate_ids = indexset![Field::<CurrentNetwork>::from_u32(1)];
+        let batch_header =
+            BatchHeader::new(&private_key, 2, 0, Field::from_u32(1), IndexSet::new(), previous_certificate_ids, rng)
+                .unwrap();
+        let signature = PrivateKey::new(rng).unwrap().sign(&[batch_header.batch_id()], rng).unwrap();
+        let certificate = BatchCertificate::from(batch_header, indexset![signature]).unwrap();
+        let subdag = Subdag::from([(2, indexset![certificate])].into()).unwrap();
+        sample_block(height, round, Some(subdag), rng)
+    }
+
+    /// Returns block sync on `ledger`, with two peers ahead and block responses from the first
+    /// peer for `blocks`, from height 1_001.
+    fn sample_sync_with_responses(
+        ledger: MockLedgerService<CurrentNetwork>,
+        blocks: Vec<Block<CurrentNetwork>>,
+    ) -> BlockSync<CurrentNetwork> {
+        let sync = BlockSync::<CurrentNetwork>::new(Arc::new(ledger), ConnectionMode::Router);
+        add_peers(&sync, 1, 2, 1_200, 0);
+        insert_requests_to(&sync, sample_peer_ip(1), 1_001..1_001 + blocks.len() as u32);
+        sync.insert_block_responses(sample_peer_ip(1), blocks, None).unwrap();
+        sync
+    }
+
+    /// Tests that a block that fails the ledger check is removed with the sender and its other
+    /// blocks, and that the height is requested again from another peer.
+    #[tokio::test]
+    async fn test_failed_check_removes_block_and_sender() {
+        let rng = &mut TestRng::default();
+        let (sender, other) = (sample_peer_ip(1), sample_peer_ip(2));
+        // The round of the mock ledger's latest block is 2_000.
+        let blocks = vec![sample_quorum_block(1_001, 3_000, rng), sample_quorum_block(1_002, 3_002, rng)];
+        let good = sample_quorum_block(1_001, 2_002, rng);
+        let ledger = sample_ledger_service(1_000).with_valid_block_hashes([good.hash()]);
+        let sync = sample_sync_with_responses(ledger, blocks);
+
+        let error = sync.try_advancing_block_synchronization().await.unwrap_err();
+        assert!(
+            matches!(error, AdvanceBlockSyncError::FailedCheck { height: 1_001, peer_ip, .. } if peer_ip == sender),
+            "{error}"
+        );
+        assert_eq!(sync.ledger.latest_block_height(), 1_000);
+        assert!(sync.requests.read().is_empty());
+        assert!(!sync.locators.read().contains_key(&sender));
+
+        assert_eq!(sent_by_request_passes(&sync).await.first(), Some(&(other, 1_001, 1_006)));
+        sync.insert_block_responses(other, vec![good], None).unwrap();
+        assert!(sync.try_advancing_block_synchronization().await.unwrap());
+        assert_eq!(sync.ledger.latest_block_height(), 1_001);
+    }
+
+    /// Tests that a block with a round at or below the latest round fails the check, and that
+    /// block sync does not move past its height.
+    #[tokio::test]
+    async fn test_invalid_round_block_is_not_skipped() {
+        let rng = &mut TestRng::default();
+        let sender = sample_peer_ip(1);
+        let mut blocks = vec![sample_quorum_block(1_001, 1_500, rng)];
+        blocks.extend((1_002..1_004).map(|height| sample_quorum_block(height, 2 * height as u64, rng)));
+        let ledger = sample_ledger_service(1_000).with_valid_block_hashes(blocks[1..].iter().map(|block| block.hash()));
+        let sync = sample_sync_with_responses(ledger, blocks);
+        let sync_height = sync.get_sync_height();
+
+        let error = sync.try_advancing_block_synchronization().await.unwrap_err();
+        assert!(
+            matches!(error, AdvanceBlockSyncError::FailedCheck { height: 1_001, peer_ip, .. } if peer_ip == sender),
+            "{error}"
+        );
+        assert_eq!(sync.ledger.latest_block_height(), 1_000);
+        assert_eq!(sync.get_sync_height(), sync_height);
+        assert!(!sync.locators.read().contains_key(&sender));
+        assert_eq!(sent_by_request_passes(&sync).await.first(), Some(&(sample_peer_ip(2), 1_001, 1_006)));
+    }
+
+    /// Tests that a Beacon block is invalid, even if the ledger accepts it.
+    #[tokio::test]
+    async fn test_beacon_block_is_invalid() {
+        let rng = &mut TestRng::default();
+        let block = sample_block(1_001, 2_002, None, rng);
+        let ledger = sample_ledger_service(1_000).with_valid_block_hashes([block.hash()]);
+        let sync = sample_sync_with_responses(ledger, vec![block]);
+
+        let error = sync.try_advancing_block_synchronization().await.unwrap_err();
+        assert!(matches!(error, AdvanceBlockSyncError::InvalidBlock { height: 1_001, .. }), "{error}");
+        assert_eq!(sync.ledger.latest_block_height(), 1_000);
+        assert!(sync.requests.read().is_empty());
+        assert!(!sync.locators.read().contains_key(&sample_peer_ip(1)));
+    }
+
+    /// Tests that a block the ledger fails to write is removed and requested again, that its
+    /// sender stays a sync peer, and that the sync height covers the blocks before it.
+    #[tokio::test]
+    async fn test_failed_advance_removes_block_only() {
+        let rng = &mut TestRng::default();
+        let sender = sample_peer_ip(1);
+        let blocks = vec![sample_quorum_block(1_001, 2_002, rng), sample_quorum_block(1_002, 2_004, rng)];
+        let ledger = sample_ledger_service(1_000)
+            .with_valid_block_hashes(blocks.iter().map(|block| block.hash()))
+            .with_unwritable_block_hashes([blocks[1].hash()]);
+        let sync = sample_sync_with_responses(ledger, blocks);
+
+        let error = sync.try_advancing_block_synchronization().await.unwrap_err();
+        assert!(matches!(error, AdvanceBlockSyncError::Other(_)), "{error}");
+        assert_eq!(sync.ledger.latest_block_height(), 1_001);
+        assert_eq!(sync.get_sync_height(), 1_001);
+        assert!(sync.requests.read().is_empty());
+        assert!(sync.locators.read().contains_key(&sender));
+        assert!(sent_by_request_passes(&sync).await.iter().any(|(_, start, _)| *start == 1_002));
     }
 }
