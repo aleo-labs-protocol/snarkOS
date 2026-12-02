@@ -322,11 +322,6 @@ pub trait PeerPoolHandling<N: Network>: P2P {
             .set_trusted();
     }
 
-    /// Completely removes an entry from the peer pool.
-    fn remove_peer(&self, listener_addr: SocketAddr) {
-        self.peer_pool().write().remove(&listener_addr);
-    }
-
     /// Returns the connected peer address from the listener IP address.
     fn resolve_to_ambiguous(&self, listener_addr: SocketAddr) -> Option<SocketAddr> {
         if let Some(Peer::Connected(peer)) = self.peer_pool().read().get(&listener_addr) {
