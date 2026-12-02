@@ -95,6 +95,8 @@ const MAX_STATE_ROOT_WAIT_BLOCKS: u32 = 3;
 struct AwaitingStateRoot<N: Network> {
     /// Each transaction, with the block height at which it was held back and its serialized size.
     entries: Vec<(Queued<N>, u32, usize)>,
+    /// The number of transactions held back, including any being checked.
+    num_entries: usize,
     /// The total serialized size of the transactions held back, including any being checked.
     num_bytes: usize,
     /// The block height at which the entries were last checked.
@@ -103,7 +105,7 @@ struct AwaitingStateRoot<N: Network> {
 
 impl<N: Network> Default for AwaitingStateRoot<N> {
     fn default() -> Self {
-        Self { entries: Vec::new(), num_bytes: 0, checked_height: 0 }
+        Self { entries: Vec::new(), num_entries: 0, num_bytes: 0, checked_height: 0 }
     }
 }
 
@@ -111,8 +113,9 @@ impl<N: Network> AwaitingStateRoot<N> {
     /// Holds back the transaction and returns `true`, or drops it and returns `false` if the count or the byte
     /// limit would be exceeded.
     fn push(&mut self, queued: Queued<N>, height: u32, size: usize) -> bool {
-        match self.entries.len() < MAX_AWAITING_STATE_ROOT && size <= MAX_AWAITING_STATE_ROOT_BYTES - self.num_bytes {
+        match self.num_entries < MAX_AWAITING_STATE_ROOT && size <= MAX_AWAITING_STATE_ROOT_BYTES - self.num_bytes {
             true => {
+                self.num_entries += 1;
                 self.num_bytes += size;
                 self.entries.push((queued, height, size));
                 true
@@ -545,11 +548,14 @@ impl<N: Network> Consensus<N> {
         // Retrieve the held-back transactions whose global state root this node now knows, then the queued ones.
         let mut transactions = self.take_awaited_transactions(capacity);
         let capacity = capacity.saturating_sub(transactions.len());
+        // Held-back deployments count against the interval's deployment budget.
+        let deployment_budget = MAX_DEPLOYMENTS_PER_INTERVAL
+            .saturating_sub(transactions.iter().filter(|queued| queued.transaction.is_deploy()).count());
         transactions.extend({
             // Acquire the lock on the transactions queue.
             let mut tx_queue = self.transactions_queue.write();
             // Determine the number of deployments to send.
-            let num_deployments = tx_queue.deployments.len().min(capacity).min(MAX_DEPLOYMENTS_PER_INTERVAL);
+            let num_deployments = tx_queue.deployments.len().min(capacity).min(deployment_budget);
             // Determine the number of executions to send.
             let num_executions = tx_queue.executions.len().min(capacity.saturating_sub(num_deployments));
             // Create an iterator which will select interleaved deployments and executions within the capacity.
@@ -663,9 +669,11 @@ impl<N: Network> Consensus<N> {
         debug!("Holding back transaction '{}' until its global state root is known", fmt_id(transaction_id));
     }
 
-    /// Takes up to `capacity` held-back transactions whose global state root this node now knows. Checks the
-    /// held-back transactions once per block height. Drops a transaction held back for
-    /// `MAX_STATE_ROOT_WAIT_BLOCKS`, and forgets it in the seen cache so that it can be resubmitted.
+    /// Takes up to `capacity` held-back transactions whose global state root this node now knows, and at most
+    /// `MAX_DEPLOYMENTS_PER_INTERVAL` deployments among them. Checks the held-back transactions once per block
+    /// height. A transaction whose root is known but that does not fit stays held back, however long it has
+    /// waited. Drops a transaction whose root is still unknown after `MAX_STATE_ROOT_WAIT_BLOCKS`, and forgets it
+    /// in the seen cache so that it can be resubmitted.
     fn take_awaited_transactions(&self, capacity: usize) -> Vec<Queued<N>> {
         let height = self.ledger.latest_block_height();
         let entries = {
@@ -679,14 +687,23 @@ impl<N: Network> Consensus<N> {
         // Check the state roots without holding the lock.
         let mut ready = Vec::new();
         let mut waiting = Vec::new();
-        let mut num_bytes_released = 0;
+        let mut num_deployments = 0;
+        let (mut num_entries_released, mut num_bytes_released) = (0, 0);
         for (queued, since, size) in entries {
-            if ready.len() < capacity && self.knows_state_roots(&queued.transaction) {
-                num_bytes_released += size;
-                ready.push(queued);
+            if self.knows_state_roots(&queued.transaction) {
+                let is_deployment = queued.transaction.is_deploy();
+                if ready.len() < capacity && (!is_deployment || num_deployments < MAX_DEPLOYMENTS_PER_INTERVAL) {
+                    num_deployments += usize::from(is_deployment);
+                    num_entries_released += 1;
+                    num_bytes_released += size;
+                    ready.push(queued);
+                } else {
+                    waiting.push((queued, since, size));
+                }
             } else if height.saturating_sub(since) < MAX_STATE_ROOT_WAIT_BLOCKS {
                 waiting.push((queued, since, size));
             } else {
+                num_entries_released += 1;
                 num_bytes_released += size;
                 let transaction_id = queued.transaction.id();
                 self.forget_unchecked_transaction(transaction_id);
@@ -695,6 +712,7 @@ impl<N: Network> Consensus<N> {
         }
         let mut awaiting = self.awaiting_state_root.lock();
         awaiting.entries.extend(waiting);
+        awaiting.num_entries -= num_entries_released;
         awaiting.num_bytes -= num_bytes_released;
         ready
     }
