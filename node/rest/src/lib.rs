@@ -189,15 +189,34 @@ impl VerificationLane {
 
     /// Rejects immediately when this lane's queue is already full.
     pub(crate) async fn acquire(&self) -> Result<VerificationSlot, RestError> {
+        self.reserve()?.start().await
+    }
+
+    /// Takes a place in this lane's queue without waiting, or rejects when the queue is already full.
+    pub(crate) fn reserve(&self) -> Result<QueuedVerification, RestError> {
         let queued = self.queued.clone().try_acquire_owned().map_err(|_| {
             RestError::too_many_requests(anyhow::anyhow!("Too many verifications in progress"))
                 .with_code(codes::VERIFICATION_BUSY)
         })?;
-        let concurrent = self.concurrent.clone().acquire_owned().await.map_err(|_| {
+        Ok(QueuedVerification { queued, concurrent: self.concurrent.clone() })
+    }
+}
+
+/// A place in a verification lane's queue, held while a verification waits to start.
+#[derive(Debug)]
+pub(crate) struct QueuedVerification {
+    queued: OwnedSemaphorePermit,
+    concurrent: Arc<Semaphore>,
+}
+
+impl QueuedVerification {
+    /// Waits for a concurrent slot in the lane, keeping the place in its queue.
+    pub(crate) async fn start(self) -> Result<VerificationSlot, RestError> {
+        let concurrent = self.concurrent.acquire_owned().await.map_err(|_| {
             RestError::too_many_requests(anyhow::anyhow!("Too many verifications in progress"))
                 .with_code(codes::VERIFICATION_BUSY)
         })?;
-        Ok(VerificationSlot { _queued: queued, _concurrent: concurrent })
+        Ok(VerificationSlot { _queued: self.queued, _concurrent: concurrent })
     }
 }
 
@@ -1713,6 +1732,36 @@ mod route_tests {
         assert!(start.elapsed() >= routes::STATE_ROOT_WAIT);
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_takes_a_place_in_the_verification_queue_before_it_waits_for_a_state_root() {
+        let rest = sample_rest().await;
+        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let execution = genesis
+            .transactions()
+            .iter()
+            .find_map(|confirmed| match confirmed.transaction() {
+                Transaction::Execute(_, _, execution, _) => Some(execution.clone()),
+                _ => None,
+            })
+            .unwrap();
+        // A global state root that the ledger does not contain, so the broadcast would wait for it.
+        let state_root = Field::<CurrentNetwork>::from_u64(1).into();
+        let execution =
+            Execution::from(execution.transitions().cloned(), state_root, execution.proof().cloned()).unwrap();
+        let transaction = Transaction::from_execution(execution, None).unwrap();
+
+        // Fill the queue of the execution lane.
+        let queued = rest.verification_slots.executions.queued.available_permits();
+        let _held: Vec<_> =
+            (0..queued).map(|_| rest.verification_slots.executions.queued.try_acquire().unwrap()).collect();
+
+        let start = std::time::Instant::now();
+        let (status, _, body) = broadcast(&rest, "", serde_json::to_string(&transaction).unwrap()).await;
+        assert!(start.elapsed() < routes::STATE_ROOT_WAIT, "the broadcast waited before it was rejected");
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::VERIFICATION_BUSY), "{body}");
     }
 
     #[tokio::test]

@@ -1571,10 +1571,17 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             return Ok(admission);
         }
 
+        // Take a place in the verification queue before anything waits, so the broadcasts waiting for a global
+        // state root or a verifier are bounded.
+        let queued = match tx.is_execute() {
+            true => rest.verification_slots.executions.reserve()?,
+            false => rest.verification_slots.deploys.reserve()?,
+        };
+
         // The rest runs in a task of its own, so a client that disconnects cannot cancel the relay of a
         // transaction this node has checked.
         let check_transaction = check_transaction.check_transaction.unwrap_or(false);
-        tokio::spawn(rest.admit_broadcast(tx, tx_id, bytes, check_transaction))
+        tokio::spawn(rest.admit_broadcast(tx, tx_id, bytes, check_transaction, queued))
             .await
             .map_err(|err| RestError::internal_server_error(anyhow!(err).context("Tokio error")))?
     }
@@ -1587,6 +1594,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         tx_id: N::TransactionID,
         bytes: Vec<u8>,
         check_transaction: bool,
+        queued: QueuedVerification,
     ) -> Result<BroadcastResponse<N>, RestError> {
         // Wait a little for a global state root this node does not know yet; the check fails without it.
         let state_roots = [
@@ -1605,11 +1613,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         // Check if the node is within sync leniency.
         let is_within_sync_leniency = self.routing.is_within_sync_leniency();
 
-        let verification_slot = if tx.is_execute() {
-            self.verification_slots.executions.acquire().await?
-        } else {
-            self.verification_slots.deploys.acquire().await?
-        };
+        let verification_slot = queued.start().await?;
 
         // Perform the check in a blocking task, handing the transaction back on success.
         let ledger = self.ledger.clone();
