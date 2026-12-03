@@ -13,96 +13,85 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// mod common;
-// use common::*;
+mod common;
+use common::*;
 
-// use snarkos_node_network::PeerPoolHandling;
-// use snarkos_node_tcp::{
-//     P2P,
-//     protocols::{Disconnect, Handshake},
-// };
-// use snarkvm::prelude::TestRng;
+use snarkos_node_network::PeerPoolHandling;
+use snarkos_node_tcp::{
+    P2P,
+    protocols::{Disconnect, Handshake},
+};
+use snarkvm::prelude::TestRng;
 
-// use std::time::Duration;
+use deadline::deadline;
+use std::time::Duration;
 
-// #[tokio::test]
-// async fn ban_connection_responder() {
-//     let mut rng = TestRng::default();
+/// Connects two clients, has `node0` ban `node1`, and checks that `node0` keeps no trace of
+/// the connection.
+async fn ban_connected_peer(node0_initiates: bool) {
+    let mut rng = TestRng::default();
 
-//     // Create 2 client routers.
-//     let node0 = client(0, 1, &mut rng).await;
-//     let node1 = client(0, 1, &mut rng).await;
+    // Create 2 client routers.
+    let node0 = non_dev_client(0, 1, &mut rng).await;
+    let node1 = non_dev_client(0, 1, &mut rng).await;
 
-//     // Start listening on both sides.
-//     node0.tcp().enable_listener().await.unwrap();
-//     node1.tcp().enable_listener().await.unwrap();
-//     // Enable handshake protocol in order to populate the peer pool.
-//     node0.enable_handshake().await;
-//     node1.enable_handshake().await;
-//     // Enable disconnect protocol in order for the ban to update the peer pool.
-//     node0.enable_disconnect().await;
+    // Start listening on both sides.
+    node0.tcp().enable_listener().await.unwrap();
+    node1.tcp().enable_listener().await.unwrap();
+    // Enable handshake protocol in order to populate the peer pool.
+    node0.enable_handshake().await;
+    node1.enable_handshake().await;
+    // Enable the disconnect protocol, whose callback removes the banned peer from the peer pool
+    // and the resolver.
+    node0.enable_disconnect().await;
+    node1.enable_disconnect().await;
 
-//     // Connect node0 to node1.
-//     let _ = node0.connect(node1.local_ip()).unwrap().await;
-//     // Wait a moment to ensure that node1 has fully registered the connection too.
-//     tokio::time::sleep(Duration::from_millis(100)).await;
+    if node0_initiates {
+        let _ = node0.connect(node1.local_ip()).unwrap().await;
+    } else {
+        let _ = node1.connect(node0.local_ip()).unwrap().await;
+    }
 
-//     // Ensure that everyone is fully connected.
-//     assert_eq!(node0.tcp().num_connected(), 1);
-//     assert_eq!(node1.tcp().num_connected(), 1);
-//     assert_eq!(node0.connected_peers().len(), 1);
-//     assert_eq!(node1.connected_peers().len(), 1);
+    // Ensure that everyone is fully connected. A handshake marks the peer connected before the TCP
+    // stack holds the connection, so wait for both.
+    let (node0_, node1_) = (node0.clone(), node1.clone());
+    deadline!(Duration::from_secs(5), move || node0_.number_of_connected_peers() == 1
+        && node1_.number_of_connected_peers() == 1
+        && node0_.tcp().num_connected() == 1
+        && node1_.tcp().num_connected() == 1);
+    let node1_addr = node1.local_ip();
+    let node1_connected_addr = node0.tcp().connected_addrs()[0];
+    assert_eq!(node0.resolve_to_listener(node1_connected_addr), Some(node1_addr));
+    assert!(node0.is_connected_address(node1.address()));
 
-//     // Make node0 ban node1.
-//     let node1_addr = node1.tcp().listening_addr().unwrap();
-//     node0.ip_ban_peer(node1_addr, None);
-//     // Wait a moment to ensure that the associated disconnect has concluded.
-//     tokio::time::sleep(Duration::from_millis(100)).await;
+    // Make node0 ban node1, and wait for the associated disconnect.
+    node0.ip_ban_peer(node1_addr, None);
+    let node0_ = node0.clone();
+    deadline!(Duration::from_secs(5), move || node0_.tcp().num_connected() == 0);
 
-//     // Ensure that node0 is fully disconnected from node1; node1 may not be aware
-//     // of it yet, so don't check it.
-//     assert!(node0.is_ip_banned(node1_addr.ip()));
-//     assert_eq!(node0.tcp().num_connected(), 0);
-//     assert_eq!(node0.connected_peers().len(), 0);
-// }
+    // Ensure that node0 is fully disconnected from node1; node1 may not be aware
+    // of it yet, so don't check it.
+    assert!(node0.is_ip_banned(node1_addr.ip()));
+    assert_eq!(node0.number_of_peers(), 0);
+    assert_eq!(node0.resolve_to_listener(node1_connected_addr), None);
+    assert!(!node0.is_connected_address(node1.address()));
 
-// #[tokio::test]
-// async fn ban_connection_initiator() {
-//     let mut rng = TestRng::default();
+    // Once the ban expires, node0 can connect to node1 again. node1 does not read from the
+    // connection, so it does not notice the disconnect on its own.
+    assert!(node0.connect(node1_addr).is_err());
+    let _ = node1.disconnect(node0.local_ip()).await;
+    node0.tcp().banned_peers().remove_old_bans(0);
+    node0.connect(node1_addr).unwrap().await.unwrap().unwrap();
+    let node0_ = node0.clone();
+    deadline!(Duration::from_secs(5), move || node0_.is_connected(node1_addr));
+}
 
-//     // Create 2 client routers.
-//     let node0 = client(0, 1, &mut rng).await;
-//     let node1 = client(0, 1, &mut rng).await;
+#[tokio::test]
+async fn ban_connection_responder() {
+    ban_connected_peer(true).await;
+}
 
-//     // Start listening on both sides.
-//     node0.tcp().enable_listener().await.unwrap();
-//     node1.tcp().enable_listener().await.unwrap();
-//     // Enable handshake protocol in order to populate the peer pool.
-//     node0.enable_handshake().await;
-//     node1.enable_handshake().await;
-//     // Enable disconnect protocol in order for the ban to update the peer pool.
-//     node0.enable_disconnect().await;
-
-//     // Connect node1 to node0.
-//     let _ = node1.connect(node0.local_ip()).unwrap().await;
-//     // Wait a moment to ensure that node1 has fully registered the connection too.
-//     tokio::time::sleep(Duration::from_millis(100)).await;
-
-//     // Ensure that everyone is fully connected.
-//     assert_eq!(node0.tcp().num_connected(), 1);
-//     assert_eq!(node1.tcp().num_connected(), 1);
-//     assert_eq!(node0.connected_peers().len(), 1);
-//     assert_eq!(node1.connected_peers().len(), 1);
-
-//     // Make node0 ban node1.
-//     let node1_addr = node1.tcp().listening_addr().unwrap();
-//     node0.ip_ban_peer(node1_addr, None);
-//     // Wait a moment to ensure that the associated disconnect has concluded.
-//     tokio::time::sleep(Duration::from_millis(100)).await;
-
-//     // Ensure that node0 is fully disconnected from node1; node1 may not be aware
-//     // of it yet, so don't check it.
-//     assert!(node0.is_ip_banned(node1_addr.ip()));
-//     assert_eq!(node0.tcp().num_connected(), 0);
-//     assert_eq!(node0.connected_peers().len(), 0);
-// }
+#[tokio::test]
+async fn ban_connection_initiator() {
+    ban_connected_peer(false).await;
+}

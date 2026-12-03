@@ -88,7 +88,12 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, OnceLock, Weak},
+    sync::{
+        Arc,
+        OnceLock,
+        Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 use tokio::{sync::Notify, task::JoinHandle};
@@ -195,6 +200,13 @@ pub struct Primary<N: Network> {
 
     /// The node configuration directory.
     node_data_dir: NodeDataDir,
+    /// Serializes stores of the proposal cache, so that an older snapshot never overwrites a newer one,
+    /// and holds the latest round to record when there is no proposal, and the last stored generation.
+    // `store_proposal_cache` needs `lock_owned`, which the locktick-backed facade Mutex lacks.
+    #[allow(clippy::disallowed_types)]
+    proposal_cache_lock: Arc<tokio::sync::Mutex<(u64, u64)>>,
+    /// Bumped after every change to `signed_proposals` or the proposal.
+    proposal_cache_generation: Arc<AtomicU64>,
 
     /// Manages proposal readiness state and drives the batch proposal loop.
     proposal_task: ProposalTask<N>,
@@ -248,6 +260,8 @@ impl<N: Network> Primary<N> {
             storage,
             ledger,
             node_data_dir,
+            proposal_cache_lock: Default::default(),
+            proposal_cache_generation: Default::default(),
             workers: Default::default(),
             primary_callback: Default::default(),
             proposed_batch: Default::default(),
@@ -277,11 +291,13 @@ impl<N: Network> Primary<N> {
                         proposal_cache.into();
 
                     *self.latest_proposal_timestamp.write().await = Some((latest_certificate_round, now()));
+                    self.proposal_cache_lock.lock().await.0 = latest_certificate_round;
                     *self.proposed_batch.write() = match proposed_batch {
                         Some(p) => ProposedBatchState::Certifying(Box::new(p)),
                         None => ProposedBatchState::None,
                     };
                     *self.signed_proposals.write() = signed_proposals;
+                    self.proposal_cache_generation.fetch_add(1, Ordering::SeqCst);
 
                     // Update the storage with the pending certificates.
                     for certificate in pending_certificates {
@@ -296,6 +312,10 @@ impl<N: Network> Primary<N> {
                             ));
                             warn!("{}", &flatten_error(err));
                         }
+                    }
+                    // Store the cache once more, as loading the pending certificates may have cleared the proposal.
+                    if let Err(err) = self.store_proposal_cache(None).await {
+                        error!("{}", flatten_error(err));
                     }
                     Ok(())
                 }
@@ -467,6 +487,18 @@ impl<N: Network> proposal_task::BatchPropose for Primary<N> {
         Primary::current_round(self)
     }
 
+    async fn propose_batch(&self) -> Result<Option<u64>> {
+        if !Primary::propose_batch(self).await? {
+            return Ok(None);
+        }
+        // `Primary::propose_batch` records the round of each batch. Hazard: this reads the round
+        // after that call released its lock, so it is the round of this batch only as long as
+        // nothing else calls `Primary::propose_batch` at the same time.
+        Ok(self.latest_proposal_timestamp.read().await.map(|(round, _)| round))
+    }
+}
+
+impl<N: Network> Primary<N> {
     /// Proposes the batch for the current round.
     ///
     /// This method performs the following steps:
@@ -889,6 +921,22 @@ impl<N: Network> proposal_task::BatchPropose for Primary<N> {
             }
         })?;
 
+        // Store the proposal in memory.
+        *self.proposed_batch.write() = ProposedBatchState::Certifying(Box::new(proposal));
+        self.proposal_cache_generation.fetch_add(1, Ordering::SeqCst);
+        // Persist the proposal cache before the proposal is published.
+        if let Err(err) = self.store_proposal_cache(None).await {
+            // Withdraw the unpublished proposal, and reinsert its transmissions.
+            // Note: The write guard is released here, as reinserting reads the proposed batch.
+            let withdrawn = std::mem::take(&mut *self.proposed_batch.write());
+            if let ProposedBatchState::Certifying(proposal) = withdrawn {
+                self.proposal_cache_generation.fetch_add(1, Ordering::SeqCst);
+                if let Err(err) = self.reinsert_transmissions_into_workers(proposal.into_transmissions()) {
+                    error!("{}", flatten_error(err.context("Failed to reinsert transmissions")));
+                }
+            }
+            return Err(err);
+        }
         // Broadcast the batch to all validators for signing, until the round is over.
         // Note: `round` may be stale by now, as proposing awaits; peers still sign for the previous round,
         // so the broadcast is scoped to the current round instead.
@@ -896,8 +944,6 @@ impl<N: Network> proposal_task::BatchPropose for Primary<N> {
             Event::BatchPropose(batch_header.into()),
             self.storage.round_cancellation_token(self.current_round()),
         );
-        // Store the proposal in memory.
-        *self.proposed_batch.write() = ProposedBatchState::Certifying(Box::new(proposal));
         self.proposal_notify.notify_one();
         // Record the wall-clock time at which the batch was proposed.
         #[cfg(feature = "metrics")]
@@ -973,9 +1019,11 @@ impl<N: Network> Primary<N> {
         }
 
         // Retrieve the cached round and batch ID for this validator.
-        if let Some((signed_round, signed_batch_id, signature)) =
-            self.signed_proposals.read().get(&batch_author).copied()
-        {
+        // Note: the read guard is dropped here, as the resend path below awaits.
+        let cached_signed_proposal = self.signed_proposals.read().get(&batch_author).copied();
+        // Read after the entry, so this covers the change that cached it.
+        let generation = self.proposal_cache_generation.load(Ordering::SeqCst);
+        if let Some((signed_round, signed_batch_id, signature)) = cached_signed_proposal {
             // If the signed round is ahead of the peer's batch round, do not sign the proposal.
             // Note: while this may be valid behavior, additional formal analysis and testing will need to be done before allowing it.
             if signed_round > batch_header.round() {
@@ -992,6 +1040,11 @@ impl<N: Network> Primary<N> {
             // If the round and batch ID matches, then skip signing the batch a second time.
             // Instead, rebroadcast the cached signature to the peer.
             if signed_round == batch_header.round() && signed_batch_id == batch_header.batch_id() {
+                // Persist the proposal cache before resending, as the handler that cached this signature
+                // may not have persisted it yet. This writes only if the signature is not on disk yet.
+                self.store_proposal_cache(Some(generation))
+                    .await
+                    .inspect_err(|err| error!("{}", flatten_error(err)))?;
                 let gateway = self.gateway.clone();
                 self.spawn(async move {
                     debug!("Resending a signature for a batch in round {batch_round} from '{peer_ip}'");
@@ -1103,6 +1156,10 @@ impl<N: Network> Primary<N> {
         if !self.cache_signed_proposal(batch_author, batch_round, batch_id, signature) {
             return Ok(());
         }
+        // Read after caching, so this covers the change that cached the signature.
+        let generation = self.proposal_cache_generation.load(Ordering::SeqCst);
+        // Persist the proposal cache before sending the signature.
+        self.store_proposal_cache(Some(generation)).await.inspect_err(|err| error!("{}", flatten_error(err)))?;
 
         // Broadcast the signature back to the validator.
         let self_ = self.clone();
@@ -1148,12 +1205,15 @@ impl<N: Network> Primary<N> {
                     return false;
                 }
                 entry.insert((batch_round, batch_id, signature));
+                // Bump under the write lock, so a reader that sees the entry also sees the bump.
+                self.proposal_cache_generation.fetch_add(1, Ordering::SeqCst);
                 true
             }
             // If the validator has not signed a batch before, then continue.
             std::collections::hash_map::Entry::Vacant(entry) => {
                 // Cache the round, batch ID, and signature for this validator.
                 entry.insert((batch_round, batch_id, signature));
+                self.proposal_cache_generation.fetch_add(1, Ordering::SeqCst);
                 true
             }
         }
@@ -1305,6 +1365,7 @@ impl<N: Network> Primary<N> {
             let (result, new_state) =
                 self_.add_signature_to_batch(std::mem::take(&mut *proposed_batch), peer_ip, batch_id, signature);
             *proposed_batch = new_state;
+            self_.proposal_cache_generation.fetch_add(1, Ordering::SeqCst);
             result
         })?
         else {
@@ -1473,7 +1534,7 @@ impl<N: Network> Primary<N> {
         self.spawn(async move {
             loop {
                 // Sleep briefly.
-                tokio::time::sleep(PRIMARY_PING_INTERVAL).await;
+                snarkos_utilities::time::sleep(PRIMARY_PING_INTERVAL).await;
 
                 // Retrieve the block locators.
                 let self__ = self_.clone();
@@ -1555,7 +1616,7 @@ impl<N: Network> Primary<N> {
         let self_ = self.clone();
         self.spawn(async move {
             loop {
-                tokio::time::sleep(WORKER_PING_INTERVAL).await;
+                snarkos_utilities::time::sleep(WORKER_PING_INTERVAL).await;
 
                 // Broadcast the worker ping(s).
                 for worker in self_.workers() {
@@ -1632,7 +1693,7 @@ impl<N: Network> Primary<N> {
         let self_ = self.clone();
         self.spawn(async move {
             loop {
-                let round_start = Instant::now();
+                let round_start = snarkos_utilities::time::Instant::now();
                 let current_round = self_.current_round();
 
                 // Inner loop: wait and try to increment while we're still in the same round.
@@ -1643,13 +1704,13 @@ impl<N: Network> Primary<N> {
                     if let Some(remaining_delay) = MAX_BATCH_DELAY.checked_sub(round_start.elapsed())
                         && !remaining_delay.is_zero()
                     {
-                        futures.push(Box::pin(tokio::time::sleep(remaining_delay)));
+                        futures.push(Box::pin(snarkos_utilities::time::sleep(remaining_delay)));
                     }
                     // Always ensure a wakeup no later than MAX_LEADER_CERTIFICATE_DELAY so that
                     // try_advance_to_next_round is called after the leader-certificate timer
                     // expires, even when no further certificates arrive (e.g. an even round where
                     // the elected leader was absent and quorum was reached without their cert).
-                    futures.push(Box::pin(tokio::time::sleep(MAX_LEADER_CERTIFICATE_DELAY)));
+                    futures.push(Box::pin(snarkos_utilities::time::sleep(MAX_LEADER_CERTIFICATE_DELAY)));
                     let _ = futures::future::select_all(futures).await;
 
                     let next_round = current_round.saturating_add(1);
@@ -1744,6 +1805,7 @@ impl<N: Network> Primary<N> {
 
         // The lock is released at this point, which matters since reinserting acquires the workers' locks.
         if let Some(ProposedBatchState::Certifying(proposal)) = expired {
+            self.proposal_cache_generation.fetch_add(1, Ordering::SeqCst);
             debug!("Cleared expired proposal for round {}", proposal.round());
             self.reinsert_transmissions_into_workers(proposal.into_transmissions())?;
         }
@@ -1808,7 +1870,7 @@ impl<N: Network> Primary<N> {
             // Notify the proposal task if the new round is ready.
             if is_ready {
                 debug!("Primary is ready to propose the next round");
-                self.proposal_task.signal();
+                self.proposal_task.signal(self.current_round());
             } else {
                 debug!("Primary is not ready to propose the next round");
             }
@@ -1891,8 +1953,7 @@ impl<N: Network> Primary<N> {
         // Retrieve the committee lookback for the round.
         let committee_lookback = self.ledger.get_committee_lookback_for_round(proposal.round())?;
         // Create the batch certificate and transmissions.
-        let (certificate, transmissions) =
-            tokio::task::block_in_place(|| proposal.to_certificate(&committee_lookback))?;
+        let (certificate, transmissions) = crate::block_in_place(|| proposal.to_certificate(&committee_lookback))?;
 
         // Convert the transmissions into a HashMap.
         // Note: Do not change the `Proposal` to use a HashMap. The ordering there is necessary for safety.
@@ -1912,7 +1973,12 @@ impl<N: Network> Primary<N> {
         // The batch is now in storage, so late-arriving signatures can find it via contains_batch.
         // Transition from Certified back to None, unless the state already holds a newer proposal.
         let batch_id = proposal.batch_id();
-        self.take_proposed_batch_if(|state| matches!(state, ProposedBatchState::Certified(id) if *id == batch_id));
+        if self
+            .take_proposed_batch_if(|state| matches!(state, ProposedBatchState::Certified(id) if *id == batch_id))
+            .is_some()
+        {
+            self.proposal_cache_generation.fetch_add(1, Ordering::SeqCst);
+        }
 
         // Broadcast the certified batch to all validators.
         self.gateway.broadcast(Event::BatchCertified(certificate.clone().into()));
@@ -2245,6 +2311,44 @@ impl<N: Network> Primary<N> {
         handles.push(tokio::spawn(future));
     }
 
+    /// Stores the current proposal cache to disk, leaving the in-memory state unchanged.
+    ///
+    /// The latest round is read and updated under `proposal_cache_lock`, so this never awaits
+    /// `latest_proposal_timestamp`, which `propose_batch` holds for writing.
+    ///
+    /// If `covers` is given and the stored generation already covers it, the change is already
+    /// durable and nothing is written.
+    async fn store_proposal_cache(&self, covers: Option<u64>) -> Result<()> {
+        // Hold the lock until the store completes, so that stores stay in order.
+        // The guard is owned by the write itself, so it stays held even if this future is dropped.
+        let mut guard = self.proposal_cache_lock.clone().lock_owned().await;
+        if covers.is_some_and(|generation| guard.1 >= generation) {
+            return Ok(());
+        }
+        // Read the generation before the snapshot, so the snapshot includes every change it counts.
+        let generation = self.proposal_cache_generation.load(Ordering::SeqCst);
+        let proposal = match &*self.proposed_batch.read() {
+            ProposedBatchState::Certifying(p) => Some((**p).clone()),
+            _ => None,
+        };
+        if let Some(proposal) = &proposal {
+            guard.0 = proposal.round();
+        }
+        let signed_proposals = self.signed_proposals.read().clone();
+        let pending_certificates = self.storage.get_pending_certificates();
+        let proposal_cache = ProposalCache::new(guard.0, proposal, signed_proposals, pending_certificates);
+        let node_data_dir = self.node_data_dir.clone();
+        spawn_blocking!({
+            let mut guard = guard;
+            let result = proposal_cache.store(&node_data_dir);
+            if result.is_ok() {
+                guard.1 = generation;
+            }
+            result
+        })
+        .map_err(|err| err.context("Failed to store the current proposal cache"))
+    }
+
     /// Shuts down the primary.
     pub async fn shut_down(&self) {
         // A primary that never ran (no workers) has nothing to stop or persist.
@@ -2260,25 +2364,10 @@ impl<N: Network> Primary<N> {
         self.workers().iter().for_each(|worker| worker.shut_down());
         // Abort the tasks.
         self.handles.lock().drain(..).for_each(|handle| handle.abort());
-        // Save the current proposal cache to disk.
-        let proposal_cache = {
-            // Only persist a Certifying batch; a Certified batch will appear in pending_certificates.
-            // Note: it is guaranteed that there are no concurrent accesses to `proposed_batch` as all
-            // background tasks already terminated at this point.
-            let proposal = match std::mem::replace(&mut *self.proposed_batch.write(), ProposedBatchState::None) {
-                ProposedBatchState::Certifying(p) => Some(*p),
-                _ => None,
-            };
-            let signed_proposals = self.signed_proposals.read().clone();
-            let latest_round = proposal
-                .as_ref()
-                .map(Proposal::round)
-                .unwrap_or(self.latest_proposal_timestamp.read().await.map(|(round, _)| round).unwrap_or(0));
-            let pending_certificates = self.storage.get_pending_certificates();
-            ProposalCache::new(latest_round, proposal, signed_proposals, pending_certificates)
-        };
-        if let Err(err) = proposal_cache.store(&self.node_data_dir) {
-            error!("{}", flatten_error(err.context("Failed to store the current proposal cache")));
+        // Save the current proposal cache to disk, taking the snapshot under the proposal cache lock.
+        // Only a Certifying batch is persisted; a Certified batch will appear in pending_certificates.
+        if let Err(err) = self.store_proposal_cache(None).await {
+            error!("{}", flatten_error(err));
         }
         // Close the gateway.
         self.gateway.shut_down().await;
@@ -2287,7 +2376,7 @@ impl<N: Network> Primary<N> {
 
 #[cfg(test)]
 mod tests {
-    use super::{proposal_task::BatchPropose as _, *};
+    use super::*;
     use crate::{
         BFT,
         helpers::init_primary_channels,
@@ -2331,6 +2420,15 @@ mod tests {
     }
 
     // Returns a primary and a list of accounts in the configured committee.
+    /// Returns a fresh, existing node data directory, so that proposal cache stores succeed.
+    fn test_node_data_dir() -> NodeDataDir {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("snarkos-primary-test-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        NodeDataDir::new(dir)
+    }
+
     fn primary_with_committee(
         account_index: usize,
         accounts: &[(SocketAddr, Account<CurrentNetwork>)],
@@ -2352,7 +2450,7 @@ mod tests {
         let account = accounts[account_index].1.clone();
         let block_sync = Arc::new(BlockSync::new(ledger.clone(), ConnectionMode::Gateway));
         let primary =
-            Primary::new(account, storage, ledger, block_sync, None, &[], false, NodeDataDir::new_test(None), None, 1)
+            Primary::new(account, storage, ledger, block_sync, None, &[], false, test_node_data_dir(), None, 1)
                 .unwrap();
 
         // Construct a worker instance.
@@ -2724,7 +2822,7 @@ mod tests {
         store_certificate_chain(&primary, &accounts, round, &mut rng);
 
         // Sleep for a while to ensure the primary is ready to propose the next round.
-        tokio::time::sleep(MIN_BATCH_DELAY).await;
+        snarkos_utilities::time::sleep(MIN_BATCH_DELAY).await;
 
         // Generate a solution and a transaction.
         let (solution_id, solution) = sample_unconfirmed_solution(&mut rng);
@@ -2816,7 +2914,7 @@ mod tests {
         }
 
         // Sleep for a while to ensure the primary is ready to propose the next round.
-        tokio::time::sleep(MIN_BATCH_DELAY).await;
+        snarkos_utilities::time::sleep(MIN_BATCH_DELAY).await;
 
         // Advance to the next round.
         assert!(primary.storage.increment_to_next_round(round).is_ok());
@@ -2906,6 +3004,339 @@ mod tests {
         );
         // The primary signed the proposal.
         assert!(primary.signed_proposals.read().get(&peer_account.1.address()).is_some());
+    }
+
+    /// A signed proposal is persisted to the proposal cache without a shutdown.
+    #[test_log::test(tokio::test)]
+    async fn test_batch_propose_from_peer_stores_proposal_cache() {
+        let mut rng = TestRng::default();
+        let (mut primary, accounts) = primary_without_handlers(&mut rng);
+        let dir = std::env::temp_dir().join(format!("snarkos-primary-cache-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        primary.node_data_dir = NodeDataDir::new(dir.clone());
+
+        // Create a valid proposal with an author that isn't the primary.
+        let peer_account = &accounts[1];
+        let peer_ip = peer_account.0;
+        let timestamp = now() + MIN_BATCH_DELAY.as_secs() as i64;
+        let proposal = create_test_proposal(
+            &peer_account.1,
+            primary.ledger.current_committee().unwrap(),
+            1,
+            Default::default(),
+            timestamp,
+            1,
+            &mut rng,
+        );
+        for (transmission_id, transmission) in proposal.transmissions() {
+            primary.workers()[0].process_transmission_from_peer(peer_ip, *transmission_id, transmission.clone())
+        }
+        primary.gateway.resolver().write().insert_peer(peer_ip, peer_ip, Some(peer_account.1.address()));
+        assert!(
+            primary.process_batch_propose_from_peer(peer_ip, (*proposal.batch_header()).clone().into()).await.is_ok()
+        );
+
+        // The signed proposal is on disk, without `shut_down` being called.
+        let (_, _, signed_proposals, _) =
+            ProposalCache::<CurrentNetwork>::load(primary.gateway.account().address(), &primary.node_data_dir)
+                .unwrap()
+                .into();
+        assert!(signed_proposals.get(&peer_account.1.address()).is_some());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A successful startup load keeps the proposal cache file, so a crash before any new store still finds
+    /// the signed proposals.
+    #[test_log::test(tokio::test)]
+    async fn test_load_proposal_cache_keeps_file() {
+        let mut rng = TestRng::default();
+        let (mut primary, accounts) = primary_without_handlers(&mut rng);
+        let dir = std::env::temp_dir().join(format!("snarkos-primary-cache-load-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        primary.node_data_dir = NodeDataDir::new(dir.clone());
+
+        let peer_address = accounts[1].1.address();
+        let batch_id = Field::rand(&mut rng);
+        let signature = primary.gateway.account().sign(&[batch_id], &mut rng).unwrap();
+        let signed_proposals = SignedProposals([(peer_address, (1, batch_id, signature))].into_iter().collect());
+        ProposalCache::<CurrentNetwork>::new(1, None, signed_proposals, Default::default())
+            .store(&primary.node_data_dir)
+            .unwrap();
+        primary.load_proposal_cache().await.unwrap();
+
+        // Crash here, before any new store: the next load still finds the signed proposal.
+        let (_, _, signed_proposals, _) =
+            ProposalCache::<CurrentNetwork>::load(primary.gateway.account().address(), &primary.node_data_dir)
+                .unwrap()
+                .into();
+        assert_eq!(signed_proposals.get(&peer_address).map(|(_, id, _)| *id), Some(batch_id));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Signing does not wait on `latest_proposal_timestamp`, which `propose_batch` holds for writing.
+    #[test_log::test(tokio::test)]
+    async fn test_batch_propose_from_peer_does_not_await_proposal_timestamp() {
+        let mut rng = TestRng::default();
+        let (primary, accounts) = primary_without_handlers(&mut rng);
+
+        // Create a valid proposal with an author that isn't the primary.
+        let peer_account = &accounts[1];
+        let peer_ip = peer_account.0;
+        let timestamp = now() + MIN_BATCH_DELAY.as_secs() as i64;
+        let proposal = create_test_proposal(
+            &peer_account.1,
+            primary.ledger.current_committee().unwrap(),
+            1,
+            Default::default(),
+            timestamp,
+            1,
+            &mut rng,
+        );
+        for (transmission_id, transmission) in proposal.transmissions() {
+            primary.workers()[0].process_transmission_from_peer(peer_ip, *transmission_id, transmission.clone())
+        }
+        primary.gateway.resolver().write().insert_peer(peer_ip, peer_ip, Some(peer_account.1.address()));
+
+        // Hold the timestamp lock, as `propose_batch` does, while the proposal is signed.
+        let _timestamp_guard = primary.latest_proposal_timestamp.write().await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            primary.process_batch_propose_from_peer(peer_ip, (*proposal.batch_header()).clone().into()),
+        )
+        .await;
+        assert!(result.expect("signing waited on the proposal timestamp lock").is_ok());
+        assert!(primary.signed_proposals.read().get(&peer_account.1.address()).is_some());
+    }
+
+    /// A signature recorded after `shut_down` begins is still in the cache that `shut_down` writes.
+    #[test_log::test(tokio::test)]
+    async fn test_shut_down_keeps_signature_recorded_during_shut_down() {
+        let mut rng = TestRng::default();
+        let (mut primary, accounts) = primary_without_handlers(&mut rng);
+        let dir = std::env::temp_dir().join(format!("snarkos-primary-cache-shut-down-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        primary.node_data_dir = NodeDataDir::new(dir.clone());
+
+        // Hold the proposal cache lock, as an in-flight signing store does, and start shutting down.
+        let cache_guard = primary.proposal_cache_lock.lock().await;
+        let primary_ = primary.clone();
+        let shut_down = tokio::spawn(async move { primary_.shut_down().await });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+        // The signing task records its signature, then releases the lock.
+        let peer_address = accounts[1].1.address();
+        let batch_id = Field::rand(&mut rng);
+        let signature = primary.gateway.account().sign(&[batch_id], &mut rng).unwrap();
+        assert!(primary.cache_signed_proposal(peer_address, 1, batch_id, signature));
+        drop(cache_guard);
+        shut_down.await.unwrap();
+
+        let (_, _, signed_proposals, _) =
+            ProposalCache::<CurrentNetwork>::load(primary.gateway.account().address(), &primary.node_data_dir)
+                .unwrap()
+                .into();
+        assert_eq!(signed_proposals.get(&peer_address).map(|(_, id, _)| *id), Some(batch_id));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A cached signature that was never persisted is persisted before it is resent, so a crash after the
+    /// resend cannot leave a published signature without a durable record.
+    #[test_log::test(tokio::test)]
+    async fn test_batch_propose_from_peer_persists_before_resend() {
+        let mut rng = TestRng::default();
+        let (mut primary, accounts) = primary_without_handlers(&mut rng);
+        let dir = std::env::temp_dir().join(format!("snarkos-primary-cache-resend-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        primary.node_data_dir = NodeDataDir::new(dir.clone());
+
+        // Create a valid proposal with an author that isn't the primary.
+        let peer_account = &accounts[1];
+        let peer_ip = peer_account.0;
+        let timestamp = now() + MIN_BATCH_DELAY.as_secs() as i64;
+        let proposal = create_test_proposal(
+            &peer_account.1,
+            primary.ledger.current_committee().unwrap(),
+            1,
+            Default::default(),
+            timestamp,
+            1,
+            &mut rng,
+        );
+        for (transmission_id, transmission) in proposal.transmissions() {
+            primary.workers()[0].process_transmission_from_peer(peer_ip, *transmission_id, transmission.clone())
+        }
+        primary.gateway.resolver().write().insert_peer(peer_ip, peer_ip, Some(peer_account.1.address()));
+
+        // Cache a signature in memory only, as a concurrent handler does before it persists.
+        let batch_id = proposal.batch_id();
+        let signature = primary.gateway.account().sign(&[batch_id], &mut rng).unwrap();
+        assert!(primary.cache_signed_proposal(peer_account.1.address(), 1, batch_id, signature));
+        assert!(!primary.node_data_dir.current_proposal_cache_path().exists());
+
+        // The duplicate proposal takes the resend path, which persists the signature before resending it.
+        assert!(
+            primary.process_batch_propose_from_peer(peer_ip, (*proposal.batch_header()).clone().into()).await.is_ok()
+        );
+        let (_, _, signed_proposals, _) =
+            ProposalCache::<CurrentNetwork>::load(primary.gateway.account().address(), &primary.node_data_dir)
+                .unwrap()
+                .into();
+        assert_eq!(signed_proposals.get(&peer_account.1.address()).map(|(_, id, _)| *id), Some(batch_id));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Resending a signature that is already on disk does not store again, while a new signature does.
+    #[test_log::test(tokio::test)]
+    async fn test_resend_of_stored_signature_skips_store() {
+        let mut rng = TestRng::default();
+        let (mut primary, accounts) = primary_without_handlers(&mut rng);
+        let dir = std::env::temp_dir().join(format!("snarkos-primary-cache-dedup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        primary.node_data_dir = NodeDataDir::new(dir.clone());
+        let path = primary.node_data_dir.current_proposal_cache_path();
+
+        let timestamp = now() + MIN_BATCH_DELAY.as_secs() as i64;
+        let committee = primary.ledger.current_committee().unwrap();
+        let mut proposals = Vec::new();
+        for (peer_ip, peer_account) in &accounts[1..3] {
+            let proposal =
+                create_test_proposal(peer_account, committee.clone(), 1, Default::default(), timestamp, 1, &mut rng);
+            for (transmission_id, transmission) in proposal.transmissions() {
+                primary.workers()[0].process_transmission_from_peer(*peer_ip, *transmission_id, transmission.clone())
+            }
+            primary.gateway.resolver().write().insert_peer(*peer_ip, *peer_ip, Some(peer_account.address()));
+            proposals.push((*peer_ip, peer_account.address(), proposal));
+        }
+
+        // Sign the first proposal, which stores it, then remove the file to observe any further store.
+        let (peer_ip, _, proposal) = &proposals[0];
+        let header = || (*proposal.batch_header()).clone().into();
+        assert!(primary.process_batch_propose_from_peer(*peer_ip, header()).await.is_ok());
+        std::fs::remove_file(&path).unwrap();
+
+        // (a) The resend of the stored signature does not store again.
+        assert!(primary.process_batch_propose_from_peer(*peer_ip, header()).await.is_ok());
+        assert!(!path.exists());
+
+        // (b) A new signature after the store does store.
+        let (peer_ip, peer_address, proposal) = &proposals[1];
+        assert!(
+            primary.process_batch_propose_from_peer(*peer_ip, (*proposal.batch_header()).clone().into()).await.is_ok()
+        );
+        let (_, _, signed_proposals, _) =
+            ProposalCache::<CurrentNetwork>::load(primary.gateway.account().address(), &primary.node_data_dir)
+                .unwrap()
+                .into();
+        assert_eq!(signed_proposals.get(peer_address).map(|(_, id, _)| *id), Some(proposal.batch_id()));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A store whose handler is aborted by `shut_down` keeps the lock until its write finishes, so
+    /// `shut_down`'s own store cannot write the same `.tmp` file at the same time.
+    /// Shuttle's `tokio` has no blocking thread pool to hold the write back in.
+    #[cfg(not(shuttle))]
+    #[test]
+    fn test_aborted_store_holds_lock_until_write_finishes() {
+        // A single blocking thread, so the store's write can be held back while its handler is aborted.
+        let runtime =
+            tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
+        runtime.block_on(async {
+            let mut rng = TestRng::default();
+            let (mut primary, _) = primary_without_handlers(&mut rng);
+            let dir = std::env::temp_dir().join(format!("snarkos-primary-cache-abort-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            primary.node_data_dir = NodeDataDir::new(dir.clone());
+
+            // Occupy the blocking thread.
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            started_rx.recv().unwrap();
+
+            // Start a store in a handler, and wait until it holds the lock with its write queued.
+            let primary_ = primary.clone();
+            primary.spawn(async move {
+                let _ = primary_.store_proposal_cache(None).await;
+            });
+            while primary.proposal_cache_lock.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+
+            // Abort the handler, as `shut_down` does: the lock stays held by the queued write.
+            let handles: Vec<_> = primary.handles.lock().drain(..).collect();
+            for handle in handles {
+                handle.abort();
+                let _ = handle.await;
+            }
+            assert!(primary.proposal_cache_lock.try_lock().is_err());
+
+            // Let the write finish, then shut down; the cache loads on the next start.
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+            primary.shut_down().await;
+            let path = primary.node_data_dir.current_proposal_cache_path();
+            assert!(
+                ProposalCache::<CurrentNetwork>::load(primary.gateway.account().address(), &primary.node_data_dir)
+                    .is_ok()
+            );
+            assert!(!path.with_extension("tmp").exists());
+
+            std::fs::remove_dir_all(&dir).unwrap();
+        });
+    }
+
+    /// A failure to persist the proposal cache stops the signature from being sent, and is logged as an error.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_batch_propose_from_peer_store_failure_does_not_sign() {
+        let mut rng = TestRng::default();
+        let (mut primary, accounts) = primary_without_handlers(&mut rng);
+        // A data directory path that is a regular file makes every store fail.
+        let dir = std::env::temp_dir().join(format!("snarkos-primary-cache-missing-{}", std::process::id()));
+        std::fs::write(&dir, b"").unwrap();
+        primary.node_data_dir = NodeDataDir::new(dir.clone());
+
+        // Create a valid proposal with an author that isn't the primary.
+        let peer_account = &accounts[1];
+        let peer_ip = peer_account.0;
+        let timestamp = now() + MIN_BATCH_DELAY.as_secs() as i64;
+        let proposal = create_test_proposal(
+            &peer_account.1,
+            primary.ledger.current_committee().unwrap(),
+            1,
+            Default::default(),
+            timestamp,
+            1,
+            &mut rng,
+        );
+        for (transmission_id, transmission) in proposal.transmissions() {
+            primary.workers()[0].process_transmission_from_peer(peer_ip, *transmission_id, transmission.clone())
+        }
+        primary.gateway.resolver().write().insert_peer(peer_ip, peer_ip, Some(peer_account.1.address()));
+
+        // The store fails, so the handler returns the error and spawns no task to send a signature.
+        let handles_before = primary.handles.lock().len();
+        assert!(
+            primary.process_batch_propose_from_peer(peer_ip, (*proposal.batch_header()).clone().into()).await.is_err()
+        );
+        assert_eq!(primary.handles.lock().len(), handles_before);
+        logs_assert(|lines: &[&str]| {
+            match lines
+                .iter()
+                .any(|line| line.contains(" ERROR ") && line.contains("Failed to store the current proposal cache"))
+            {
+                true => Ok(()),
+                false => Err("no error-level log for the failed store".to_string()),
+            }
+        });
     }
 
     /// A transmission that storage knows only as aborted still has to be fetched from the peer:
@@ -4212,7 +4643,7 @@ mod tests {
         primary.try_increment_to_the_next_round(round + 1).await.unwrap();
         assert_eq!(primary.current_round(), round + 1);
         assert!(signal.has_changed().unwrap());
-        signal.mark_unchanged();
+        drop(signal.borrow_and_update());
 
         // A callback whose target is gone: neither happens, also when fast-forwarding.
         primary.primary_callback.set(Weak::<BFT<CurrentNetwork>>::new()).unwrap();
@@ -4290,7 +4721,326 @@ mod tests {
         });
 
         // The BFT handle is gone. Dropping the runtime drops the tasks that `run` spawned.
+        // The `Runtime` of shuttle's `tokio` has no `Drop`.
+        #[cfg_attr(shuttle, allow(clippy::drop_non_drop))]
         drop(runtime);
         assert!(ledger.upgrade().is_none(), "the ledger is still referenced after the BFT and its tasks were dropped");
+    }
+
+    /// Tests of the primary under the `shuttle` scheduler, which also picks the order in which
+    /// the tasks of a test run; see `snarkos_utilities::locks` for that build and its hazards.
+    /// Run them with `cargo shuttle-test -p snarkos-node-bft --lib shuttle_tests`.
+    ///
+    /// Hazard: the gateway of these tests has no connection, so nothing that the primary sends
+    /// arrives. A test puts the answers of the peers into the channels of the primary.
+    #[cfg(shuttle)]
+    mod shuttle_tests {
+        use super::*;
+        use crate::helpers::init_primary_channels;
+        use snarkos_utilities::{
+            shuttle::future::block_on,
+            shuttle_test::{assert_occurred, check, check_async},
+            time::{Instant, sleep},
+        };
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+
+        /// The number of task orders that each test runs with each scheduler.
+        const ITERATIONS: usize = 500;
+
+        /// The signatures of all peers for the batch of the primary arrive at the same time.
+        /// The primary certifies the batch once, and every handler succeeds.
+        #[test]
+        fn signatures_of_all_peers_arrive_together() {
+            let round = 1;
+            let mut rng = TestRng::default();
+            let (accounts, committee) = sample_committee(&mut rng);
+            let author = accounts[0].1.address();
+            let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V1).unwrap();
+
+            // Sign once: the batch of the primary, and the signature of each peer for it.
+            let timestamp = now() + MIN_BATCH_DELAY.as_secs() as i64;
+            let proposal = create_test_proposal(
+                &accounts[0].1,
+                committee.clone(),
+                round,
+                Default::default(),
+                timestamp,
+                1,
+                &mut rng,
+            );
+            let batch_id = proposal.batch_id();
+            let batch_header = proposal.batch_header().clone();
+            let transmissions = proposal.transmissions().clone();
+            let signatures: Vec<_> = accounts
+                .iter()
+                .skip(1)
+                .map(|(peer_ip, account)| {
+                    (*peer_ip, BatchSignature::new(batch_id, account.sign(&[batch_id], &mut rng).unwrap()))
+                })
+                .collect();
+
+            check(ITERATIONS, move || {
+                block_on(async {
+                    let primary = primary_with_committee(0, &accounts, committee.clone(), height);
+                    map_account_addresses(&primary, &accounts);
+                    let proposal = Proposal::new(committee.clone(), batch_header.clone(), transmissions.clone());
+                    *primary.proposed_batch.write() = ProposedBatchState::Certifying(Box::new(proposal.unwrap()));
+
+                    let handlers: Vec<_> = signatures
+                        .iter()
+                        .cloned()
+                        .map(|(peer_ip, signature)| {
+                            let primary = primary.clone();
+                            tokio::spawn(
+                                async move { primary.process_batch_signature_from_peer(peer_ip, signature).await },
+                            )
+                        })
+                        .collect();
+                    for handler in handlers {
+                        handler.await.unwrap().unwrap();
+                    }
+
+                    let certificates = primary.storage.get_certificates_for_round(round);
+                    assert_eq!(certificates.len(), 1);
+                    assert_eq!((certificates[0].author(), certificates[0].batch_id()), (author, batch_id));
+                    assert_eq!(*primary.proposed_batch.read(), ProposedBatchState::None);
+                });
+            });
+        }
+
+        /// Returns the certificate of each peer of the primary for round 1, with no transmissions.
+        fn sample_peer_certificates(
+            accounts: &[(SocketAddr, Account<CurrentNetwork>)],
+            committee: &Committee<CurrentNetwork>,
+            rng: &mut TestRng,
+        ) -> Vec<(SocketAddr, BatchCertificate<CurrentNetwork>)> {
+            accounts
+                .iter()
+                .skip(1)
+                .map(|(peer_ip, account)| {
+                    let batch_header = BatchHeader::new(
+                        account.private_key(),
+                        1,
+                        now(),
+                        committee.id(),
+                        Default::default(),
+                        Default::default(),
+                        rng,
+                    )
+                    .unwrap();
+                    let signatures =
+                        peer_signatures_for_batch(account.address(), accounts, batch_header.batch_id(), rng);
+                    (*peer_ip, BatchCertificate::from(batch_header, signatures).unwrap())
+                })
+                .collect()
+        }
+
+        /// Runs a primary with its handlers from round 1, with one solution in its worker. Its
+        /// peers answer the batch that it proposes: their signatures for the batch arrive
+        /// `signature_delay` after the proposal, and their certificates of round 1 arrive
+        /// `certificate_delay` after it. The certificates of the peers end round 1.
+        ///
+        /// Checks the primary once it is at rest, and returns the number of executions in which it
+        /// certified its batch of round 1, and the number of those in which the batch expired.
+        fn peers_answer_the_proposal(signature_delay: Duration, certificate_delay: Duration) -> (usize, usize) {
+            /// The time that the primary has to propose its batch of round 2, after the last event.
+            /// The timers of the primary end at multiples of the batch delays, and the last
+            /// millisecond puts the checks after them.
+            const TIME_TO_REST: Duration = Duration::from_millis(2 * MAX_BATCH_DELAY.as_millis() as u64 + 1);
+
+            let mut rng = TestRng::default();
+            let (accounts, committee) = sample_committee(&mut rng);
+            let author = accounts[0].1.address();
+            let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V1).unwrap();
+            let (solution_id, solution) = sample_unconfirmed_solution(&mut rng);
+            let transmission_id =
+                TransmissionID::from((solution_id, solution.to_checksum::<CurrentNetwork>().unwrap()));
+
+            let peer_certificates = sample_peer_certificates(&accounts, &committee, &mut rng);
+
+            let num_certified = Arc::new(AtomicUsize::new(0));
+            let num_expired = Arc::new(AtomicUsize::new(0));
+            let (num_certified_, num_expired_) = (num_certified.clone(), num_expired.clone());
+
+            check_async(ITERATIONS, move || {
+                let (accounts, committee, solution) = (accounts.clone(), committee.clone(), solution.clone());
+                let peer_certificates = peer_certificates.clone();
+                let (num_certified, num_expired) = (num_certified_.clone(), num_expired_.clone());
+                async move {
+                    let primary = primary_with_committee(0, &accounts, committee, height);
+                    map_account_addresses(&primary, &accounts);
+                    primary.workers()[0].process_unconfirmed_solution(solution_id, solution).await.unwrap();
+                    let (sender, receiver) = init_primary_channels();
+                    let start = Instant::now();
+                    primary.start_handlers(receiver);
+
+                    // The proposal task proposes the batch of round 1. The delays of the callers
+                    // count from this instant.
+                    primary.wait_for_proposal().await;
+                    assert_eq!(start.elapsed(), MIN_BATCH_DELAY);
+                    let batch_id = primary.proposed_batch.read().as_proposal().unwrap().batch_id();
+                    let signatures: Vec<_> = accounts
+                        .iter()
+                        .skip(1)
+                        .map(|(peer_ip, account)| {
+                            let signature = account.sign(&[batch_id], &mut rand::rng()).unwrap();
+                            (*peer_ip, BatchSignature::new(batch_id, signature))
+                        })
+                        .collect();
+
+                    let signatures_arrive = {
+                        let sender = sender.tx_batch_signature.clone();
+                        tokio::spawn(async move {
+                            sleep(signature_delay).await;
+                            for signature in signatures {
+                                sender.send(signature).await.unwrap();
+                            }
+                        })
+                    };
+                    let certificates_arrive = {
+                        let sender = sender.tx_batch_certified.clone();
+                        tokio::spawn(async move {
+                            sleep(certificate_delay).await;
+                            for (peer_ip, certificate) in peer_certificates {
+                                sender.send((peer_ip, Data::Object(certificate))).await.unwrap();
+                            }
+                        })
+                    };
+                    signatures_arrive.await.unwrap();
+                    certificates_arrive.await.unwrap();
+                    sleep(TIME_TO_REST).await;
+
+                    // The certificates of the peers end round 1, and the primary proposes for round 2.
+                    assert_eq!(primary.current_round(), 2);
+                    let own_certificate = primary.storage.get_certificate_for_round_with_author(1, author);
+                    let num_certificates = primary.storage.get_certificates_for_round(1).len();
+                    assert_eq!(num_certificates, accounts.len() - 1 + own_certificate.iter().len());
+                    {
+                        let proposed_batch = primary.proposed_batch.read();
+                        let Some(proposal) = proposed_batch.as_proposal() else {
+                            panic!("the primary has no batch for round 2: {:?}", *proposed_batch);
+                        };
+                        assert_eq!(proposal.round(), 2);
+
+                        // The solution is in one place.
+                        let is_stored = primary.storage.contains_retrievable_transmission(transmission_id);
+                        let is_proposed = proposal.contains_transmission(transmission_id);
+                        let is_ready = primary.workers()[0].transmission_ids().contains(&transmission_id);
+                        match &own_certificate {
+                            Some(certificate) => {
+                                assert_eq!(certificate.batch_id(), batch_id);
+                                assert!(proposal.batch_header().previous_certificate_ids().contains(&certificate.id()));
+                                assert_eq!((is_stored, is_proposed, is_ready), (true, false, false));
+                                num_certified.fetch_add(1, Ordering::Relaxed);
+                            }
+                            // The batch of round 2 has the solution, unless the primary built it
+                            // before the expired batch gave the solution back to the worker.
+                            None => {
+                                assert!(!is_stored);
+                                assert_ne!(is_proposed, is_ready);
+                                num_expired.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+
+                    // The handlers wait for events for ever. Let the execution end without them.
+                    primary.handles.lock().clear();
+                }
+            });
+
+            (num_certified.load(Ordering::Relaxed), num_expired.load(Ordering::Relaxed))
+        }
+
+        /// The signatures and the certificates of the peers arrive as soon as the primary
+        /// proposes. The primary certifies its batch, unless round 1 ends before the signatures
+        /// reach the quorum.
+        #[test]
+        fn peers_answer_with_the_proposal() {
+            let (num_certified, num_expired) = peers_answer_the_proposal(Duration::ZERO, Duration::ZERO);
+            assert_occurred(num_certified, "the signatures never came first");
+            assert_occurred(num_expired, "the certificates never came first");
+        }
+
+        /// The signatures and the certificates of the peers arrive at the instant at which the
+        /// timer of the round-increment task ends.
+        #[test]
+        fn peers_answer_at_the_round_timer() {
+            // The proposal task proposes `MIN_BATCH_DELAY` after the start of the round.
+            let delay = MAX_BATCH_DELAY - MIN_BATCH_DELAY;
+            let (num_certified, num_expired) = peers_answer_the_proposal(delay, delay);
+            assert_occurred(num_certified, "the signatures never came first");
+            assert_occurred(num_expired, "the certificates never came first");
+        }
+
+        /// The signatures and the certificates of the peers arrive at the instant at which the
+        /// proposal task sends the batch again.
+        #[test]
+        fn peers_answer_at_the_rebroadcast() {
+            let (num_certified, num_expired) = peers_answer_the_proposal(MAX_BATCH_DELAY, MAX_BATCH_DELAY);
+            assert_occurred(num_certified, "the signatures never came first");
+            assert_occurred(num_expired, "the certificates never came first");
+        }
+
+        /// The primary has certified its batch. The certificates of the peers arrive at the
+        /// instant at which the proposal task tries to send the batch again.
+        #[test]
+        fn certificates_arrive_at_the_rebroadcast() {
+            let (num_certified, num_expired) = peers_answer_the_proposal(Duration::ZERO, MAX_BATCH_DELAY);
+            assert!(num_certified > 0);
+            assert_eq!(num_expired, 0);
+        }
+
+        /// The certificates of the peers end round 1 at the instant at which the primary proposes
+        /// its batch of round 1. The primary is in round 2 from then on, so it proposes its batch
+        /// of round 2 as soon as `MIN_BATCH_DELAY` has elapsed since its last proposal.
+        #[test]
+        fn round_ends_as_the_primary_proposes() {
+            static NUM_PROPOSED_FIRST: AtomicUsize = AtomicUsize::new(0);
+            static NUM_CERTIFICATES_FIRST: AtomicUsize = AtomicUsize::new(0);
+
+            let mut rng = TestRng::default();
+            let (accounts, committee) = sample_committee(&mut rng);
+            let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V1).unwrap();
+            let peer_certificates = sample_peer_certificates(&accounts, &committee, &mut rng);
+
+            check_async(ITERATIONS, move || {
+                let (accounts, committee) = (accounts.clone(), committee.clone());
+                let peer_certificates = peer_certificates.clone();
+                async move {
+                    let primary = primary_with_committee(0, &accounts, committee, height);
+                    map_account_addresses(&primary, &accounts);
+                    let (sender, receiver) = init_primary_channels();
+                    primary.start_handlers(receiver);
+
+                    // The proposal task proposes `MIN_BATCH_DELAY` after it starts.
+                    sleep(MIN_BATCH_DELAY).await;
+                    match primary.proposed_batch.read().as_proposal() {
+                        Some(_) => NUM_PROPOSED_FIRST.fetch_add(1, Ordering::Relaxed),
+                        None => NUM_CERTIFICATES_FIRST.fetch_add(1, Ordering::Relaxed),
+                    };
+                    for (peer_ip, certificate) in peer_certificates {
+                        sender.tx_batch_certified.send((peer_ip, Data::Object(certificate))).await.unwrap();
+                    }
+                    sleep(MIN_BATCH_DELAY + Duration::from_millis(1)).await;
+
+                    assert_eq!(primary.current_round(), 2);
+                    {
+                        let proposed_batch = primary.proposed_batch.read();
+                        let round = proposed_batch.as_proposal().map(Proposal::round);
+                        assert_eq!(round, Some(2), "the primary has no batch for round 2: {:?}", *proposed_batch);
+                    }
+
+                    // The handlers wait for events for ever. Let the execution end without them.
+                    primary.handles.lock().clear();
+                }
+            });
+
+            // Both orders must occur, or the two events are not at the same instant.
+            assert_occurred(NUM_PROPOSED_FIRST.load(Ordering::Relaxed), "the proposal never came first");
+            assert_occurred(NUM_CERTIFICATES_FIRST.load(Ordering::Relaxed), "the certificates never came first");
+        }
     }
 }

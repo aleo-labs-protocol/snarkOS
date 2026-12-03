@@ -31,7 +31,7 @@ workspace = true
 
 [dependencies.axum-extra]
 workspace = true
-features = [ "erased-json", "typed-header" ]
+features = [ "erased-json", "query", "typed-header" ]
 
 [dependencies.http]
 workspace = true
@@ -100,8 +100,12 @@ workspace = true
 [dependencies.time]
 workspace = true
 
-[dependencies.tokio]
+[target.'cfg(not(shuttle))'.dependencies.tokio]
 workspace = true
+
+[target.'cfg(shuttle)'.dependencies.tokio]
+package = "shuttle-tokio-impl"
+version = "0.1.2"
 
 [dependencies.tower_governor]
 version = "0.8"
