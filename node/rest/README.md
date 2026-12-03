@@ -31,19 +31,23 @@ These modes are mutually exclusive. Both work without `--history-json` and can b
 Neither can be combined with `--history-compat-mode`.
 The ledger stores the recording mode and selected programs. You can add coverage on restart.
 To stop recording previously covered programs, restart with `--allow-history-change`.
-The same flag is required to start a validator on a ledger that has recorded mapping history.
+The same flag is required for the first validator start on a ledger where history recording is enabled. Later validator restarts keep the accepted setting.
 The node rejects a coverage drop without that flag. It warns about changed settings and when new coverage begins.
 Existing ranges remain available. Missing blocks are not backfilled.
 
 Key versions and deletion markers are stored in the ledger RocksDB database. At startup, the client copies current mapping state at the ledger tip in bounded batches before importing more blocks. Later blocks extend that coverage. Older blocks remain unavailable unless already recorded. To serve full history, replay from genesis or a checkpoint that already contains history.
 
+Enabling `--history-programs` or `--archival` raises the ledger storage schema to V2. Builds that do not support V2 cannot open that ledger. `snarkos clean --history` removes history data and recording metadata but keeps the schema version. Keep a backup from before enabling history if you need to return to an older build.
+
 Read history through `/v2/mainnet`:
 
 ```text
 GET /program/{program}/mapping/{mapping}/{key}/history/{height}
-GET /program/{program}/mapping/{mapping}/history/{height}?keys=key1,key2
+GET /program/{program}/mapping/{mapping}/history/{height}?keys=key1&keys=key2
 GET /program/{program}/history/ranges
 ```
+
+For batch queries, repeat `keys` once per key and percent-encode each value. Commas inside array and struct keys are part of that key. History compatibility mode keeps its comma-separated key format.
 
 A missing key in covered history returns `null`. Missing coverage or mapping returns `404`.
 The ranges route returns inclusive `[start, end]` pairs in height order, or `[]` when no history exists.

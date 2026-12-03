@@ -122,12 +122,17 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
             .with_context(|| "Failed to configure program history")?;
         ensure!(
             !coverage_dropped || allow_history_change,
-            "{}. Restart with `--allow-history-change` to accept reduced coverage.",
-            warning.as_deref().unwrap_or("Program history coverage would shrink")
+            "{} Restart with `--allow-history-change` to accept reduced coverage.",
+            warning.as_deref().unwrap_or("Program history coverage would shrink.")
         );
         if let Some(warning) = warning {
             tracing::warn!("{warning}");
         }
+        {
+            let ledger = ledger.clone();
+            spawn_blocking!(ledger.vm().finalize_store().prepare_history_baseline(ledger.latest_height()))
+        }
+        .with_context(|| "Failed to save program history settings")?;
 
         // Later blocks finalized by this node are written as JSON beside the ledger.
         if history_json {
@@ -612,7 +617,7 @@ mod tests {
     type CurrentNetwork = MainnetV0;
 
     #[tokio::test]
-    async fn test_validator_rejects_existing_history_without_override() -> Result<()> {
+    async fn test_validator_history_change_requires_one_time_consent() -> Result<()> {
         let genesis = Block::<CurrentNetwork>::from_bytes_le(CurrentNetwork::genesis_bytes())?;
         let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir()?)));
         tokio::task::spawn_blocking({
@@ -629,33 +634,40 @@ mod tests {
 
         let account =
             Account::<CurrentNetwork>::from_str("APrivateKey1zkp2oVPTci9kKcUprnbzMwq95Di1MQERpYBhEeqvkrDirK1")?;
-        let result = Validator::<CurrentNetwork, ConsensusDB<CurrentNetwork>>::new(
-            SocketAddr::from_str("127.0.0.1:0")?,
-            None,
-            None,
-            10,
-            RestVerificationLimits::max::<CurrentNetwork, ConsensusDB<CurrentNetwork>>(),
-            None,
-            false,
-            false,
-            Default::default(),
-            account,
-            &[],
-            &[],
-            genesis,
-            None,
-            storage_mode,
-            NodeDataDir::new_test(None),
-            false,
-            false,
-            None,
-            None,
-            1,
-            SignalHandler::new(None),
-        )
-        .await;
-        let Err(err) = result else { bail!("Validator accepted existing mapping history without an override") };
-        assert!(err.to_string().contains("--allow-history-change"), "{err}");
+        for (allow_history_change, accepted) in [(false, false), (true, true), (false, true)] {
+            let result = Validator::<CurrentNetwork, ConsensusDB<CurrentNetwork>>::new(
+                SocketAddr::from_str("127.0.0.1:0")?,
+                None,
+                None,
+                10,
+                RestVerificationLimits::max::<CurrentNetwork, ConsensusDB<CurrentNetwork>>(),
+                None,
+                false,
+                allow_history_change,
+                Default::default(),
+                account.clone(),
+                &[],
+                &[],
+                genesis.clone(),
+                None,
+                storage_mode.clone(),
+                NodeDataDir::new_test(None),
+                false,
+                false,
+                None,
+                None,
+                1,
+                SignalHandler::new(None),
+            )
+            .await;
+            if accepted {
+                let validator = result?;
+                validator.shut_down().await;
+            } else {
+                let Err(err) = result else { bail!("Validator accepted existing mapping history without an override") };
+                assert!(err.to_string().contains("--allow-history-change"), "{err}");
+            }
+        }
         Ok(())
     }
 

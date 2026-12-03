@@ -31,7 +31,7 @@ workspace = true
 
 [dependencies.axum-extra]
 workspace = true
-features = [ "erased-json", "typed-header" ]
+features = [ "erased-json", "query", "typed-header" ]
 
 [dependencies.http]
 workspace = true

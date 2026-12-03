@@ -344,6 +344,7 @@ dependencies = [
  "axum",
  "axum-core",
  "bytes",
+ "form_urlencoded",
  "futures-core",
  "futures-util",
  "headers",
@@ -353,7 +354,9 @@ dependencies = [
  "mime",
  "pin-project-lite",
  "serde_core",
+ "serde_html_form",
  "serde_json",
+ "serde_path_to_error",
  "tower-layer",
  "tower-service",
  "tracing",
@@ -5278,6 +5281,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_html_form"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2f2d7ff8a2140333718bb329f5c40fc5f0865b84c426183ce14c97d2ab8154f"
+dependencies = [
+ "form_urlencoded",
+ "indexmap 2.14.2",
+ "itoa",
+ "ryu",
+ "serde_core",
+]
+
+[[package]]
 name = "serde_json"
 version = "1.0.151"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6192,7 +6208,7 @@ dependencies = [
 [[package]]
 name = "snarkvm"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "anyhow",
  "rand 0.10.3",
@@ -6211,7 +6227,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-algorithms"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6238,7 +6254,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-algorithms-cuda"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "blst",
  "cc",
@@ -6251,7 +6267,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-circuit-account",
  "snarkvm-circuit-algorithms",
@@ -6265,7 +6281,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-account"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-circuit-network",
  "snarkvm-circuit-types",
@@ -6275,7 +6291,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-algorithms"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-circuit-types",
  "snarkvm-console-algorithms",
@@ -6285,7 +6301,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-collections"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-circuit-algorithms",
  "snarkvm-circuit-types",
@@ -6295,7 +6311,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-environment"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "anyhow",
  "indexmap 2.14.2",
@@ -6315,12 +6331,12 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-environment-witness"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 
 [[package]]
 name = "snarkvm-circuit-network"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-circuit-algorithms",
  "snarkvm-circuit-collections",
@@ -6331,7 +6347,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-program"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-circuit-account",
  "snarkvm-circuit-algorithms",
@@ -6345,7 +6361,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-address",
@@ -6360,7 +6376,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-address"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -6373,7 +6389,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-boolean"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-console-types-boolean",
@@ -6382,7 +6398,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-field"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -6392,7 +6408,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-group"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -6404,7 +6420,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-integers"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -6416,7 +6432,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-scalar"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -6427,7 +6443,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-string"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -6439,7 +6455,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-console-account",
  "snarkvm-console-algorithms",
@@ -6452,7 +6468,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-account"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "bs58",
  "snarkvm-console-network",
@@ -6464,7 +6480,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-algorithms"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "blake2s_simd",
  "hex",
@@ -6480,7 +6496,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-collections"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "rayon",
  "serde",
@@ -6491,7 +6507,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-network"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "anyhow",
  "enum-iterator",
@@ -6511,7 +6527,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-network-environment"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "anyhow",
  "bech32",
@@ -6529,7 +6545,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-program"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "enum-iterator",
  "indexmap 2.14.2",
@@ -6548,7 +6564,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-console-network-environment",
  "snarkvm-console-types-address",
@@ -6563,7 +6579,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-address"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-console-network-environment",
  "snarkvm-console-types-boolean",
@@ -6574,7 +6590,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-boolean"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-console-network-environment",
 ]
@@ -6582,7 +6598,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-field"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "smallvec",
  "snarkvm-console-network-environment",
@@ -6593,7 +6609,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-group"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-console-network-environment",
  "snarkvm-console-types-boolean",
@@ -6604,7 +6620,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-integers"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-console-network-environment",
  "snarkvm-console-types-boolean",
@@ -6615,7 +6631,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-scalar"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-console-network-environment",
  "snarkvm-console-types-boolean",
@@ -6626,7 +6642,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-string"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-console-network-environment",
  "snarkvm-console-types-boolean",
@@ -6637,7 +6653,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-curves"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "rand 0.10.3",
  "serde",
@@ -6649,7 +6665,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-fields"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "anyhow",
  "itertools 0.15.0",
@@ -6665,7 +6681,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "anyhow",
  "indexmap 2.14.2",
@@ -6694,7 +6710,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-authority"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "anyhow",
  "rand 0.10.3",
@@ -6706,7 +6722,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-block"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "anyhow",
  "indexmap 2.14.2",
@@ -6730,7 +6746,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-committee"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "anyhow",
  "indexmap 2.14.2",
@@ -6748,7 +6764,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-ledger-narwhal-batch-certificate",
  "snarkvm-ledger-narwhal-batch-header",
@@ -6761,7 +6777,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal-batch-certificate"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "indexmap 2.14.2",
  "rayon",
@@ -6774,7 +6790,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal-batch-header"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "indexmap 2.14.2",
  "serde_json",
@@ -6785,7 +6801,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal-data"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "bytes",
  "serde_json",
@@ -6796,7 +6812,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal-subdag"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "indexmap 2.14.2",
  "rayon",
@@ -6811,7 +6827,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal-transmission"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "bytes",
  "serde_json",
@@ -6824,7 +6840,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal-transmission-id"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-console",
  "snarkvm-ledger-puzzle",
@@ -6833,7 +6849,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-puzzle"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "anyhow",
  "bincode",
@@ -6851,7 +6867,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-puzzle-epoch"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "anyhow",
  "colored",
@@ -6871,7 +6887,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-query"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6888,7 +6904,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-store"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "anyhow",
  "bincode",
@@ -6915,7 +6931,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-test-helpers"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "snarkvm-algorithms",
  "snarkvm-circuit",
@@ -6932,7 +6948,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-metrics"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "metrics",
 ]
@@ -6940,7 +6956,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-parameters"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "anyhow",
  "cfg-if",
@@ -6959,7 +6975,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-synthesizer"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "anyhow",
  "indexmap 2.14.2",
@@ -6993,7 +7009,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-synthesizer-error"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "anyhow",
  "snarkvm-circuit-environment",
@@ -7005,7 +7021,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-synthesizer-process"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "colored",
  "indexmap 2.14.2",
@@ -7029,7 +7045,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-synthesizer-program"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "enum-iterator",
  "indexmap 2.14.2",
@@ -7050,7 +7066,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-synthesizer-snark"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "bincode",
  "serde_json",
@@ -7063,7 +7079,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-utilities"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "anyhow",
  "bincode",
@@ -7089,7 +7105,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-utilities-derives"
 version = "5.0.0"
-source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=ef177a792750a084894cc37f45904960a4b1af42#ef177a792750a084894cc37f45904960a4b1af42"
+source = "git+https://github.com/aleo-labs-protocol/snarkVM.git?rev=1bbd01d30b076af58b705429f4b755d597fd22c1#1bbd01d30b076af58b705429f4b755d597fd22c1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7356,7 +7372,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.4",
  "windows-sys 0.61.2",
