@@ -3230,7 +3230,8 @@ mod tests {
     #[test]
     fn test_aborted_store_holds_lock_until_write_finishes() {
         // A single blocking thread, so the store's write can be held back while its handler is aborted.
-        let runtime = tokio::runtime::Builder::new_multi_thread().max_blocking_threads(1).enable_all().build().unwrap();
+        let runtime =
+            tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
         runtime.block_on(async {
             let mut rng = TestRng::default();
             let (mut primary, _) = primary_without_handlers(&mut rng);
