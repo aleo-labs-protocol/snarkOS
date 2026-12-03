@@ -637,7 +637,7 @@ mod tests {
         for (allow_history_change, accepted) in [(false, false), (true, true), (false, true)] {
             let result = Validator::<CurrentNetwork, ConsensusDB<CurrentNetwork>>::new(
                 SocketAddr::from_str("127.0.0.1:0")?,
-                None,
+                Some(SocketAddr::from_str("127.0.0.1:0")?),
                 None,
                 10,
                 RestVerificationLimits::max::<CurrentNetwork, ConsensusDB<CurrentNetwork>>(),
