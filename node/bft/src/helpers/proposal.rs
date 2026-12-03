@@ -147,37 +147,42 @@ impl<N: Network> Proposal<N> {
         self.transmissions.get(&transmission_id.into())
     }
 
-    /// Adds an endorsing signature to the proposal, if the signature is valid
-    /// and the signer is a committee member that has not already signed the proposal
-    /// (this implicitly checks that the signature is not from the author).
+    /// Adds an endorsing signature to the proposal, if `claimed_signer` is a committee member that
+    /// has not already signed the proposal (so not the author), and the signature is valid for the
+    /// batch ID and signed by `claimed_signer`.
+    ///
+    /// The membership and duplicate checks run on `claimed_signer` before the signature is verified.
     ///
     /// # Returns
-    ///  - `Ok(true)` for a new and valid signature.
-    ///  - `Ok(false)` for a valid but already existing signature.
-    ///  - `Err(err)` for invalid signatures and other errors.
+    ///  - `Ok(Some(claimed_signer))` for a new and valid signature, which is added.
+    ///  - `Ok(Some(signer))` for a valid signature by another account `signer`, which is not added.
+    ///  - `Ok(None)` if `claimed_signer` has already signed. The signature is not verified.
+    ///  - `Err(err)` if `claimed_signer` is not a committee member, or the signature is invalid.
     pub fn add_signature(
         &mut self,
-        signer: Address<N>,
+        claimed_signer: Address<N>,
         signature: Signature<N>,
         committee: &Committee<N>,
-    ) -> Result<bool> {
-        // Ensure the signer is in the committee.
-        if !committee.is_committee_member(signer) {
-            bail!("Signature from a non-committee member - '{signer}'")
+    ) -> Result<Option<Address<N>>> {
+        // Ensure the claimed signer is in the committee.
+        if !committee.is_committee_member(claimed_signer) {
+            bail!("Signature from a non-committee member - '{claimed_signer}'")
         }
-        // Ensure the signer is new.
-        if self.signers.contains(&signer) {
-            return Ok(false);
+        // Ensure the claimed signer is new.
+        if self.signers.contains(&claimed_signer) {
+            return Ok(None);
         }
-        // Reject the signature unless it is valid for the batch ID and signed by `signer`.
-        if signature.verify_and_recover_signer(&[self.batch_id()]) != Some(signer) {
+        // Reject the signature unless it is valid for the batch ID.
+        let Some(signer) = signature.verify_and_recover_signer(&[self.batch_id()]) else {
             bail!("Signature verification failed")
-        }
+        };
 
-        // Insert the new signature and its signer, and return success.
-        self.signatures.insert(signature);
-        self.signers.insert(signer);
-        Ok(true)
+        // Insert the signature and its signer if the claimed signer signed it.
+        if signer == claimed_signer {
+            self.signatures.insert(signature);
+            self.signers.insert(signer);
+        }
+        Ok(Some(signer))
     }
 
     /// Returns the batch certificate and transmissions.
@@ -342,7 +347,8 @@ pub(crate) mod tests {
         let (committee, private_keys, mut proposal) = sample_empty_proposal(4, rng);
         for private_key in &private_keys[1..3] {
             let signature = private_key.sign(&[proposal.batch_id()], rng).unwrap();
-            assert!(proposal.add_signature(Address::try_from(private_key).unwrap(), signature, &committee).unwrap());
+            let signer = Address::try_from(private_key).unwrap();
+            assert_eq!(proposal.add_signature(signer, signature, &committee).unwrap(), Some(signer));
         }
 
         // The header, the number of transmissions, the number of signatures, and the signatures in insertion order.
@@ -370,22 +376,22 @@ pub(crate) mod tests {
 
         // The author is already a signer.
         let signature = private_keys[0].sign(&[proposal.batch_id()], rng).unwrap();
-        assert!(!proposal.add_signature(author, signature, &committee).unwrap());
+        assert_eq!(proposal.add_signature(author, signature, &committee).unwrap(), None);
         assert!(proposal.signatures.is_empty());
         check_signers(&proposal, &committee);
 
         for private_key in &private_keys[1..] {
             let signer = Address::try_from(private_key).unwrap();
             let signature = private_key.sign(&[proposal.batch_id()], rng).unwrap();
-            assert!(proposal.add_signature(signer, signature, &committee).unwrap());
+            assert_eq!(proposal.add_signature(signer, signature, &committee).unwrap(), Some(signer));
             assert!(proposal.signatures.contains(&signature));
             check_signers(&proposal, &committee);
 
             // A second signature by the same signer is not added, whether it is the same signature or a new one.
             let num_signatures = proposal.signatures.len();
-            assert!(!proposal.add_signature(signer, signature, &committee).unwrap());
+            assert_eq!(proposal.add_signature(signer, signature, &committee).unwrap(), None);
             let other_signature = private_key.sign(&[proposal.batch_id()], rng).unwrap();
-            assert!(!proposal.add_signature(signer, other_signature, &committee).unwrap());
+            assert_eq!(proposal.add_signature(signer, other_signature, &committee).unwrap(), None);
             assert_eq!(proposal.signatures.len(), num_signatures);
             check_signers(&proposal, &committee);
 
@@ -417,25 +423,55 @@ pub(crate) mod tests {
         let signature = private_keys[1].sign(&[batch_id + Field::from_u8(1)], rng).unwrap();
         assert!(proposal.add_signature(signer, signature, &committee).is_err());
 
-        // A signature by a member other than the claimed signer.
+        // A valid signature by a member other than the claimed signer returns its signer.
         let signature = private_keys[1].sign(&[batch_id], rng).unwrap();
-        assert!(proposal.add_signature(other, signature, &committee).is_err());
+        assert_eq!(proposal.add_signature(other, signature, &committee).unwrap(), Some(signer));
 
-        // A signature by a non-member, claimed for a member.
+        // A valid signature by a non-member, claimed for a member, returns its signer.
         let signature = outsider_key.sign(&[batch_id], rng).unwrap();
-        assert!(proposal.add_signature(signer, signature, &committee).is_err());
+        assert_eq!(proposal.add_signature(signer, signature, &committee).unwrap(), Some(outsider));
+
+        // A valid signature by the author, claimed for a member, returns the author.
+        let author = Address::try_from(&private_keys[0]).unwrap();
+        let signature = private_keys[0].sign(&[batch_id], rng).unwrap();
+        assert_eq!(proposal.add_signature(signer, signature, &committee).unwrap(), Some(author));
 
         // None of the rejected signatures changes the proposal.
         assert!(proposal.signatures.is_empty());
         check_signers(&proposal, &committee);
         assert_eq!(proposal.nonsigners(&committee).len(), 3);
 
-        // The rejected signers can still sign.
+        // The claimed signers can still sign.
         for private_key in &private_keys[1..3] {
             let signature = private_key.sign(&[batch_id], rng).unwrap();
-            assert!(proposal.add_signature(Address::try_from(private_key).unwrap(), signature, &committee).unwrap());
+            let signer = Address::try_from(private_key).unwrap();
+            assert_eq!(proposal.add_signature(signer, signature, &committee).unwrap(), Some(signer));
             check_signers(&proposal, &committee);
         }
+    }
+
+    #[test]
+    fn test_add_signature_skips_verification_for_a_signer() {
+        let rng = &mut TestRng::default();
+
+        let (committee, private_keys, mut proposal) = sample_empty_proposal(4, rng);
+        let batch_id = proposal.batch_id();
+        let author = Address::try_from(&private_keys[0]).unwrap();
+        let signer = Address::try_from(&private_keys[1]).unwrap();
+        let signature = private_keys[1].sign(&[batch_id], rng).unwrap();
+        assert_eq!(proposal.add_signature(signer, signature, &committee).unwrap(), Some(signer));
+
+        // A signature over another message, claimed for a signer, is not verified.
+        let invalid_signature = private_keys[1].sign(&[batch_id + Field::from_u8(1)], rng).unwrap();
+        assert_eq!(proposal.add_signature(signer, invalid_signature, &committee).unwrap(), None);
+        assert_eq!(proposal.add_signature(author, invalid_signature, &committee).unwrap(), None);
+
+        // A valid signature by another member, claimed for a signer, is not verified.
+        let other_signature = private_keys[2].sign(&[batch_id], rng).unwrap();
+        assert_eq!(proposal.add_signature(signer, other_signature, &committee).unwrap(), None);
+
+        assert_eq!(proposal.signatures, IndexSet::from([signature]));
+        check_signers(&proposal, &committee);
     }
 }
 

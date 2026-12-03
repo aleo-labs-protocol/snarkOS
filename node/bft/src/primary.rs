@@ -1194,20 +1194,27 @@ impl<N: Network> Primary<N> {
                 // Use an inner closure to keep `?` ergonomics while returning a tuple.
                 let inner: Result<bool> = (|| {
                     let committee_lookback = self.ledger.get_committee_lookback_for_round(proposal.round())?;
-                    let Some(signer) = self.gateway.resolve_to_aleo_addr(peer_ip) else {
+                    let Some(peer_address) = self.gateway.resolve_to_aleo_addr(peer_ip) else {
                         bail!("Signature is from a disconnected validator");
                     };
-                    let new_signature = proposal.add_signature(signer, signature, &committee_lookback)?;
-                    if new_signature {
-                        info!("Received a batch signature for round {} from '{peer_ip}'", proposal.round());
-                        Ok(proposal.is_quorum_threshold_reached(&committee_lookback))
-                    } else {
-                        debug!(
-                            "Received duplicated signature from '{peer_ip}' for batch \
-                                {batch_id} in round {round}",
-                            round = proposal.round()
-                        );
-                        Ok(false)
+                    match proposal.add_signature(peer_address, signature, &committee_lookback)? {
+                        Some(signer) if signer == peer_address => {
+                            info!("Received a batch signature for round {} from '{peer_ip}'", proposal.round());
+                            Ok(proposal.is_quorum_threshold_reached(&committee_lookback))
+                        }
+                        Some(signer) => {
+                            // Proceed to disconnect the validator.
+                            self.gateway.disconnect(peer_ip);
+                            bail!("Malicious peer - batch signature is from a different validator ({signer})");
+                        }
+                        None => {
+                            debug!(
+                                "Received duplicated signature from '{peer_ip}' for batch \
+                                    {batch_id} in round {round}",
+                                round = proposal.round()
+                            );
+                            Ok(false)
+                        }
                     }
                 })();
                 match inner {
@@ -1289,24 +1296,13 @@ impl<N: Network> Primary<N> {
         // Retrieve the signature and timestamp.
         let BatchSignature { batch_id, signature } = batch_signature;
 
-        // Retrieve the signer.
-        let signer = signature.to_address();
-
-        // Ensure the batch signature is signed by the validator.
-        match self.gateway.resolve_to_aleo_addr(peer_ip) {
-            // If the peer is a validator, then ensure the batch signature is from the validator.
-            Some(address) => {
-                if address != signer {
-                    // Proceed to disconnect the validator.
-                    self.gateway.disconnect(peer_ip);
-                    bail!("Malicious peer - batch signature is from a different validator ({signer})");
-                }
-            }
-            None => bail!("Batch signature from a disconnected validator"),
-        }
+        // Ensure the batch signature is from a connected validator.
+        let Some(peer_address) = self.gateway.resolve_to_aleo_addr(peer_ip) else {
+            bail!("Batch signature from a disconnected validator");
+        };
         // Ensure the batch signature is not from the current primary.
-        if self.gateway.account().address() == signer {
-            bail!("Invalid peer - received a batch signature from myself ({signer})");
+        if self.gateway.account().address() == peer_address {
+            bail!("Invalid peer - received a batch signature from myself ({peer_address})");
         }
 
         let self_ = self.clone();
@@ -3776,6 +3772,166 @@ mod tests {
 
         // Should be silently accepted (already certified path).
         assert!(primary.process_batch_signature_from_peer(*socket_addr, batch_signature).await.is_ok());
+    }
+
+    /// Stores a proposal for round 1 on the primary, and returns its batch ID.
+    fn store_test_proposal(primary: &Primary<CurrentNetwork>, rng: &mut TestRng) -> Field<CurrentNetwork> {
+        let timestamp = now() + MIN_BATCH_DELAY.as_secs() as i64;
+        let proposal = create_test_proposal(
+            primary.gateway.account(),
+            primary.ledger.current_committee().unwrap(),
+            1,
+            Default::default(),
+            timestamp,
+            1,
+            rng,
+        );
+        let batch_id = proposal.batch_id();
+        *primary.proposed_batch.write() = ProposedBatchState::Certifying(Box::new(proposal));
+        batch_id
+    }
+
+    /// Returns the signers of the primary's proposal.
+    fn proposal_signers(primary: &Primary<CurrentNetwork>) -> HashSet<Address<CurrentNetwork>> {
+        primary.proposed_batch.read().as_proposal().unwrap().signers().clone()
+    }
+
+    /// A valid signature for the proposal by an account other than the peer is rejected and not added.
+    #[test_log::test(tokio::test)]
+    async fn test_batch_signature_from_peer_signed_by_another_account() {
+        let mut rng = TestRng::default();
+        let (primary, accounts) = primary_without_handlers(&mut rng);
+        map_account_addresses(&primary, &accounts);
+        let batch_id = store_test_proposal(&primary, &mut rng);
+        let author = primary.gateway.account().address();
+
+        // The peer sends signatures by another member, by the author, and by a non-member.
+        let outsider = Account::new(&mut rng).unwrap();
+        for account in [&accounts[2].1, primary.gateway.account(), &outsider] {
+            let signature = account.sign(&[batch_id], &mut rng).unwrap();
+            let batch_signature = BatchSignature::new(batch_id, signature);
+            let error = primary.process_batch_signature_from_peer(accounts[1].0, batch_signature).await.unwrap_err();
+            let expected = format!("batch signature is from a different validator ({})", account.address());
+            assert!(error.to_string().contains(&expected), "{error}");
+        }
+        assert_eq!(proposal_signers(&primary), HashSet::from([author]));
+
+        // The other member's own signature is added.
+        let signature = accounts[2].1.sign(&[batch_id], &mut rng).unwrap();
+        primary
+            .process_batch_signature_from_peer(accounts[2].0, BatchSignature::new(batch_id, signature))
+            .await
+            .unwrap();
+        assert_eq!(proposal_signers(&primary), HashSet::from([author, accounts[2].1.address()]));
+    }
+
+    /// An invalid signature for the proposal, with the key of an account other than the peer, is
+    /// rejected as invalid.
+    #[test_log::test(tokio::test)]
+    async fn test_batch_signature_from_peer_invalid_with_another_key() {
+        let mut rng = TestRng::default();
+        let (primary, accounts) = primary_without_handlers(&mut rng);
+        map_account_addresses(&primary, &accounts);
+        let batch_id = store_test_proposal(&primary, &mut rng);
+
+        let signature = accounts[2].1.sign(&[batch_id + Field::from_u8(1)], &mut rng).unwrap();
+        let batch_signature = BatchSignature::new(batch_id, signature);
+        let error = primary.process_batch_signature_from_peer(accounts[1].0, batch_signature).await.unwrap_err();
+        assert!(error.to_string().contains("Signature verification failed"), "{error}");
+        assert_eq!(proposal_signers(&primary), HashSet::from([primary.gateway.account().address()]));
+    }
+
+    /// Once the peer has signed the proposal, a further signature from it is dropped unchecked,
+    /// whoever signed it.
+    #[test_log::test(tokio::test)]
+    async fn test_batch_signature_from_peer_after_it_signed() {
+        let mut rng = TestRng::default();
+        let (primary, accounts) = primary_without_handlers(&mut rng);
+        map_account_addresses(&primary, &accounts);
+        let batch_id = store_test_proposal(&primary, &mut rng);
+
+        let signature = accounts[1].1.sign(&[batch_id], &mut rng).unwrap();
+        primary
+            .process_batch_signature_from_peer(accounts[1].0, BatchSignature::new(batch_id, signature))
+            .await
+            .unwrap();
+        let signers = proposal_signers(&primary);
+
+        let other_signature = accounts[2].1.sign(&[batch_id], &mut rng).unwrap();
+        let invalid_signature = accounts[2].1.sign(&[batch_id + Field::from_u8(1)], &mut rng).unwrap();
+        for signature in [other_signature, invalid_signature] {
+            let batch_signature = BatchSignature::new(batch_id, signature);
+            primary.process_batch_signature_from_peer(accounts[1].0, batch_signature).await.unwrap();
+        }
+        assert_eq!(proposal_signers(&primary), signers);
+    }
+
+    /// A signature by an account other than the peer, for a batch other than the proposal, gets
+    /// the outcome of the batch ID alone.
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_batch_signature_from_peer_signed_by_another_account_for_another_batch() {
+        let mut rng = TestRng::default();
+        let (primary, accounts) = primary_without_handlers(&mut rng);
+        map_account_addresses(&primary, &accounts);
+        let batch_id = store_test_proposal(&primary, &mut rng);
+
+        // Store a certificate for another batch.
+        let (certificate, transmissions) =
+            create_batch_certificate(accounts[1].1.address(), &accounts, 1, Default::default(), &mut rng);
+        let stored_batch_id = certificate.batch_id();
+        primary.storage.insert_certificate(certificate, transmissions, Default::default()).unwrap();
+
+        // A signature for the stored batch is dropped.
+        let signature = accounts[2].1.sign(&[stored_batch_id], &mut rng).unwrap();
+        let batch_signature = BatchSignature::new(stored_batch_id, signature);
+        primary.process_batch_signature_from_peer(accounts[1].0, batch_signature).await.unwrap();
+
+        // A signature for an unknown batch is rejected for its batch ID.
+        let unknown_batch_id = Field::rand(&mut rng);
+        let signature = accounts[2].1.sign(&[unknown_batch_id], &mut rng).unwrap();
+        let batch_signature = BatchSignature::new(unknown_batch_id, signature);
+        let error = primary.process_batch_signature_from_peer(accounts[1].0, batch_signature).await.unwrap_err();
+        assert!(error.to_string().contains("Unknown batch ID"), "{error}");
+
+        assert_eq!(primary.proposed_batch.read().as_proposal().unwrap().batch_id(), batch_id);
+        assert_eq!(proposal_signers(&primary), HashSet::from([primary.gateway.account().address()]));
+    }
+
+    /// A batch signature from a peer with the primary's address is rejected before its batch ID is
+    /// checked.
+    #[test_log::test(tokio::test)]
+    async fn test_batch_signature_from_peer_with_own_address() {
+        let mut rng = TestRng::default();
+        let (primary, _) = primary_without_handlers(&mut rng);
+        let batch_id = store_test_proposal(&primary, &mut rng);
+        let address = primary.gateway.account().address();
+        let peer_ip = "127.0.0.1:6000".parse().unwrap();
+        primary.gateway.insert_connected_peer(peer_ip, peer_ip, address);
+
+        for batch_id in [batch_id, Field::rand(&mut rng)] {
+            let signature = primary.gateway.account().sign(&[batch_id], &mut rng).unwrap();
+            let batch_signature = BatchSignature::new(batch_id, signature);
+            let error = primary.process_batch_signature_from_peer(peer_ip, batch_signature).await.unwrap_err();
+            assert!(error.to_string().contains("received a batch signature from myself"), "{error}");
+        }
+        assert_eq!(proposal_signers(&primary), HashSet::from([address]));
+    }
+
+    /// A batch signature for the proposal from a peer outside the committee is rejected.
+    #[test_log::test(tokio::test)]
+    async fn test_batch_signature_from_peer_outside_the_committee() {
+        let mut rng = TestRng::default();
+        let (primary, _) = primary_without_handlers(&mut rng);
+        let batch_id = store_test_proposal(&primary, &mut rng);
+        let outsider = Account::new(&mut rng).unwrap();
+        let peer_ip = "127.0.0.1:6000".parse().unwrap();
+        primary.gateway.insert_connected_peer(peer_ip, peer_ip, outsider.address());
+
+        let signature = outsider.sign(&[batch_id], &mut rng).unwrap();
+        let batch_signature = BatchSignature::new(batch_id, signature);
+        let error = primary.process_batch_signature_from_peer(peer_ip, batch_signature).await.unwrap_err();
+        assert!(error.to_string().contains("Signature from a non-committee member"), "{error}");
+        assert_eq!(proposal_signers(&primary), HashSet::from([primary.gateway.account().address()]));
     }
 
     /// Storing a certified batch resets the state only if it still holds that batch, so a newer
