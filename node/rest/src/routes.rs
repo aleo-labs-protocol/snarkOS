@@ -1813,6 +1813,12 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                         .with_code(codes::POOL_FULL)
                         .with_retry_after(POOL_FULL_RETRY_AFTER));
                     }
+                    TransactionAdmission::FailedCheck => {
+                        return Err(RestError::unprocessable_entity(anyhow!(
+                            "Transaction '{tx_id}' failed this node's full check recently"
+                        ))
+                        .with_code(codes::INVALID_TRANSACTION));
+                    }
                 }
             }
             // A client relays the transaction, and must write it to at least one peer. The same bytes, submitted

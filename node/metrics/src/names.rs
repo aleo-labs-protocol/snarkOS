@@ -169,7 +169,8 @@ pub mod consensus {
     pub const VALIDATOR_PARTICIPATION_DROPPED: &str = "snarkos_consensus_validator_participation_dropped_total";
     /// The transactions offered to the memory pool, labeled by `kind` (`execute`, `deploy` or `fee`)
     /// and `outcome`: `accepted`, `recently_seen` (returns `Ok` without queuing), `in_ledger`,
-    /// `already_queued`, `rejected_pool_full`, `rejected_fee_checks_busy`, `rejected_fee_transaction`,
+    /// `already_queued`, `failed_check` (a client resubmitted bytes whose worker check failed), `rejected_pool_full`,
+    /// `rejected_fee_checks_busy`, `rejected_fee_transaction`,
     /// `rejected_invalid_fee`, or `awaiting_state_root` (held back until the node knows the transaction's
     /// global state root).
     pub const MEMPOOL_TRANSACTIONS: &str = "snarkos_consensus_mempool_transactions_total";
