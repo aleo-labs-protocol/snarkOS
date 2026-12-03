@@ -34,34 +34,18 @@ pub trait Outbound<N: Network> {
 
     /// Sends the given message to every connected peer, excluding the sender and any specified peer IPs.
     fn propagate(&self, message: Message<N>, excluded_peers: &[SocketAddr]) {
-        // TODO (howardwu): Serialize large messages once only.
-        // // Perform ahead-of-time, non-blocking serialization just once for applicable objects.
-        // if let Message::UnconfirmedSolution(ref mut message) = message {
-        //     if let Ok(serialized_solution) = Data::serialize(message.solution.clone()).await {
-        //         let _ = std::mem::replace(&mut message.solution, Data::Buffer(serialized_solution));
-        //     } else {
-        //         error!("Solution serialization is bugged");
-        //     }
-        // } else if let Message::UnconfirmedTransaction(ref mut message) = message {
-        //     if let Ok(serialized_transaction) = Data::serialize(message.transaction.clone()).await {
-        //         let _ = std::mem::replace(&mut message.transaction, Data::Buffer(serialized_transaction));
-        //     } else {
-        //         error!("Transaction serialization is bugged");
-        //     }
-        // }
-
-        // Prepare the peers to send to.
-        let connected_peers =
-            self.router().filter_connected_peers(|peer| !excluded_peers.contains(&peer.listener_addr));
-
-        // Iterate through all peers that are not the sender and excluded peers.
-        for addr in connected_peers.iter().map(|peer| peer.listener_addr) {
-            self.router().send(addr, message.clone());
-        }
+        self.router().propagate(message, excluded_peers)
     }
 
     /// Sends the given message to every connected validator, excluding the sender and any specified IPs.
     fn propagate_to_validators(&self, message: Message<N>, excluded_peers: &[SocketAddr]) {
+        self.router().propagate_to_validators(message, excluded_peers)
+    }
+}
+
+impl<N: Network> Router<N> {
+    /// Sends the given message to every connected peer, excluding the sender and any specified peer IPs.
+    pub fn propagate(&self, message: Message<N>, excluded_peers: &[SocketAddr]) {
         // TODO (howardwu): Serialize large messages once only.
         // // Perform ahead-of-time, non-blocking serialization just once for applicable objects.
         // if let Message::UnconfirmedSolution(ref mut message) = message {
@@ -79,13 +63,40 @@ pub trait Outbound<N: Network> {
         // }
 
         // Prepare the peers to send to.
-        let connected_validators = self.router().filter_connected_peers(|peer| {
+        let connected_peers = self.filter_connected_peers(|peer| !excluded_peers.contains(&peer.listener_addr));
+
+        // Iterate through all peers that are not the sender and excluded peers.
+        for addr in connected_peers.iter().map(|peer| peer.listener_addr) {
+            self.send(addr, message.clone());
+        }
+    }
+
+    /// Sends the given message to every connected validator, excluding the sender and any specified IPs.
+    pub fn propagate_to_validators(&self, message: Message<N>, excluded_peers: &[SocketAddr]) {
+        // TODO (howardwu): Serialize large messages once only.
+        // // Perform ahead-of-time, non-blocking serialization just once for applicable objects.
+        // if let Message::UnconfirmedSolution(ref mut message) = message {
+        //     if let Ok(serialized_solution) = Data::serialize(message.solution.clone()).await {
+        //         let _ = std::mem::replace(&mut message.solution, Data::Buffer(serialized_solution));
+        //     } else {
+        //         error!("Solution serialization is bugged");
+        //     }
+        // } else if let Message::UnconfirmedTransaction(ref mut message) = message {
+        //     if let Ok(serialized_transaction) = Data::serialize(message.transaction.clone()).await {
+        //         let _ = std::mem::replace(&mut message.transaction, Data::Buffer(serialized_transaction));
+        //     } else {
+        //         error!("Transaction serialization is bugged");
+        //     }
+        // }
+
+        // Prepare the peers to send to.
+        let connected_validators = self.filter_connected_peers(|peer| {
             peer.node_type.is_validator() && !excluded_peers.contains(&peer.listener_addr)
         });
 
         // Iterate through all validators that are not the sender and excluded validators.
         for listener_addr in connected_validators.iter().map(|peer| peer.listener_addr) {
-            self.router().send(listener_addr, message.clone());
+            self.send(listener_addr, message.clone());
         }
     }
 }

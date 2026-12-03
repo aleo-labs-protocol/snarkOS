@@ -1477,9 +1477,10 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             // If the consensus module is enabled, add the unconfirmed transaction to the memory pool,
             // and broadcast it once the BFT worker has verified it.
             Some(consensus) => {
-                let routing = rest.routing.clone();
+                // The callback holds only the router: the memory pool that keeps it belongs to this node.
+                let router = rest.routing.router().clone();
                 let on_verified = move || {
-                    routing.propagate(Message::UnconfirmedTransaction(serialized), &[]);
+                    router.propagate(Message::UnconfirmedTransaction(serialized), &[]);
                     #[cfg(feature = "metrics")]
                     metrics::increment_counter_1(metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED, "site", "rest");
                 };

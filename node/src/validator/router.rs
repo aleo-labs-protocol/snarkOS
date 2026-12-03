@@ -281,9 +281,10 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Validator<N, C> {
     ) -> bool {
         // Add the unconfirmed transaction to the memory pool, and propagate the "UnconfirmedTransaction"
         // to the connected validators once the BFT worker has verified it.
-        let node = self.clone();
+        // The callback holds only the router: the memory pool that keeps it belongs to this node.
+        let router = self.router().clone();
         let on_verified = move || {
-            node.propagate_to_validators(Message::UnconfirmedTransaction(serialized), &[peer_ip]);
+            router.propagate_to_validators(Message::UnconfirmedTransaction(serialized), &[peer_ip]);
             #[cfg(feature = "metrics")]
             snarkos_node_metrics::increment_counter_1(
                 snarkos_node_metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED,
