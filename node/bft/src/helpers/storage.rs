@@ -16,7 +16,10 @@
 use crate::helpers::{check_timestamp_for_liveness, fmt_id};
 use snarkos_node_bft_ledger_service::LedgerService;
 use snarkos_node_bft_storage_service::StorageService;
-use snarkos_utilities::locks::parking_lot::{Mutex, RwLock};
+use snarkos_utilities::{
+    atomic::{AtomicU32, AtomicU64, Ordering},
+    locks::parking_lot::{Mutex, MutexGuard, RwLock},
+};
 use snarkvm::{
     ledger::{
         block::{Block, Transaction},
@@ -34,18 +37,20 @@ use std::{
     cmp,
     collections::{HashMap, HashSet},
     num::NonZeroUsize,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 use tokio_util::sync::CancellationToken;
 
-/// Errors returned by [`Storage::check_certificate`] (and therefore [`Storage::insert_certificate`]).
+/// Errors returned by [`Storage::check_certificate`] and [`Storage::insert_certificate`].
 ///
-/// The `SameCertificate` and `SameAuthorAndRound` variants describe benign races: concurrent sync
-/// paths regularly try to insert the same certificate, and the loser of that race should treat its
-/// failure as a no-op (the certificate is in fact present in storage) rather than a hard error.
+/// The `SameCertificate` variant describes a benign race: concurrent sync paths regularly try to
+/// insert the same certificate, and the loser of that race should treat its failure as a no-op
+/// (the certificate is in storage) rather than a hard error.
+///
+/// The `SameAuthorAndRound` variant means storage holds a different certificate by that author
+/// for that round.
+///
+/// The `MissingTransmission` variant comes from the insertion only.
 #[derive(Debug, thiserror::Error)]
 pub enum CheckCertificateError {
     #[error("Certificate round {round} already exists in storage (gc_round = {gc_round})")]
@@ -54,13 +59,27 @@ pub enum CheckCertificateError {
     SameAuthorAndRound { round: u64, gc_round: u64 },
     #[error("Certificate round {round} is at or below the GC round {gc_round}")]
     RoundTooLow { round: u64, gc_round: u64 },
+    /// Storage does not have a transmission of the certificate, and the caller did not provide
+    /// it. The certificate can be valid: the caller leaves out a transmission that storage has,
+    /// and garbage collection can remove it before the insertion. This error is not benign: the
+    /// certificate is not stored. Block sync gets the transmission and inserts again. The
+    /// primary gives up on the certificate of a peer. It fetches the transmission and inserts
+    /// again when it gets the certificate again, or when a later certificate refers to it.
+    #[error(
+        "Transmission {transmission_id} of the certificate in round {round} is not in storage (gc_round = {gc_round})"
+    )]
+    MissingTransmission { transmission_id: String, round: u64, gc_round: u64 },
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
 
 impl CheckCertificateError {
-    /// Whether the error indicates the certificate is already in storage (a benign sync race
-    /// rather than a hard failure). Callers should not log benign errors at ERROR.
+    /// Whether storage declined the certificate for a reason other than the certificate being
+    /// invalid. Callers should not log benign errors at ERROR.
+    ///
+    /// This includes `SameAuthorAndRound`, although storage then holds a different certificate.
+    /// It does not include `MissingTransmission`, although the certificate can be valid: the
+    /// certificate is not in storage then, and the caller has more to do.
     pub fn is_benign(&self) -> bool {
         matches!(self, Self::SameCertificate { .. } | Self::SameAuthorAndRound { .. } | Self::RoundTooLow { .. })
     }
@@ -123,7 +142,21 @@ pub struct StorageInner<N: Network> {
     /// The maximum number of rounds to keep in storage.
     max_gc_rounds: u64,
     /* Once per batch */
+    /// Serializes the insertion and the removal of certificates, including garbage collection.
+    ///
+    /// It is held across the updates to `rounds`, `certificates`, `batch_ids` and `transmissions`,
+    /// which makes the checks done under it hold until the update is complete.
+    /// The readers of those maps do not take it.
+    ///
+    /// Lock order, for any code that holds more than one of them: `certificate_updates`, then
+    /// `rounds`, then `certificates`, then `batch_ids`. None of them is reentrant, so code that
+    /// holds one must not call a method of `Storage` that takes it again.
+    certificate_updates: Mutex<()>,
     /// The map of `round` to a list of `(certificate ID, author)` entries.
+    ///
+    /// An update holds the write lock of this map until `certificates` and `batch_ids` are
+    /// updated as well. A reader that finds a certificate ID here finds it in those maps too, for
+    /// as long as it holds the read lock.
     rounds: RwLock<IndexMap<u64, IndexSet<(Field<N>, Address<N>)>>>,
     /// A cache of `certificate ID` to unprocessed `certificate`.
     unprocessed_certificates: RwLock<LruCache<Field<N>, BatchCertificate<N>>>,
@@ -158,6 +191,7 @@ impl<N: Network> Storage<N> {
             round_token: Mutex::new((current_round, CancellationToken::new())),
             gc_round: Default::default(),
             max_gc_rounds,
+            certificate_updates: Default::default(),
             rounds: Default::default(),
             unprocessed_certificates: RwLock::new(LruCache::new(unprocessed_cache_size)),
             certificates: Default::default(),
@@ -328,17 +362,28 @@ impl<N: Network> Storage<N> {
         // Compute the next GC round.
         let next_gc_round = next_round.saturating_sub(self.max_gc_rounds);
         // Advance the GC round, recording the previous value.
+        // This must come before the sweep: `insert_certificate_atomic` relies on it to refuse a
+        // certificate for a round that is being swept.
         let previous_gc_round = self.gc_round.fetch_max(next_gc_round, Ordering::SeqCst);
         // Only the call that actually advanced the GC round performs the removal sweep.
         if next_gc_round > previous_gc_round {
+            // List the stored rounds to remove. An insertion that read the previous GC round holds
+            // `certificate_updates` until its round is stored, and a later one is refused, so no
+            // round at or below the GC round is stored after this.
+            let mut gc_rounds: Vec<u64> = {
+                let _update = self.certificate_updates.lock();
+                self.rounds.read().keys().copied().filter(|round| *round <= next_gc_round).collect()
+            };
+            gc_rounds.sort_unstable();
             // Remove the GC round(s) from storage.
-            for gc_round in previous_gc_round..=next_gc_round {
+            for gc_round in gc_rounds {
+                let update = self.certificate_updates.lock();
                 // Iterate over the certificates for the GC round.
                 for id in self.get_certificate_ids_for_round(gc_round).into_iter() {
                     trace!(
                         "Garbage collecting certificate {id} at round {gc_round} (cut-off is round {next_gc_round})"
                     );
-                    self.remove_certificate(id);
+                    self.remove_certificate_locked(&update, id);
                 }
             }
         }
@@ -363,6 +408,11 @@ impl<N: Network> Storage<N> {
     /// Returns `true` if the storage contains a certificate from the specified `author` in the given `round`.
     pub fn contains_certificate_in_round_from(&self, round: u64, author: Address<N>) -> bool {
         self.rounds.read().get(&round).is_some_and(|set| set.iter().any(|(_, a)| a == &author))
+    }
+
+    /// Returns the ID of the certificate from the specified `author` in the given `round`, if there is one.
+    fn certificate_id_in_round_from(&self, round: u64, author: Address<N>) -> Option<Field<N>> {
+        self.rounds.read().get(&round)?.iter().find(|(_, a)| a == &author).map(|(id, _)| *id)
     }
 
     /// Returns `true` if the storage contains the specified `certificate ID`.
@@ -534,6 +584,17 @@ impl<N: Network> Storage<N> {
         transmissions: HashMap<TransmissionID<N>, Transmission<N>>,
         aborted_transmissions: HashSet<TransmissionID<N>>,
     ) -> Result<Option<HashMap<TransmissionID<N>, Transmission<N>>>> {
+        self.check_batch_header_inner(batch_header, Some((transmissions, aborted_transmissions)))
+    }
+
+    /// Checks the given batch header like [`Self::check_batch_header`]. If `transmissions` is
+    /// `None`, it does not check the transmissions, and it returns no missing transmissions.
+    #[allow(clippy::type_complexity)]
+    fn check_batch_header_inner(
+        &self,
+        batch_header: &BatchHeader<N>,
+        transmissions: Option<(HashMap<TransmissionID<N>, Transmission<N>>, HashSet<TransmissionID<N>>)>,
+    ) -> Result<Option<HashMap<TransmissionID<N>, Transmission<N>>>> {
         // Retrieve the round.
         let round = batch_header.round();
         // Retrieve the GC round.
@@ -560,64 +621,94 @@ impl<N: Network> Storage<N> {
         check_timestamp_for_liveness(batch_header.timestamp())?;
 
         // Determine which transmissions in this batch are missing from storage.
-        let missing_transmissions = self
-            .transmissions
-            .find_missing_transmissions(batch_header, transmissions, aborted_transmissions)
-            .map_err(|e| anyhow!("{e} for round {round} {gc_log}"))?;
+        let missing_transmissions = match transmissions {
+            Some((transmissions, aborted_transmissions)) => self
+                .transmissions
+                .find_missing_transmissions(batch_header, transmissions, aborted_transmissions)
+                .map_err(|e| anyhow!("{e} for round {round} {gc_log}"))?,
+            None => HashMap::new(),
+        };
 
         // Compute the previous round.
         let previous_round = round.saturating_sub(1);
-        // Check if the previous round is within range of the GC round.
-        if previous_round > gc_round {
-            // Retrieve the committee lookback for the previous round.
-            let Ok(previous_committee_lookback) = self.ledger.get_committee_lookback_for_round(previous_round) else {
-                bail!("Missing committee for the previous round {previous_round} in storage {gc_log}")
-            };
-            // Ensure the previous round certificates exists in storage.
-            if !self.contains_certificates_for_round(previous_round) {
-                bail!("Missing certificates for the previous round {previous_round} in storage {gc_log}")
+        // Check the previous certificates, unless the previous round is garbage collected.
+        if previous_round > gc_round
+            && let Err(error) = self.check_previous_certificates(batch_header, previous_round, &gc_log)
+        {
+            // Garbage collection advances the GC round before it removes a certificate. If the
+            // check failed because of a removal, the GC round now covers the previous round.
+            let gc_round = self.gc_round();
+            if previous_round > gc_round {
+                return Err(error);
             }
-            // Ensure the number of previous certificate IDs is at or below the number of committee members.
-            // Skipped under a dev committee: its first rounds reference the real committee's
-            // certificates, which can outnumber it.
-            #[cfg(feature = "dev-committee-override")]
-            let under_dev_committee = self.ledger.dev_committee_for_round(previous_round)?.is_some();
-            #[cfg(not(feature = "dev-committee-override"))]
-            let under_dev_committee = false;
-            if !under_dev_committee
-                && batch_header.previous_certificate_ids().len() > previous_committee_lookback.num_members()
-            {
-                bail!("Too many previous certificates for round {round} {gc_log}")
-            }
-            // Initialize a set of the previous authors.
-            let mut previous_authors = HashSet::with_capacity(batch_header.previous_certificate_ids().len());
-            // Ensure storage contains all declared previous certificates (up to GC).
-            for previous_certificate_id in batch_header.previous_certificate_ids() {
-                // Retrieve the previous certificate.
-                let Some(previous_certificate) = self.get_certificate(*previous_certificate_id) else {
-                    bail!(
-                        "Missing previous certificate '{}' for certificate in round {round} {gc_log}",
-                        fmt_id(previous_certificate_id)
-                    )
-                };
-                // Ensure the previous certificate is for the previous round.
-                if previous_certificate.round() != previous_round {
-                    bail!("Round {round} certificate contains a round {previous_round} certificate {gc_log}")
-                }
-                // Ensure the previous author is new.
-                if previous_authors.contains(&previous_certificate.author()) {
-                    bail!("Round {round} certificate contains a duplicate author {gc_log}")
-                }
-                // Insert the author of the previous certificate.
-                previous_authors.insert(previous_certificate.author());
-            }
-            // Ensure the previous certificates have reached the quorum threshold.
-            if !previous_committee_lookback.is_quorum_threshold_reached(&previous_authors) {
-                bail!("Previous certificates for a batch in round {round} did not reach quorum threshold {gc_log}")
-            }
+            debug!(
+                "Skipped the previous certificates of a batch in round {round} - round {previous_round} is garbage collected (gc = {gc_round}) - {error}"
+            );
         }
 
         Ok(Some(missing_transmissions))
+    }
+
+    /// Checks the previous certificates of the given batch header, which are the ones of
+    /// `previous_round`; see [`Self::check_batch_header`] for the conditions.
+    ///
+    /// Hazard: garbage collection can remove the certificates of `previous_round` while this
+    /// runs. This then returns an error for a valid batch header. The caller must read the GC
+    /// round again, and ignore the error if that round has reached `previous_round`.
+    fn check_previous_certificates(
+        &self,
+        batch_header: &BatchHeader<N>,
+        previous_round: u64,
+        gc_log: &str,
+    ) -> Result<()> {
+        let round = batch_header.round();
+        // Retrieve the committee lookback for the previous round.
+        let Ok(previous_committee_lookback) = self.ledger.get_committee_lookback_for_round(previous_round) else {
+            bail!("Missing committee for the previous round {previous_round} in storage {gc_log}")
+        };
+        // Ensure the previous round certificates exists in storage.
+        if !self.contains_certificates_for_round(previous_round) {
+            bail!("Missing certificates for the previous round {previous_round} in storage {gc_log}")
+        }
+        // Ensure the number of previous certificate IDs is at or below the number of committee members.
+        // Skipped under a dev committee: its first rounds reference the real committee's
+        // certificates, which can outnumber it.
+        #[cfg(feature = "dev-committee-override")]
+        let under_dev_committee = self.ledger.dev_committee_for_round(previous_round)?.is_some();
+        #[cfg(not(feature = "dev-committee-override"))]
+        let under_dev_committee = false;
+        if !under_dev_committee
+            && batch_header.previous_certificate_ids().len() > previous_committee_lookback.num_members()
+        {
+            bail!("Too many previous certificates for round {round} {gc_log}")
+        }
+        // Initialize a set of the previous authors.
+        let mut previous_authors = HashSet::with_capacity(batch_header.previous_certificate_ids().len());
+        // Ensure storage contains all declared previous certificates (up to GC).
+        for previous_certificate_id in batch_header.previous_certificate_ids() {
+            // Retrieve the previous certificate.
+            let Some(previous_certificate) = self.get_certificate(*previous_certificate_id) else {
+                bail!(
+                    "Missing previous certificate '{}' for certificate in round {round} {gc_log}",
+                    fmt_id(previous_certificate_id)
+                )
+            };
+            // Ensure the previous certificate is for the previous round.
+            if previous_certificate.round() != previous_round {
+                bail!("Round {round} certificate contains a round {previous_round} certificate {gc_log}")
+            }
+            // Ensure the previous author is new.
+            if previous_authors.contains(&previous_certificate.author()) {
+                bail!("Round {round} certificate contains a duplicate author {gc_log}")
+            }
+            // Insert the author of the previous certificate.
+            previous_authors.insert(previous_certificate.author());
+        }
+        // Ensure the previous certificates have reached the quorum threshold.
+        if !previous_committee_lookback.is_quorum_threshold_reached(&previous_authors) {
+            bail!("Previous certificates for a batch in round {round} did not reach quorum threshold {gc_log}")
+        }
+        Ok(())
     }
 
     /// Check the validity of a certificate coming from another validator.
@@ -685,14 +776,26 @@ impl<N: Network> Storage<N> {
     /// - The signers have reached the quorum threshold (N - f).
     ///
     /// # Errors
-    /// Returns [`CheckCertificateError::SameCertificate`] or [`CheckCertificateError::SameAuthorAndRound`]
-    /// if the certificate (or one from the same author for the same round) is already in storage.
-    /// These are benign during concurrent sync; callers should not log them at ERROR.
+    /// Returns [`CheckCertificateError::SameCertificate`] if the certificate is already in storage,
+    /// which is benign during concurrent sync; callers should not log it at ERROR.
+    /// Returns [`CheckCertificateError::SameAuthorAndRound`] if storage holds a different certificate
+    /// from the same author for the same round.
     pub fn check_certificate(
         &self,
         certificate: &BatchCertificate<N>,
         transmissions: HashMap<TransmissionID<N>, Transmission<N>>,
         aborted_transmissions: HashSet<TransmissionID<N>>,
+    ) -> Result<HashMap<TransmissionID<N>, Transmission<N>>, CheckCertificateError> {
+        self.check_certificate_inner(certificate, Some((transmissions, aborted_transmissions)))
+    }
+
+    /// Checks the given certificate like [`Self::check_certificate`]. If `transmissions` is
+    /// `None`, it does not check the transmissions, and it returns no missing transmissions.
+    #[allow(clippy::type_complexity)]
+    fn check_certificate_inner(
+        &self,
+        certificate: &BatchCertificate<N>,
+        transmissions: Option<(HashMap<TransmissionID<N>, Transmission<N>>, HashSet<TransmissionID<N>>)>,
     ) -> Result<HashMap<TransmissionID<N>, Transmission<N>>, CheckCertificateError> {
         // Retrieve the round.
         let round = certificate.round();
@@ -707,13 +810,18 @@ impl<N: Network> Storage<N> {
         }
 
         // Ensure the storage does not already contain a certificate for this author in this round.
-        if self.contains_certificate_in_round_from(round, certificate.author()) {
-            return Err(CheckCertificateError::SameAuthorAndRound { round, gc_round });
+        // It can be this certificate even though the check above passed: another task can insert
+        // it between the two lookups.
+        if let Some(stored_id) = self.certificate_id_in_round_from(round, certificate.author()) {
+            return Err(if stored_id == certificate.id() {
+                CheckCertificateError::SameCertificate { round, gc_round }
+            } else {
+                CheckCertificateError::SameAuthorAndRound { round, gc_round }
+            });
         }
 
         // Ensure the batch header is well-formed.
-        let Some(missing_transmissions) =
-            self.check_batch_header(certificate.batch_header(), transmissions, aborted_transmissions)?
+        let Some(missing_transmissions) = self.check_batch_header_inner(certificate.batch_header(), transmissions)?
         else {
             return Err(CheckCertificateError::SameCertificate { round, gc_round });
         };
@@ -778,24 +886,92 @@ impl<N: Network> Storage<N> {
         if certificate.round() <= self.gc_round() {
             return Err(CheckCertificateError::RoundTooLow { round: certificate.round(), gc_round: self.gc_round() });
         }
-        // Ensure the certificate and its transmissions are valid.
-        let missing_transmissions =
-            self.check_certificate(&certificate, transmissions, aborted_transmissions.clone())?;
+        // Ensure the certificate is valid. The insertion checks its transmissions, under the lock
+        // that garbage collection removes transmissions under.
+        self.check_certificate_inner(&certificate, None)?;
         // Note: a referenced ID that storage only knows as aborted, and that nobody provided, is
         // counted against the certificate by `insert_transmissions` itself - callers outside the
         // block sync always pass an empty set of aborted IDs.
-        // Insert the certificate into storage.
-        self.insert_certificate_atomic(certificate, aborted_transmissions, missing_transmissions);
-        Ok(())
+        // Insert the certificate into storage, with every transmission that the caller provided.
+        // Hazard: without the ones that storage has, the insertion fails if garbage collection
+        // removes one of them first.
+        self.insert_certificate_atomic(certificate, aborted_transmissions, transmissions, false)
     }
 
     /// Inserts the given `certificate` into storage.
     ///
-    /// This method assumes **all missing** transmissions are provided in the `missing_transmissions` map.
+    /// The `missing_transmissions` map must have each transmission of the certificate that storage
+    /// does not have. It can have others.
     ///
     /// This method triggers updates to the `rounds`, `certificates`, `batch_ids`, and `transmissions` maps.
+    ///
+    /// # Errors
+    /// Checked while `certificate_updates` is held, so that no other update can invalidate them:
+    /// - [`CheckCertificateError::RoundTooLow`] if garbage collection has reached the round.
+    /// - [`CheckCertificateError::SameCertificate`] if the certificate is in storage.
+    /// - [`CheckCertificateError::SameAuthorAndRound`] if storage holds a different certificate from
+    ///   the same author for the same round. A `trusted_ledger_certificate` is exempt, and is
+    ///   stored in addition to that certificate.
+    /// - [`CheckCertificateError::MissingTransmission`] if a transmission of the certificate is
+    ///   neither in storage, nor in `missing_transmissions`, nor aborted.
+    ///
+    /// Storage is unchanged if an error is returned.
     fn insert_certificate_atomic(
         &self,
+        certificate: BatchCertificate<N>,
+        aborted_transmission_ids: HashSet<TransmissionID<N>>,
+        missing_transmissions: HashMap<TransmissionID<N>, Transmission<N>>,
+        trusted_ledger_certificate: bool,
+    ) -> Result<(), CheckCertificateError> {
+        let round = certificate.round();
+        let certificate_id = certificate.id();
+        let author = certificate.author();
+
+        let update = self.certificate_updates.lock();
+
+        // Garbage collection advances the GC round before it sweeps, and it sweeps under
+        // `certificate_updates`. A round above the GC round is thus not swept until this is done.
+        let gc_round = self.gc_round();
+        if round <= gc_round {
+            return Err(CheckCertificateError::RoundTooLow { round, gc_round });
+        }
+        if self.contains_certificate(certificate_id) {
+            return Err(CheckCertificateError::SameCertificate { round, gc_round });
+        }
+        if !trusted_ledger_certificate && self.contains_certificate_in_round_from(round, author) {
+            return Err(CheckCertificateError::SameAuthorAndRound { round, gc_round });
+        }
+        // Garbage collection removes a transmission with the last certificate that has it, under
+        // `certificate_updates`. A transmission that storage had when the caller chose what to
+        // provide can thus be gone by now.
+        for transmission_id in certificate.transmission_ids() {
+            // A ledger certificate with a ratification is stored without it.
+            let is_ledger_ratification =
+                trusted_ledger_certificate && matches!(transmission_id, TransmissionID::Ratification);
+            let is_available = is_ledger_ratification
+                || missing_transmissions.contains_key(transmission_id)
+                || aborted_transmission_ids.contains(transmission_id)
+                || self.contains_retrievable_transmission(*transmission_id)
+                || self.contains_aborted_transmission(*transmission_id);
+            if !is_available {
+                let transmission_id = transmission_id.to_string();
+                return Err(CheckCertificateError::MissingTransmission { transmission_id, round, gc_round });
+            }
+        }
+
+        self.insert_certificate_locked(&update, certificate, aborted_transmission_ids, missing_transmissions);
+        Ok(())
+    }
+
+    /// Writes the given `certificate` to the `rounds`, `certificates`, `batch_ids`, and `transmissions`
+    /// maps, without any check.
+    ///
+    /// The transmissions are written first. A reader that holds the read lock of `rounds` then sees
+    /// the certificate in `rounds`, `certificates` and `batch_ids`, or in none of them. If it sees
+    /// the certificate, then `transmissions` holds its transmissions.
+    fn insert_certificate_locked(
+        &self,
+        _update: &MutexGuard<'_, ()>,
         certificate: BatchCertificate<N>,
         aborted_transmission_ids: HashSet<TransmissionID<N>>,
         missing_transmissions: HashMap<TransmissionID<N>, Transmission<N>>,
@@ -807,23 +983,24 @@ impl<N: Network> Storage<N> {
         // Retrieve the author of the batch.
         let author = certificate.author();
 
-        // Insert the round to certificate ID entry.
-        self.rounds.write().entry(round).or_default().insert((certificate_id, author));
-        // Obtain the certificate's transmission ids.
-        let transmission_ids = certificate.transmission_ids().clone();
-        // Insert the certificate.
-        self.certificates.write().insert(certificate_id, certificate);
-        // Remove the unprocessed certificate.
-        self.unprocessed_certificates.write().pop(&certificate_id);
-        // Insert the batch ID.
-        self.batch_ids.write().insert(certificate_id, round);
         // Insert the certificate ID for each of the transmissions into storage.
         self.transmissions.insert_transmissions(
             certificate_id,
-            transmission_ids,
+            certificate.transmission_ids().clone(),
             aborted_transmission_ids,
             missing_transmissions,
         );
+        {
+            // Insert the round to certificate ID entry.
+            let mut rounds = self.rounds.write();
+            rounds.entry(round).or_default().insert((certificate_id, author));
+            // Insert the certificate.
+            self.certificates.write().insert(certificate_id, certificate);
+            // Insert the batch ID.
+            self.batch_ids.write().insert(certificate_id, round);
+        }
+        // Remove the unprocessed certificate.
+        self.unprocessed_certificates.write().pop(&certificate_id);
     }
 
     /// Inserts the given unprocessed `certificate` into storage.
@@ -841,42 +1018,39 @@ impl<N: Network> Storage<N> {
     /// Removes the given `certificate ID` from storage. This method is used to garbage collect individual certificates once blocks are committed.
     ///
     /// This method triggers updates to the `rounds`, `certificates`, `batch_ids`, and `transmissions` maps.
+    /// The transmissions are removed last. A reader that holds the read lock of `rounds` then sees
+    /// the certificate in `rounds`, `certificates` and `batch_ids`, or in none of them. If it sees
+    /// the certificate, then `transmissions` holds its transmissions.
     ///
     /// If the certificate was successfully removed, `true` is returned.
     /// If the certificate did not exist in storage, `false` is returned.
-    fn remove_certificate(&self, certificate_id: Field<N>) -> bool {
-        // Retrieve the certificate.
-        let Some(certificate) = self.get_certificate(certificate_id) else {
-            warn!("Certificate {certificate_id} does not exist in storage");
-            return false;
-        };
-        // Retrieve the round.
-        let round = certificate.round();
-        // Compute the author of the batch.
-        let author = certificate.author();
-
+    fn remove_certificate_locked(&self, _update: &MutexGuard<'_, ()>, certificate_id: Field<N>) -> bool {
         // TODO (howardwu): We may want to use `shift_remove` below, in order to align compatibility
         //  with tests written to for `remove_certificate`. However, this will come with performance hits.
         //  It will be better to write tests that compare the union of the sets.
 
-        // Update the round.
-        match self.rounds.write().entry(round) {
-            Entry::Occupied(mut entry) => {
+        let certificate = {
+            let mut rounds = self.rounds.write();
+            // Remove the certificate.
+            let Some(certificate) = self.certificates.write().swap_remove(&certificate_id) else {
+                warn!("Certificate {certificate_id} does not exist in storage");
+                return false;
+            };
+            // Update the round.
+            if let Entry::Occupied(mut entry) = rounds.entry(certificate.round()) {
                 // Remove the round to certificate ID entry.
-                entry.get_mut().swap_remove(&(certificate_id, author));
+                entry.get_mut().swap_remove(&(certificate_id, certificate.author()));
                 // If the round is empty, remove it.
                 if entry.get().is_empty() {
                     entry.swap_remove();
                 }
             }
-            Entry::Vacant(_) => {}
-        }
-        // Remove the certificate.
-        self.certificates.write().swap_remove(&certificate_id);
+            // Remove the batch ID.
+            self.batch_ids.write().swap_remove(&certificate_id);
+            certificate
+        };
         // Remove the unprocessed certificate.
         self.unprocessed_certificates.write().pop(&certificate_id);
-        // Remove the batch ID.
-        self.batch_ids.write().swap_remove(&certificate_id);
         // Remove the transmission entries in the certificate from storage.
         self.transmissions.remove_transmissions(&certificate_id, certificate.transmission_ids());
         // Return successfully.
@@ -930,6 +1104,67 @@ impl<N: Network> Storage<N> {
             trace!("Got certificate {} for round {} more than once.", certificate.id(), certificate.round());
             return Ok(());
         }
+        // Insert the batch certificate into storage.
+        let certificate_id = fmt_id(certificate.id());
+        debug!(
+            "Syncing certificate '{certificate_id}' for round {} with {} transmissions",
+            certificate.round(),
+            certificate.transmission_ids().len()
+        );
+
+        let insert = |certificate, (missing_transmissions, aborted_transmissions)| {
+            if trusted_ledger_certificate {
+                self.insert_certificate_atomic(certificate, aborted_transmissions, missing_transmissions, true)
+            } else {
+                self.insert_certificate(certificate, missing_transmissions, aborted_transmissions)
+            }
+        };
+        let transmissions =
+            self.transmissions_of_certificate_in_block(block, &certificate, unconfirmed_transactions, false)?;
+        let result = match insert(certificate.clone(), transmissions) {
+            // Garbage collection removed a transmission that the lookup above left out because
+            // storage had it. The second lookup provides a copy of each one that storage has, so
+            // a removal does not matter to it.
+            Err(err @ CheckCertificateError::MissingTransmission { .. }) => {
+                debug!("Syncing certificate '{certificate_id}' from block {} again - {err}", block.height());
+                let transmissions =
+                    self.transmissions_of_certificate_in_block(block, &certificate, unconfirmed_transactions, true)?;
+                insert(certificate, transmissions)
+            }
+            result => result,
+        };
+        match result {
+            // The checks at the top of this function are not atomic with the insertion: garbage
+            // collection can pass the round, or another task can store the certificate, in between.
+            Err(err @ (CheckCertificateError::RoundTooLow { .. } | CheckCertificateError::SameCertificate { .. })) => {
+                trace!("Skipping certificate '{certificate_id}' from block {} - {err}", block.height());
+                Ok(())
+            }
+            result => result.with_context(|| {
+                format!("Failed to insert certificate '{certificate_id}' from block {}", block.height())
+            }),
+        }
+    }
+
+    /// Returns the transmissions of the `certificate` that storage cannot retrieve, taken from the
+    /// `block` or the ledger, and the IDs of the ones that are aborted. If `copy_stored`, it also
+    /// returns a copy of each transmission that storage has.
+    ///
+    /// Hazard: without `copy_stored`, garbage collection can remove a transmission that this
+    /// leaves out because storage has it. The insertion of the certificate then fails with
+    /// [`CheckCertificateError::MissingTransmission`].
+    ///
+    /// Hazard: this reads the ledger, which can run `rayon` tasks, and its callers run in `rayon`
+    /// tasks too. A caller that holds `certificate_updates` can thus get another insertion to
+    /// run on its own thread, which then waits for that lock for ever.
+    #[allow(clippy::type_complexity)]
+    fn transmissions_of_certificate_in_block(
+        &self,
+        block: &Block<N>,
+        certificate: &BatchCertificate<N>,
+        unconfirmed_transactions: &HashMap<N::TransactionID, Transaction<N>>,
+        copy_stored: bool,
+    ) -> Result<(HashMap<TransmissionID<N>, Transmission<N>>, HashSet<TransmissionID<N>>)> {
         // Retrieve the transmissions for the certificate.
         let mut missing_transmissions = HashMap::new();
 
@@ -952,7 +1187,11 @@ impl<N: Network> Storage<N> {
             // skipped here: storage holds no transmission for it, so it has to go through the
             // classification below - which either recovers the transmission from the block, or
             // declares the ID as aborted for this certificate as well.
-            if self.contains_retrievable_transmission(*transmission_id) {
+            if !copy_stored && self.contains_retrievable_transmission(*transmission_id) {
+                continue;
+            }
+            if copy_stored && let Some(transmission) = self.get_transmission(*transmission_id) {
+                missing_transmissions.insert(*transmission_id, transmission);
                 continue;
             }
             // Retrieve the transmission.
@@ -1008,27 +1247,34 @@ impl<N: Network> Storage<N> {
                 }
             }
         }
-        // Insert the batch certificate into storage.
-        let certificate_id = fmt_id(certificate.id());
-        debug!(
-            "Syncing certificate '{certificate_id}' for round {} with {} transmissions",
-            certificate.round(),
-            certificate.transmission_ids().len()
-        );
-
-        if trusted_ledger_certificate {
-            self.insert_certificate_atomic(certificate, aborted_transmissions, missing_transmissions);
-            Ok(())
-        } else {
-            self.insert_certificate(certificate, missing_transmissions, aborted_transmissions).with_context(|| {
-                format!("Failed to insert certificate '{certificate_id}' from block {}", block.height())
-            })
-        }
+        Ok((missing_transmissions, aborted_transmissions))
     }
 }
 
 #[cfg(test)]
 impl<N: Network> Storage<N> {
+    /// Asserts that `rounds`, `certificates` and `batch_ids` describe the same set of certificates.
+    ///
+    /// This must hold at any time for a reader that holds the read lock of `rounds`.
+    pub(crate) fn assert_maps_agree(&self) {
+        let rounds = self.rounds.read();
+        let certificates = self.certificates.read();
+        let batch_ids = self.batch_ids.read();
+
+        let mut num_entries = 0;
+        for (round, entries) in rounds.iter() {
+            assert!(!entries.is_empty(), "round {round} is stored without a certificate");
+            for (id, author) in entries {
+                num_entries += 1;
+                let certificate = certificates.get(id).unwrap_or_else(|| panic!("round {round} lists a missing {id}"));
+                assert_eq!((certificate.id(), certificate.round(), certificate.author()), (*id, *round, *author));
+                assert_eq!(batch_ids.get(id), Some(round), "the batch ID of {id}");
+            }
+        }
+        assert_eq!(certificates.len(), num_entries, "a certificate is in no round");
+        assert_eq!(batch_ids.len(), num_entries, "a batch ID is in no round");
+    }
+
     /// Returns the ledger service.
     pub fn ledger(&self) -> &Arc<dyn LedgerService<N>> {
         &self.ledger
@@ -1062,36 +1308,26 @@ impl<N: Network> Storage<N> {
     #[cfg(test)]
     #[doc(hidden)]
     pub(crate) fn testing_only_insert_certificate_testing_only(&self, certificate: BatchCertificate<N>) {
-        // Retrieve the round.
-        let round = certificate.round();
-        // Retrieve the certificate ID.
-        let certificate_id = certificate.id();
-        // Retrieve the author of the batch.
-        let author = certificate.author();
-
-        // Insert the round to certificate ID entry.
-        self.rounds.write().entry(round).or_default().insert((certificate_id, author));
-        // Obtain the certificate's transmission ids.
-        let transmission_ids = certificate.transmission_ids().clone();
-        // Insert the certificate.
-        self.certificates.write().insert(certificate_id, certificate);
-        // Insert the batch ID.
-        self.batch_ids.write().insert(certificate_id, round);
-
         // Construct the dummy missing transmissions (for testing purposes).
-        let missing_transmissions = transmission_ids
+        let missing_transmissions = certificate
+            .transmission_ids()
             .iter()
             .map(|id| (*id, Transmission::Transaction(snarkvm::ledger::narwhal::Data::Buffer(bytes::Bytes::new()))))
             .collect::<HashMap<_, _>>();
-        // Insert the certificate ID for each of the transmissions into storage.
-        self.transmissions.insert_transmissions(
-            certificate_id,
-            transmission_ids,
-            Default::default(),
-            missing_transmissions,
-        );
+        // Insert the certificate, without the checks of `insert_certificate_atomic`.
+        let update = self.certificate_updates.lock();
+        self.insert_certificate_locked(&update, certificate, Default::default(), missing_transmissions);
+    }
+
+    /// Removes the given `certificate ID` from storage; see [`Self::remove_certificate_locked`].
+    fn remove_certificate(&self, certificate_id: Field<N>) -> bool {
+        let update = self.certificate_updates.lock();
+        self.remove_certificate_locked(&update, certificate_id)
     }
 }
+
+#[cfg(all(test, shuttle))]
+mod shuttle_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1116,6 +1352,7 @@ pub(crate) mod tests {
         batch_ids: &[(Field<N>, u64)],
         transmissions: &HashMap<TransmissionID<N>, (Transmission<N>, IndexSet<Field<N>>)>,
     ) {
+        storage.assert_maps_agree();
         // Ensure the rounds are well-formed.
         assert_eq!(storage.rounds_iter().collect::<Vec<_>>(), *rounds);
         // Ensure the certificates are well-formed.
@@ -1124,6 +1361,31 @@ pub(crate) mod tests {
         assert_eq!(storage.batch_ids_iter().collect::<Vec<_>>(), *batch_ids);
         // Ensure the transmissions are well-formed.
         assert_eq!(storage.transmissions_iter().collect::<HashMap<_, _>>(), *transmissions);
+    }
+
+    /// Samples a certificate of `author` for `round` with the given transmission IDs, which the
+    /// `signers` sign.
+    pub(crate) fn sample_certificate_with_transmission_ids(
+        round: u64,
+        author: &snarkvm::prelude::PrivateKey<CurrentNetwork>,
+        signers: &[snarkvm::prelude::PrivateKey<CurrentNetwork>],
+        previous_certificate_ids: IndexSet<Field<CurrentNetwork>>,
+        transmission_ids: IndexSet<TransmissionID<CurrentNetwork>>,
+        rng: &mut TestRng,
+    ) -> BatchCertificate<CurrentNetwork> {
+        let committee_id = snarkvm::prelude::Uniform::rand(rng);
+        let batch_header = BatchHeader::new(
+            author,
+            round,
+            crate::helpers::now(),
+            committee_id,
+            transmission_ids,
+            previous_certificate_ids,
+            rng,
+        )
+        .unwrap();
+        let signatures = signers.iter().map(|signer| signer.sign(&[batch_header.batch_id()], rng).unwrap()).collect();
+        BatchCertificate::from(batch_header, signatures).unwrap()
     }
 
     /// Samples a random transmission.
@@ -1233,7 +1495,9 @@ pub(crate) mod tests {
         let (missing_transmissions, transmissions) = sample_transmissions(&certificate, rng);
 
         // Insert the certificate.
-        storage.insert_certificate_atomic(certificate.clone(), Default::default(), missing_transmissions);
+        storage
+            .insert_certificate_atomic(certificate.clone(), Default::default(), missing_transmissions, false)
+            .unwrap();
         // Ensure the certificate exists in storage.
         assert!(storage.contains_certificate(certificate_id));
         // Ensure the certificate is stored in the correct round.
@@ -1303,21 +1567,26 @@ pub(crate) mod tests {
         let (missing_transmissions, transmissions) = sample_transmissions(&certificate, rng);
 
         // Insert the certificate.
-        storage.insert_certificate_atomic(certificate.clone(), Default::default(), missing_transmissions.clone());
+        storage
+            .insert_certificate_atomic(certificate.clone(), Default::default(), missing_transmissions.clone(), false)
+            .unwrap();
         // Ensure the certificate exists in storage.
         assert!(storage.contains_certificate(certificate_id));
         // Check that the underlying storage representation is correct.
         assert_storage(&storage, &rounds, &certificates, &batch_ids, &transmissions);
 
         // Insert the certificate again - without any missing transmissions.
-        storage.insert_certificate_atomic(certificate.clone(), Default::default(), Default::default());
+        let result =
+            storage.insert_certificate_atomic(certificate.clone(), Default::default(), Default::default(), false);
+        assert!(matches!(result, Err(CheckCertificateError::SameCertificate { .. })));
         // Ensure the certificate exists in storage.
         assert!(storage.contains_certificate(certificate_id));
         // Check that the underlying storage representation remains unchanged.
         assert_storage(&storage, &rounds, &certificates, &batch_ids, &transmissions);
 
         // Insert the certificate again - with all of the original missing transmissions.
-        storage.insert_certificate_atomic(certificate, Default::default(), missing_transmissions);
+        let result = storage.insert_certificate_atomic(certificate, Default::default(), missing_transmissions, false);
+        assert!(matches!(result, Err(CheckCertificateError::SameCertificate { .. })));
         // Ensure the certificate exists in storage.
         assert!(storage.contains_certificate(certificate_id));
         // Check that the underlying storage representation remains unchanged.
@@ -1345,7 +1614,9 @@ pub(crate) mod tests {
         if transmission_ids.len() < 2 {
             // Certificate has 0 or 1 transmission; just verify insert without aborted works.
             let (missing_transmissions, _) = sample_transmissions(&certificate, rng);
-            storage.insert_certificate_atomic(certificate.clone(), HashSet::new(), missing_transmissions);
+            storage
+                .insert_certificate_atomic(certificate.clone(), HashSet::new(), missing_transmissions, false)
+                .unwrap();
             for id in certificate.transmission_ids() {
                 assert!(storage.contains_retrievable_transmission(*id));
             }
@@ -1358,7 +1629,9 @@ pub(crate) mod tests {
         let mut missing_transmissions = all_missing;
         missing_transmissions.remove(&aborted_id);
 
-        storage.insert_certificate_atomic(certificate.clone(), aborted_transmission_ids, missing_transmissions);
+        storage
+            .insert_certificate_atomic(certificate.clone(), aborted_transmission_ids, missing_transmissions, false)
+            .unwrap();
 
         assert!(storage.contains_certificate(certificate_id));
         assert_eq!(storage.get_certificates_for_round(round), indexset! { certificate.clone() });
@@ -1475,6 +1748,80 @@ pub(crate) mod tests {
         assert!(!storage.contains_retrievable_transmission(transmission_id));
     }
 
+    /// Block sync skips a certificate that only the round lookup of `check_certificate` finds, as
+    /// when another task inserts it between the two lookups. It fails on a certificate whose
+    /// author has a different certificate in storage for the same round.
+    #[test]
+    fn test_sync_certificate_with_block_and_a_stored_round_entry() {
+        use snarkvm::prelude::Uniform;
+
+        let rng = &mut TestRng::default();
+
+        let transmission_id = TransmissionID::Transaction(
+            <CurrentNetwork as Network>::TransactionID::from(Field::rand(rng)),
+            <CurrentNetwork as Network>::TransmissionChecksum::from(rng.random::<u128>()),
+        );
+        let (storage, make_certificate) = sample_storage_and_certificates_for_transmission(transmission_id, true, rng);
+        let block = crate::test_helpers::sample_genesis_block(rng);
+
+        // The round entry holds the ID of the certificate itself.
+        let certificate = make_certificate(0, rng);
+        storage.rounds.write().entry(1).or_default().insert((certificate.id(), certificate.author()));
+        storage
+            .sync_certificate_with_block(&block, certificate, &Default::default(), false)
+            .expect("a certificate that another task inserted must be skipped");
+
+        // The round entry holds the ID of another certificate by the same author.
+        let certificate = make_certificate(1, rng);
+        storage.rounds.write().entry(1).or_default().insert((Field::rand(rng), certificate.author()));
+        let error = storage.sync_certificate_with_block(&block, certificate, &Default::default(), false).unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(CheckCertificateError::SameAuthorAndRound { .. })));
+    }
+
+    /// The second lookup of block sync copies the transmissions that storage has. The certificate
+    /// is then stored with its transmission, although the last certificate that had it is removed
+    /// before the insertion.
+    #[test]
+    fn test_sync_certificate_copies_stored_transmissions_for_its_second_attempt() {
+        use snarkvm::prelude::Uniform;
+
+        let rng = &mut TestRng::default();
+
+        let transmission_id = TransmissionID::Transaction(
+            <CurrentNetwork as Network>::TransactionID::from(Field::rand(rng)),
+            <CurrentNetwork as Network>::TransmissionChecksum::from(rng.random::<u128>()),
+        );
+        let (storage, make_certificate) = sample_storage_and_certificates_for_transmission(transmission_id, false, rng);
+        let block = crate::test_helpers::sample_genesis_block(rng);
+
+        // Storage has the transmission through the first certificate.
+        let certificate_1 = make_certificate(0, rng);
+        let transmissions = [(transmission_id, sample_transmission(rng))].into_iter().collect();
+        storage.insert_certificate(certificate_1.clone(), transmissions, Default::default()).unwrap();
+        let certificate_2 = make_certificate(1, rng);
+
+        // The first lookup leaves the transmission out, and the second one copies it.
+        let lookup = |copy_stored| {
+            storage
+                .transmissions_of_certificate_in_block(&block, &certificate_2, &Default::default(), copy_stored)
+                .unwrap()
+        };
+        let (left_out, aborted) = lookup(false);
+        assert!(left_out.is_empty() && aborted.is_empty());
+        let (copied, aborted) = lookup(true);
+        assert_eq!(copied.keys().collect::<Vec<_>>(), [&transmission_id]);
+        assert!(aborted.is_empty());
+
+        // The first certificate is removed, and the transmission with it.
+        assert!(storage.remove_certificate(certificate_1.id()));
+        assert!(!storage.contains_retrievable_transmission(transmission_id));
+
+        let result = storage.insert_certificate(certificate_2.clone(), left_out, Default::default());
+        assert!(matches!(result, Err(CheckCertificateError::MissingTransmission { .. })), "{result:?}");
+        storage.insert_certificate(certificate_2, copied, Default::default()).unwrap();
+        assert!(storage.contains_retrievable_transmission(transmission_id));
+    }
+
     #[test]
     fn test_sync_certificate_with_a_previously_aborted_transmission() {
         check_sync_certificate_with_a_previously_aborted_transmission(true);
@@ -1560,7 +1907,9 @@ pub(crate) mod tests {
 
                 // Construct the sample 'transmissions'.
                 let (missing_transmissions, _transmissions) = sample_transmissions(&certificate, rng);
-                storage.insert_certificate_atomic(certificate, Default::default(), missing_transmissions);
+                storage
+                    .insert_certificate_atomic(certificate, Default::default(), missing_transmissions, false)
+                    .unwrap();
             }
 
             previous_certs = new_certs;
@@ -1603,7 +1952,9 @@ pub(crate) mod tests {
 
                     // Construct the sample 'transmissions'.
                     let (missing_transmissions, _transmissions) = sample_transmissions(&certificate, rng);
-                    storage.insert_certificate_atomic(certificate, Default::default(), missing_transmissions);
+                    storage
+                        .insert_certificate_atomic(certificate, Default::default(), missing_transmissions, false)
+                        .unwrap();
                 } else {
                     // Pick a few signers, but not enough to form a quorum.
                     let other_keys: Vec<_> = private_keys[0..=3].iter().cloned().filter(|k| k != private_key).collect();
@@ -1712,6 +2063,352 @@ pub(crate) mod tests {
         // Inserting the exact same certificate again must fail with `SameCertificate`.
         let result = storage.insert_certificate(certificate, transmissions, Default::default());
         assert!(matches!(result, Err(CheckCertificateError::SameCertificate { .. })));
+    }
+
+    /// Verify that the atomic insertion returns `CheckCertificateError::MissingTransmission` for a
+    /// certificate with a transmission that is neither in storage, nor provided, nor aborted, and
+    /// that it accepts each of the three.
+    #[test]
+    fn test_check_certificate_error_missing_transmission() {
+        let rng = &mut TestRng::default();
+
+        // Sample a committee.
+        let (committee, private_keys) =
+            snarkvm::ledger::committee::test_helpers::sample_committee_and_keys_for_round(0, 10, rng);
+        // Initialize the ledger.
+        let ledger = Arc::new(MockLedgerService::new(committee));
+        // Initialize the storage.
+        let storage = Storage::<CurrentNetwork>::new(ledger, Arc::new(BFTMemoryService::new()), 1).unwrap();
+
+        // Construct three certificates of round 1 with a full quorum of signers.
+        let mut sample_certificate = |author: usize| {
+            let author = private_keys[author];
+            let other_keys: Vec<_> = private_keys.iter().cloned().filter(|k| *k != author).collect();
+            let certificate =
+                sample_batch_certificate_for_round_with_committee(1, Default::default(), &author, &other_keys, rng);
+            let (transmissions, _) = sample_transmissions(&certificate, rng);
+            (certificate, transmissions)
+        };
+        let (provided, provided_transmissions) = sample_certificate(0);
+        let (aborted, aborted_transmissions) = sample_certificate(1);
+        let (missing, missing_transmissions) = sample_certificate(2);
+
+        // A certificate with no transmission in storage and none provided is not stored.
+        let insert = |certificate: &BatchCertificate<_>, aborted_ids, transmissions| {
+            storage.insert_certificate_atomic(certificate.clone(), aborted_ids, transmissions, false)
+        };
+        let result = insert(&missing, Default::default(), Default::default());
+        assert!(matches!(result, Err(CheckCertificateError::MissingTransmission { .. })), "{result:?}");
+        assert!(!storage.contains_certificate(missing.id()));
+        assert_storage(&storage, &[], &[], &[], &Default::default());
+
+        // The transmissions are provided, or the caller declares them as aborted.
+        insert(&provided, Default::default(), provided_transmissions).unwrap();
+        insert(&aborted, aborted_transmissions.into_keys().collect(), Default::default()).unwrap();
+        insert(&missing, Default::default(), missing_transmissions).unwrap();
+
+        // The transmissions are in storage, or storage knows them as aborted, through another certificate.
+        let mut sample_certificate_like = |author: usize, other: &BatchCertificate<_>| {
+            let author = private_keys[author];
+            let other_keys: Vec<_> = private_keys.iter().cloned().filter(|k| *k != author).collect();
+            let transmission_ids = other.transmission_ids().clone();
+            sample_certificate_with_transmission_ids(1, &author, &other_keys, Default::default(), transmission_ids, rng)
+        };
+        let stored = sample_certificate_like(3, &provided);
+        let stored_as_aborted = sample_certificate_like(4, &aborted);
+        insert(&stored, Default::default(), Default::default()).unwrap();
+        insert(&stored_as_aborted, Default::default(), Default::default()).unwrap();
+
+        for certificate in [&provided, &aborted, &missing, &stored, &stored_as_aborted] {
+            assert!(storage.contains_certificate(certificate.id()));
+        }
+    }
+
+    /// Verify that a certificate that only the round lookup finds is reported as
+    /// `CheckCertificateError::SameCertificate`. This is what `check_certificate` sees when another
+    /// task inserts the certificate between its two lookups.
+    #[test]
+    fn test_check_certificate_error_same_certificate_from_round_lookup() {
+        let rng = &mut TestRng::default();
+
+        // Sample a committee.
+        let (committee, private_keys) =
+            snarkvm::ledger::committee::test_helpers::sample_committee_and_keys_for_round(0, 10, rng);
+        // Initialize the ledger.
+        let ledger = Arc::new(MockLedgerService::new(committee));
+        // Initialize the storage.
+        let storage = Storage::<CurrentNetwork>::new(ledger, Arc::new(BFTMemoryService::new()), 1).unwrap();
+
+        // Construct a certificate with a full quorum of signers.
+        let author = &private_keys[0];
+        let other_keys: Vec<_> = private_keys.iter().cloned().filter(|k| k != author).collect();
+        let certificate =
+            sample_batch_certificate_for_round_with_committee(1, Default::default(), author, &other_keys, rng);
+
+        // Construct the sample 'transmissions'.
+        let (_missing_transmissions, transmissions) = sample_transmissions(&certificate, rng);
+        let transmissions: HashMap<_, _> = transmissions.into_iter().map(|(k, (t, _))| (k, t)).collect();
+
+        // Write only the round entry, so that the certificate lookup misses and the round lookup hits.
+        storage.rounds.write().entry(1).or_default().insert((certificate.id(), certificate.author()));
+        assert!(!storage.contains_certificate(certificate.id()));
+
+        let result = storage.insert_certificate(certificate, transmissions, Default::default());
+        assert!(matches!(result, Err(CheckCertificateError::SameCertificate { .. })));
+    }
+
+    /// Verify the errors of `insert_certificate_atomic`, which is the only check that holds when
+    /// two tasks pass `check_certificate` before either of them inserts.
+    #[test]
+    fn test_insert_certificate_atomic_errors() {
+        let rng = &mut TestRng::default();
+
+        // Sample a committee.
+        let (committee, private_keys) =
+            snarkvm::ledger::committee::test_helpers::sample_committee_and_keys_for_round(0, 10, rng);
+        // Initialize the ledger.
+        let ledger = Arc::new(MockLedgerService::new(committee));
+        // Initialize the storage.
+        let storage = Storage::<CurrentNetwork>::new(ledger, Arc::new(BFTMemoryService::new()), 1).unwrap();
+
+        // Sample two distinct certificates from the same author for the same round.
+        let author = &private_keys[0];
+        let other_keys: Vec<_> = private_keys.iter().cloned().filter(|k| k != author).collect();
+        let mut sample_certificate = || {
+            let certificate =
+                sample_batch_certificate_for_round_with_committee(1, Default::default(), author, &other_keys, rng);
+            let (missing_transmissions, _transmissions) = sample_transmissions(&certificate, rng);
+            (certificate, missing_transmissions)
+        };
+        let (certificate_1, transmissions_1) = sample_certificate();
+        let (certificate_2, transmissions_2) = sample_certificate();
+        assert_ne!(certificate_1.id(), certificate_2.id());
+        let insert = |certificate: &BatchCertificate<_>, transmissions: &HashMap<_, _>, trusted_ledger_certificate| {
+            storage.insert_certificate_atomic(
+                certificate.clone(),
+                Default::default(),
+                transmissions.clone(),
+                trusted_ledger_certificate,
+            )
+        };
+
+        // The same certificate is refused, whether it is trusted or not.
+        insert(&certificate_1, &transmissions_1, false).unwrap();
+        for trusted_ledger_certificate in [false, true] {
+            let result = insert(&certificate_1, &transmissions_1, trusted_ledger_certificate);
+            assert!(matches!(result, Err(CheckCertificateError::SameCertificate { .. })));
+        }
+
+        // A different certificate from the same author is refused, unless it is trusted.
+        let result = insert(&certificate_2, &transmissions_2, false);
+        assert!(matches!(result, Err(CheckCertificateError::SameAuthorAndRound { .. })));
+        assert!(!storage.contains_certificate(certificate_2.id()));
+        for id in certificate_2.transmission_ids() {
+            assert!(!storage.contains_retrievable_transmission(*id), "a refused certificate left a transmission");
+        }
+        insert(&certificate_2, &transmissions_2, true).unwrap();
+        assert!(storage.contains_certificate(certificate_1.id()));
+        assert!(storage.contains_certificate(certificate_2.id()));
+
+        // A certificate at the GC round is refused, whether it is trusted or not.
+        let (certificate_3, transmissions_3) = sample_certificate();
+        storage.garbage_collect_certificates(2).unwrap();
+        assert_eq!(storage.gc_round(), 1);
+        // Garbage collection removed the certificates of round 1, and their transmissions.
+        assert_storage(&storage, &[], &[], &[], &Default::default());
+        for trusted_ledger_certificate in [false, true] {
+            let result = insert(&certificate_3, &transmissions_3, trusted_ledger_certificate);
+            assert!(matches!(result, Err(CheckCertificateError::RoundTooLow { .. })));
+        }
+        assert!(!storage.contains_certificate(certificate_3.id()));
+    }
+
+    /// Verify that exactly one of several concurrent insertions of the same certificate succeeds,
+    /// and that the others report `CheckCertificateError::SameCertificate`.
+    #[test]
+    fn test_insert_same_certificate_concurrently() {
+        const NUM_THREADS: usize = 8;
+
+        let rng = &mut TestRng::default();
+
+        // Sample a committee.
+        let (committee, private_keys) =
+            snarkvm::ledger::committee::test_helpers::sample_committee_and_keys_for_round(0, 10, rng);
+        // Initialize the ledger.
+        let ledger = Arc::new(MockLedgerService::new(committee));
+        // Initialize the storage.
+        let storage = Storage::<CurrentNetwork>::new(ledger, Arc::new(BFTMemoryService::new()), 1).unwrap();
+
+        for author in &private_keys {
+            // Construct a certificate with a full quorum of signers.
+            let other_keys: Vec<_> = private_keys.iter().cloned().filter(|k| k != author).collect();
+            let certificate =
+                sample_batch_certificate_for_round_with_committee(1, Default::default(), author, &other_keys, rng);
+            let (transmissions, _) = sample_transmissions(&certificate, rng);
+
+            let barrier = std::sync::Barrier::new(NUM_THREADS);
+            let results: Vec<_> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..NUM_THREADS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            storage.insert_certificate(certificate.clone(), transmissions.clone(), Default::default())
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|handle| handle.join().unwrap()).collect()
+            });
+
+            assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+            for result in results.iter().filter(|result| result.is_err()) {
+                assert!(matches!(result, Err(CheckCertificateError::SameCertificate { .. })), "{result:?}");
+            }
+            assert_eq!(storage.get_certificate(certificate.id()), Some(certificate));
+        }
+    }
+
+    /// Verify that exactly one of several concurrent insertions of distinct certificates from the
+    /// same author for the same round succeeds, that the others report
+    /// `CheckCertificateError::SameAuthorAndRound`, and that a refused certificate leaves nothing
+    /// in storage.
+    #[test]
+    fn test_insert_certificates_from_the_same_author_concurrently() {
+        const NUM_THREADS: usize = 4;
+
+        let rng = &mut TestRng::default();
+
+        // Sample a committee.
+        let (committee, private_keys) =
+            snarkvm::ledger::committee::test_helpers::sample_committee_and_keys_for_round(0, 10, rng);
+        // Initialize the ledger.
+        let ledger = Arc::new(MockLedgerService::new(committee));
+        // Initialize the storage.
+        let storage = Storage::<CurrentNetwork>::new(ledger, Arc::new(BFTMemoryService::new()), 1).unwrap();
+
+        for (num_stored, author) in private_keys.iter().enumerate() {
+            // Construct a distinct certificate for each thread, with a full quorum of signers.
+            let other_keys: Vec<_> = private_keys.iter().cloned().filter(|k| k != author).collect();
+            let candidates: Vec<_> = (0..NUM_THREADS)
+                .map(|_| {
+                    let certificate = sample_batch_certificate_for_round_with_committee(
+                        1,
+                        Default::default(),
+                        author,
+                        &other_keys,
+                        rng,
+                    );
+                    let (transmissions, _) = sample_transmissions(&certificate, rng);
+                    (certificate, transmissions)
+                })
+                .collect();
+
+            let barrier = std::sync::Barrier::new(NUM_THREADS);
+            let results: Vec<_> = std::thread::scope(|scope| {
+                let handles: Vec<_> = candidates
+                    .iter()
+                    .map(|(certificate, transmissions)| {
+                        let (storage, barrier) = (&storage, &barrier);
+                        scope.spawn(move || {
+                            barrier.wait();
+                            let result = storage.insert_certificate(
+                                certificate.clone(),
+                                transmissions.clone(),
+                                Default::default(),
+                            );
+                            (certificate, result)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|handle| handle.join().unwrap()).collect()
+            });
+
+            assert_eq!(results.iter().filter(|(_, result)| result.is_ok()).count(), 1);
+            for (certificate, result) in results {
+                match result {
+                    Ok(()) => assert_eq!(
+                        storage.get_certificate_for_round_with_author(1, certificate.author()).as_ref(),
+                        Some(certificate)
+                    ),
+                    Err(error) => {
+                        assert!(matches!(error, CheckCertificateError::SameAuthorAndRound { .. }), "{error:?}");
+                        assert!(!storage.contains_certificate(certificate.id()));
+                        for id in certificate.transmission_ids() {
+                            assert!(
+                                !storage.contains_retrievable_transmission(*id),
+                                "a refused certificate left a transmission"
+                            );
+                        }
+                    }
+                }
+            }
+            assert_eq!(storage.get_certificates_for_round(1).len(), num_stored + 1);
+        }
+    }
+
+    /// Verify that garbage collection that runs concurrently with insertions for the round it
+    /// sweeps leaves none of their certificates or transmissions in storage, whichever comes first.
+    #[test]
+    fn test_garbage_collect_certificates_and_insert_concurrently() {
+        const NUM_ITERATIONS: usize = 50;
+
+        let rng = &mut TestRng::default();
+
+        // Sample a committee.
+        let (committee, private_keys) =
+            snarkvm::ledger::committee::test_helpers::sample_committee_and_keys_for_round(0, 10, rng);
+
+        // Construct a certificate for round 1 from each author.
+        let candidates: Vec<_> = private_keys
+            .iter()
+            .map(|author| {
+                let other_keys: Vec<_> = private_keys.iter().cloned().filter(|k| k != author).collect();
+                let certificate =
+                    sample_batch_certificate_for_round_with_committee(1, Default::default(), author, &other_keys, rng);
+                let (transmissions, _) = sample_transmissions(&certificate, rng);
+                (certificate, transmissions)
+            })
+            .collect();
+
+        for _ in 0..NUM_ITERATIONS {
+            // Initialize the ledger.
+            let ledger = Arc::new(MockLedgerService::new(committee.clone()));
+            // Initialize the storage.
+            let storage = Storage::<CurrentNetwork>::new(ledger, Arc::new(BFTMemoryService::new()), 1).unwrap();
+            assert_eq!(storage.gc_round(), 0);
+
+            // Each insertion runs in a thread of its own, and garbage collection in this one.
+            let barrier = std::sync::Barrier::new(candidates.len() + 1);
+            let results: Vec<_> = std::thread::scope(|scope| {
+                let handles: Vec<_> = candidates
+                    .iter()
+                    .map(|(certificate, transmissions)| {
+                        let (storage, barrier) = (&storage, &barrier);
+                        scope.spawn(move || {
+                            barrier.wait();
+                            // `insert_certificate` spends most of its time in the checks that come
+                            // before this call, which would keep it away from the sweep.
+                            storage.insert_certificate_atomic(
+                                certificate.clone(),
+                                Default::default(),
+                                transmissions.clone(),
+                                false,
+                            )
+                        })
+                    })
+                    .collect();
+                barrier.wait();
+                // Garbage collect round 1.
+                storage.garbage_collect_certificates(2).unwrap();
+                handles.into_iter().map(|handle| handle.join().unwrap()).collect()
+            });
+
+            assert_eq!(storage.gc_round(), 1);
+            // An insertion that came before the sweep succeeded, and the sweep removed its certificate.
+            for result in &results {
+                assert!(matches!(result, Ok(()) | Err(CheckCertificateError::RoundTooLow { .. })), "{result:?}");
+            }
+            assert_storage(&storage, &[], &[], &[], &Default::default());
+        }
     }
 
     /// Verify that inserting two distinct certificates from the same author in the same round
@@ -2186,7 +2883,7 @@ pub mod prop_tests {
 
         let batch_header = BatchHeader::new(
             &signer.private_key,
-            0,
+            1,
             now(),
             committee_id,
             transmission_map.keys().cloned().collect(),
@@ -2228,21 +2925,26 @@ pub mod prop_tests {
         // Insert the certificate.
         let missing_transmissions: HashMap<TransmissionID<CurrentNetwork>, Transmission<CurrentNetwork>> =
             transmission_map.into_iter().collect();
-        storage.insert_certificate_atomic(certificate.clone(), Default::default(), missing_transmissions.clone());
+        storage
+            .insert_certificate_atomic(certificate.clone(), Default::default(), missing_transmissions.clone(), false)
+            .unwrap();
         // Ensure the certificate exists in storage.
         assert!(storage.contains_certificate(certificate_id));
         // Check that the underlying storage representation is correct.
         assert_storage(&storage, &rounds, &certificates, &batch_ids, &internal_transmissions);
 
         // Insert the certificate again - without any missing transmissions.
-        storage.insert_certificate_atomic(certificate.clone(), Default::default(), Default::default());
+        let result =
+            storage.insert_certificate_atomic(certificate.clone(), Default::default(), Default::default(), false);
+        assert!(matches!(result, Err(CheckCertificateError::SameCertificate { .. })));
         // Ensure the certificate exists in storage.
         assert!(storage.contains_certificate(certificate_id));
         // Check that the underlying storage representation remains unchanged.
         assert_storage(&storage, &rounds, &certificates, &batch_ids, &internal_transmissions);
 
         // Insert the certificate again - with all of the original missing transmissions.
-        storage.insert_certificate_atomic(certificate, Default::default(), missing_transmissions);
+        let result = storage.insert_certificate_atomic(certificate, Default::default(), missing_transmissions, false);
+        assert!(matches!(result, Err(CheckCertificateError::SameCertificate { .. })));
         // Ensure the certificate exists in storage.
         assert!(storage.contains_certificate(certificate_id));
         // Check that the underlying storage representation remains unchanged.

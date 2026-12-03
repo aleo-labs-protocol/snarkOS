@@ -194,7 +194,8 @@ pub trait PeerPoolHandling<N: Network>: P2P {
         }
     }
 
-    /// Downgrades a connected peer to candidate status.
+    /// Downgrades a peer to candidate status, or removes it from the pool if its IP is banned and
+    /// it is not trusted.
     ///
     /// Returns true if the peer was fully connected.
     fn downgrade_peer_to_candidate(&self, listener_addr: SocketAddr) -> bool {
@@ -204,7 +205,7 @@ pub trait PeerPoolHandling<N: Network>: P2P {
             return false;
         };
 
-        if let Peer::Connected(conn_peer) = peer {
+        let was_connected = if let Peer::Connected(conn_peer) = peer {
             // Exception: the BootstrapClient only has a single Resolver,
             // so it may only map a validator's Aleo address once, for its
             // Gateway-mode connection. This also means that the Router-mode
@@ -217,12 +218,17 @@ pub trait PeerPoolHandling<N: Network>: P2P {
                 Some(conn_peer.aleo_addr)
             };
             self.resolver().write().remove_peer(conn_peer.connected_addr, aleo_addr);
-            peer.downgrade_to_candidate(listener_addr);
             true
         } else {
-            peer.downgrade_to_candidate(listener_addr);
             false
+        };
+
+        if self.is_ip_banned(listener_addr.ip()) && !peer.is_trusted() {
+            peer_pool.remove(&listener_addr);
+        } else {
+            peer.downgrade_to_candidate(listener_addr);
         }
+        was_connected
     }
 
     /// Adds new candidate peers to the peer pool, ensuring their validity and following the
@@ -314,11 +320,6 @@ pub trait PeerPoolHandling<N: Network>: P2P {
             .entry(listener_addr)
             .or_insert_with(|| Peer::new_candidate(listener_addr, true))
             .set_trusted();
-    }
-
-    /// Completely removes an entry from the peer pool.
-    fn remove_peer(&self, listener_addr: SocketAddr) {
-        self.peer_pool().write().remove(&listener_addr);
     }
 
     /// Returns the connected peer address from the listener IP address.
@@ -589,7 +590,7 @@ pub trait PeerPoolHandling<N: Network>: P2P {
     }
 
     /// Temporarily IP-ban and disconnect from the peer with the given listener address and an
-    /// optional reason for the ban. This also removes the peer from the candidate pool.
+    /// optional reason for the ban. This also removes the peer from the pool, unless it is trusted.
     fn ip_ban_peer(&self, listener_addr: SocketAddr, reason: Option<&str>) {
         // Ignore IP-banning if we are in dev mode.
         if self.is_dev() {
@@ -602,10 +603,17 @@ pub trait PeerPoolHandling<N: Network>: P2P {
         // Insert/update the low-level IP ban list.
         self.tcp().banned_peers().update_ip_ban(ip);
 
+        // The disconnect callback of an open connection calls `downgrade_peer_to_candidate`. No callback
+        // runs without an open connection, so this function calls it. The check comes before the
+        // disconnect, because a handshake marks the peer connected before the TCP stack holds the
+        // connection, and the connection can appear after the disconnect task found none.
+        let has_open_connection =
+            self.resolve_to_ambiguous(listener_addr).is_some_and(|addr| self.tcp().is_connected(addr));
         // Disconnect from the peer.
         self.disconnect(listener_addr);
-        // Remove the peer from the pool.
-        self.remove_peer(listener_addr);
+        if !has_open_connection {
+            self.downgrade_peer_to_candidate(listener_addr);
+        }
     }
 
     /// Check whether the given IP address is currently banned.
@@ -876,5 +884,80 @@ mod tests {
 
         assert_eq!(pool.number_of_connected_validators(), Some(2));
         assert_eq!(pool.number_of_connected_peers(), 3);
+    }
+
+    /// Inserts a connected peer and its resolver entries, as a completed handshake does.
+    fn insert_connected_peer(
+        pool: &MockPeerPool<CurrentNetwork>,
+        listener_addr: SocketAddr,
+        connected_addr: SocketAddr,
+        trusted: bool,
+        rng: &mut TestRng,
+    ) -> Address<CurrentNetwork> {
+        let (_, mut peer) = make_connected_peer(listener_addr.port(), NodeType::Client, rng);
+        let Peer::Connected(connected) = &mut peer else {
+            unreachable!("make_connected_peer returns a connected peer")
+        };
+        connected.listener_addr = listener_addr;
+        connected.connected_addr = connected_addr;
+        connected.trusted = trusted;
+        let aleo_addr = connected.aleo_addr;
+        pool.resolver().write().insert_peer(listener_addr, connected_addr, Some(aleo_addr));
+        pool.peer_pool().write().insert(listener_addr, peer);
+        aleo_addr
+    }
+
+    // The test runs on a current-thread runtime, so the disconnect task that `ip_ban_peer` spawns
+    // does not run before the test yields.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_disconnect_callback_removes_banned_peer() {
+        let pool = MockPeerPool::<CurrentNetwork>::new();
+        let mut rng = TestRng::default();
+        // Open a TCP connection, so that a disconnect callback is due for it.
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connected_addr = socket.local_addr().unwrap();
+        pool.tcp().connect(connected_addr).await.unwrap();
+        let listener_addr = SocketAddr::from(([127, 0, 0, 1], 3000));
+        let aleo_addr = insert_connected_peer(&pool, listener_addr, connected_addr, false, &mut rng);
+
+        pool.ip_ban_peer(listener_addr, None);
+        assert!(pool.is_ip_banned(listener_addr.ip()));
+        // The disconnect callback resolves the peer through its entry.
+        assert!(pool.is_connected(listener_addr));
+
+        // The TCP stack calls the disconnect callback once the connection closes.
+        assert!(pool.downgrade_peer_to_candidate(listener_addr));
+        assert!(pool.peer_pool().read().get(&listener_addr).is_none());
+        assert_eq!(pool.resolver().read().get_listener(connected_addr), None);
+        assert!(!pool.is_connected_address(aleo_addr));
+    }
+
+    #[tokio::test]
+    async fn test_ip_ban_removes_connected_peer_without_open_connection() {
+        let pool = MockPeerPool::<CurrentNetwork>::new();
+        let mut rng = TestRng::default();
+        let listener_addr = SocketAddr::from(([127, 0, 0, 1], 3000));
+        let connected_addr = SocketAddr::from(([127, 0, 0, 1], 13000));
+        let aleo_addr = insert_connected_peer(&pool, listener_addr, connected_addr, false, &mut rng);
+
+        pool.ip_ban_peer(listener_addr, None);
+        assert!(pool.is_ip_banned(listener_addr.ip()));
+        assert!(pool.peer_pool().read().get(&listener_addr).is_none());
+        assert_eq!(pool.resolver().read().get_listener(connected_addr), None);
+        assert!(!pool.is_connected_address(aleo_addr));
+    }
+
+    #[test]
+    fn test_disconnect_keeps_trusted_peer_on_banned_ip() {
+        let pool = MockPeerPool::<CurrentNetwork>::new();
+        let mut rng = TestRng::default();
+        let listener_addr = SocketAddr::from(([127, 0, 0, 1], 3000));
+        let connected_addr = SocketAddr::from(([127, 0, 0, 1], 13000));
+        insert_connected_peer(&pool, listener_addr, connected_addr, true, &mut rng);
+
+        pool.update_ip_ban(listener_addr.ip());
+        assert!(pool.downgrade_peer_to_candidate(listener_addr));
+        assert!(pool.is_trusted(listener_addr));
+        assert!(!pool.is_connected(listener_addr));
     }
 }

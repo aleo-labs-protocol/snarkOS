@@ -42,10 +42,14 @@ members = [
   "utilities",
 ]
 
+# The cfgs of `snarkos_utilities::locks`. A crate with code behind one of them inherits this table.
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [ 'cfg(locktick)', 'cfg(shuttle)' ] }
+
 [workspace.dependencies.snarkvm]
 #path = "../snarkVM"
 git = "https://github.com/aleo-labs-protocol/snarkVM.git"
-rev = "e289eee6017374717802f50dd705df6ec6732c9e" #staging
+rev = "ef177a792750a084894cc37f45904960a4b1af42" #staging
 #version = "=4.12.0"
 default-features = false
 
@@ -126,6 +130,8 @@ version = "2"
 [workspace.dependencies.time]
 version = "0.3"
 
+# Hazard: a crate that exchanges `tokio` types with other workspace crates must also name the
+# package `shuttle-tokio-impl` for `cfg(shuttle)`; see `snarkos_utilities::locks`.
 [workspace.dependencies.tokio]
 version = "1.48"
 
@@ -170,7 +176,7 @@ version = "0.13"
 version = "0.3"
 
 [workspace.dependencies.snow]
-version = "0.10"
+version = "0.10.3"
 
 [workspace.dependencies.tracing]
 version = "0.1"

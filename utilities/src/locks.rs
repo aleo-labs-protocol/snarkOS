@@ -24,16 +24,48 @@
 //! direct dependency on `locktick` can build a second copy, whose `lock_snapshots` misses
 //! snarkVM's locks.
 //!
+//! Building with `--cfg shuttle` swaps the `parking_lot` locks for the ones of the `shuttle`
+//! concurrency testing tool, and the types of [`crate::atomic`] with them. A shuttle test runs
+//! its threads and tasks one at a time, and picks which one runs next at each operation on these
+//! types.
+//!
+//! In that build, the `tokio` dependency of a workspace crate is the package
+//! `shuttle-tokio-impl`: its `Cargo.toml` names one package for `cfg(shuttle)` and the other
+//! one for `cfg(not(shuttle))`. The [`tokio`] locks are thus shuttle's as well, and so are the
+//! tasks, the channels and the timers. The exceptions are `snarkos-cli` and
+//! `snarkos-ledger-distribution`, which build a `tokio` runtime with options that shuttle's
+//! runtime does not have. `snarkos-cli` and the `snarkos` binary do not compile in that build.
+//!
+//! Hazards of that build:
+//! - These types panic outside a shuttle test, so the build can run no test that takes a lock
+//!   without one. A `#[tokio::test]` is a shuttle test there.
+//! - A `tokio` type of a crate that has the two entries is not the type of the same name in a
+//!   crate that does not. A new crate that exchanges such a type with them needs the entries too.
+//! - `tokio::time` has no clock: its `sleep` ends as soon as shuttle runs the task again, and its
+//!   `timeout` ends only when the test expires it. [`crate::time`] has one, for the code that
+//!   takes its timers from there.
+//! - snarkVM keeps its own locks and the real `tokio`. Shuttle does not see them: no switch
+//!   happens at them, and a test deadlocks if one thread waits for such a lock while its holder
+//!   is switched out.
+//! - `tokio::io`, `tokio::net`, `tokio::fs` and `tokio::signal` stay the real ones, and so do the
+//!   types of `tokio-util` and `tokio-stream`. Shuttle does not see them either, and a socket or
+//!   a signal handler has no `tokio` runtime to register with.
+//! - The two cfgs are mutually exclusive.
+//!
 //! The submodules mirror the layout of `locktick`. A lock's methods return the guard alias of
-//! its submodule in both builds. Under `--cfg locktick` that guard is a `locktick::LockGuard`
-//! that dereferences to the plain guard. Code that passes a guard to an associated function of
-//! the plain guard type, such as `parking_lot::MutexGuard::map`, compiles only without the cfg.
+//! its submodule in every build. Under `--cfg locktick` that guard is a `locktick::LockGuard`
+//! that dereferences to the plain guard, and under `--cfg shuttle` it is the guard of shuttle's
+//! lock. Code that passes a guard to an associated function of the plain guard type, such as
+//! `parking_lot::MutexGuard::map`, compiles only without the cfgs.
 //!
 //! `clippy.toml` disallows the lock types of `parking_lot`, `tokio` and `locktick` everywhere
 //! else. Turning these type aliases into `pub use` re-exports would make that lint flag every
 //! user of them.
 
 #![allow(clippy::disallowed_types)]
+
+#[cfg(all(locktick, shuttle))]
+compile_error!("`--cfg locktick` and `--cfg shuttle` both replace the locks of `snarkos_utilities::locks`: set one");
 
 #[cfg(not(locktick))]
 type Guard<G> = G;
@@ -44,16 +76,22 @@ type Guard<G> = ::snarkvm::utilities::locktick::LockGuard<G>;
 pub mod parking_lot {
     use super::Guard;
 
-    #[cfg(not(locktick))]
-    use ::parking_lot as backend;
+    /// The crate whose guards the locks of `backend` hand out, wrapped or not.
+    #[cfg(not(shuttle))]
+    use ::parking_lot as guards;
+    #[cfg(shuttle)]
+    use ::shuttle_parking_lot as guards;
+
     #[cfg(locktick)]
     use ::snarkvm::utilities::locktick::parking_lot as backend;
+    #[cfg(not(locktick))]
+    use guards as backend;
 
     pub type Mutex<T> = backend::Mutex<T>;
     pub type RwLock<T> = backend::RwLock<T>;
-    pub type MutexGuard<'a, T> = Guard<::parking_lot::MutexGuard<'a, T>>;
-    pub type RwLockReadGuard<'a, T> = Guard<::parking_lot::RwLockReadGuard<'a, T>>;
-    pub type RwLockWriteGuard<'a, T> = Guard<::parking_lot::RwLockWriteGuard<'a, T>>;
+    pub type MutexGuard<'a, T> = Guard<guards::MutexGuard<'a, T>>;
+    pub type RwLockReadGuard<'a, T> = Guard<guards::RwLockReadGuard<'a, T>>;
+    pub type RwLockWriteGuard<'a, T> = Guard<guards::RwLockWriteGuard<'a, T>>;
 }
 
 /// Asynchronous locks from `tokio::sync`.

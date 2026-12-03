@@ -26,7 +26,10 @@ use crate::{
     spawn_blocking,
 };
 use snarkos_node_bft_ledger_service::{LedgerService, deserialize_transaction_strict};
-use snarkos_utilities::locks::parking_lot::{Mutex, RwLock};
+use snarkos_utilities::{
+    locks::parking_lot::{Mutex, RwLock},
+    time::timeout,
+};
 use snarkvm::{
     console::prelude::*,
     ledger::{
@@ -41,7 +44,7 @@ use indexmap::{IndexMap, IndexSet};
 use rand::seq::IteratorRandom;
 
 use std::{future::Future, net::SocketAddr, sync::Arc};
-use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
+use tokio::{sync::oneshot, task::JoinHandle};
 
 /// A worker's main role is maintaining a queue of verified ("ready") transmissions,
 /// which will eventually be fetched by the primary when the primary generates a new batch.
@@ -520,7 +523,7 @@ impl<N: Network> Worker<N> {
         self.spawn(async move {
             loop {
                 // Sleep briefly.
-                tokio::time::sleep(MAX_FETCH_TIMEOUT).await;
+                snarkos_utilities::time::sleep(MAX_FETCH_TIMEOUT).await;
 
                 // Remove the expired pending certificate requests.
                 let self__ = self_.clone();
@@ -569,27 +572,26 @@ impl<N: Network> Worker<N> {
     ) -> Result<(TransmissionID<N>, Transmission<N>)> {
         // Initialize a oneshot channel.
         let (callback_sender, callback_receiver) = oneshot::channel();
-        // Determine how many sent requests are pending.
-        let num_sent_requests = self.pending.num_sent_requests(transmission_id);
-        // Determine if we've already sent a request to the peer.
-        let contains_peer_with_sent_request = self.pending.contains_peer_with_sent_request(transmission_id, peer_ip);
         // Determine the maximum number of redundant requests.
         let num_redundant_requests = max_redundant_requests(self.ledger.clone(), self.storage.current_round())?;
-        // Establish whether the peers who already got the request collectively hold sufficient stake.
-        #[cfg(test)]
-        let stake_redundancy_reached = || Ok::<_, anyhow::Error>(true);
-        #[cfg(not(test))]
-        let stake_redundancy_reached = || self.pending.request_stake_redundancy_reached(&self.gateway, transmission_id);
-        // Determine if we should send a transmission request to the peer.
-        // Each peer can only receive one request at a time.
-        // We send at most `num_redundant_requests` requests, unless the stake redundancy factor hasn't been reached.
-        let should_send_request = !contains_peer_with_sent_request
-            && (num_sent_requests < num_redundant_requests || !stake_redundancy_reached()?);
+        // Insert the transmission ID into the pending queue, and determine if we should send a
+        // transmission request to the peer.
+        let mut num_sent_requests = 0;
+        let should_send_request =
+            self.pending.insert_request(transmission_id, peer_ip, callback_sender, |num_sent, sent_peers| {
+                num_sent_requests = num_sent;
+                // Establish whether the peers who already got the request collectively hold sufficient stake.
+                #[cfg(test)]
+                let stake_redundancy_reached = || Ok::<_, anyhow::Error>(true);
+                #[cfg(not(test))]
+                let stake_redundancy_reached =
+                    || crate::helpers::request_stake_redundancy_reached(&self.gateway, sent_peers);
+                // Each peer can only receive one request at a time.
+                // We send at most `num_redundant_requests` requests, unless the stake redundancy factor hasn't been reached.
+                Ok(!sent_peers.contains(&peer_ip)
+                    && (num_sent < num_redundant_requests || !stake_redundancy_reached()?))
+            })?;
 
-        // Insert the transmission ID into the pending queue.
-        self.pending.insert(transmission_id, peer_ip, Some((callback_sender, should_send_request)));
-
-        // If the number of requests is less than or equal to the the redundancy factor, send the transmission request to the peer.
         if should_send_request {
             trace!("Requesting transmission {} from peer '{peer_ip}'", self.format_transmission_id(transmission_id));
             // Send the transmission request to the peer.
@@ -760,7 +762,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_max_redundant_requests() {
         let num_nodes: u16 = CurrentNetwork::MAX_CERTIFICATES.first().unwrap().1;
 
@@ -781,7 +783,7 @@ mod tests {
         assert_eq!(max_redundant_requests(ledger, 0).unwrap(), 6, "Update me if the formula changes");
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_transmission() {
         let rng = &mut TestRng::default();
         // Sample a committee.
@@ -819,7 +821,7 @@ mod tests {
         assert!(!worker.ready.read().contains(transmission_id));
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_transmission_from_ping_respects_capacity() {
         let rng = &mut TestRng::default();
         // Sample a committee.
@@ -866,7 +868,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_transmission_from_peer_ignores_capacity() {
         let rng = &mut TestRng::default();
         // Sample a committee.
@@ -905,7 +907,7 @@ mod tests {
         assert_eq!(worker.num_transmissions(), num_to_insert);
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_send_transmission() {
         let rng = &mut TestRng::default();
         // Sample a committee.
@@ -945,7 +947,7 @@ mod tests {
         assert!(!worker.pending.contains(transmission_id));
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_solution_ok() {
         let rng = &mut TestRng::default();
         // Sample a committee.
@@ -982,7 +984,7 @@ mod tests {
         assert!(worker.ready.read().contains(transmission_id));
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_solution_nok() {
         let rng = &mut TestRng::default();
         // Sample a committee.
@@ -1019,7 +1021,7 @@ mod tests {
         assert!(!worker.ready.read().contains(transmission_id));
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_transaction_ok() {
         let rng = &mut TestRng::default();
         // Sample a committee.
@@ -1057,7 +1059,7 @@ mod tests {
         assert!(worker.ready.read().contains(transmission_id));
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_transaction_nok() {
         let mut rng = &mut TestRng::default();
         // Sample a committee.
@@ -1094,7 +1096,7 @@ mod tests {
         assert!(!worker.ready.read().contains(transmission_id));
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_flood_transmission_requests() {
         let rng = &mut TestRng::default();
         // Sample a committee.
@@ -1138,7 +1140,7 @@ mod tests {
             tokio::spawn(async move {
                 let _ = worker_.send_transmission_request(peer_ip, transmission_id).await;
             });
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            snarkos_utilities::time::sleep(Duration::from_millis(10)).await;
             // Check that the number of sent requests does not exceed the maximum number of redundant requests.
             assert!(worker.pending.num_sent_requests(transmission_id) <= num_redundant_requests);
             assert_eq!(worker.pending.num_callbacks(transmission_id), i);
@@ -1148,7 +1150,7 @@ mod tests {
         assert_eq!(worker.pending.num_callbacks(transmission_id), num_flood_requests);
 
         // Let all the requests expire.
-        tokio::time::sleep(Duration::from_secs(CALLBACK_EXPIRATION_IN_SECS as u64 + 1)).await;
+        snarkos_utilities::time::sleep(Duration::from_secs(CALLBACK_EXPIRATION_IN_SECS as u64 + 1)).await;
         assert_eq!(worker.pending.num_sent_requests(transmission_id), 0);
         assert_eq!(worker.pending.num_callbacks(transmission_id), 0);
 
@@ -1158,7 +1160,7 @@ mod tests {
             tokio::spawn(async move {
                 let _ = worker_.send_transmission_request(first_peer_ip, transmission_id).await;
             });
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            snarkos_utilities::time::sleep(Duration::from_millis(10)).await;
             assert!(worker.pending.num_sent_requests(transmission_id) <= num_redundant_requests);
             assert_eq!(worker.pending.num_callbacks(transmission_id), i);
         }
@@ -1175,7 +1177,7 @@ mod tests {
         assert!(worker.ready.read().contains(transmission_id));
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_storage_gc_on_initialization() {
         let rng = &mut TestRng::default();
 
@@ -1201,6 +1203,223 @@ mod tests {
 
             // Ensure that the storage GC round is correct.
             assert_eq!(storage.gc_round(), expected_gc_round);
+        }
+    }
+
+    /// The async tests of this module under the `shuttle` scheduler; see `snarkos_utilities::locks`.
+    /// Run them with `cargo shuttle-test -p snarkos-node-bft --lib shuttle_tests`.
+    ///
+    /// Each one runs in many orders of the steps of its tasks; see
+    /// `snarkos_utilities::shuttle_test::check_async`.
+    #[cfg(shuttle)]
+    mod shuttle_tests {
+        use super::*;
+        use snarkos_utilities::{
+            shuttle_test::{assert_occurred, check_async},
+            time::sleep,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// The number of task orders that each test runs with each scheduler.
+        const ITERATIONS: usize = 200;
+
+        /// The response to a transmission request arrives at the instant at which the request
+        /// times out. The request fails or succeeds, depending on which of the two tasks runs
+        /// first. The response clears the pending request in both cases.
+        #[test]
+        fn response_arrives_at_the_fetch_timeout() {
+            static NUM_FETCHED: AtomicUsize = AtomicUsize::new(0);
+            static NUM_TIMED_OUT: AtomicUsize = AtomicUsize::new(0);
+
+            check_async(ITERATIONS, || async {
+                let rng = &mut TestRng::default();
+                let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+                let committee_clone = committee.clone();
+                let mut gateway = MockGateway::default();
+                gateway.expect_send().returning(|_, _| Some(oneshot::channel().1));
+                let mut mock_ledger = MockLedger::default();
+                mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
+                mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
+                mock_ledger.expect_ensure_transmission_is_well_formed().returning(|_, _| Ok(()));
+                let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
+                let storage =
+                    Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
+                let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
+
+                let transmission_id = TransmissionID::Solution(
+                    rng.random::<u64>().into(),
+                    rng.random::<<CurrentNetwork as Network>::TransmissionChecksum>(),
+                );
+                let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
+
+                let request = {
+                    let worker = worker.clone();
+                    tokio::spawn(async move { worker.send_transmission_request(peer_ip, transmission_id).await })
+                };
+                let response = {
+                    let worker = worker.clone();
+                    tokio::spawn(async move {
+                        sleep(MAX_FETCH_TIMEOUT).await;
+                        worker.finish_transmission_request(peer_ip, TransmissionResponse {
+                            transmission_id,
+                            transmission: Transmission::Solution(Data::Buffer(Bytes::from(vec![0; 512]))),
+                        });
+                    })
+                };
+
+                let fetched = request.await.unwrap();
+                response.await.unwrap();
+                match fetched {
+                    Ok((id, _)) => {
+                        assert_eq!(id, transmission_id);
+                        NUM_FETCHED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        assert!(format!("{error:#}").contains("timeout"), "{error:#}");
+                        NUM_TIMED_OUT.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                assert!(!worker.pending.contains(transmission_id));
+            });
+
+            // Both orders must occur, or the test does not cover the race.
+            assert_occurred(NUM_FETCHED.load(Ordering::Relaxed), "the response never came first");
+            assert_occurred(NUM_TIMED_OUT.load(Ordering::Relaxed), "the timeout never came first");
+        }
+
+        /// A second request for a transmission starts at the instant at which the response to the
+        /// first one arrives. The peer answers each request that it gets after one second, so no
+        /// request may time out: the second request gets the response of the first one, or it
+        /// sends a request of its own.
+        #[test]
+        fn request_starts_as_the_response_arrives() {
+            const RESPONSE_DELAY: Duration = Duration::from_secs(1);
+            static NUM_FETCHED: AtomicUsize = AtomicUsize::new(0);
+            static NUM_SENT: AtomicUsize = AtomicUsize::new(0);
+
+            check_async(ITERATIONS, || async {
+                let rng = &mut TestRng::default();
+                let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+                let committee_clone = committee.clone();
+                let (request_sender, mut request_receiver) = tokio::sync::mpsc::unbounded_channel();
+                let num_requests = Arc::new(AtomicUsize::new(0));
+                let num_requests_ = num_requests.clone();
+                let mut gateway = MockGateway::default();
+                gateway.expect_send().returning(move |_, _| {
+                    num_requests_.fetch_add(1, Ordering::Relaxed);
+                    request_sender.send(()).unwrap();
+                    Some(oneshot::channel().1)
+                });
+                let mut mock_ledger = MockLedger::default();
+                mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
+                mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
+                mock_ledger.expect_ensure_transmission_is_well_formed().returning(|_, _| Ok(()));
+                let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
+                let storage =
+                    Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
+                let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
+
+                let transmission_id = TransmissionID::Solution(
+                    rng.random::<u64>().into(),
+                    rng.random::<<CurrentNetwork as Network>::TransmissionChecksum>(),
+                );
+                let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
+
+                // The peer. It waits for requests for ever, so nothing joins it.
+                {
+                    let worker = worker.clone();
+                    drop(tokio::spawn(async move {
+                        while request_receiver.recv().await.is_some() {
+                            sleep(RESPONSE_DELAY).await;
+                            worker.finish_transmission_request(peer_ip, TransmissionResponse {
+                                transmission_id,
+                                transmission: Transmission::Solution(Data::Buffer(Bytes::from(vec![0; 512]))),
+                            });
+                        }
+                    }));
+                }
+
+                let first_request = {
+                    let worker = worker.clone();
+                    tokio::spawn(async move { worker.send_transmission_request(peer_ip, transmission_id).await })
+                };
+                let second_request = {
+                    let worker = worker.clone();
+                    tokio::spawn(async move {
+                        sleep(RESPONSE_DELAY).await;
+                        worker.send_transmission_request(peer_ip, transmission_id).await
+                    })
+                };
+
+                first_request.await.unwrap().unwrap();
+                if let Err(error) = second_request.await.unwrap() {
+                    panic!("the second request got no response: {error:#}");
+                }
+                match num_requests.load(Ordering::Relaxed) {
+                    1 => NUM_FETCHED.fetch_add(1, Ordering::Relaxed),
+                    2 => NUM_SENT.fetch_add(1, Ordering::Relaxed),
+                    num_requests => panic!("the worker sent {num_requests} requests"),
+                };
+            });
+
+            // Both orders must occur, or the test does not cover the race.
+            assert_occurred(NUM_FETCHED.load(Ordering::Relaxed), "the second request never came first");
+            assert_occurred(NUM_SENT.load(Ordering::Relaxed), "the response never came first");
+        }
+
+        #[test]
+        fn test_max_redundant_requests() {
+            check_async(ITERATIONS, super::test_max_redundant_requests);
+        }
+
+        #[test]
+        fn test_process_transmission() {
+            check_async(ITERATIONS, super::test_process_transmission);
+        }
+
+        #[test]
+        fn test_process_transmission_from_ping_respects_capacity() {
+            check_async(ITERATIONS, super::test_process_transmission_from_ping_respects_capacity);
+        }
+
+        #[test]
+        fn test_process_transmission_from_peer_ignores_capacity() {
+            check_async(ITERATIONS, super::test_process_transmission_from_peer_ignores_capacity);
+        }
+
+        #[test]
+        fn test_send_transmission() {
+            check_async(ITERATIONS, super::test_send_transmission);
+        }
+
+        #[test]
+        fn test_process_solution_ok() {
+            check_async(ITERATIONS, super::test_process_solution_ok);
+        }
+
+        #[test]
+        fn test_process_solution_nok() {
+            check_async(ITERATIONS, super::test_process_solution_nok);
+        }
+
+        #[test]
+        fn test_process_transaction_ok() {
+            check_async(ITERATIONS, super::test_process_transaction_ok);
+        }
+
+        #[test]
+        fn test_process_transaction_nok() {
+            check_async(ITERATIONS, super::test_process_transaction_nok);
+        }
+
+        #[test]
+        fn test_flood_transmission_requests() {
+            check_async(ITERATIONS, super::test_flood_transmission_requests);
+        }
+
+        #[test]
+        fn test_storage_gc_on_initialization() {
+            check_async(ITERATIONS, super::test_storage_gc_on_initialization);
         }
     }
 }

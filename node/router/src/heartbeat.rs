@@ -346,7 +346,9 @@ pub trait Heartbeat<N: Network>: Outbound<N> {
                 debug!("(Re-)connecting to {peer_type} '{addr}' (attempt #{attempt_no})");
                 match self.router().connect(addr) {
                     Ok(hdl) => Some(((addr, attempt_no, peer_type), hdl)),
-                    Err(ConnectError::AlreadyConnected { .. }) | Err(ConnectError::AlreadyConnecting { .. }) => None,
+                    Err(ConnectError::AlreadyConnected { .. })
+                    | Err(ConnectError::AlreadyConnecting { .. })
+                    | Err(ConnectError::BannedIp { .. }) => None,
                     Err(err) => {
                         warn!("Could not initiate connection to {peer_type} at '{addr}' - {err}");
                         None

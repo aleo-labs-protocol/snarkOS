@@ -31,6 +31,7 @@ use snarkos_node::{
 use snarkos_utilities::{DevHotswapConfig, NodeDataDir, SignalHandler, jwt_secret_file, node_data};
 
 use snarkvm::{
+    algorithms::msm::{BUCKET_MIN_BASES_VAR, MinBasesConfigSource, VariableBase},
     console::{
         account::{Address, PrivateKey},
         algorithms::Hash,
@@ -64,6 +65,7 @@ use rand_chacha::ChaChaRng;
 use serde::{Deserialize, Serialize};
 
 use std::{
+    ffi::OsStr,
     fs,
     io::IsTerminal,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs},
@@ -438,6 +440,12 @@ impl Start {
                 "snarkOS cannot use the terminal UI in a non-interactive session. Please restart with `--nodisplay`."
             );
         }
+
+        // snarkVM reads each MSM cutoff once, at the first call, and replaces an invalid value with the default.
+        // Keep these calls before anything that can prove or verify, so that an invalid value stops the node.
+        log_msm_cutoff("bucket", BUCKET_MIN_BASES_VAR, VariableBase::bucket_min_bases())?;
+        #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+        log_msm_cutoff("CUDA", snarkvm::algorithms::msm::CUDA_MIN_BASES_VAR, VariableBase::cuda_min_bases())?;
 
         // Initialize the runtime.
         let runtime = Self::runtime();
@@ -1344,6 +1352,36 @@ fn load_or_compute_genesis<N: Network>(
     Ok(block)
 }
 
+/// Logs the MSM cutoff `name` that snarkVM resolved from the environment variable `var`, or returns an
+/// error if its value is invalid.
+fn log_msm_cutoff(name: &str, var: &str, (min_bases, source): (usize, MinBasesConfigSource)) -> Result<()> {
+    let raw = std::env::var_os(var);
+    let line = describe_msm_cutoff(name, var, min_bases, source, raw.as_deref())?;
+    info!("{line}");
+    Ok(())
+}
+
+/// Returns the log line for the MSM cutoff `name`, which is `min_bases` from `source`, or an error if
+/// `source` is `InvalidEnvironment`. `raw` is the value of the environment variable `var`, which the error
+/// quotes.
+fn describe_msm_cutoff(
+    name: &str,
+    var: &str,
+    min_bases: usize,
+    source: MinBasesConfigSource,
+    raw: Option<&OsStr>,
+) -> Result<String> {
+    match source {
+        MinBasesConfigSource::Default => Ok(format!("MSM {name} cutoff: {min_bases} bases (default)")),
+        MinBasesConfigSource::Environment => Ok(format!("MSM {name} cutoff: {min_bases} bases ({var})")),
+        MinBasesConfigSource::InvalidEnvironment => bail!(
+            "{var} is set to {:?}, which is not a decimal number of bases from 0 to 2^{} - 1",
+            raw.unwrap_or_default(),
+            usize::BITS
+        ),
+    }
+}
+
 /// Returns the trimmed trusted address if it is a socket address (not a URL) in a host:port format
 /// compliant with C::getaddrinfo.
 fn check_trusted_addr_format(ip_or_hostname: &str) -> Result<&str> {
@@ -2077,5 +2115,56 @@ mod tests {
         assert!(Start::try_parse_from(["snarkos", "--norest", "--num-verifying-deploys", "1"].iter()).is_err());
         assert!(Start::try_parse_from(["snarkos", "--norest", "--num-verifying-executions", "1"].iter()).is_err());
         assert!(Start::try_parse_from(["snarkos", "--norest", "--num-verifying-solutions", "1"].iter()).is_err());
+    }
+
+    #[test]
+    fn test_describe_msm_cutoff() -> Result<()> {
+        const VAR: &str = "SNARKVM_MSM_BUCKET_MIN_BASES";
+        let describe = |min_bases, source, raw: Option<&str>| {
+            describe_msm_cutoff("bucket", VAR, min_bases, source, raw.map(OsStr::new))
+        };
+        assert_eq!(describe(4096, MinBasesConfigSource::Default, None)?, "MSM bucket cutoff: 4096 bases (default)");
+        assert_eq!(describe(64, MinBasesConfigSource::Default, Some(""))?, "MSM bucket cutoff: 64 bases (default)");
+        assert_eq!(
+            describe(768, MinBasesConfigSource::Environment, Some("768"))?,
+            "MSM bucket cutoff: 768 bases (SNARKVM_MSM_BUCKET_MIN_BASES)"
+        );
+        let cuda =
+            describe_msm_cutoff("CUDA", "SNARKVM_MSM_CUDA_MIN_BASES", 8192, MinBasesConfigSource::Environment, None)?;
+        assert_eq!(cuda, "MSM CUDA cutoff: 8192 bases (SNARKVM_MSM_CUDA_MIN_BASES)");
+
+        let error = describe(4096, MinBasesConfigSource::InvalidEnvironment, Some("abc"))
+            .expect_err("an invalid value must stop the node");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "SNARKVM_MSM_BUCKET_MIN_BASES is set to \"abc\", which is not a decimal number of bases from 0 to 2^{} - 1",
+                usize::BITS
+            )
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_describe_msm_cutoff_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let raw = OsStr::from_bytes(b"12\xff");
+        let error = describe_msm_cutoff(
+            "CUDA",
+            "SNARKVM_MSM_CUDA_MIN_BASES",
+            4096,
+            MinBasesConfigSource::InvalidEnvironment,
+            Some(raw),
+        )
+        .expect_err("an invalid value must stop the node");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "SNARKVM_MSM_CUDA_MIN_BASES is set to \"12\\xFF\", which is not a decimal number of bases from 0 to 2^{} - 1",
+                usize::BITS
+            )
+        );
     }
 }
