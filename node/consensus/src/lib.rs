@@ -425,7 +425,9 @@ impl<N: Network> Consensus<N> {
         }
 
         // Try to process the unconfirmed solutions in the memory pool.
-        self.process_unconfirmed_solutions().await
+        // Not in the caller's task: cancelling the caller would lose the solutions taken from the queue.
+        let consensus = self.clone();
+        tokio::spawn(async move { consensus.process_unconfirmed_solutions().await }).await?
     }
 
     /// Processes unconfirmed solutions in the mempool, and passes them to the BFT layer
@@ -557,7 +559,10 @@ impl<N: Network> Consensus<N> {
         if admission == TransactionAdmission::Inserted {
             trace!("Received unconfirmed transaction '{}' from a client in the queue", fmt_id(transaction_id));
             // The transaction is in the memory pool whether or not this succeeds.
-            if let Err(err) = self.process_unconfirmed_transactions().await {
+            // Not in the caller's task: cancelling the caller would lose the transactions taken from the queue.
+            let consensus = self.clone();
+            let processed = tokio::spawn(async move { consensus.process_unconfirmed_transactions().await }).await;
+            if let Err(err) = processed.map_err(anyhow::Error::from).and_then(|result| result) {
                 warn!("Failed to process the unconfirmed transactions: {}", flatten_error(err));
             }
         }
@@ -1287,20 +1292,75 @@ mod tests {
         sample_execution_transaction_with_priority_fee,
     };
 
-    use snarkos_node_bft_ledger_service::MockLedgerService;
+    use snarkos_node_bft_ledger_service::{CoreLedgerService, MockLedgerService};
     use snarkos_node_network::{ConnectionMode, NodeType};
     use snarkos_node_router::test_helpers::sample_router;
+    use snarkos_utilities::SimpleStoppable;
     use snarkvm::{
-        ledger::{committee::test_helpers::sample_committee, test_helpers::sample_execution_transaction_with_fee},
+        ledger::{
+            Ledger,
+            block::{Execution, Fee},
+            committee::test_helpers::sample_committee,
+            puzzle::PartialSolution,
+            store::helpers::memory::ConsensusMemory,
+            test_helpers::{sample_execution_transaction_with_fee, sample_genesis_block},
+        },
         prelude::{MainnetV0, TestRng},
     };
-    use std::time::Duration;
+    use std::{collections::HashSet, fmt::Debug, hash::Hash, net::Ipv4Addr, time::Duration};
+    use tokio::sync::{mpsc, oneshot};
 
     type CurrentNetwork = MainnetV0;
 
     /// Returns a consensus instance over the given ledger. Its handlers are not started, so nothing reaches the BFT.
     async fn sample_consensus(
         ledger: Arc<MockLedgerService<CurrentNetwork>>,
+        rng: &mut TestRng,
+    ) -> Consensus<CurrentNetwork> {
+        sample_consensus_at(ledger, None, rng).await
+    }
+
+    /// Returns a consensus instance whose BFT runs, over a ledger at snarkVM's sample genesis block, the receiver of
+    /// what the consensus sends to its primary, and the ledger's global state root. The BFT receives on channels of
+    /// its own, and the consensus handlers are not started.
+    async fn sample_running_consensus(
+        rng: &mut TestRng,
+    ) -> (Consensus<CurrentNetwork>, PrimaryReceiver<CurrentNetwork>, <CurrentNetwork as Network>::StateRoot) {
+        let genesis = sample_genesis_block(rng);
+        let ledger = tokio::task::spawn_blocking(move || {
+            Ledger::<CurrentNetwork, ConsensusMemory<CurrentNetwork>>::load(genesis, StorageMode::new_test(None))
+        })
+        .await
+        .expect("the ledger task panicked")
+        .expect("couldn't load the ledger");
+        let state_root = ledger.latest_state_root();
+        let ledger = Arc::new(CoreLedgerService::new(ledger, SimpleStoppable::new()));
+        let consensus = sample_consensus_at(ledger, Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))), rng).await;
+        let (_, primary_receiver) = consensus.bft_run_args.lock().take().expect("the BFT has not run yet");
+        let (bft_sender, bft_receiver) = init_primary_channels();
+        consensus.bft.clone().run(None, None, bft_sender, bft_receiver).await.expect("couldn't run the BFT");
+        (consensus, primary_receiver, state_root)
+    }
+
+    /// Returns the execution transaction with the given global state root for its execution and its fee. Its proofs do
+    /// not verify, which neither the memory pool nor these tests check.
+    fn with_state_root(
+        transaction: Transaction<CurrentNetwork>,
+        state_root: <CurrentNetwork as Network>::StateRoot,
+    ) -> Transaction<CurrentNetwork> {
+        let Transaction::Execute(_, _, execution, Some(fee)) = transaction else {
+            unreachable!("the sample is an execution with a fee")
+        };
+        let execution = Execution::from(execution.transitions().cloned(), state_root, execution.proof().cloned())
+            .expect("the sample's transitions form an execution");
+        let fee = Fee::from_unchecked(fee.transition().clone(), state_root, fee.proof().cloned());
+        Transaction::from_execution(execution, Some(fee)).expect("the execution and fee form a transaction")
+    }
+
+    /// Returns a consensus instance over the given ledger, with its gateway at the given address.
+    async fn sample_consensus_at(
+        ledger: Arc<dyn LedgerService<CurrentNetwork>>,
+        ip: Option<SocketAddr>,
         rng: &mut TestRng,
     ) -> Consensus<CurrentNetwork> {
         let router = sample_router(NodeType::Validator, 0, 10, &[], false, rng).await;
@@ -1310,7 +1370,7 @@ mod tests {
             Account::new(rng).unwrap(),
             ledger,
             block_sync,
-            None,
+            ip,
             &[],
             false,
             StorageMode::new_test(None),
@@ -1649,6 +1709,102 @@ mod tests {
         let ready = consensus.take_awaited_transactions(10);
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].transaction.id(), waiting.id());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_submission_does_not_lose_the_transactions_taken_from_the_queue() {
+        let mut rng = TestRng::default();
+        let (consensus, PrimaryReceiver { mut rx_unconfirmed_transaction, .. }, state_root) =
+            sample_running_consensus(&mut rng).await;
+        let transactions: Vec<_> =
+            (0..3).map(|_| with_state_root(sample_execution_transaction(&mut rng), state_root)).collect();
+        let (submitted, queued) = transactions.split_last().expect("there are transactions");
+        for transaction in queued {
+            let priority_fee = transaction.priority_fee_amount().expect("the sample has a public fee");
+            consensus
+                .transactions_queue
+                .write()
+                .insert(transaction.id(), transaction.clone(), priority_fee, noop())
+                .expect("the queue has room");
+        }
+
+        // The submission takes every transaction from the queue, and waits for the primary to answer the first.
+        let caller = {
+            let (consensus, submitted) = (consensus.clone(), submitted.clone());
+            tokio::spawn(async move { consensus.submit_unconfirmed_transaction(submitted).await })
+        };
+        let (first_id, _, first_callback) =
+            tokio::time::timeout(Duration::from_secs(10), rx_unconfirmed_transaction.recv())
+                .await
+                .expect("the submission never reached the primary")
+                .expect("the channel is open");
+        assert_eq!(consensus.transactions_queue.read().transactions().count(), 0);
+
+        // The caller is cancelled, and the primary answers afterwards.
+        caller.abort();
+        assert!(caller.await.expect_err("the caller was aborted").is_cancelled());
+        first_callback.send(Ok(true)).ok();
+
+        // The other transactions taken from the queue still reach the primary.
+        let rest = transactions.iter().map(|transaction| transaction.id()).filter(|id| *id != first_id).collect();
+        answer_hand_offs(&mut rx_unconfirmed_transaction, rest).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_caller_does_not_lose_the_solutions_taken_from_the_queue() {
+        let mut rng = TestRng::default();
+        let (consensus, PrimaryReceiver { mut rx_unconfirmed_solution, .. }, _) =
+            sample_running_consensus(&mut rng).await;
+        let solutions: Vec<_> = (0..3)
+            .map(|_| {
+                let private_key = PrivateKey::<CurrentNetwork>::new(&mut rng).expect("couldn't sample a private key");
+                let address = Address::try_from(private_key).expect("a private key has an address");
+                let partial_solution = PartialSolution::new(rng.random(), address, rng.random())
+                    .expect("couldn't sample a partial solution");
+                Solution::new(partial_solution, rng.random())
+            })
+            .collect();
+        let (added, queued) = solutions.split_last().expect("there are solutions");
+        for solution in queued {
+            consensus.solutions_queue.lock().push(solution.id(), *solution);
+        }
+
+        // The caller takes every solution from the queue, and waits for the primary to answer the first.
+        let caller = {
+            let (consensus, added) = (consensus.clone(), *added);
+            tokio::spawn(async move { consensus.add_unconfirmed_solution(added).await })
+        };
+        let (first_id, _, first_callback) =
+            tokio::time::timeout(Duration::from_secs(10), rx_unconfirmed_solution.recv())
+                .await
+                .expect("the solution never reached the primary")
+                .expect("the channel is open");
+        assert_eq!(consensus.solutions_queue.lock().len(), 0);
+
+        // The caller is cancelled, and the primary answers afterwards.
+        caller.abort();
+        assert!(caller.await.expect_err("the caller was aborted").is_cancelled());
+        first_callback.send(Ok(true)).ok();
+
+        // The other solutions taken from the queue still reach the primary.
+        let rest = solutions.iter().map(|solution| solution.id()).filter(|id| *id != first_id).collect();
+        answer_hand_offs(&mut rx_unconfirmed_solution, rest).await;
+    }
+
+    /// Answers each hand-off to the primary as a success until every given ID has arrived. Panics after 10 s.
+    async fn answer_hand_offs<Id: Eq + Hash + Debug, Item>(
+        receiver: &mut mpsc::Receiver<(Id, Item, oneshot::Sender<Result<bool>>)>,
+        mut ids: HashSet<Id>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !ids.is_empty() {
+                let (id, _, callback) = receiver.recv().await.expect("the channel is open");
+                assert!(ids.remove(&id), "unexpected hand-off of {id:?}");
+                callback.send(Ok(true)).ok();
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{} items taken from the queue never reached the primary", ids.len()));
     }
 
     /// Waits up to 10 s for the condition to hold.
