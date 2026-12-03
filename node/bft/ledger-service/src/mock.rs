@@ -243,6 +243,11 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         Ok(contains)
     }
 
+    /// Returns `true`: the mock knows every global state root.
+    fn contains_state_root(&self, _state_root: &N::StateRoot) -> Result<bool> {
+        Ok(true)
+    }
+
     /// Ensures that the given transmission is not a fee and matches the given transmission ID.
     fn ensure_transmission_is_well_formed(
         &self,

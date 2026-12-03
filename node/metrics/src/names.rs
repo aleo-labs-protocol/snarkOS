@@ -187,9 +187,8 @@ pub mod router {
     /// `outcome`: `syncing` (dropped while the node is behind), `seen` (dropped by the per-peer
     /// inbound cache) or `dispatched` (handed to the node-type handler).
     pub const UNCONFIRMED_TRANSACTIONS_INBOUND: &str = "snarkos_router_unconfirmed_transactions_inbound_total";
-    /// Calls that propagate an `UnconfirmedTransaction`, labeled by `site`: `rest`, `client_unverified`
-    /// (the client relays without verification because a state root is unknown), `client_verified`,
-    /// or `validator` (to the connected validators, after the memory pool returns `Ok`).
+    /// Calls that propagate an `UnconfirmedTransaction`, labeled by `site`: `rest`, `client_verified`,
+    /// or `validator` (to the connected validators, once the BFT worker has verified it).
     /// One per call, not per peer; per-peer sends are in [`EVENTS`].
     pub const UNCONFIRMED_TRANSACTIONS_PROPAGATED: &str = "snarkos_router_unconfirmed_transactions_propagated_total";
     /// Inbound `UnconfirmedSolution` messages that passed the router's limit on all inbound messages per
