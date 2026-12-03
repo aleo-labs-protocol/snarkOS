@@ -11,6 +11,47 @@ Responses smaller than 32 bytes are not compressed.
 
 The v1 API and the unversioned routes are deprecated. See [Migrating from the v1 REST API to v2](./MIGRATING_TO_V2.md).
 
+## Transaction broadcast
+
+`POST /v2/{network}/transaction/broadcast` checks the transaction's fee against this node's state, then admits or relays the transaction. A transaction without a fee gets the full check. A validator's BFT worker checks every transaction in full before the transaction can enter a batch.
+
+A 2xx means that this node took custody of the transaction. The `x-snarkos-admission` header says how:
+
+| Header | Node | Meaning |
+|---|---|---|
+| `mempool` | validator | The transaction is in this node's memory pool. The node relays it once its BFT worker has checked it in full. |
+| `already_queued` | validator | The transaction was already in this node's memory pool, or on its way to a batch. |
+| `relayed` | client | The node wrote the transaction to at least one peer, validators first. It does not send a resubmission within 10 s again. |
+| `in_ledger` | any | A block already accepted the transaction. The node did nothing. |
+
+A 2xx does not promise that a block will include the transaction. A validator can still drop it, for example when its memory pool fills.
+
+An error carries a `code` in its JSON body:
+
+| Status | `code` | Meaning | What the caller does |
+|---|---|---|---|
+| 400 | `malformed_body`, `too_large` | The body is not a transaction, or the transaction is too large. | Fix the request. |
+| 409 | `already_rejected`, `already_aborted` | A block rejected or aborted the transaction. A rejected transaction paid its fee. | Do not resend it. |
+| 422 | `invalid_transaction` | The fee is invalid, or a transaction without a fee failed the full check. It is also the answer when this node still does not know the transaction's global state root after waiting 5 s. | Do not resend it unchanged. |
+| 422 | `fee_transaction` | The transaction is a fee transaction alone. | Do not resend it. |
+| 429 | `verification_busy` | Too many broadcasts wait for a check on this node. | Retry later. |
+| 429 | none | The per-IP rate limit. | Retry after `Retry-After`. |
+| 503 | `pool_full` | The memory pool is full, and the priority fee is too low to evict another transaction. | Retry after `Retry-After`, or resubmit with a higher priority fee. |
+| 503 | `no_peers` | This client could not send the transaction to any peer. | Retry later, or use another node. |
+| 503 | `node_syncing` | The node is behind, and the check failed. | Retry later, or use another node. |
+
+The `check_transaction=true` query parameter changes one thing only: a node outside sync leniency answers 203 instead of 200. The route checks every transaction, with or without the parameter.
+
+### Migrating callers
+
+Before this behaviour, a client node answered 200 to almost every transaction, and a validator answered 500 to most rejections. Neither checked a transaction unless the caller set `check_transaction=true`.
+
+- A caller that follows HTTP conventions needs no change. It does not resend after a 4xx, backs off after a 429, and retries a 503 after `Retry-After`.
+- A caller that treats a 4xx like a 5xx keeps working. It now sees an error where a node used to answer 200, and retries until its own limit.
+- A caller that treats any non-2xx as final reports a failure where it used to report success. Apart from 429 and 503, the transaction in those cases would not have landed.
+- Resubmitting a transaction is safe. A resubmission gets the transaction's current state, for example 200 `in_ledger`, or 409 once a block has rejected it.
+- The deprecated v1 routes answer every error with 500 and a plain-text message, without `code` or `Retry-After`. A 2xx carries the `x-snarkos-admission` header on v1 too.
+
 ## Program mapping history
 
 Run a client with `--history-programs=shield_swap.aleo` to record per-key history for that program after each committed block.

@@ -49,7 +49,7 @@ pub mod codes {
     pub const NODE_SYNCING: &str = "node_syncing";
     /// 503: the memory pool is full. Retry after `Retry-After`.
     pub const POOL_FULL: &str = "pool_full";
-    /// 503: the node has no connected peer to relay the transaction to.
+    /// 503: the node could not send the transaction to any peer.
     pub const NO_PEERS: &str = "no_peers";
 }
 
