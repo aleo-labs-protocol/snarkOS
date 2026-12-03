@@ -1765,6 +1765,62 @@ mod route_tests {
     }
 
     #[tokio::test]
+    async fn a_broadcast_that_a_block_takes_while_it_waits_is_answered_from_the_ledger() {
+        use snarkvm::prelude::{Address, Identifier, Literal, Plaintext, ProgramID, U64, Value};
+
+        let (ledger, private_key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        // A transfer that leaves its payer less than its fee, so that its fee check fails once a block takes it.
+        let transaction = {
+            let ledger = ledger.clone();
+            tokio::task::spawn_blocking(move || {
+                let rng = &mut TestRng::default();
+                let payer = Address::try_from(&private_key).unwrap();
+                let recipient = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap();
+                let credits = ProgramID::<CurrentNetwork>::from_str("credits.aleo").unwrap();
+                let account = Identifier::<CurrentNetwork>::from_str("account").unwrap();
+                let key = Plaintext::<CurrentNetwork>::from_str(&payer.to_string()).unwrap();
+                let balance = match ledger.vm().finalize_store().get_value_confirmed(credits, account, &key).unwrap() {
+                    Some(Value::Plaintext(Plaintext::Literal(Literal::U64(balance), _))) => *balance,
+                    other => panic!("the payer has no public balance: {other:?}"),
+                };
+                let mut transfer = |amount: u64| {
+                    let inputs =
+                        [Value::from(Literal::Address(recipient)), Value::from(Literal::U64(U64::new(amount)))];
+                    let locator = ("credits.aleo", "transfer_public");
+                    ledger.vm().execute(&private_key, locator, inputs.into_iter(), None, 0, None, rng).unwrap()
+                };
+                let fee = *transfer(1).fee_amount().unwrap();
+                transfer(balance - fee - fee / 2)
+            })
+            .await
+            .expect("the ledger task panicked")
+        };
+
+        // Hold the only concurrent slot, so the broadcast waits for it in the queue.
+        let held = rest.verification_slots.executions.acquire().await.unwrap();
+        let queued = rest.verification_slots.executions.queued.available_permits();
+        let pending = tokio::spawn({
+            let (rest, body) = (rest.clone(), serde_json::to_string(&transaction).unwrap());
+            async move { broadcast(&rest, "", body).await }
+        });
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while rest.verification_slots.executions.queued.available_permits() != queued - 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the broadcast never queued");
+
+        // A block takes the transaction, then the check runs.
+        advance(&ledger, &private_key, vec![transaction.clone()]).await;
+        drop(held);
+        let (status, headers, body) = pending.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(headers.get(routes::ADMISSION).unwrap(), "in_ledger");
+    }
+
+    #[tokio::test]
     async fn a_broadcast_runs_to_the_end_after_its_client_disconnects() {
         let rest = sample_rest().await;
         let queued = rest.verification_slots.executions.queued.available_permits();

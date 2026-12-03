@@ -1641,6 +1641,11 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         {
             Ok(Ok(tx)) => tx,
             Ok(Err(err)) => {
+                // A block may have taken the transaction while it waited; its inputs are then spent, and the check
+                // fails for that reason alone.
+                if let Some(response) = self.transaction_in_ledger(&tx_id)? {
+                    return Ok(response);
+                }
                 return match is_within_sync_leniency {
                     // The transaction failed to verify.
                     true => Err(RestError::unprocessable_entity(err.context("Invalid transaction"))
@@ -1715,6 +1720,11 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// Returns the broadcast response for a transaction that is already in the ledger: a 200 if it
     /// was accepted, or a 409 if it was rejected or aborted. Returns `None` if it is not in the ledger.
     fn transaction_in_ledger(&self, tx_id: &N::TransactionID) -> Result<Option<BroadcastResponse<N>>, RestError> {
+        // Look the ID up first, then classify it: the ID index also holds rejected and aborted IDs, so a block that
+        // commits between the two lookups cannot turn a rejection into an acceptance.
+        if !self.ledger.contains_transaction_id(tx_id)? {
+            return Ok(None);
+        }
         let block_store = self.ledger.vm().block_store();
         if block_store.contains_rejected_or_aborted_transaction_id(tx_id)? {
             let block_hash = block_store
@@ -1734,14 +1744,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                 .with_code(codes::ALREADY_REJECTED),
             });
         }
-        if self.ledger.contains_transaction_id(tx_id)? {
-            return Ok(Some(BroadcastResponse {
-                status: StatusCode::OK,
-                admission: ADMISSION_IN_LEDGER,
-                transaction_id: *tx_id,
-            }));
-        }
-        Ok(None)
+        Ok(Some(BroadcastResponse { status: StatusCode::OK, admission: ADMISSION_IN_LEDGER, transaction_id: *tx_id }))
     }
 
     /// POST /<network>/solution/broadcast
