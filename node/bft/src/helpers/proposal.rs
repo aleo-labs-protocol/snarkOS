@@ -171,7 +171,7 @@ impl<N: Network> Proposal<N> {
         }
         // Verify the signature. If the signature is not valid, return an error.
         // Note: This check ensures the peer's address matches the address of the signature.
-        if !signature.verify(&signer, &[self.batch_id()]) {
+        if signature.verify_and_recover_signer(&[self.batch_id()]) != Some(signer) {
             bail!("Signature verification failed")
         }
 
