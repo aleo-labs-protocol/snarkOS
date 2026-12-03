@@ -477,6 +477,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                 .route("/program/{id}/history/ranges", get(Self::get_program_history_ranges))
                 .route("/program/{id}/mapping/{name}/{key}/history/{height}", get(Self::get_program_history))
                 .route("/program/{id}/mapping/{name}/history/{height}", get(Self::get_program_history_batch))
+                .route("/program/{id}/mapping/{name}/history/{height}/all", get(Self::get_program_history_page))
         };
 
         let trace_layer = TraceLayer::new_for_http()
@@ -839,7 +840,8 @@ mod route_tests {
             store::{StorageMode, helpers::memory::ConsensusMemory},
             test_helpers::sample_genesis_committee,
         },
-        prelude::{MainnetV0, PrivateKey, Program, Transaction},
+        prelude::{Identifier, MainnetV0, Plaintext, PrivateKey, Program, Transaction, Value},
+        synthesizer::program::FinalizeStoreTrait,
         utilities::TestRng,
     };
 
@@ -1632,6 +1634,175 @@ mod route_tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         assert!(body.contains("No program history"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn program_history_page_requires_history() {
+        let rest = sample_rest().await;
+        let (status, body) = get(&rest, "/program/credits.aleo/mapping/bonded/history/0/all").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("No program history"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn program_history_page_rejects_invalid_queries() {
+        let rest = sample_rest().await;
+        for query in [
+            "limit=0",
+            "limit=1025",
+            "limit=abc",
+            "limit=-1",
+            "limit=99999999999999999999999999",
+            "limit=%2B5",
+            "limit=1&limit=2",
+            "after=not_a_plaintext",
+            "after=1u8&after=2u8",
+        ] {
+            let (status, body) =
+                get(&rest, &format!("/program/credits.aleo/mapping/bonded/history/0/all?{query}")).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn program_history_page_serves_every_entry() {
+        let rest = sample_rest().await;
+        let program_id = ProgramID::<CurrentNetwork>::from_str("credits.aleo").unwrap();
+        let mapping = Identifier::<CurrentNetwork>::from_str("committee").unwrap();
+        let store = rest.ledger.vm().finalize_store();
+        store.configure_history(vec![program_id], false).unwrap();
+        store.prepare_history_baseline(0).unwrap();
+
+        let mut expected: Vec<_> = store
+            .get_mapping_confirmed(program_id, mapping)
+            .unwrap()
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        expected.sort();
+        assert!(expected.len() > 1);
+
+        let pages = read_history_pages(&rest, "credits.aleo", "committee", 0).await;
+        assert!(pages.iter().all(|page| page.len() <= 1), "{pages:?}");
+        let mut found: Vec<_> = pages.into_iter().flatten().collect();
+        found.sort();
+        assert_eq!(found, expected);
+
+        let (status, body) = get(&rest, "/program/credits.aleo/mapping/missing/history/0/all").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("No mapping"), "{body}");
+    }
+
+    /// Reads a mapping at a height one key for each page, and returns the entries of each page.
+    /// Every page but the last names a key to resume after.
+    async fn read_history_pages(
+        rest: &CurrentRest,
+        program: &str,
+        mapping: &str,
+        height: u32,
+    ) -> Vec<Vec<(String, String)>> {
+        let mut pages = Vec::new();
+        let mut query = String::from("limit=1");
+        loop {
+            let (status, body) =
+                get(rest, &format!("/program/{program}/mapping/{mapping}/history/{height}/all?{query}")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let entry = |entry: &serde_json::Value| {
+                (entry["key"].as_str().unwrap().to_string(), entry["value"].as_str().unwrap().to_string())
+            };
+            pages.push(page["entries"].as_array().unwrap().iter().map(entry).collect());
+            match page["next"].as_str() {
+                // The key of a struct or an array holds spaces, line breaks, braces and commas.
+                Some(next) => {
+                    let after: String = next.bytes().map(|byte| format!("%{byte:02X}")).collect();
+                    query = format!("limit=1&after={after}");
+                }
+                None => return pages,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn program_history_page_serves_the_state_at_each_height() {
+        let rest = sample_rest().await;
+        let program_id = ProgramID::<CurrentNetwork>::from_str("hello.aleo").unwrap();
+        let mapping = Identifier::<CurrentNetwork>::from_str("records").unwrap();
+        let key = |key: &str| Plaintext::<CurrentNetwork>::from_str(key).unwrap();
+        let value = |value: &str| Value::<CurrentNetwork>::from_str(value).unwrap();
+        let store = rest.ledger.vm().finalize_store();
+        store.configure_history(vec![program_id], false).unwrap();
+        store.prepare_history_baseline(0).unwrap();
+
+        // Block 1 creates the mapping with three keys.
+        store.start_atomic();
+        store.initialize_mapping(program_id, mapping).unwrap();
+        store.insert_key_value(program_id, mapping, key("0u8"), value("10u64")).unwrap();
+        store.insert_key_value(program_id, mapping, key("1u8"), value("11u64")).unwrap();
+        store.insert_key_value(program_id, mapping, key("3u8"), value("13u64")).unwrap();
+        store.record_program_history(1).unwrap();
+        store.finish_atomic().unwrap();
+
+        // Block 2 updates one key, removes one key and inserts a key between two stored keys.
+        store.start_atomic();
+        store.update_key_value(program_id, mapping, key("0u8"), value("20u64")).unwrap();
+        store.remove_key_value(program_id, mapping, &key("1u8")).unwrap();
+        store.insert_key_value(program_id, mapping, key("2u8"), value("22u64")).unwrap();
+        store.record_program_history(2).unwrap();
+        store.finish_atomic().unwrap();
+
+        let entry = |key: &str, value: &str| vec![(key.to_string(), value.to_string())];
+        // The page for `2u8` is empty at block 1, because block 2 inserts that key. The read continues after it.
+        assert_eq!(read_history_pages(&rest, "hello.aleo", "records", 1).await, vec![
+            entry("0u8", "10u64"),
+            entry("1u8", "11u64"),
+            vec![],
+            entry("3u8", "13u64"),
+        ]);
+        // The page for `1u8` is empty at block 2, because block 2 removes that key.
+        assert_eq!(read_history_pages(&rest, "hello.aleo", "records", 2).await, vec![
+            entry("0u8", "20u64"),
+            vec![],
+            entry("2u8", "22u64"),
+            entry("3u8", "13u64"),
+        ]);
+
+        // The history of the program starts at block 1.
+        let (status, body) = get(&rest, "/program/hello.aleo/mapping/records/history/0/all").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("No program history"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn program_history_page_resumes_after_struct_and_array_keys() {
+        let rest = sample_rest().await;
+        let program_id = ProgramID::<CurrentNetwork>::from_str("hello.aleo").unwrap();
+        let mapping = Identifier::<CurrentNetwork>::from_str("records").unwrap();
+        let store = rest.ledger.vm().finalize_store();
+        store.configure_history(vec![program_id], false).unwrap();
+        store.prepare_history_baseline(0).unwrap();
+
+        let keys = ["{ owner: 1u8, id: 2field }", "{ owner: 1u8, id: 3field }", "[1u8, 2u8]", "[3u8, 4u8]", "5u8"];
+        let mut expected = Vec::with_capacity(keys.len());
+        store.start_atomic();
+        store.initialize_mapping(program_id, mapping).unwrap();
+        for (index, key) in keys.into_iter().enumerate() {
+            let key = Plaintext::<CurrentNetwork>::from_str(key).unwrap();
+            let value = Value::<CurrentNetwork>::from_str(&format!("{index}u64")).unwrap();
+            expected.push((key.to_string(), value.to_string()));
+            store.insert_key_value(program_id, mapping, key, value).unwrap();
+        }
+        store.record_program_history(1).unwrap();
+        store.finish_atomic().unwrap();
+        expected.sort();
+        // The display of a struct key spans more than one line.
+        assert!(expected.iter().any(|(key, _)| key.contains('\n')));
+
+        let pages = read_history_pages(&rest, "hello.aleo", "records", 1).await;
+        assert!(pages.iter().all(|page| page.len() <= 1), "{pages:?}");
+        let mut found: Vec<_> = pages.into_iter().flatten().collect();
+        found.sort();
+        assert_eq!(found, expected);
     }
 
     #[tokio::test]
