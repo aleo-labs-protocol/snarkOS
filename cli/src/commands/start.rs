@@ -31,6 +31,7 @@ use snarkos_node::{
 use snarkos_utilities::{DevHotswapConfig, NodeDataDir, SignalHandler, jwt_secret_file, node_data};
 
 use snarkvm::{
+    algorithms::msm::{BUCKET_MIN_BASES_VAR, MinBasesConfigSource, VariableBase},
     console::{
         account::{Address, PrivateKey},
         algorithms::Hash,
@@ -48,7 +49,7 @@ use snarkvm::{
             helpers::memory::ConsensusMemory,
         },
     },
-    prelude::{FromBytes, Itertools, ToBits, ToBytes},
+    prelude::{FromBytes, Itertools, ProgramID, ToBits, ToBytes},
     synthesizer::VM,
     utilities::to_bytes_le,
 };
@@ -64,6 +65,7 @@ use rand_chacha::ChaChaRng;
 use serde::{Deserialize, Serialize};
 
 use std::{
+    ffi::OsStr,
     fs,
     io::IsTerminal,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs},
@@ -289,6 +291,20 @@ pub struct Start {
     #[clap(long, conflicts_with = "history_compat_mode")]
     pub history_json: bool,
 
+    /// Record per-key history for all mappings of the selected programs in the ledger database.
+    /// Accepts a comma-separated list. Only records blocks processed after startup.
+    #[clap(long, value_delimiter = ',', action = clap::ArgAction::Append, conflicts_with = "history_compat_mode")]
+    pub history_programs: Vec<String>,
+
+    /// Record per-key mapping history for every program in the ledger database.
+    /// Includes new deployments. Only records blocks processed after startup.
+    #[clap(long, conflicts_with_all = ["history_programs", "history_compat_mode"])]
+    pub archival: bool,
+
+    /// Accept a history setting that stops recording some previously covered programs.
+    #[clap(long)]
+    pub allow_history_change: bool,
+
     /// Specify the JWT secret for the REST server (16B, base64-encoded).
     #[clap(long, group = "jwt_flags")]
     pub jwt_secret: Option<String>,
@@ -417,6 +433,33 @@ pub struct Start {
 }
 
 impl Start {
+    /// Parses and deduplicates the programs selected for finalize history recording.
+    fn parse_history_programs<N: Network>(&self, node_type: NodeType) -> Result<Vec<ProgramID<N>>> {
+        if self.allow_history_change {
+            ensure!(
+                matches!(node_type, NodeType::Client | NodeType::Validator),
+                "`--allow-history-change` is only supported on a client or validator"
+            );
+        }
+        if self.history_programs.is_empty() && !self.archival {
+            return Ok(Vec::new());
+        }
+        ensure!(
+            matches!(node_type, NodeType::Client),
+            "`--history-programs` and `--archival` are only supported on a client"
+        );
+
+        let mut programs = Vec::new();
+        for value in &self.history_programs {
+            let program = ProgramID::<N>::from_str(value)
+                .with_context(|| format!("Invalid program ID '{value}' in `--history-programs`"))?;
+            if !programs.contains(&program) {
+                programs.push(program);
+            }
+        }
+        Ok(programs)
+    }
+
     /// Starts the snarkOS node and blocks until it terminates.
     pub fn parse(self) -> Result<String> {
         // Prepare the shutdown flag.
@@ -438,6 +481,12 @@ impl Start {
                 "snarkOS cannot use the terminal UI in a non-interactive session. Please restart with `--nodisplay`."
             );
         }
+
+        // snarkVM reads each MSM cutoff once, at the first call, and replaces an invalid value with the default.
+        // Keep these calls before anything that can prove or verify, so that an invalid value stops the node.
+        log_msm_cutoff("bucket", BUCKET_MIN_BASES_VAR, VariableBase::bucket_min_bases())?;
+        #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+        log_msm_cutoff("CUDA", snarkvm::algorithms::msm::CUDA_MIN_BASES_VAR, VariableBase::cuda_min_bases())?;
 
         // Initialize the runtime.
         let runtime = Self::runtime();
@@ -1041,6 +1090,7 @@ impl Start {
             warn!("The `--history-json` option is deprecated and will be removed in a future release.");
             println!("Indexing credits.aleo history as JSON");
         }
+        let history_programs = self.parse_history_programs::<N>(node_type)?;
 
         // Determine the historical API to serve the `history` routes from, if in compatibility mode.
         let history_api_url = self.parse_history_api_url::<N>()?;
@@ -1064,9 +1114,9 @@ impl Start {
 
         // Initialize the node.
         let node = match node_type {
-            NodeType::Validator => Node::new_validator(node_ip, self.bft, rest_ip, self.rest_rps, rest_verification_limits, history_api_url.clone(), self.history_json, authority_retention, account, &trusted_peers, &trusted_validators, genesis, cdn, storage_mode, node_data_dir, self.trusted_peers_only, self.auto_db_checkpoints.clone(), dev_txs, self.dev, dev_hotswap_config, self.proposal_spent_limit_multiplier, signal_handler.clone()).await,
+            NodeType::Validator => Node::new_validator(node_ip, self.bft, rest_ip, self.rest_rps, rest_verification_limits, history_api_url.clone(), self.history_json, self.allow_history_change, authority_retention, account, &trusted_peers, &trusted_validators, genesis, cdn, storage_mode, node_data_dir, self.trusted_peers_only, self.auto_db_checkpoints.clone(), dev_txs, self.dev, dev_hotswap_config, self.proposal_spent_limit_multiplier, signal_handler.clone()).await,
             NodeType::Prover => Node::new_prover(node_ip, account, &trusted_peers, genesis, node_data_dir, self.trusted_peers_only, self.dev, signal_handler.clone()).await,
-            NodeType::Client => Node::new_client(node_ip, rest_ip, self.rest_rps, rest_verification_limits, history_api_url.clone(), self.history_json, authority_retention, account, &trusted_peers, genesis, cdn, storage_mode, node_data_dir, self.trusted_peers_only, self.auto_db_checkpoints.clone(), self.dev, signal_handler.clone()).await,
+            NodeType::Client => Node::new_client(node_ip, rest_ip, self.rest_rps, rest_verification_limits, history_api_url.clone(), self.history_json, history_programs, self.archival, self.allow_history_change, authority_retention, account, &trusted_peers, genesis, cdn, storage_mode, node_data_dir, self.trusted_peers_only, self.auto_db_checkpoints.clone(), self.dev, signal_handler.clone()).await,
             NodeType::BootstrapClient => Node::new_bootstrap_client(node_ip, account, *genesis.header(), genesis.hash(), self.dev).await,
         }?;
 
@@ -1342,6 +1392,36 @@ fn load_or_compute_genesis<N: Network>(
     std::fs::write(&file_path, block.to_bytes_le()?)?;
     // Return the genesis block.
     Ok(block)
+}
+
+/// Logs the MSM cutoff `name` that snarkVM resolved from the environment variable `var`, or returns an
+/// error if its value is invalid.
+fn log_msm_cutoff(name: &str, var: &str, (min_bases, source): (usize, MinBasesConfigSource)) -> Result<()> {
+    let raw = std::env::var_os(var);
+    let line = describe_msm_cutoff(name, var, min_bases, source, raw.as_deref())?;
+    info!("{line}");
+    Ok(())
+}
+
+/// Returns the log line for the MSM cutoff `name`, which is `min_bases` from `source`, or an error if
+/// `source` is `InvalidEnvironment`. `raw` is the value of the environment variable `var`, which the error
+/// quotes.
+fn describe_msm_cutoff(
+    name: &str,
+    var: &str,
+    min_bases: usize,
+    source: MinBasesConfigSource,
+    raw: Option<&OsStr>,
+) -> Result<String> {
+    match source {
+        MinBasesConfigSource::Default => Ok(format!("MSM {name} cutoff: {min_bases} bases (default)")),
+        MinBasesConfigSource::Environment => Ok(format!("MSM {name} cutoff: {min_bases} bases ({var})")),
+        MinBasesConfigSource::InvalidEnvironment => bail!(
+            "{var} is set to {:?}, which is not a decimal number of bases from 0 to 2^{} - 1",
+            raw.unwrap_or_default(),
+            usize::BITS
+        ),
+    }
 }
 
 /// Returns the trimmed trusted address if it is a socket address (not a URL) in a host:port format
@@ -1849,6 +1929,29 @@ mod tests {
     }
 
     #[test]
+    fn allow_history_change_flag_requires_ledger_writer() {
+        let client = Start::try_parse_from(["snarkos", "--client", "--allow-history-change"]).unwrap();
+        assert!(client.allow_history_change);
+        let validator = Start::try_parse_from(["snarkos", "--validator", "--allow-history-change"]).unwrap();
+        assert!(validator.parse_history_programs::<MainnetV0>(NodeType::Validator).is_ok());
+        let prover = Start::try_parse_from(["snarkos", "--prover", "--allow-history-change"]).unwrap();
+        assert!(prover.parse_history_programs::<MainnetV0>(NodeType::Prover).is_err());
+    }
+
+    #[test]
+    fn mapping_history_flags_require_client() {
+        let archival = Start::try_parse_from(["snarkos", "--validator", "--archival"]).unwrap();
+        assert!(archival.parse_history_programs::<MainnetV0>(NodeType::Validator).is_err());
+
+        let selective =
+            Start::try_parse_from(["snarkos", "--validator", "--history-programs", "credits.aleo"]).unwrap();
+        assert!(selective.parse_history_programs::<MainnetV0>(NodeType::Validator).is_err());
+
+        let client = Start::try_parse_from(["snarkos", "--client", "--archival"]).unwrap();
+        assert!(client.parse_history_programs::<MainnetV0>(NodeType::Client).unwrap().is_empty());
+    }
+
+    #[test]
     fn clap_snarkos_start() {
         let arg_vec = vec![
             "snarkos",
@@ -2077,5 +2180,56 @@ mod tests {
         assert!(Start::try_parse_from(["snarkos", "--norest", "--num-verifying-deploys", "1"].iter()).is_err());
         assert!(Start::try_parse_from(["snarkos", "--norest", "--num-verifying-executions", "1"].iter()).is_err());
         assert!(Start::try_parse_from(["snarkos", "--norest", "--num-verifying-solutions", "1"].iter()).is_err());
+    }
+
+    #[test]
+    fn test_describe_msm_cutoff() -> Result<()> {
+        const VAR: &str = "SNARKVM_MSM_BUCKET_MIN_BASES";
+        let describe = |min_bases, source, raw: Option<&str>| {
+            describe_msm_cutoff("bucket", VAR, min_bases, source, raw.map(OsStr::new))
+        };
+        assert_eq!(describe(4096, MinBasesConfigSource::Default, None)?, "MSM bucket cutoff: 4096 bases (default)");
+        assert_eq!(describe(64, MinBasesConfigSource::Default, Some(""))?, "MSM bucket cutoff: 64 bases (default)");
+        assert_eq!(
+            describe(768, MinBasesConfigSource::Environment, Some("768"))?,
+            "MSM bucket cutoff: 768 bases (SNARKVM_MSM_BUCKET_MIN_BASES)"
+        );
+        let cuda =
+            describe_msm_cutoff("CUDA", "SNARKVM_MSM_CUDA_MIN_BASES", 8192, MinBasesConfigSource::Environment, None)?;
+        assert_eq!(cuda, "MSM CUDA cutoff: 8192 bases (SNARKVM_MSM_CUDA_MIN_BASES)");
+
+        let error = describe(4096, MinBasesConfigSource::InvalidEnvironment, Some("abc"))
+            .expect_err("an invalid value must stop the node");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "SNARKVM_MSM_BUCKET_MIN_BASES is set to \"abc\", which is not a decimal number of bases from 0 to 2^{} - 1",
+                usize::BITS
+            )
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_describe_msm_cutoff_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let raw = OsStr::from_bytes(b"12\xff");
+        let error = describe_msm_cutoff(
+            "CUDA",
+            "SNARKVM_MSM_CUDA_MIN_BASES",
+            4096,
+            MinBasesConfigSource::InvalidEnvironment,
+            Some(raw),
+        )
+        .expect_err("an invalid value must stop the node");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "SNARKVM_MSM_CUDA_MIN_BASES is set to \"12\\xFF\", which is not a decimal number of bases from 0 to 2^{} - 1",
+                usize::BITS
+            )
+        );
     }
 }

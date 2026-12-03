@@ -48,7 +48,7 @@ use snarkvm::prelude::{
     store::{ConsensusStorage, StorageMode},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use core::future::Future;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::task::JoinHandle;
@@ -82,6 +82,7 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
         rest_verification_limits: RestVerificationLimits,
         history_api_url: Option<String>,
         history_json: bool,
+        allow_history_change: bool,
         authority_retention: AuthorityRetention,
         account: Account<N>,
         trusted_peers: &[SocketAddr],
@@ -113,6 +114,25 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
             spawn_blocking!(Ledger::<N, C>::load_with_options(genesis, storage_mode, options))
         }
         .with_context(|| "Failed to initialize the ledger")?;
+
+        let (warning, coverage_dropped) = ledger
+            .vm()
+            .finalize_store()
+            .configure_history(Vec::new(), false)
+            .with_context(|| "Failed to configure program history")?;
+        ensure!(
+            !coverage_dropped || allow_history_change,
+            "{} Restart with `--allow-history-change` to accept reduced coverage.",
+            warning.as_deref().unwrap_or("Program history coverage would shrink.")
+        );
+        if let Some(warning) = warning {
+            tracing::warn!("{warning}");
+        }
+        {
+            let ledger = ledger.clone();
+            spawn_blocking!(ledger.vm().finalize_store().prepare_history_baseline(ledger.latest_height()))
+        }
+        .with_context(|| "Failed to save program history settings")?;
 
         // Later blocks finalized by this node are written as JSON beside the ledger.
         if history_json {
@@ -580,9 +600,13 @@ impl<N: Network, C: ConsensusStorage<N>> NodeInterface<N> for Validator<N, C> {
 mod tests {
     use super::*;
     use snarkvm::prelude::{
+        FromBytes,
         MainnetV0,
         VM,
-        store::{ConsensusStore, helpers::memory::ConsensusMemory},
+        store::{
+            ConsensusStore,
+            helpers::{memory::ConsensusMemory, rocksdb::ConsensusDB},
+        },
     };
 
     use anyhow::bail;
@@ -591,6 +615,61 @@ mod tests {
     use std::str::FromStr;
 
     type CurrentNetwork = MainnetV0;
+
+    #[tokio::test]
+    async fn test_validator_history_change_requires_one_time_consent() -> Result<()> {
+        let genesis = Block::<CurrentNetwork>::from_bytes_le(CurrentNetwork::genesis_bytes())?;
+        let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir()?)));
+        tokio::task::spawn_blocking({
+            let genesis = genesis.clone();
+            let storage_mode = storage_mode.clone();
+            move || -> Result<()> {
+                let ledger = Ledger::<CurrentNetwork, ConsensusDB<CurrentNetwork>>::load(genesis, storage_mode)?;
+                ledger.vm().finalize_store().configure_history(Vec::new(), true)?;
+                ledger.vm().finalize_store().prepare_history_baseline(ledger.latest_height())?;
+                Ok(())
+            }
+        })
+        .await??;
+
+        let account =
+            Account::<CurrentNetwork>::from_str("APrivateKey1zkp2oVPTci9kKcUprnbzMwq95Di1MQERpYBhEeqvkrDirK1")?;
+        for (allow_history_change, accepted) in [(false, false), (true, true), (false, true)] {
+            let result = Validator::<CurrentNetwork, ConsensusDB<CurrentNetwork>>::new(
+                SocketAddr::from_str("127.0.0.1:0")?,
+                Some(SocketAddr::from_str("127.0.0.1:0")?),
+                None,
+                10,
+                RestVerificationLimits::max::<CurrentNetwork, ConsensusDB<CurrentNetwork>>(),
+                None,
+                false,
+                allow_history_change,
+                Default::default(),
+                account.clone(),
+                &[],
+                &[],
+                genesis.clone(),
+                None,
+                storage_mode.clone(),
+                NodeDataDir::new_test(None),
+                false,
+                false,
+                None,
+                None,
+                1,
+                SignalHandler::new(None),
+            )
+            .await;
+            if accepted {
+                let validator = result?;
+                validator.shut_down().await;
+            } else {
+                let Err(err) = result else { bail!("Validator accepted existing mapping history without an override") };
+                assert!(err.to_string().contains("--allow-history-change"), "{err}");
+            }
+        }
+        Ok(())
+    }
 
     /// Use `RUST_MIN_STACK=67108864 cargo test --release profiler` to run this test.
     #[ignore]
@@ -623,6 +702,7 @@ mod tests {
             10,
             RestVerificationLimits::max::<CurrentNetwork, ConsensusMemory<CurrentNetwork>>(),
             None,
+            false,
             false,
             Default::default(),
             account,

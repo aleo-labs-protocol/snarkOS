@@ -457,7 +457,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         // Register the view-at-latest-height endpoint (always available, no history required).
         let routes = routes.route("/program/{id}/view/{function}", post(Self::evaluate_view_latest));
 
-        // JSON files written by `snarkos start --history-json`.
+        // The legacy credits JSON route.
         let routes = routes.route("/block/{height}/history/{mapping}", get(Self::get_block_history));
 
         // In history compatibility mode, serve the routes of the removed `history` feature from the
@@ -469,7 +469,11 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                 .route("/program/{id}/view/{function}/{height}", post(Self::evaluate_view_at_height_compat))
                 .route("/staking/rewards/{address}/{height}", get(Self::get_staking_reward_compat))
         } else {
+            // Local program history routes share paths with the upstream compatibility routes.
             routes
+                .route("/program/{id}/history/ranges", get(Self::get_program_history_ranges))
+                .route("/program/{id}/mapping/{name}/{key}/history/{height}", get(Self::get_program_history))
+                .route("/program/{id}/mapping/{name}/history/{height}", get(Self::get_program_history_batch))
         };
 
         let trace_layer = TraceLayer::new_for_http()
@@ -918,6 +922,14 @@ mod route_tests {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
 
         (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn program_history_ranges_are_visible() {
+        let rest = sample_rest().await;
+        let (status, body) = get(&rest, "/program/credits.aleo/history/ranges").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "[]");
     }
 
     #[tokio::test]
@@ -1794,6 +1806,125 @@ mod route_tests {
             transaction: Data::Object(transaction),
         });
         assert_eq!(rest.routing.propagate_submission(message), 0);
+    }
+
+    #[tokio::test]
+    async fn program_history_batch_accepts_composite_keys() {
+        let rest = sample_rest().await;
+        let (status, body) = get(
+            &rest,
+            "/program/credits.aleo/mapping/bonded/history/0?keys=%5B1u8%2C%202u8%5D&keys=%7Bfirst%3A%201u8%2C%20second%3A%202u8%7D",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("No program history"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn program_history_batch_validates_each_query_key() {
+        let rest = sample_rest().await;
+        for (query, expected) in [
+            ("", "No keys provided"),
+            ("?keys=", "Invalid key at index 0"),
+            ("?keys=1u8&keys=2u8%5D", "Invalid key at index 1: 2u8]"),
+        ] {
+            let (status, body) = get(&rest, &format!("/program/credits.aleo/mapping/bonded/history/0{query}")).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert!(body.contains(expected), "{body}");
+        }
+        let query = std::iter::repeat_n("keys=1u8", 129).collect::<Vec<_>>().join("&");
+        let (status, body) = get(&rest, &format!("/program/credits.aleo/mapping/bonded/history/0?{query}")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body.contains("Too many keys provided"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn program_history_routes_serve_recorded_values() {
+        use snarkvm::prelude::{Address, Identifier, Plaintext, ProgramID, Value};
+        type Recorded = Vec<Option<Value<CurrentNetwork>>>;
+
+        /// Selects the recorded programs and prepares the baseline at the ledger tip.
+        async fn record(
+            ledger: &Ledger<CurrentNetwork, ConsensusMemory<CurrentNetwork>>,
+            programs: Vec<ProgramID<CurrentNetwork>>,
+        ) {
+            let ledger = ledger.clone();
+            tokio::task::spawn_blocking(move || {
+                let store = ledger.vm().finalize_store();
+                store.configure_history(programs, false).unwrap();
+                store.prepare_history_baseline(ledger.latest_height()).unwrap();
+            })
+            .await
+            .expect("the ledger task panicked");
+        }
+
+        let (ledger, private_key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        let credits = ProgramID::<CurrentNetwork>::from_str("credits.aleo").unwrap();
+        let mapping = Identifier::<CurrentNetwork>::from_str("bonded").unwrap();
+        let key = Plaintext::<CurrentNetwork>::from_str(&Address::try_from(&private_key).unwrap().to_string()).unwrap();
+        // The latest value of the key, which is its value at the latest height.
+        let latest = |recorded: &mut Recorded| {
+            recorded.push(ledger.vm().finalize_store().get_value_confirmed(credits, mapping, &key).unwrap());
+        };
+
+        // Record blocks 0 and 1, skip block 2, then record blocks 3 and 4.
+        let mut recorded = Recorded::new();
+        record(&ledger, vec![credits]).await;
+        latest(&mut recorded);
+        advance(&ledger, &private_key, vec![]).await;
+        latest(&mut recorded);
+        record(&ledger, vec![]).await;
+        advance(&ledger, &private_key, vec![]).await;
+        latest(&mut recorded);
+        advance(&ledger, &private_key, vec![]).await;
+        record(&ledger, vec![credits]).await;
+        latest(&mut recorded);
+        advance(&ledger, &private_key, vec![]).await;
+        latest(&mut recorded);
+        assert!(recorded.iter().all(Option::is_some), "the genesis committee member is bonded");
+        assert_ne!(recorded[0], recorded[1], "a block reward changes the bonded amount");
+
+        let (status, body) = get(&rest, "/program/credits.aleo/history/ranges").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, "[[0,1],[3,4]]");
+
+        for height in [0, 1, 3, 4] {
+            let (status, body) =
+                get(&rest, &format!("/program/credits.aleo/mapping/bonded/{key}/history/{height}")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body, serde_json::to_string(&recorded[height]).unwrap(), "block {height}");
+        }
+
+        // A covered height answers `null` for a key that the mapping does not hold.
+        let absent = Address::<CurrentNetwork>::try_from(&PrivateKey::new(&mut TestRng::default()).unwrap()).unwrap();
+        let (status, body) = get(&rest, &format!("/program/credits.aleo/mapping/bonded/{absent}/history/1")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, "null");
+
+        // The batch route keeps the order and the spelling of the requested keys.
+        let (status, body) =
+            get(&rest, &format!("/program/credits.aleo/mapping/bonded/history/1?keys={absent}&keys={key}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let expected = serde_json::json!([
+            { "key": absent.to_string(), "value": null },
+            { "key": key.to_string(), "value": recorded[1] },
+        ]);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), expected);
+
+        // Block 2 was not recorded.
+        for uri in [
+            format!("/program/credits.aleo/mapping/bonded/{key}/history/2"),
+            format!("/program/credits.aleo/mapping/bonded/history/2?keys={key}"),
+        ] {
+            let (status, body) = get(&rest, &uri).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert!(body.contains("No program history"), "{body}");
+        }
+
+        let (status, body) = get(&rest, &format!("/program/credits.aleo/mapping/absent/{key}/history/1")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("No mapping"), "{body}");
     }
 
     /// The routes of the removed `history` feature, in history compatibility mode.

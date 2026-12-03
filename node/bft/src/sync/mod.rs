@@ -18,7 +18,7 @@ use crate::{
     MAX_FETCH_TIMEOUT,
     Transport,
     events::{CertificateRequest, CertificateResponse, Event},
-    helpers::{Pending, Storage, SyncReceiver, fmt_id, max_redundant_requests},
+    helpers::{Pending, Storage, SyncReceiver, fmt_id, max_redundant_requests, request_stake_redundancy_reached},
     ledger_service::{BeginLedgerUpdateError, LedgerService},
     spawn_blocking,
 };
@@ -185,8 +185,11 @@ impl<N: Network> Sync<N> {
         self.spawn(async move {
             loop {
                 // Wait until there is something to do or until the timeout.
-                let _ =
-                    tokio::time::timeout(Self::MAX_SYNC_INTERVAL, self_.block_sync.wait_for_block_responses()).await;
+                let _ = snarkos_utilities::time::timeout(
+                    Self::MAX_SYNC_INTERVAL,
+                    self_.block_sync.wait_for_block_responses(),
+                )
+                .await;
 
                 let ping = ping.clone();
                 let self_ = self_.clone();
@@ -210,7 +213,7 @@ impl<N: Network> Sync<N> {
         self.spawn(async move {
             loop {
                 // Sleep briefly.
-                tokio::time::sleep(MAX_FETCH_TIMEOUT).await;
+                snarkos_utilities::time::sleep(MAX_FETCH_TIMEOUT).await;
 
                 // Remove the expired pending transmission requests.
                 let self__ = self_.clone();
@@ -1039,24 +1042,21 @@ impl<N: Network> Sync<N> {
     ) -> Result<BatchCertificate<N>> {
         // Initialize a oneshot channel.
         let (callback_sender, callback_receiver) = oneshot::channel();
-        // Determine how many sent requests are pending.
-        let num_sent_requests = self.pending.num_sent_requests(certificate_id);
-        // Determine if we've already sent a request to the peer.
-        let contains_peer_with_sent_request = self.pending.contains_peer_with_sent_request(certificate_id, peer_ip);
         // Determine the maximum number of redundant requests.
         let num_redundant_requests = max_redundant_requests(self.ledger.clone(), self.storage.current_round())?;
-        // Establish whether the peers who already got the request collectively hold sufficient stake.
-        let stake_redundancy_reached = || self.pending.request_stake_redundancy_reached(&self.gateway, certificate_id);
-        // Determine if we should send a certificate request to the peer.
-        // Each peer can only receive one request at a time.
-        // We send at most `num_redundant_requests` requests, unless the stake redundancy factor hasn't been reached.
-        let should_send_request = !contains_peer_with_sent_request
-            && (num_sent_requests < num_redundant_requests || !stake_redundancy_reached()?);
+        // Insert the certificate ID into the pending queue, and determine if we should send a
+        // certificate request to the peer.
+        let mut num_sent_requests = 0;
+        let should_send_request =
+            self.pending.insert_request(certificate_id, peer_ip, callback_sender, |num_sent, sent_peers| {
+                num_sent_requests = num_sent;
+                // Each peer can only receive one request at a time.
+                // We send at most `num_redundant_requests` requests, unless the stake redundancy factor hasn't been reached.
+                Ok(!sent_peers.contains(&peer_ip)
+                    && (num_sent < num_redundant_requests
+                        || !request_stake_redundancy_reached(&self.gateway, sent_peers)?))
+            })?;
 
-        // Insert the certificate ID into the pending queue.
-        self.pending.insert(certificate_id, peer_ip, Some((callback_sender, should_send_request)));
-
-        // If the number of requests is less than or equal to the redundancy factor, send the certificate request to the peer.
         if should_send_request {
             // Send the certificate request to the peer.
             if self.gateway.send(peer_ip, Event::CertificateRequest(certificate_id.into())).await.is_none() {
@@ -1070,7 +1070,7 @@ impl<N: Network> Sync<N> {
         }
         // Wait for the certificate to be fetched.
         // TODO (raychu86): Consider making the timeout dynamic based on network traffic and/or the number of validators.
-        tokio::time::timeout(MAX_FETCH_TIMEOUT, callback_receiver)
+        snarkos_utilities::time::timeout(MAX_FETCH_TIMEOUT, callback_receiver)
             .await
             .with_context(|| format!("Unable to fetch batch certificate {} (timeout)", fmt_id(certificate_id)))?
             .with_context(|| format!("Unable to fetch batch certificate {}", fmt_id(certificate_id)))
@@ -1132,7 +1132,8 @@ mod tests {
 
     use crate::{
         BFT,
-        helpers::now,
+        PrimaryCallback,
+        helpers::{ConsensusReceiver, PrimarySender, init_consensus_channels, init_primary_channels, now},
         ledger_service::{CoreLedgerService, MockLedgerService},
         storage_service::BFTMemoryService,
     };
@@ -1148,16 +1149,16 @@ mod tests {
             network::MainnetV0,
         },
         ledger::{
-            narwhal::{BatchCertificate, BatchHeader, Subdag},
+            narwhal::{BatchCertificate, BatchHeader, Data, Subdag, Transmission, TransmissionID},
             store::{ConsensusStore, StorageMode, helpers::memory::ConsensusMemory},
         },
-        prelude::{FromBytes, Ledger, ToBytes, VM},
+        prelude::{FromBytes, Ledger, ToBytes, VM, Value},
         utilities::TestRng,
     };
 
-    use indexmap::IndexSet;
+    use indexmap::{IndexMap, IndexSet};
     use rand::RngExt;
-    use std::{collections::BTreeMap, sync::OnceLock};
+    use std::{collections::BTreeMap, net::Ipv4Addr, str::FromStr, sync::OnceLock};
 
     type CurrentNetwork = MainnetV0;
     type CurrentLedger = Ledger<CurrentNetwork, ConsensusMemory<CurrentNetwork>>;
@@ -1874,6 +1875,416 @@ mod tests {
         assert_eq!(block.height(), 3);
     }
 
+    /// A subdag and its transmissions, as the BFT sends them to consensus, with the callback for the answer.
+    type ConsensusSubdag = (
+        Subdag<CurrentNetwork>,
+        IndexMap<TransmissionID<CurrentNetwork>, Transmission<CurrentNetwork>>,
+        oneshot::Sender<Result<bool>>,
+    );
+
+    /// A validator that runs a BFT without peers, and without the consensus that processes its subdags.
+    struct TestValidator {
+        /// The ledger that `ledger_service` wraps.
+        ledger: CurrentLedger,
+        ledger_service: Arc<dyn LedgerService<CurrentNetwork>>,
+        storage: Storage<CurrentNetwork>,
+        sync: Sync<CurrentNetwork>,
+        bft: BFT<CurrentNetwork>,
+        /// The sender that consensus uses to return transmissions to the workers of `bft`.
+        primary_sender: PrimarySender<CurrentNetwork>,
+        /// The receiver of the subdags that `bft` sends to consensus.
+        consensus_receiver: ConsensusReceiver<CurrentNetwork>,
+        /// The callback of `sync`, which `sync` holds weakly.
+        _sync_callback: Arc<BFT<CurrentNetwork>>,
+        /// The directory of the proposal cache of `bft`.
+        _node_data_dir: tempfile::TempDir,
+    }
+
+    impl TestValidator {
+        /// Returns a validator whose ledger holds only the genesis block.
+        async fn new(genesis: Block<CurrentNetwork>, rng: &mut TestRng) -> Self {
+            let max_gc_rounds = BatchHeader::<CurrentNetwork>::MAX_GC_ROUNDS as u64;
+            let ledger = spawn_blocking!(CurrentLedger::load(genesis, StorageMode::new_test(None))).unwrap();
+            let ledger_service: Arc<dyn LedgerService<CurrentNetwork>> =
+                Arc::new(CoreLedgerService::new(ledger.clone(), SimpleStoppable::new()));
+
+            let account = Account::new(rng).unwrap();
+            let storage =
+                Storage::new(ledger_service.clone(), Arc::new(BFTMemoryService::new()), max_gc_rounds).unwrap();
+            let gateway = Gateway::new(
+                account.clone(),
+                storage.clone(),
+                ledger_service.clone(),
+                None,
+                &[],
+                false,
+                NodeDataDir::new_test(None),
+                None,
+            )
+            .unwrap();
+
+            let block_sync = Arc::new(BlockSync::new(ledger_service.clone(), ConnectionMode::Gateway));
+            let sync = Sync::new(gateway.clone(), storage.clone(), ledger_service.clone(), block_sync.clone());
+
+            // The gateway of the BFT listens on a port that the system assigns.
+            let node_data_dir = tempfile::tempdir().unwrap();
+            let mut bft = BFT::new(
+                account,
+                storage.clone(),
+                ledger_service.clone(),
+                block_sync,
+                Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+                &[],
+                false,
+                NodeDataDir::new(node_data_dir.path().to_path_buf()),
+                None,
+                1,
+            )
+            .unwrap();
+            let (primary_sender, primary_receiver) = init_primary_channels();
+            let (consensus_sender, consensus_receiver) = init_consensus_channels();
+            bft.run(None, Some(consensus_sender), primary_sender.clone(), primary_receiver).await.unwrap();
+
+            let sync_callback = Arc::new(bft.clone());
+            sync.initialize(Some(Arc::downgrade(&sync_callback) as _)).unwrap();
+
+            Self {
+                ledger,
+                ledger_service,
+                storage,
+                sync,
+                bft,
+                primary_sender,
+                consensus_receiver,
+                _sync_callback: sync_callback,
+                _node_data_dir: node_data_dir,
+            }
+        }
+
+        /// Inserts the certificates into the storage, round by round.
+        fn insert_certificates(
+            &self,
+            rounds: &[Vec<BatchCertificate<CurrentNetwork>>],
+            transmissions: &HashMap<TransmissionID<CurrentNetwork>, Transmission<CurrentNetwork>>,
+        ) {
+            for certificate in rounds.iter().flatten() {
+                let transmissions =
+                    certificate.transmission_ids().iter().map(|id| (*id, transmissions[id].clone())).collect();
+                self.storage.insert_certificate(certificate.clone(), transmissions, Default::default()).unwrap();
+            }
+        }
+
+        /// Waits for the subdag that the BFT sends to consensus while it processes `add_certificate`.
+        ///
+        /// The BFT orders the subdag before it sends it. `add_certificate` does not complete before
+        /// [`Self::process_bft_subdag`] gets the subdag.
+        async fn next_consensus_subdag(
+            &mut self,
+            add_certificate: &mut (impl Future<Output = Result<()>> + Unpin),
+        ) -> ConsensusSubdag {
+            tokio::select! {
+                result = add_certificate => panic!("The BFT sent no subdag to consensus: {result:?}"),
+                message = self.consensus_receiver.rx_consensus_subdag.recv() => message.unwrap(),
+            }
+        }
+
+        /// Adds the certificate to the BFT, and panics if the BFT sends a subdag to consensus meanwhile.
+        ///
+        /// A BFT that sends a subdag waits for the answer, so `add_new_certificate` alone does not return then.
+        async fn add_certificate_without_commit(&mut self, certificate: BatchCertificate<CurrentNetwork>) {
+            let round = certificate.round();
+            tokio::select! {
+                result = self.bft.add_new_certificate(certificate) => result.unwrap(),
+                message = self.consensus_receiver.rx_consensus_subdag.recv() => {
+                    let (subdag, ..) = message.unwrap();
+                    panic!("A certificate of round {round} made the BFT commit round {}", subdag.anchor_round());
+                }
+            }
+        }
+
+        /// Adds the certificate to the BFT, and passes every subdag that the BFT sends to consensus meanwhile to
+        /// [`Self::process_bft_subdag`].
+        async fn add_certificate_with_consensus(&mut self, certificate: BatchCertificate<CurrentNetwork>) {
+            let bft = self.bft.clone();
+            let add_certificate = bft.add_new_certificate(certificate);
+            tokio::pin!(add_certificate);
+            loop {
+                tokio::select! {
+                    result = &mut add_certificate => break result.unwrap(),
+                    message = self.consensus_receiver.rx_consensus_subdag.recv() => {
+                        assert_eq!(self.process_bft_subdag(message.unwrap()).await.0, Ok(true));
+                    }
+                }
+            }
+        }
+
+        /// Tries to advance the ledger with a subdag from the BFT, and answers the BFT, as
+        /// `Consensus::process_bft_subdag` does.
+        ///
+        /// Returns the answer, and the answer of the workers for each transmission that they get back. The
+        /// message of an error is in place of the error.
+        async fn process_bft_subdag(
+            &self,
+            (subdag, transmissions, callback): ConsensusSubdag,
+        ) -> (Result<bool, String>, Vec<Result<bool, String>>) {
+            let ledger_service = self.ledger_service.clone();
+            let transmissions_ = transmissions.clone();
+            let result: Result<bool> = spawn_blocking!({
+                let ledger_update = ledger_service.begin_ledger_update()?;
+                let mut block = ledger_update.prepare_advance_to_next_quorum_block(subdag, transmissions_);
+                if let Ok(prepared_block) = block {
+                    block = ledger_update.check_next_block(prepared_block);
+                }
+                let block = match block {
+                    Ok(block) => block,
+                    Err(
+                        CheckBlockError::BlockAlreadyExists { .. }
+                        | CheckBlockError::InvalidHeight { .. }
+                        | CheckBlockError::InvalidRound { .. },
+                    ) => return Ok(false),
+                    Err(error) => return Err(error.into_anyhow()),
+                };
+                ledger_update.advance_to_next_block(&block)?;
+                Ok(true)
+            });
+
+            // Consensus returns the transmissions of a subdag that did not become a block to the workers. It logs
+            // the outcome and does not act on it.
+            let mut worker_answers = Vec::new();
+            if !matches!(result, Ok(true)) {
+                worker_answers.reserve(transmissions.len());
+                for (transmission_id, transmission) in transmissions {
+                    let (TransmissionID::Transaction(transaction_id, _), Transmission::Transaction(transaction)) =
+                        (transmission_id, transmission)
+                    else {
+                        panic!("Expected a transaction")
+                    };
+                    let worker_answer =
+                        self.primary_sender.send_unconfirmed_transaction(transaction_id, transaction).await;
+                    worker_answers.push(worker_answer.map_err(|error| format!("{error:#}")));
+                }
+            }
+
+            let answer = result.as_ref().map(|is_advanced| *is_advanced).map_err(|error| format!("{error:#}"));
+            callback.send(result).unwrap();
+            (answer, worker_answers)
+        }
+    }
+
+    /// Returns a transfer of public credits from the given account, with its ID and as a transmission.
+    async fn sample_transfer(
+        ledger: &CurrentLedger,
+        private_key: PrivateKey<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> (<CurrentNetwork as Network>::TransactionID, TransmissionID<CurrentNetwork>, Transmission<CurrentNetwork>)
+    {
+        let ledger = ledger.clone();
+        let mut rng = TestRng::from_seed(rng.random());
+        let transaction = spawn_blocking!({
+            let recipient = Address::try_from(private_key)?;
+            let inputs = [Value::from_str(&recipient.to_string())?, Value::from_str("1u64")?];
+            let transaction = ledger.vm().execute(
+                &private_key,
+                ("credits.aleo", "transfer_public"),
+                inputs.into_iter(),
+                None,
+                0,
+                None,
+                &mut rng,
+            )?;
+            Ok(transaction)
+        })
+        .unwrap();
+
+        let transaction_id = transaction.id();
+        let transaction = Data::Object(transaction);
+        let checksum = transaction.to_checksum::<CurrentNetwork>().unwrap();
+        (transaction_id, TransmissionID::Transaction(transaction_id, checksum), Transmission::Transaction(transaction))
+    }
+
+    /// Samples the certificates of rounds 1 to `num_rounds`, one of each validator in each round. A certificate
+    /// references every certificate of the previous round.
+    ///
+    /// `transmission_ids` gives the transmissions of a certificate, by its round and the index of its author.
+    fn sample_connected_certificates(
+        private_keys: &[PrivateKey<CurrentNetwork>],
+        committee_id: Field<CurrentNetwork>,
+        num_rounds: u64,
+        transmission_ids: &HashMap<(u64, usize), TransmissionID<CurrentNetwork>>,
+        rng: &mut TestRng,
+    ) -> Vec<Vec<BatchCertificate<CurrentNetwork>>> {
+        let mut rounds: Vec<Vec<BatchCertificate<CurrentNetwork>>> = Vec::with_capacity(num_rounds as usize);
+        for round in 1..=num_rounds {
+            let previous_certificate_ids: IndexSet<_> =
+                rounds.last().into_iter().flatten().map(|certificate| certificate.id()).collect();
+
+            let mut certificates = Vec::with_capacity(private_keys.len());
+            for (i, private_key) in private_keys.iter().enumerate() {
+                let batch_header = BatchHeader::new(
+                    private_key,
+                    round,
+                    now(),
+                    committee_id,
+                    transmission_ids.get(&(round, i)).into_iter().copied().collect(),
+                    previous_certificate_ids.clone(),
+                    rng,
+                )
+                .unwrap();
+
+                let mut signatures = IndexSet::with_capacity(private_keys.len() - 1);
+                for (j, signer) in private_keys.iter().enumerate() {
+                    if i != j {
+                        signatures.insert(signer.sign(&[batch_header.batch_id()], rng).unwrap());
+                    }
+                }
+                certificates.push(BatchCertificate::from(batch_header, signatures).unwrap());
+            }
+            rounds.push(certificates);
+        }
+        rounds
+    }
+
+    /// Returns the subdag of a quorum block.
+    fn block_subdag(block: &Block<CurrentNetwork>) -> &Subdag<CurrentNetwork> {
+        let Authority::Quorum(subdag) = block.authority() else { panic!("Expected a quorum block") };
+        subdag
+    }
+
+    /// Tests that the BFT builds the expected block after the ledger rejects a subdag that block sync made stale.
+    ///
+    /// The BFT orders the subdag of the round 4 leader while the ledger lacks the block of the round 2 leader.
+    /// Block sync adds that block before the subdag reaches the ledger update. The BFT orders the subdag again
+    /// when the next certificate of round 5 arrives.
+    #[tokio::test]
+    async fn test_bft_builds_block_after_sync_makes_subdag_stale() {
+        let rng = &mut TestRng::default();
+        let (genesis, private_keys) = sample_genesis(rng).await;
+
+        let mut reference = TestValidator::new(genesis.clone(), rng).await;
+        let mut validator = TestValidator::new(genesis, rng).await;
+
+        // Sample one transaction for the block of each leader.
+        let (first_transaction_id, first_id, first_transmission) =
+            sample_transfer(&reference.ledger, private_keys[0], rng).await;
+        let (second_transaction_id, second_id, second_transmission) =
+            sample_transfer(&reference.ledger, private_keys[1], rng).await;
+        let transmissions = HashMap::from([(first_id, first_transmission), (second_id, second_transmission)]);
+
+        let committee = reference.ledger.latest_committee().unwrap();
+        let rounds = sample_connected_certificates(
+            &private_keys,
+            committee.id(),
+            5,
+            &HashMap::from([((1, 0), first_id), ((3, 0), second_id)]),
+            rng,
+        );
+        let [round_5_first, round_5_second, round_5_third, round_5_fourth] = rounds[4].clone().try_into().unwrap();
+
+        // Build the reference blocks with a BFT that commits each leader in turn.
+        reference.insert_certificates(&rounds, &transmissions);
+        for certificate in rounds.iter().flatten() {
+            reference.add_certificate_with_consensus(certificate.clone()).await;
+        }
+        assert_eq!(reference.ledger_service.latest_block_height(), 2);
+        let first_block = reference.ledger_service.get_block(1).unwrap();
+        let second_block = reference.ledger_service.get_block(2).unwrap();
+        let first_subdag = block_subdag(&first_block);
+        let second_subdag = block_subdag(&second_block);
+        assert_eq!(first_subdag.anchor_round(), 2);
+        assert_eq!(second_subdag.anchor_round(), 4);
+        assert_eq!(first_block.transaction_ids().copied().collect::<Vec<_>>(), [first_transaction_id]);
+        assert_eq!(second_block.transaction_ids().copied().collect::<Vec<_>>(), [second_transaction_id]);
+
+        // Keep the round 2 leader certificate out of the DAG, so that the BFT does not commit round 2.
+        let round_2_leader = committee.get_leader(2).unwrap();
+        validator.insert_certificates(&rounds, &transmissions);
+        for certificate in rounds[..4].iter().flatten().chain([&round_5_first]) {
+            if certificate.round() != 2 || certificate.author() != round_2_leader {
+                validator.add_certificate_without_commit(certificate.clone()).await;
+            }
+        }
+
+        // The second certificate of round 5 makes the BFT commit round 4. Hold the subdag that the BFT ordered.
+        let bft = validator.bft.clone();
+        let stale_commit = bft.add_new_certificate(round_5_second);
+        tokio::pin!(stale_commit);
+        let (stale_subdag, stale_transmissions, stale_callback) =
+            validator.next_consensus_subdag(&mut stale_commit).await;
+        assert_eq!(validator.ledger_service.latest_block_height(), 0);
+        assert_eq!(stale_subdag.anchor_round(), 4);
+        // The subdag holds the certificates and the transmissions of both reference blocks.
+        let stale_certificate_ids: HashSet<_> = stale_subdag.certificate_ids().collect();
+        let reference_certificate_ids: HashSet<_> =
+            first_subdag.certificate_ids().chain(second_subdag.certificate_ids()).collect();
+        assert_eq!(stale_certificate_ids, reference_certificate_ids);
+        assert_eq!(stale_transmissions.keys().copied().collect::<HashSet<_>>(), HashSet::from([first_id, second_id]));
+
+        // Block sync adds the first reference block. The second one is the successor that it needs to do so.
+        validator.sync.sync_storage_with_block(first_block.clone(), true).await.unwrap();
+        validator.sync.sync_storage_with_block(second_block.clone(), true).await.unwrap();
+        assert_eq!(validator.ledger_service.latest_block_height(), 1);
+        assert_eq!(validator.bft.testing_only_latest_committed_round(), 2);
+
+        // snarkVM alone accepts a block that commits the certificates of the first block again.
+        let ledger = validator.ledger.clone();
+        let (subdag, transmissions_) = (stale_subdag.clone(), stale_transmissions.clone());
+        let duplicate_block = spawn_blocking!({
+            let rng = &mut TestRng::default();
+            let block = ledger.prepare_advance_to_next_quorum_block(subdag, transmissions_, rng)?;
+            ledger.check_next_block(&block, rng)?;
+            Ok(block)
+        })
+        .unwrap();
+        assert_eq!(duplicate_block.height(), 2);
+        let duplicate_certificate_ids: HashSet<_> = block_subdag(&duplicate_block).certificate_ids().collect();
+        assert!(first_subdag.certificate_ids().all(|id| duplicate_certificate_ids.contains(&id)));
+
+        // The ledger update rejects the stale subdag, and the BFT commits none of its certificates.
+        let (answer, worker_answers) =
+            validator.process_bft_subdag((stale_subdag, stale_transmissions, stale_callback)).await;
+        stale_commit.await.unwrap();
+        let error = answer.expect_err("A subdag with committed certificates must not become a block");
+        assert!(error.contains("is already in the ledger"), "Unexpected error: {error}");
+        assert_eq!(validator.ledger_service.latest_block_height(), 1);
+        assert_eq!(validator.bft.testing_only_latest_committed_round(), 2);
+        // The workers queue neither transaction: the ledger holds the first one, and the storage holds the second
+        // one for a certificate that is not committed.
+        assert_eq!(worker_answers, [Ok(false), Ok(false)]);
+        assert_eq!(validator.bft.num_unconfirmed_transmissions(), 0);
+        assert!(validator.ledger_service.contains_transmission(&first_id).unwrap());
+        assert!(!validator.ledger_service.contains_transmission(&second_id).unwrap());
+        assert!(validator.storage.get_transmission(second_id).is_some());
+
+        // The third certificate of round 5 makes the BFT commit round 4 again.
+        let retried_commit = bft.add_new_certificate(round_5_third);
+        tokio::pin!(retried_commit);
+        let (retried_subdag, retried_transmissions, retried_callback) =
+            validator.next_consensus_subdag(&mut retried_commit).await;
+        assert_eq!(&retried_subdag, second_subdag);
+        assert_eq!(retried_transmissions.keys().copied().collect::<Vec<_>>(), [second_id]);
+
+        let (answer, _) = validator.process_bft_subdag((retried_subdag, retried_transmissions, retried_callback)).await;
+        retried_commit.await.unwrap();
+        assert_eq!(answer, Ok(true));
+        assert_eq!(validator.ledger_service.latest_block_height(), 2);
+        assert_eq!(validator.bft.testing_only_latest_committed_round(), 4);
+
+        // The last certificate of round 5 starts no further commit.
+        validator.add_certificate_without_commit(round_5_fourth).await;
+
+        // Each transaction is in exactly one block, and the workers hold none.
+        for (height, reference_block) in [(1, &first_block), (2, &second_block)] {
+            let block = validator.ledger_service.get_block(height).unwrap();
+            assert_eq!(block.hash(), reference_block.hash());
+            assert_eq!(
+                block.transaction_ids().collect::<Vec<_>>(),
+                reference_block.transaction_ids().collect::<Vec<_>>()
+            );
+            assert!(block.aborted_transaction_ids().is_empty());
+        }
+        assert_eq!(validator.bft.num_unconfirmed_transmissions(), 0);
+    }
+
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn test_pending_certificates() -> anyhow::Result<()> {
@@ -2149,5 +2560,229 @@ mod tests {
         assert_eq!(honest_receiver.await?, valid_certificate);
 
         Ok(())
+    }
+
+    /// Tests of the certificate requests under the `shuttle` scheduler; see `snarkos_utilities::locks`.
+    /// Run them with `cargo shuttle-test -p snarkos-node-bft --lib shuttle_tests`.
+    ///
+    /// The clock is the one of `snarkos_utilities::time`: it moves only when no task can run, so
+    /// tasks that wait for the same instant run in many orders.
+    ///
+    /// Hazard: the gateway of these tests has no connection, so a request that it must send fails
+    /// with "failed to send request". A test that needs a request to wait puts earlier requests
+    /// into the pending queue first: one to the same peer, or one to each of enough validators.
+    /// An earlier request expires after `CALLBACK_EXPIRATION_IN_SECS`, and the later one is then
+    /// sent.
+    #[cfg(shuttle)]
+    mod shuttle_tests {
+        use super::*;
+        use snarkos_utilities::{
+            shuttle_test::{assert_occurred, check_async},
+            time::sleep,
+        };
+        use snarkvm::ledger::committee::Committee;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// The number of task orders that each test runs with each scheduler.
+        const ITERATIONS: usize = 1000;
+
+        /// The peer that the tests request the certificate from.
+        const PEER_IP: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 1234);
+
+        /// Returns a committee, and a certificate of round 1 that its members signed.
+        fn sample_committee_and_certificate() -> (Committee<CurrentNetwork>, BatchCertificate<CurrentNetwork>) {
+            let rng = &mut TestRng::default();
+            let (committee, private_keys) =
+                snarkvm::ledger::committee::test_helpers::sample_committee_and_keys_for_round(0, 5, rng);
+            let batch_header =
+                BatchHeader::new(&private_keys[0], 1, now(), committee.id(), Default::default(), IndexSet::new(), rng)
+                    .unwrap();
+            let signatures =
+                private_keys.iter().skip(1).map(|key| key.sign(&[batch_header.batch_id()], rng).unwrap()).collect();
+            (committee, BatchCertificate::from(batch_header, signatures).unwrap())
+        }
+
+        /// Returns a sync module that has no peers and no certificates.
+        fn new_sync(committee: Committee<CurrentNetwork>) -> Sync<CurrentNetwork> {
+            let ledger = Arc::new(MockLedgerService::new(committee));
+            let max_gc_rounds = BatchHeader::<CurrentNetwork>::MAX_GC_ROUNDS as u64;
+            let storage = Storage::new(ledger.clone(), Arc::new(BFTMemoryService::new()), max_gc_rounds).unwrap();
+            let account = Account::new(&mut TestRng::default()).unwrap();
+            let node_data_dir = NodeDataDir::new_test(None);
+            let gateway =
+                Gateway::new(account, storage.clone(), ledger.clone(), None, &[], false, node_data_dir, None).unwrap();
+            let block_sync = Arc::new(BlockSync::new(ledger.clone(), ConnectionMode::Gateway));
+            Sync::new(gateway, storage, ledger, block_sync)
+        }
+
+        /// Puts a request for `certificate_id` that was sent to `peer_ip` into the pending queue,
+        /// and returns the receiver of its callback.
+        fn insert_sent_request(
+            sync: &Sync<CurrentNetwork>,
+            certificate_id: Field<CurrentNetwork>,
+            peer_ip: SocketAddr,
+        ) -> oneshot::Receiver<BatchCertificate<CurrentNetwork>> {
+            let (sender, receiver) = oneshot::channel();
+            sync.pending.insert(certificate_id, peer_ip, Some((sender, true)));
+            receiver
+        }
+
+        /// The response to a certificate request arrives at the instant at which the request times
+        /// out. The request fails or succeeds, depending on which of the two tasks runs first. The
+        /// response clears the pending request in both cases, and it reaches the earlier request.
+        #[test]
+        fn response_arrives_at_the_fetch_timeout() {
+            static NUM_FETCHED: AtomicUsize = AtomicUsize::new(0);
+            static NUM_TIMED_OUT: AtomicUsize = AtomicUsize::new(0);
+
+            let (committee, certificate) = sample_committee_and_certificate();
+            check_async(ITERATIONS, move || {
+                let (sync, certificate) = (new_sync(committee.clone()), certificate.clone());
+                async move {
+                    let earlier_request = insert_sent_request(&sync, certificate.id(), PEER_IP);
+
+                    let request = {
+                        let (sync, certificate_id) = (sync.clone(), certificate.id());
+                        tokio::spawn(async move { sync.send_certificate_request(PEER_IP, certificate_id).await })
+                    };
+                    let response = {
+                        let (sync, certificate) = (sync.clone(), certificate.clone());
+                        tokio::spawn(async move {
+                            sleep(MAX_FETCH_TIMEOUT).await;
+                            sync.finish_certificate_request(PEER_IP, certificate.into());
+                        })
+                    };
+
+                    let fetched = request.await.unwrap();
+                    response.await.unwrap();
+                    match fetched {
+                        Ok(fetched) => {
+                            assert_eq!(fetched, certificate);
+                            NUM_FETCHED.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(error) => {
+                            assert!(format!("{error:#}").contains("(timeout)"), "{error:#}");
+                            NUM_TIMED_OUT.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    assert_eq!(earlier_request.await.unwrap(), certificate);
+                    assert!(!sync.pending.contains(certificate.id()));
+                }
+            });
+
+            // Both orders must occur, or the test does not cover the race.
+            assert_occurred(NUM_FETCHED.load(Ordering::Relaxed), "the response never came first");
+            assert_occurred(NUM_TIMED_OUT.load(Ordering::Relaxed), "the timeout never came first");
+        }
+
+        /// A second request for a certificate starts at the instant at which the response to the
+        /// first one arrives. The second request must not wait for a response that no peer will
+        /// send: it gets the response of the first request, or it sends a request of its own.
+        #[test]
+        fn request_starts_as_the_response_arrives() {
+            static NUM_FETCHED: AtomicUsize = AtomicUsize::new(0);
+            static NUM_SENT: AtomicUsize = AtomicUsize::new(0);
+
+            let (committee, certificate) = sample_committee_and_certificate();
+            check_async(ITERATIONS, move || {
+                let (sync, certificate) = (new_sync(committee.clone()), certificate.clone());
+                async move {
+                    let first_request = insert_sent_request(&sync, certificate.id(), PEER_IP);
+
+                    let second_request = {
+                        let (sync, certificate_id) = (sync.clone(), certificate.id());
+                        tokio::spawn(async move {
+                            sleep(Duration::from_secs(1)).await;
+                            sync.send_certificate_request(PEER_IP, certificate_id).await
+                        })
+                    };
+                    let response = {
+                        let (sync, certificate) = (sync.clone(), certificate.clone());
+                        tokio::spawn(async move {
+                            sleep(Duration::from_secs(1)).await;
+                            sync.finish_certificate_request(PEER_IP, certificate.into());
+                        })
+                    };
+
+                    let fetched = second_request.await.unwrap();
+                    response.await.unwrap();
+                    assert_eq!(first_request.await.unwrap(), certificate);
+                    match fetched {
+                        Ok(fetched) => {
+                            assert_eq!(fetched, certificate);
+                            NUM_FETCHED.fetch_add(1, Ordering::Relaxed);
+                        }
+                        // The request came after the response, and the gateway has no connection.
+                        Err(error) if format!("{error:#}").contains("failed to send request") => {
+                            NUM_SENT.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(error) => panic!("the second request sent nothing and got no response: {error:#}"),
+                    }
+                }
+            });
+
+            // Both orders must occur, or the test does not cover the race.
+            assert_occurred(NUM_FETCHED.load(Ordering::Relaxed), "the second request never came first");
+            assert_occurred(NUM_SENT.load(Ordering::Relaxed), "the response never came first");
+        }
+
+        /// Requests to enough peers are pending, so a request to one more peer checks the stake
+        /// of those peers, while the pending queue is locked. The response to one of the pending
+        /// requests arrives at the same instant. The request finds enough stake, sends nothing and
+        /// gets that response, or it comes after the response and sends a request of its own.
+        #[test]
+        fn request_checks_the_stake_of_the_sent_peers() {
+            static NUM_FETCHED: AtomicUsize = AtomicUsize::new(0);
+            static NUM_SENT: AtomicUsize = AtomicUsize::new(0);
+
+            let (committee, certificate) = sample_committee_and_certificate();
+            check_async(ITERATIONS, move || {
+                let (sync, certificate) = (new_sync(committee.clone()), certificate.clone());
+                let validators: Vec<_> = committee.members().keys().copied().take(2).collect();
+                async move {
+                    // Two connected validators have the request, which is the number of redundant requests.
+                    let sent_peers =
+                        [SocketAddr::from(([127, 0, 0, 1], 5001)), SocketAddr::from(([127, 0, 0, 1], 5002))];
+                    let mut sent_requests = Vec::new();
+                    for (peer_ip, address) in sent_peers.into_iter().zip(validators) {
+                        sync.gateway.insert_connected_peer(peer_ip, peer_ip, address);
+                        sent_requests.push(insert_sent_request(&sync, certificate.id(), peer_ip));
+                    }
+
+                    let request = {
+                        let (sync, certificate_id) = (sync.clone(), certificate.id());
+                        tokio::spawn(async move { sync.send_certificate_request(PEER_IP, certificate_id).await })
+                    };
+                    let response = {
+                        let (sync, certificate) = (sync.clone(), certificate.clone());
+                        tokio::spawn(async move {
+                            sync.finish_certificate_request(sent_peers[0], certificate.into());
+                        })
+                    };
+
+                    let fetched = request.await.unwrap();
+                    response.await.unwrap();
+                    for sent_request in sent_requests {
+                        assert_eq!(sent_request.await.unwrap(), certificate);
+                    }
+                    match fetched {
+                        Ok(fetched) => {
+                            assert_eq!(fetched, certificate);
+                            assert!(!sync.pending.contains(certificate.id()));
+                            NUM_FETCHED.fetch_add(1, Ordering::Relaxed);
+                        }
+                        // The request came after the response, and the gateway cannot reach its peer.
+                        Err(error) if format!("{error:#}").contains("failed to send request") => {
+                            NUM_SENT.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(error) => panic!("the request sent nothing and got no response: {error:#}"),
+                    }
+                }
+            });
+
+            // Both orders must occur, or the test does not cover the race.
+            assert_occurred(NUM_FETCHED.load(Ordering::Relaxed), "the request never came first");
+            assert_occurred(NUM_SENT.load(Ordering::Relaxed), "the response never came first");
+        }
     }
 }
