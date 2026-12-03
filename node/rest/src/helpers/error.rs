@@ -41,12 +41,8 @@ pub mod codes {
     pub const ALREADY_ABORTED: &str = "already_aborted";
     /// 422: the transaction failed verification.
     pub const INVALID_TRANSACTION: &str = "invalid_transaction";
-    /// 422: the transaction is a standalone fee transaction, which is never admitted.
-    pub const FEE_TRANSACTION: &str = "fee_transaction";
     /// 429: too many verifications are in progress on this node.
     pub const VERIFICATION_BUSY: &str = "verification_busy";
-    /// 429: this client relayed the transaction ID recently. Retry after `Retry-After`.
-    pub const RELAY_COOLDOWN: &str = "relay_cooldown";
     /// 503: the node is syncing and cannot verify against the latest state.
     pub const NODE_SYNCING: &str = "node_syncing";
     /// 503: the memory pool is full. Retry after `Retry-After`.

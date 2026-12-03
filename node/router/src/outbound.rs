@@ -42,7 +42,7 @@ pub trait Outbound<N: Network> {
     /// validators first, even to peers this node sent it to before. Returns one receiver per peer the
     /// message was queued for; each receives the result of that peer's write.
     fn propagate_submission(&self, message: Message<N>) -> Vec<oneshot::Receiver<io::Result<()>>> {
-        let mut connected_peers = self.router().filter_connected_peers(|_| true);
+        let mut connected_peers = self.router().get_connected_peers();
         connected_peers.sort_by_key(|peer| !peer.node_type.is_validator());
         connected_peers
             .into_iter()

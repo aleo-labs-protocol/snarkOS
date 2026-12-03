@@ -142,9 +142,6 @@ const BLOCK_CACHE_SIZE: usize = 128;
 /// Recently requested blocks, serialized, with their heights.
 type BlockCache<N> = LruCache<<N as Network>::BlockHash, (u32, ErasedJson)>;
 
-/// When a client last started relaying each recently submitted transaction ID.
-type RecentRelays<N> = LruCache<<N as Network>::TransactionID, std::time::Instant>;
-
 /// Permits that keep a REST verification in a type's queue and in a concurrent slot.
 ///
 /// Move the slot into the blocking task that performs the verification, so the permits are
@@ -197,12 +194,15 @@ impl VerificationLane {
 
     /// Takes a place in this lane's queue without waiting, or rejects when the queue is already full.
     pub(crate) fn reserve(&self) -> Result<QueuedVerification, RestError> {
-        let queued = self.queued.clone().try_acquire_owned().map_err(|_| {
-            RestError::too_many_requests(anyhow::anyhow!("Too many verifications in progress"))
-                .with_code(codes::VERIFICATION_BUSY)
-        })?;
+        let queued = self.queued.clone().try_acquire_owned().map_err(|_| verification_busy())?;
         Ok(QueuedVerification { queued, concurrent: self.concurrent.clone() })
     }
+}
+
+/// The error for a verification that finds its lane full.
+fn verification_busy() -> RestError {
+    RestError::too_many_requests(anyhow::anyhow!("Too many verifications in progress"))
+        .with_code(codes::VERIFICATION_BUSY)
 }
 
 /// A place in a verification lane's queue, held while a verification waits to start.
@@ -215,10 +215,7 @@ pub(crate) struct QueuedVerification {
 impl QueuedVerification {
     /// Waits for a concurrent slot in the lane, keeping the place in its queue.
     pub(crate) async fn start(self) -> Result<VerificationSlot, RestError> {
-        let concurrent = self.concurrent.acquire_owned().await.map_err(|_| {
-            RestError::too_many_requests(anyhow::anyhow!("Too many verifications in progress"))
-                .with_code(codes::VERIFICATION_BUSY)
-        })?;
+        let concurrent = self.concurrent.acquire_owned().await.map_err(|_| verification_busy())?;
         Ok(VerificationSlot { _queued: self.queued, _concurrent: concurrent })
     }
 }
@@ -272,8 +269,6 @@ pub struct Rest<N: Network, C: ConsensusStorage<N>, R: Routing<N>> {
     verification_slots: Arc<VerificationSlots>,
     /// A cache containing recently requested blocks.
     block_cache: Arc<Mutex<BlockCache<N>>>,
-    /// When this client last started relaying each recently submitted transaction ID.
-    recent_relays: Arc<Mutex<RecentRelays<N>>>,
     /// The latest `programs/summary` body, shared by all route prefixes.
     programs_summary: Arc<ProgramsSummaryCache>,
     /// The upstream for the routes of the removed `history` feature, if `--history-compat-mode` is set.
@@ -315,7 +310,6 @@ impl<N: Network, C: 'static + ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> 
             handles: Default::default(),
             verification_slots: Arc::new(VerificationSlots::new(rest_verification_limits)),
             block_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(BLOCK_CACHE_SIZE).unwrap()))),
-            recent_relays: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(routes::RECENT_RELAYS).unwrap()))),
             programs_summary: Default::default(),
             history_compat,
         };
@@ -924,7 +918,6 @@ mod route_tests {
                 num_verifying_solutions: 1,
             })),
             block_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(BLOCK_CACHE_SIZE).unwrap()))),
-            recent_relays: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(routes::RECENT_RELAYS).unwrap()))),
             programs_summary: Default::default(),
             history_compat: None,
         }
@@ -1687,6 +1680,23 @@ mod route_tests {
         Transaction::from_execution(execution, None).unwrap()
     }
 
+    /// Returns the transitions of a genesis execution under a global state root that the ledger does not contain.
+    fn sample_transaction_with_unknown_state_root() -> Transaction<CurrentNetwork> {
+        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let execution = genesis
+            .transactions()
+            .iter()
+            .find_map(|confirmed| match confirmed.transaction() {
+                Transaction::Execute(_, _, execution, _) => Some(execution.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let state_root = Field::<CurrentNetwork>::from_u64(1).into();
+        let execution =
+            Execution::from(execution.transitions().cloned(), state_root, execution.proof().cloned()).unwrap();
+        Transaction::from_execution(execution, None).unwrap()
+    }
+
     #[tokio::test]
     async fn broadcasting_an_accepted_transaction_is_an_idempotent_success() {
         let rest = sample_rest().await;
@@ -1722,20 +1732,7 @@ mod route_tests {
     #[tokio::test]
     async fn broadcasting_waits_for_an_unknown_state_root_then_verifies() {
         let rest = sample_rest().await;
-        let genesis = sample_genesis_block::<CurrentNetwork>();
-        let execution = genesis
-            .transactions()
-            .iter()
-            .find_map(|confirmed| match confirmed.transaction() {
-                Transaction::Execute(_, _, execution, _) => Some(execution.clone()),
-                _ => None,
-            })
-            .unwrap();
-        // The same transitions under a global state root that the ledger does not contain.
-        let state_root = Field::<CurrentNetwork>::from_u64(1).into();
-        let execution =
-            Execution::from(execution.transitions().cloned(), state_root, execution.proof().cloned()).unwrap();
-        let transaction = Transaction::from_execution(execution, None).unwrap();
+        let transaction = sample_transaction_with_unknown_state_root();
 
         let start = std::time::Instant::now();
         let (status, _, body) = broadcast(&rest, "", serde_json::to_string(&transaction).unwrap()).await;
@@ -1747,20 +1744,7 @@ mod route_tests {
     #[tokio::test]
     async fn a_broadcast_takes_a_place_in_the_verification_queue_before_it_waits_for_a_state_root() {
         let rest = sample_rest().await;
-        let genesis = sample_genesis_block::<CurrentNetwork>();
-        let execution = genesis
-            .transactions()
-            .iter()
-            .find_map(|confirmed| match confirmed.transaction() {
-                Transaction::Execute(_, _, execution, _) => Some(execution.clone()),
-                _ => None,
-            })
-            .unwrap();
-        // A global state root that the ledger does not contain, so the broadcast would wait for it.
-        let state_root = Field::<CurrentNetwork>::from_u64(1).into();
-        let execution =
-            Execution::from(execution.transitions().cloned(), state_root, execution.proof().cloned()).unwrap();
-        let transaction = Transaction::from_execution(execution, None).unwrap();
+        let transaction = sample_transaction_with_unknown_state_root();
 
         // Fill the queue of the execution lane.
         let queued = rest.verification_slots.executions.queued.available_permits();
@@ -1960,38 +1944,6 @@ mod route_tests {
         // A write that never finishes.
         let (_pending, pending_rx) = oneshot::channel();
         assert!(!routes::any_write_succeeds(vec![pending_rx], timeout).await);
-    }
-
-    #[tokio::test]
-    async fn a_client_relays_a_transaction_id_at_most_once_per_cooldown() {
-        use snarkvm::prelude::{Address, Literal, U64, Value};
-
-        let (ledger, private_key) = funded_ledger().await;
-        let rest = sample_rest_with(ledger.clone()).await;
-        let transaction = tokio::task::spawn_blocking(move || {
-            let rng = &mut TestRng::default();
-            let recipient = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap();
-            let inputs = [Value::from(Literal::Address(recipient)), Value::from(Literal::U64(U64::new(1)))];
-            let locator = ("credits.aleo", "transfer_public");
-            ledger.vm().execute(&private_key, locator, inputs.into_iter(), None, 0, None, rng).unwrap()
-        })
-        .await
-        .expect("the ledger task panicked");
-        let body = serde_json::to_string(&transaction).unwrap();
-
-        // This client has no peer, so its relay fails. A failed relay is forgotten, so a retry relays again.
-        for _ in 0..2 {
-            let (status, _, response) = broadcast(&rest, "", body.clone()).await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{response}");
-            assert_eq!(error_code(&response).as_deref(), Some(codes::NO_PEERS), "{response}");
-        }
-
-        // Within the cooldown of a relay of this transaction ID, a resubmission is not relayed.
-        rest.recent_relays.lock().put(transaction.id(), std::time::Instant::now());
-        let (status, headers, response) = broadcast(&rest, "", body).await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{response}");
-        assert_eq!(error_code(&response).as_deref(), Some(codes::RELAY_COOLDOWN), "{response}");
-        assert!(headers.get("retry-after").is_some());
     }
 
     #[tokio::test]

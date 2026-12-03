@@ -104,8 +104,6 @@ pub enum TransactionAdmission {
     AlreadyQueued,
     /// A transaction with this ID is in the ledger, as accepted, rejected or aborted.
     InLedger,
-    /// The transaction is a standalone fee transaction, which is never queued.
-    FeeTransaction,
     /// The memory pool is full, and the transaction's priority fee is too low to evict another.
     PoolFull,
 }
@@ -539,9 +537,6 @@ impl<N: Network> Consensus<N> {
             TransactionAdmission::InLedger => {
                 bail!("Transaction '{}' exists in the ledger (skipping)", fmt_id(transaction_id))
             }
-            TransactionAdmission::FeeTransaction => {
-                bail!("Transaction '{}' is a fee transaction (skipping)", fmt_id(transaction_id))
-            }
             TransactionAdmission::PoolFull => bail!("The memory pool is full"),
         }
     }
@@ -608,7 +603,7 @@ impl<N: Network> Consensus<N> {
         if transaction.is_fee() {
             #[cfg(feature = "metrics")]
             metrics::record_mempool_transaction(kind, "rejected_fee_transaction");
-            return Ok(Some(TransactionAdmission::FeeTransaction));
+            bail!("Transaction '{}' is a fee transaction (skipping)", fmt_id(transaction_id));
         }
         // Check if the transaction was recently seen.
         if via == Via::Gossip && self.seen_transactions.lock().put(transaction_id, ()).is_some() {
