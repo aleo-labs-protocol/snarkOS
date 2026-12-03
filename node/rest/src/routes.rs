@@ -319,6 +319,15 @@ pub(crate) const RESEND_COOLDOWN: Duration = Duration::from_secs(10);
 /// The number of transactions whose last relay a client remembers.
 pub(crate) const RECENT_RELAYS: usize = 1 << 12;
 
+/// A client's relay of a submitted transaction's bytes.
+#[derive(Clone, Debug)]
+pub(crate) enum Relay {
+    /// The relay runs; the receiver gets whether a write succeeded.
+    Pending(tokio::sync::watch::Receiver<Option<bool>>),
+    /// A write succeeded at this time.
+    Written(std::time::Instant),
+}
+
 /// Returns `true` once one of the writes succeeds, or `false` if every write fails or `timeout` passes first.
 pub(crate) async fn any_write_succeeds(
     writes: Vec<tokio::sync::oneshot::Receiver<std::io::Result<()>>>,
@@ -1766,15 +1775,16 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         };
 
         // Prepare the unconfirmed transaction message, reusing the serialized bytes.
-        let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
-            transaction_id: tx_id,
-            transaction: Data::Buffer(bytes.into()),
-        });
+        let data = Data::<Transaction<N>>::Buffer(bytes.into());
 
         let admission = match &self.consensus {
             // A validator admits the transaction to its memory pool, and relays it once its BFT worker has checked it
             // in full. The callback holds only the router: the memory pool that keeps it belongs to this node.
             Some(consensus) => {
+                let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
+                    transaction_id: tx_id,
+                    transaction: data,
+                });
                 let router = self.routing.router().clone();
                 let on_verified = move || {
                     router.propagate(message, &[]);
@@ -1805,22 +1815,62 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                     }
                 }
             }
-            // A client relays the transaction, and must write it to at least one peer. It does not send a
-            // transaction it relayed within `RESEND_COOLDOWN` again.
+            // A client relays the transaction, and must write it to at least one peer. The same bytes, submitted
+            // again while that relay runs or within `RESEND_COOLDOWN` of its success, share its result and are not
+            // sent again. The transaction ID does not commit to the proofs, so the relay is keyed by the bytes too.
             None => {
-                let relayed_recently =
-                    self.recent_relays.lock().get(&tx_id).is_some_and(|relayed| relayed.elapsed() < RESEND_COOLDOWN);
-                if !relayed_recently {
-                    let writes = self.routing.propagate_submission(message);
-                    if !any_write_succeeds(writes, RELAY_WRITE_TIMEOUT).await {
-                        return Err(RestError::service_unavailable(anyhow!(
-                            "Transaction '{tx_id}' is valid, but this node could not send it to any peer"
-                        ))
-                        .with_code(codes::NO_PEERS));
+                let key = (tx_id, data.to_checksum::<N>()?);
+                let role = {
+                    let mut relays = self.recent_relays.lock();
+                    match relays.get(&key) {
+                        Some(Relay::Written(written)) if written.elapsed() < RESEND_COOLDOWN => None,
+                        Some(Relay::Pending(result)) => Some(Err(result.clone())),
+                        _ => {
+                            let (result, receiver) = tokio::sync::watch::channel(None);
+                            relays.put(key, Relay::Pending(receiver));
+                            Some(Ok(result))
+                        }
                     }
-                    self.recent_relays.lock().put(tx_id, std::time::Instant::now());
-                    #[cfg(feature = "metrics")]
-                    metrics::increment_counter_1(metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED, "site", "rest");
+                };
+                let written = match role {
+                    // A relay of these bytes succeeded within the cooldown.
+                    None => true,
+                    // Another request relays these bytes; wait for its result.
+                    Some(Err(mut result)) => {
+                        result.wait_for(Option::is_some).await.map(|written| *written == Some(true)).unwrap_or(false)
+                    }
+                    // This request relays the bytes.
+                    Some(Ok(result)) => {
+                        let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
+                            transaction_id: tx_id,
+                            transaction: data,
+                        });
+                        let written =
+                            any_write_succeeds(self.routing.propagate_submission(message), RELAY_WRITE_TIMEOUT).await;
+                        {
+                            let mut relays = self.recent_relays.lock();
+                            match written {
+                                true => relays.put(key, Relay::Written(std::time::Instant::now())),
+                                false => relays.pop(&key),
+                            };
+                        }
+                        result.send_replace(Some(written));
+                        #[cfg(feature = "metrics")]
+                        if written {
+                            metrics::increment_counter_1(
+                                metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED,
+                                "site",
+                                "rest",
+                            );
+                        }
+                        written
+                    }
+                };
+                if !written {
+                    return Err(RestError::service_unavailable(anyhow!(
+                        "Transaction '{tx_id}' is valid, but this node could not send it to any peer"
+                    ))
+                    .with_code(codes::NO_PEERS));
                 }
                 ADMISSION_RELAYED
             }
