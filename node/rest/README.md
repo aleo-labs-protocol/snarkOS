@@ -21,7 +21,7 @@ A 2xx means that this node took custody of the transaction. The `x-snarkos-admis
 |---|---|---|
 | `mempool` | validator | The transaction is in this node's memory pool. The node relays it once its BFT worker has checked it in full. |
 | `already_queued` | validator | The transaction was already in this node's memory pool, or on its way to a batch. |
-| `relayed` | client | The node wrote the transaction to at least one peer, validators first. It does not send a resubmission within 10 s again. |
+| `relayed` | client | The node wrote the transaction to at least one peer, validators first. |
 | `in_ledger` | any | A block already accepted the transaction. The node did nothing. |
 
 A 2xx does not promise that a block will include the transaction. A validator can still drop it, for example when its memory pool fills.
@@ -32,10 +32,10 @@ An error carries a `code` in its JSON body:
 |---|---|---|---|
 | 400 | `malformed_body`, `too_large` | The body is not a transaction, or the transaction is too large. | Fix the request. |
 | 409 | `already_rejected`, `already_aborted` | A block rejected or aborted the transaction. A rejected transaction paid its fee. | Do not resend it. |
-| 422 | `invalid_transaction` | The fee is invalid, or a transaction without a fee failed the full check, or this validator's BFT worker recently rejected the same bytes. It is also the answer when this node still does not know the transaction's global state root after waiting 5 s. | Do not resend it unchanged. |
+| 422 | `invalid_transaction` | The fee is invalid, or a transaction without a fee failed the full check. It is also the answer when this node still does not know the transaction's global state root after waiting 5 s. | Do not resend it unchanged. |
 | 422 | `fee_transaction` | The transaction is a fee transaction alone. | Do not resend it. |
 | 429 | `verification_busy` | Too many broadcasts wait for a check on this node. | Retry later. |
-| 429 | `relay_cooldown` | This client relayed other bytes with the same transaction ID within the last 10 s. The ID does not commit to the proofs. | Retry after `Retry-After`. |
+| 429 | `relay_cooldown` | This client relayed the transaction ID within the last 10 s. A client relays an ID at most once per 10 s, whatever the bytes, because the ID does not commit to the proofs. | Retry after `Retry-After`. |
 | 429 | none | The per-IP rate limit. | Retry after `Retry-After`. |
 | 503 | `pool_full` | The memory pool is full, and the priority fee is too low to evict another transaction. | Retry after `Retry-After`, or resubmit with a higher priority fee. |
 | 503 | `no_peers` | This client could not send the transaction to any peer. | Retry later, or use another node. |

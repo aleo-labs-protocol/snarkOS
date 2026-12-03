@@ -45,7 +45,7 @@ pub mod codes {
     pub const FEE_TRANSACTION: &str = "fee_transaction";
     /// 429: too many verifications are in progress on this node.
     pub const VERIFICATION_BUSY: &str = "verification_busy";
-    /// 429: this client relayed other bytes with the same transaction ID recently. Retry after `Retry-After`.
+    /// 429: this client relayed the transaction ID recently. Retry after `Retry-After`.
     pub const RELAY_COOLDOWN: &str = "relay_cooldown";
     /// 503: the node is syncing and cannot verify against the latest state.
     pub const NODE_SYNCING: &str = "node_syncing";

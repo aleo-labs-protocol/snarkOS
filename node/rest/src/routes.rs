@@ -314,31 +314,10 @@ const STATE_ROOT_POLL: Duration = Duration::from_millis(250);
 
 /// How long a client waits for one peer's write of a submitted transaction to succeed.
 const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a client answers a resubmission of a transaction it relayed without sending it again.
+/// How long a client waits before it relays the same transaction ID again.
 pub(crate) const RESEND_COOLDOWN: Duration = Duration::from_secs(10);
-/// The number of transactions whose last relay a client remembers.
+/// The number of transaction IDs whose last relay a client remembers.
 pub(crate) const RECENT_RELAYS: usize = 1 << 12;
-
-/// What a client's broadcast does about relaying a transaction.
-enum RelayRole {
-    /// The same bytes were written to a peer within `RESEND_COOLDOWN`.
-    Written,
-    /// Another request relays the same bytes; wait for its result.
-    Wait(tokio::sync::watch::Receiver<Option<bool>>),
-    /// Relay the bytes, and send the result to requests that wait for it.
-    Send(tokio::sync::watch::Sender<Option<bool>>),
-    /// Other bytes with the same transaction ID were relayed recently, or are being relayed; retry after this long.
-    Busy(Duration),
-}
-
-/// A client's relay of a submitted transaction's bytes.
-#[derive(Clone, Debug)]
-pub(crate) enum Relay {
-    /// The relay runs; the receiver gets whether a write succeeded.
-    Pending(tokio::sync::watch::Receiver<Option<bool>>),
-    /// A write succeeded at this time.
-    Written(std::time::Instant),
-}
 
 /// Returns `true` once one of the writes succeeds, or `false` if every write fails or `timeout` passes first.
 pub(crate) async fn any_write_succeeds(
@@ -1646,7 +1625,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// |------------------|-----------|----------------------------------------------------------|
     /// | `mempool`        | validator | inserted in this node's memory pool; relayed once its BFT worker has checked it |
     /// | `already_queued` | validator | already in this node's memory pool, or on its way to a batch |
-    /// | `relayed`        | client    | written to at least one peer, validators first; a resubmission within `RESEND_COOLDOWN` is not sent again |
+    /// | `relayed`        | client    | written to at least one peer, validators first                |
     /// | `in_ledger`      | any       | already accepted in a block; nothing was done            |
     ///
     /// With `check_transaction=true`, a node outside sync leniency answers 203 instead of 200, because it
@@ -1827,76 +1806,50 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                     }
                 }
             }
-            // A client relays the transaction, and must write it to at least one peer. The same bytes, submitted
-            // again while that relay runs or within `RESEND_COOLDOWN` of its success, share its result and are not
-            // sent again. The transaction ID does not commit to the proofs, so other bytes with the same ID are not
-            // relayed in that time.
+            // A client relays the transaction, and must write it to at least one peer. It relays a transaction ID at
+            // most once per `RESEND_COOLDOWN`, whatever the bytes: the ID does not commit to the proofs.
             None => {
-                let checksum = data.to_checksum::<N>()?;
-                let role = {
+                let started = {
                     let mut relays = self.recent_relays.lock();
                     match relays.get(&tx_id) {
-                        Some((relayed, Relay::Written(written))) if written.elapsed() < RESEND_COOLDOWN => {
-                            match *relayed == checksum {
-                                true => RelayRole::Written,
-                                false => RelayRole::Busy(RESEND_COOLDOWN.saturating_sub(written.elapsed())),
-                            }
+                        Some(started) if started.elapsed() < RESEND_COOLDOWN => {
+                            Err(RESEND_COOLDOWN.saturating_sub(started.elapsed()))
                         }
-                        Some((relayed, Relay::Pending(result))) => match *relayed == checksum {
-                            true => RelayRole::Wait(result.clone()),
-                            false => RelayRole::Busy(RESEND_COOLDOWN),
-                        },
                         _ => {
-                            let (result, receiver) = tokio::sync::watch::channel(None);
-                            relays.put(tx_id, (checksum, Relay::Pending(receiver)));
-                            RelayRole::Send(result)
+                            let started = std::time::Instant::now();
+                            relays.put(tx_id, started);
+                            Ok(started)
                         }
                     }
                 };
-                let written = match role {
-                    RelayRole::Written => true,
-                    RelayRole::Busy(retry_after) => {
+                let started = match started {
+                    Ok(started) => started,
+                    Err(retry_after) => {
                         return Err(RestError::too_many_requests(anyhow!(
-                            "This node relayed other bytes for transaction '{tx_id}' recently"
+                            "This node relayed transaction '{tx_id}' within the last {} s",
+                            RESEND_COOLDOWN.as_secs()
                         ))
                         .with_code(codes::RELAY_COOLDOWN)
                         .with_retry_after(retry_after.max(Duration::from_secs(1))));
                     }
-                    RelayRole::Wait(mut result) => {
-                        result.wait_for(Option::is_some).await.map(|written| *written == Some(true)).unwrap_or(false)
-                    }
-                    RelayRole::Send(result) => {
-                        let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
-                            transaction_id: tx_id,
-                            transaction: data,
-                        });
-                        let written =
-                            any_write_succeeds(self.routing.propagate_submission(message), RELAY_WRITE_TIMEOUT).await;
-                        {
-                            let mut relays = self.recent_relays.lock();
-                            match written {
-                                true => relays.put(tx_id, (checksum, Relay::Written(std::time::Instant::now()))),
-                                false => relays.pop(&tx_id),
-                            };
-                        }
-                        result.send_replace(Some(written));
-                        #[cfg(feature = "metrics")]
-                        if written {
-                            metrics::increment_counter_1(
-                                metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED,
-                                "site",
-                                "rest",
-                            );
-                        }
-                        written
-                    }
                 };
-                if !written {
+                let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
+                    transaction_id: tx_id,
+                    transaction: data,
+                });
+                if !any_write_succeeds(self.routing.propagate_submission(message), RELAY_WRITE_TIMEOUT).await {
+                    // Forget the failed relay, so that a retry can relay the transaction at once.
+                    let mut relays = self.recent_relays.lock();
+                    if relays.peek(&tx_id) == Some(&started) {
+                        relays.pop(&tx_id);
+                    }
                     return Err(RestError::service_unavailable(anyhow!(
                         "Transaction '{tx_id}' is valid, but this node could not send it to any peer"
                     ))
                     .with_code(codes::NO_PEERS));
                 }
+                #[cfg(feature = "metrics")]
+                metrics::increment_counter_1(metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED, "site", "rest");
                 ADMISSION_RELAYED
             }
         };
