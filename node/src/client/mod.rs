@@ -169,22 +169,33 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
         let (warning, coverage_dropped) = ledger
             .vm()
             .finalize_store()
-            .configure_history(history_programs, archival)
+            .configure_history(history_programs.clone(), archival)
             .with_context(|| "Failed to configure program history")?;
         ensure!(
             !coverage_dropped || allow_history_change,
-            "{}. Restart with `--allow-history-change` to accept reduced coverage.",
-            warning.as_deref().unwrap_or("Program history coverage would shrink")
+            "{} Restart with `--allow-history-change` to accept reduced coverage.",
+            warning.as_deref().unwrap_or("Program history coverage would shrink.")
         );
         if let Some(warning) = warning {
             warn!("{warning}");
         }
+        let history_coverage = if archival {
+            "all programs".to_string()
+        } else if history_programs.is_empty() {
+            "off".to_string()
+        } else {
+            history_programs.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+        };
+        let height = ledger.latest_height();
+        info!("Preparing program history at block {height} (coverage: {history_coverage})...");
+        let started = Instant::now();
         // The baseline copies every mapping value of each newly covered program.
         {
             let ledger = ledger.clone();
             spawn_blocking!(ledger.vm().finalize_store().prepare_history_baseline(ledger.latest_height()))
         }
         .with_context(|| "Failed to prepare program history")?;
+        info!("Program history prepared at block {height} in {:.2?}", started.elapsed());
 
         // Initialize the ledger service.
         let ledger_service = Arc::new(CoreLedgerService::<N, C>::new(ledger.clone(), signal_handler.clone()));

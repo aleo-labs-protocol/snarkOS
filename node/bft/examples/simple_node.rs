@@ -140,7 +140,7 @@ pub async fn start_bft(
         Some(ip) => Some(*ip),
         None => Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), MEMORY_POOL_PORT + node_id)),
     };
-    let node_data_dir = NodeDataDir::new_test(None);
+    let node_data_dir = NodeDataDir::new_test(Some(node_id));
     // Initialize the trusted validators.
     let trusted_validators = trusted_validators(node_id, num_nodes, peers);
     let trusted_peers_only = false;
@@ -195,7 +195,7 @@ pub async fn start_primary(
         Some(ip) => Some(*ip),
         None => Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), MEMORY_POOL_PORT + node_id)),
     };
-    let node_data_dir = NodeDataDir::new_test(None);
+    let node_data_dir = NodeDataDir::new_test(Some(node_id));
     // Initialize the trusted validators.
     let trusted_validators = trusted_validators(node_id, num_nodes, peers);
     let trusted_peers_only = false;

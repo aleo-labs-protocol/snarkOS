@@ -460,7 +460,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         // Register the view-at-latest-height endpoint (always available, no history required).
         let routes = routes.route("/program/{id}/view/{function}", post(Self::evaluate_view_latest));
 
-        // The legacy credits JSON route and the per-key program history routes.
+        // The legacy credits JSON route.
         let routes = routes.route("/block/{height}/history/{mapping}", get(Self::get_block_history));
 
         // In history compatibility mode, serve the routes of the removed `history` feature from the
@@ -472,6 +472,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                 .route("/program/{id}/view/{function}/{height}", post(Self::evaluate_view_at_height_compat))
                 .route("/staking/rewards/{address}/{height}", get(Self::get_staking_reward_compat))
         } else {
+            // Local program history routes share paths with the upstream compatibility routes.
             routes
                 .route("/program/{id}/history/ranges", get(Self::get_program_history_ranges))
                 .route("/program/{id}/mapping/{name}/{key}/history/{height}", get(Self::get_program_history))
@@ -1628,7 +1629,7 @@ mod route_tests {
         let rest = sample_rest().await;
         let (status, body) = get(
             &rest,
-            "/program/credits.aleo/mapping/bonded/history/0?keys=%5B1u8%2C%202u8%5D%2C%7Bfirst%3A%201u8%2C%20second%3A%202u8%7D",
+            "/program/credits.aleo/mapping/bonded/history/0?keys=%5B1u8%2C%202u8%5D&keys=%7Bfirst%3A%201u8%2C%20second%3A%202u8%7D",
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
@@ -1774,6 +1775,24 @@ mod route_tests {
     }
 
     #[tokio::test]
+    async fn program_history_batch_validates_each_query_key() {
+        let rest = sample_rest().await;
+        for (query, expected) in [
+            ("", "No keys provided"),
+            ("?keys=", "Invalid key at index 0"),
+            ("?keys=1u8&keys=2u8%5D", "Invalid key at index 1: 2u8]"),
+        ] {
+            let (status, body) = get(&rest, &format!("/program/credits.aleo/mapping/bonded/history/0{query}")).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert!(body.contains(expected), "{body}");
+        }
+        let query = std::iter::repeat_n("keys=1u8", 129).collect::<Vec<_>>().join("&");
+        let (status, body) = get(&rest, &format!("/program/credits.aleo/mapping/bonded/history/0?{query}")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body.contains("Too many keys provided"), "{body}");
+    }
+
+    #[tokio::test]
     async fn program_history_routes_serve_recorded_values() {
         use snarkvm::prelude::{Address, Identifier, Plaintext, ProgramID, Value};
         type Recorded = Vec<Option<Value<CurrentNetwork>>>;
@@ -1839,7 +1858,7 @@ mod route_tests {
 
         // The batch route keeps the order and the spelling of the requested keys.
         let (status, body) =
-            get(&rest, &format!("/program/credits.aleo/mapping/bonded/history/1?keys={absent},{key}")).await;
+            get(&rest, &format!("/program/credits.aleo/mapping/bonded/history/1?keys={absent}&keys={key}")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let expected = serde_json::json!([
             { "key": absent.to_string(), "value": null },
