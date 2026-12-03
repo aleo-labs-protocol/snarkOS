@@ -499,13 +499,15 @@ impl<N: Network> Consensus<N> {
         transaction: Transaction<N>,
         on_verified: impl FnOnce() + Send + Sync + 'static,
     ) -> Result<()> {
-        // Admit the transaction, then try to process the unconfirmed transactions in the memory pool. A task of its
-        // own does this, so that a caller that is cancelled cannot leave the transaction seen but not queued, or drop
-        // the transactions taken from the queue, or their callbacks.
+        // Admit the transaction and, if it entered the queue, try to process the unconfirmed transactions in the
+        // memory pool. A task of its own does this, so that a caller that is cancelled cannot leave the transaction
+        // seen but not queued, or drop the transactions taken from the queue, or their callbacks.
         let consensus = self.clone();
         tokio::spawn(async move {
-            consensus.admit_unconfirmed_transaction(transaction, Box::new(on_verified)).await?;
-            consensus.process_unconfirmed_transactions().await
+            match consensus.admit_unconfirmed_transaction(transaction, Box::new(on_verified)).await? {
+                true => consensus.process_unconfirmed_transactions().await,
+                false => Ok(()),
+            }
         })
         .await?
     }
@@ -514,17 +516,22 @@ impl<N: Network> Consensus<N> {
     /// node knows its global state root (see [`Self::add_unconfirmed_transaction`]).
     ///
     /// This is the gossip path: a transaction seen recently is skipped without error, and every
-    /// outcome other than an insertion is an error.
-    async fn admit_unconfirmed_transaction(&self, transaction: Transaction<N>, on_verified: OnVerified) -> Result<()> {
+    /// outcome other than an insertion is an error. Returns `true` if the transaction entered the queue,
+    /// and `false` if it was seen recently or is held back.
+    async fn admit_unconfirmed_transaction(
+        &self,
+        transaction: Transaction<N>,
+        on_verified: OnVerified,
+    ) -> Result<bool> {
         let transaction_id = transaction.id();
         let Some(admission) = self.queue_unconfirmed_transaction(transaction, Via::Gossip, on_verified).await? else {
             // The transaction was seen recently, or is held back.
-            return Ok(());
+            return Ok(false);
         };
         match admission {
             TransactionAdmission::Inserted => {
                 trace!("Received unconfirmed transaction '{}' in the queue", fmt_id(transaction_id));
-                Ok(())
+                Ok(true)
             }
             TransactionAdmission::AlreadyQueued => {
                 bail!("Transaction '{}' exists in the memory pool", fmt_id(transaction_id))
@@ -632,7 +639,10 @@ impl<N: Network> Consensus<N> {
                 if !self.transactions_queue.read().would_admit(transaction.is_execute(), priority_fee) {
                     self.seen_transactions.lock().pop(&transaction_id);
                     #[cfg(feature = "metrics")]
-                    metrics::record_mempool_transaction(kind, "rejected_pool_full");
+                    {
+                        metrics::record_mempool_transaction(kind, "rejected_pool_full");
+                        metrics::increment_counter(metrics::consensus::DROPPED_TRANSACTIONS);
+                    }
                     return Ok(Some(TransactionAdmission::PoolFull));
                 }
                 // Hold back a transaction whose global state root this node does not know yet: its fee check
@@ -1839,6 +1849,24 @@ mod tests {
         })
         .await
         .unwrap_or_else(|_| panic!("{} items taken from the queue never reached the primary", ids.len()));
+    }
+
+    #[tokio::test]
+    async fn a_transaction_that_does_not_enter_the_queue_does_not_drain_it() {
+        let mut rng = TestRng::default();
+        let held_back = sample_execution_transaction(&mut rng);
+        let state_root = held_back.fee_transition().unwrap().global_state_root();
+        let ledger =
+            Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        // Neither a transaction held back nor one seen recently reaches the drain. The drain fails here, because
+        // the primary does not run in this test.
+        consensus.add_unconfirmed_transaction(held_back, || {}).await.unwrap();
+        ledger.learn_state_root(&state_root);
+        let seen = sample_execution_transaction_with_priority_fee(&mut rng, Some(0));
+        assert!(consensus.admit_unconfirmed_transaction(seen.clone(), noop()).await.unwrap());
+        consensus.add_unconfirmed_transaction(seen, || {}).await.unwrap();
     }
 
     /// Waits up to 10 s for the condition to hold.

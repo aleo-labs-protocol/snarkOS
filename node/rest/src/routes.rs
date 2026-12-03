@@ -54,6 +54,8 @@ use rayon::prelude::*;
 use version::VersionInfo;
 
 const MAX_KEYS_PER_REQUEST: usize = 1 << 7;
+/// The most keys that one page of a mapping's history visits.
+const MAX_HISTORY_PAGE_KEYS: usize = 1 << 10;
 type HistoricalMappingKey<N> = (ProgramID<N>, Identifier<N>, Plaintext<N>, u32);
 type HistoricalMappingRoute<N> = (ProgramID<N>, Identifier<N>, u32);
 type ViewFunctionRoute<N> = (ProgramID<N>, Identifier<N>, u32);
@@ -81,6 +83,23 @@ fn parse_historical_mapping_keys<N: Network>(keys: &[String]) -> Result<Vec<Plai
             })
         })
         .collect::<Result<Vec<_>, _>>()
+}
+
+/// Returns the number of keys that a mapping history page visits.
+fn history_page_limit(limits: &[String]) -> Result<usize, RestError> {
+    let limit = match limits {
+        [] => return Ok(MAX_HISTORY_PAGE_KEYS),
+        [limit] => limit,
+        _ => return Err(RestError::unprocessable_entity(anyhow!("More than one page limit provided"))),
+    };
+    // `usize::from_str` accepts a leading `+`.
+    let keys = if limit.bytes().all(|byte| byte.is_ascii_digit()) { limit.parse::<usize>().ok() } else { None };
+    match keys {
+        Some(keys) if (1..=MAX_HISTORY_PAGE_KEYS).contains(&keys) => Ok(keys),
+        _ => Err(RestError::unprocessable_entity(anyhow!(
+            "Invalid page limit (min: 1, max: {MAX_HISTORY_PAGE_KEYS}, got: {limit})"
+        ))),
+    }
 }
 
 /// Parses a list of strings into a `Vec<Value<N>>` for use as view function inputs.
@@ -388,6 +407,21 @@ pub(crate) struct HistoricalKeys {
 pub(crate) struct ProgramHistoricalKeys {
     #[serde(default)]
     keys: Vec<String>,
+}
+
+/// The query object for `get_program_history_page`.
+///
+/// Each parameter is a list of strings, so that the handler sees a malformed or a repeated
+/// parameter and answers with `422`. A typed or a single-valued field would make the query
+/// extractor answer with `400` first.
+#[derive(Deserialize)]
+pub(crate) struct HistoricalPage {
+    /// The key to resume after, as the previous page returned it in `next`.
+    #[serde(default)]
+    after: Vec<String>,
+    /// The number of keys to visit.
+    #[serde(default)]
+    limit: Vec<String>,
 }
 
 /// The return value for a transaction metadata query.
@@ -1469,6 +1503,52 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         Ok(ErasedJson::new(values))
     }
 
+    /// GET /<network>/program/{id}/mapping/{name}/history/{height}/all?after={key}&limit={n}
+    ///
+    /// Returns one page of the mapping's entries at the height, as `{ "entries": [{ "key", "value" }], "next" }`.
+    /// A page visits `limit` keys in stored key order and omits the ones with no value at the height,
+    /// so it can hold fewer than `limit` entries. `next` is the key to pass as `after` for the next
+    /// page, or `null` after the last page.
+    pub(crate) async fn get_program_history_page(
+        State(rest): State<Self>,
+        Path((program_id, mapping_name, height)): Path<HistoricalMappingRoute<N>>,
+        axum_extra::extract::Query(page): axum_extra::extract::Query<HistoricalPage>,
+    ) -> Result<ErasedJson, RestError> {
+        let limit = history_page_limit(&page.limit)?;
+        let after = match page.after.as_slice() {
+            [] => None,
+            [key] => Some(key.parse::<Plaintext<N>>().map_err(|err| {
+                RestError::unprocessable_entity(err.context(format!("Invalid key to resume after: {key}")))
+            })?),
+            _ => return Err(RestError::unprocessable_entity(anyhow!("More than one key to resume after provided"))),
+        };
+        let store = rest.ledger.vm().finalize_store().clone();
+        let page = tokio::task::spawn_blocking(move || {
+            let coverage =
+                store.get_program_history_range(&program_id, height).map_err(RestError::internal_server_error)?;
+            if !coverage.is_some_and(|(start, end)| (start..=end).contains(&height)) {
+                return Err(RestError::not_found(anyhow!("No program history for '{program_id}' at block {height}")));
+            }
+            if !store
+                .contains_mapping_at_height(program_id, mapping_name, height)
+                .map_err(RestError::internal_server_error)?
+            {
+                return Err(RestError::not_found(anyhow!(
+                    "No mapping '{program_id}/{mapping_name}' at block {height}"
+                )));
+            }
+            let (entries, next) = store
+                .get_mapping_at_height(program_id, mapping_name, height, after.as_ref(), limit)
+                .map_err(RestError::internal_server_error)?;
+            let entries: Vec<_> =
+                entries.into_iter().map(|(key, value)| json!({ "key": key, "value": value })).collect();
+            Ok(json!({ "entries": entries, "next": next }))
+        })
+        .await
+        .map_err(|err| RestError::internal_server_error(anyhow!("Tokio error: {err}")))??;
+        Ok(ErasedJson::new(page))
+    }
+
     /// GET /<network>/find/blockHeight/{stateRoot}
     pub(crate) async fn find_block_height_from_state_root(
         State(rest): State<Self>,
@@ -2226,6 +2306,21 @@ mod tests {
     fn parse_historical_mapping_keys_rejects_empty() {
         let err = parse_historical_mapping_keys::<MainnetV0>(&[]).unwrap_err();
         assert_eq!(err, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn history_page_limit_accepts_only_the_allowed_range() {
+        let max = MAX_HISTORY_PAGE_KEYS.to_string();
+        let above_max = (MAX_HISTORY_PAGE_KEYS + 1).to_string();
+        let limits =
+            |limits: &[&str]| history_page_limit(&limits.iter().map(|limit| limit.to_string()).collect::<Vec<_>>());
+        assert_eq!(limits(&[]).unwrap(), MAX_HISTORY_PAGE_KEYS);
+        assert_eq!(limits(&["1"]).unwrap(), 1);
+        assert_eq!(limits(&[&max]).unwrap(), MAX_HISTORY_PAGE_KEYS);
+        for limit in ["0", &above_max, "", "abc", "-1", "+5", " 5", "1.5", "99999999999999999999999999"] {
+            assert_eq!(limits(&[limit]).unwrap_err(), StatusCode::UNPROCESSABLE_ENTITY, "{limit}");
+        }
+        assert_eq!(limits(&["1", "2"]).unwrap_err(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[test]
