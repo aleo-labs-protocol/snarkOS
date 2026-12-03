@@ -58,4 +58,6 @@ The `all` route returns one page of a mapping at a height, as `{"entries":[{"key
 A page visits up to `limit` keys in stored key order. The default and the maximum are 1024.
 A key with no value at that height adds no entry, so a page can hold fewer than `limit` entries.
 Pass `next` as `after` to read the next page. `next` is `null` after the last page.
+Percent-encode `next` when you pass it as `after`. The key of a struct or an array holds spaces, line breaks, braces and commas.
+A malformed or repeated `limit` or `after` returns `422`.
 This mode does not evaluate historical views or expose state between transactions in the same block.

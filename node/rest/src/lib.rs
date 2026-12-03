@@ -1653,7 +1653,10 @@ mod route_tests {
             "limit=abc",
             "limit=-1",
             "limit=99999999999999999999999999",
+            "limit=%2B5",
+            "limit=1&limit=2",
             "after=not_a_plaintext",
+            "after=1u8&after=2u8",
         ] {
             let (status, body) =
                 get(&rest, &format!("/program/credits.aleo/mapping/bonded/history/0/all?{query}")).await;
@@ -1679,24 +1682,9 @@ mod route_tests {
         expected.sort();
         assert!(expected.len() > 1);
 
-        // Read the mapping one key at a time, so that every page but the last names a key to resume after.
-        let mut found = Vec::with_capacity(expected.len());
-        let mut query = String::from("limit=1");
-        loop {
-            let (status, body) =
-                get(&rest, &format!("/program/credits.aleo/mapping/committee/history/0/all?{query}")).await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            let page: serde_json::Value = serde_json::from_str(&body).unwrap();
-            let entries = page["entries"].as_array().unwrap();
-            assert!(entries.len() <= 1, "{body}");
-            for entry in entries {
-                found.push((entry["key"].as_str().unwrap().to_string(), entry["value"].as_str().unwrap().to_string()));
-            }
-            match page["next"].as_str() {
-                Some(next) => query = format!("limit=1&after={next}"),
-                None => break,
-            }
-        }
+        let pages = read_history_pages(&rest, "credits.aleo", "committee", 0).await;
+        assert!(pages.iter().all(|page| page.len() <= 1), "{pages:?}");
+        let mut found: Vec<_> = pages.into_iter().flatten().collect();
         found.sort();
         assert_eq!(found, expected);
 
@@ -1706,11 +1694,18 @@ mod route_tests {
     }
 
     /// Reads a mapping at a height one key for each page, and returns the entries of each page.
-    async fn read_history_pages(rest: &CurrentRest, mapping: &str, height: u32) -> Vec<Vec<(String, String)>> {
+    /// Every page but the last names a key to resume after.
+    async fn read_history_pages(
+        rest: &CurrentRest,
+        program: &str,
+        mapping: &str,
+        height: u32,
+    ) -> Vec<Vec<(String, String)>> {
         let mut pages = Vec::new();
         let mut query = String::from("limit=1");
         loop {
-            let (status, body) = get(rest, &format!("/program/{mapping}/history/{height}/all?{query}")).await;
+            let (status, body) =
+                get(rest, &format!("/program/{program}/mapping/{mapping}/history/{height}/all?{query}")).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             let page: serde_json::Value = serde_json::from_str(&body).unwrap();
             let entry = |entry: &serde_json::Value| {
@@ -1718,7 +1713,11 @@ mod route_tests {
             };
             pages.push(page["entries"].as_array().unwrap().iter().map(entry).collect());
             match page["next"].as_str() {
-                Some(next) => query = format!("limit=1&after={next}"),
+                // The key of a struct or an array holds spaces, line breaks, braces and commas.
+                Some(next) => {
+                    let after: String = next.bytes().map(|byte| format!("%{byte:02X}")).collect();
+                    query = format!("limit=1&after={after}");
+                }
                 None => return pages,
             }
         }
@@ -1754,14 +1753,14 @@ mod route_tests {
 
         let entry = |key: &str, value: &str| vec![(key.to_string(), value.to_string())];
         // The page for `2u8` is empty at block 1, because block 2 inserts that key. The read continues after it.
-        assert_eq!(read_history_pages(&rest, "hello.aleo/mapping/records", 1).await, vec![
+        assert_eq!(read_history_pages(&rest, "hello.aleo", "records", 1).await, vec![
             entry("0u8", "10u64"),
             entry("1u8", "11u64"),
             vec![],
             entry("3u8", "13u64"),
         ]);
         // The page for `1u8` is empty at block 2, because block 2 removes that key.
-        assert_eq!(read_history_pages(&rest, "hello.aleo/mapping/records", 2).await, vec![
+        assert_eq!(read_history_pages(&rest, "hello.aleo", "records", 2).await, vec![
             entry("0u8", "20u64"),
             vec![],
             entry("2u8", "22u64"),
@@ -1772,6 +1771,38 @@ mod route_tests {
         let (status, body) = get(&rest, "/program/hello.aleo/mapping/records/history/0/all").await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         assert!(body.contains("No program history"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn program_history_page_resumes_after_struct_and_array_keys() {
+        let rest = sample_rest().await;
+        let program_id = ProgramID::<CurrentNetwork>::from_str("hello.aleo").unwrap();
+        let mapping = Identifier::<CurrentNetwork>::from_str("records").unwrap();
+        let store = rest.ledger.vm().finalize_store();
+        store.configure_history(vec![program_id], false).unwrap();
+        store.prepare_history_baseline(0).unwrap();
+
+        let keys = ["{ owner: 1u8, id: 2field }", "{ owner: 1u8, id: 3field }", "[1u8, 2u8]", "[3u8, 4u8]", "5u8"];
+        let mut expected = Vec::with_capacity(keys.len());
+        store.start_atomic();
+        store.initialize_mapping(program_id, mapping).unwrap();
+        for (index, key) in keys.into_iter().enumerate() {
+            let key = Plaintext::<CurrentNetwork>::from_str(key).unwrap();
+            let value = Value::<CurrentNetwork>::from_str(&format!("{index}u64")).unwrap();
+            expected.push((key.to_string(), value.to_string()));
+            store.insert_key_value(program_id, mapping, key, value).unwrap();
+        }
+        store.record_program_history(1).unwrap();
+        store.finish_atomic().unwrap();
+        expected.sort();
+        // The display of a struct key spans more than one line.
+        assert!(expected.iter().any(|(key, _)| key.contains('\n')));
+
+        let pages = read_history_pages(&rest, "hello.aleo", "records", 1).await;
+        assert!(pages.iter().all(|page| page.len() <= 1), "{pages:?}");
+        let mut found: Vec<_> = pages.into_iter().flatten().collect();
+        found.sort();
+        assert_eq!(found, expected);
     }
 
     #[tokio::test]
