@@ -68,7 +68,7 @@ pub struct MockLedgerService<N: Network> {
     /// The number of fee checks run.
     num_fee_checks: AtomicUsize,
     /// The deployment freeze the ledger reports for the next block.
-    deployment_freeze: Option<FreezeWindow>,
+    deployment_freeze: Mutex<Option<FreezeWindow>>,
 }
 
 impl<N: Network> MockLedgerService<N> {
@@ -86,7 +86,7 @@ impl<N: Network> MockLedgerService<N> {
             unknown_state_roots: Default::default(),
             paused_state_root: Default::default(),
             num_fee_checks: Default::default(),
-            deployment_freeze: None,
+            deployment_freeze: Default::default(),
         }
     }
 
@@ -170,9 +170,14 @@ impl<N: Network> MockLedgerService<N> {
     }
 
     /// Reports the given deployment freeze for the next block.
-    pub fn with_deployment_freeze(mut self, freeze: FreezeWindow) -> Self {
-        self.deployment_freeze = Some(freeze);
+    pub fn with_deployment_freeze(self, freeze: FreezeWindow) -> Self {
+        self.set_deployment_freeze(Some(freeze));
         self
+    }
+
+    /// Reports the given deployment freeze, or none, for the next block from now on.
+    pub fn set_deployment_freeze(&self, freeze: Option<FreezeWindow>) {
+        *self.deployment_freeze.lock() = freeze;
     }
 }
 
@@ -406,7 +411,7 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
 
     /// Returns the configured deployment freeze.
     fn deployment_freeze_policy(&self) -> Option<FreezeWindow> {
-        self.deployment_freeze
+        *self.deployment_freeze.lock()
     }
 }
 

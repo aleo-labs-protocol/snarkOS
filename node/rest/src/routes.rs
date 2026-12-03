@@ -49,7 +49,12 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_with::skip_serializing_none;
-use std::{collections::HashMap, fs, str::FromStr};
+use std::{
+    collections::HashMap,
+    fs,
+    str::FromStr,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use rayon::prelude::*;
 use version::VersionInfo;
