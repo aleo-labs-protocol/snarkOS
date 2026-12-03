@@ -89,8 +89,6 @@ const MAX_PARALLEL_FEE_CHECKS: usize = 16;
 const MAX_PENDING_FEE_CHECKS: usize = 2 * MAX_PARALLEL_FEE_CHECKS;
 /// The maximum number of transactions held back until this node learns their global state root.
 const MAX_AWAITING_STATE_ROOT: usize = 1 << 10;
-/// The number of transactions whose BFT worker check this node remembers while it runs or after it failed.
-const MAX_WORKER_CHECKS_REMEMBERED: usize = 1 << 12;
 /// The maximum total serialized size, in bytes, of the transactions held back until this node learns their
 /// global state root.
 const MAX_AWAITING_STATE_ROOT_BYTES: usize = 64 << 20;
@@ -110,17 +108,6 @@ pub enum TransactionAdmission {
     FeeTransaction,
     /// The memory pool is full, and the transaction's priority fee is too low to evict another.
     PoolFull,
-    /// The BFT worker's check failed recently on a transaction with the same ID and bytes.
-    FailedCheck,
-}
-
-/// The state of a transaction's BFT worker check, as the memory pool last saw it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WorkerCheck {
-    /// The transaction was handed to the BFT worker, and its check has not finished.
-    Running,
-    /// The BFT worker's check failed.
-    Failed,
 }
 
 /// Where an unconfirmed transaction came from.
@@ -200,8 +187,6 @@ pub struct Consensus<N: Network> {
     fee_check_slots: Arc<Semaphore>,
     /// Bounds the transactions that wait for a fee check or run one.
     pending_fee_checks: Arc<Semaphore>,
-    /// The BFT worker checks that run or failed recently, by transmission ID, which commits to a transaction's bytes.
-    worker_checks: Arc<Mutex<LruCache<TransmissionID<N>, WorkerCheck>>>,
     #[cfg(feature = "metrics")]
     transmissions_tracker: Arc<Mutex<metrics::TransmissionTracker<N>>>,
     /// The spawned handles.
@@ -270,7 +255,6 @@ impl<N: Network> Consensus<N> {
             awaiting_state_root: Default::default(),
             fee_check_slots: Arc::new(Semaphore::new(MAX_PARALLEL_FEE_CHECKS)),
             pending_fee_checks: Arc::new(Semaphore::new(MAX_PENDING_FEE_CHECKS)),
-            worker_checks: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(MAX_WORKER_CHECKS_REMEMBERED).unwrap()))),
             #[cfg(feature = "metrics")]
             // Cover the inbound queues plus transmissions already handed to the BFT: up to
             // `MAX_TRANSMISSIONS_TOLERANCE` in the workers, and as many again in certificates awaiting commit.
@@ -559,9 +543,6 @@ impl<N: Network> Consensus<N> {
                 bail!("Transaction '{}' is a fee transaction (skipping)", fmt_id(transaction_id))
             }
             TransactionAdmission::PoolFull => bail!("The memory pool is full"),
-            TransactionAdmission::FailedCheck => {
-                bail!("Transaction '{}' failed the BFT worker's check (skipping)", fmt_id(transaction_id))
-            }
         }
     }
 
@@ -640,23 +621,6 @@ impl<N: Network> Consensus<N> {
             #[cfg(feature = "metrics")]
             metrics::record_mempool_transaction(kind, "in_ledger");
             return Ok(Some(TransactionAdmission::InLedger));
-        }
-        // For a client, report a transaction whose BFT worker check runs as queued, and one whose check failed as
-        // failed, so that resubmitting the same bytes does not schedule another check.
-        if via == Via::Client {
-            match self.worker_checks.lock().get(&transmission_id) {
-                Some(WorkerCheck::Running) => {
-                    #[cfg(feature = "metrics")]
-                    metrics::record_mempool_transaction(kind, "already_queued");
-                    return Ok(Some(TransactionAdmission::AlreadyQueued));
-                }
-                Some(WorkerCheck::Failed) => {
-                    #[cfg(feature = "metrics")]
-                    metrics::record_mempool_transaction(kind, "failed_check");
-                    return Ok(Some(TransactionAdmission::FailedCheck));
-                }
-                None => {}
-            }
         }
         // Check that the transaction is not in the mempool, nor, for a client, already in the BFT.
         if self.contains_transaction(&transaction_id)
@@ -823,26 +787,9 @@ impl<N: Network> Consensus<N> {
                 Transaction::Execute(..) => "execution",
                 Transaction::Fee(..) => "fee",
             };
-            let transaction = Data::Object(transaction);
-            // A transaction that cannot be serialized fails the worker's check, so it needs no record.
-            let transmission_id = transaction
-                .to_checksum::<N>()
-                .ok()
-                .map(|checksum| TransmissionID::Transaction(transaction_id, checksum));
-            if let Some(transmission_id) = transmission_id {
-                self.worker_checks.lock().put(transmission_id, WorkerCheck::Running);
-            }
             trace!("Adding unconfirmed {tx_type_str} transaction '{}' to the memory pool...", fmt_id(transaction_id));
             // Send the unconfirmed transaction to the primary, and run the callback once it is verified.
-            let result = self.primary_sender.send_unconfirmed_transaction(transaction_id, transaction).await;
-            if let Some(transmission_id) = transmission_id {
-                let mut worker_checks = self.worker_checks.lock();
-                match result {
-                    Ok(_) => worker_checks.pop(&transmission_id),
-                    Err(_) => worker_checks.put(transmission_id, WorkerCheck::Failed),
-                };
-            }
-            match result {
+            match self.primary_sender.send_unconfirmed_transaction(transaction_id, Data::Object(transaction)).await {
                 Ok(true) => on_verified(),
                 Ok(false) => debug!(
                     "Unable to add unconfirmed {tx_type_str} transaction '{}' to the memory pool. Already exists.",
@@ -1806,41 +1753,6 @@ mod tests {
         let admission = submission.await.expect("the submission panicked").expect("the submission failed");
         assert_eq!(admission, TransactionAdmission::Inserted);
         assert!(verified.load(std::sync::atomic::Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    async fn a_resubmitted_transaction_does_not_schedule_another_worker_check() {
-        let mut rng = TestRng::default();
-        let (consensus, PrimaryReceiver { mut rx_unconfirmed_transaction, .. }, state_root) =
-            sample_running_consensus(&mut rng).await;
-        let transaction = with_state_root(sample_execution_transaction(&mut rng), state_root);
-
-        let first = {
-            let (consensus, transaction) = (consensus.clone(), transaction.clone());
-            tokio::spawn(async move { consensus.submit_unconfirmed_transaction(transaction, || {}).await })
-        };
-        let (_, _, callback) = tokio::time::timeout(Duration::from_secs(10), rx_unconfirmed_transaction.recv())
-            .await
-            .expect("the submission never reached the primary")
-            .expect("the channel is open");
-
-        // While the worker checks the transaction, a resubmission is reported as queued. One that were queued again would
-        // wait for the primary's answer, so it is given a deadline.
-        let resubmission = consensus.submit_unconfirmed_transaction(transaction.clone(), || {});
-        let admission = tokio::time::timeout(Duration::from_secs(10), resubmission)
-            .await
-            .expect("the resubmission was handed to the primary again")
-            .unwrap();
-        assert_eq!(admission, TransactionAdmission::AlreadyQueued);
-
-        // Once the check fails, a resubmission of the same bytes is reported as failed.
-        callback.send(Err(anyhow::anyhow!("the execution proof is invalid"))).ok();
-        assert_eq!(first.await.unwrap().unwrap(), TransactionAdmission::Inserted);
-        let admission = consensus.submit_unconfirmed_transaction(transaction, || {}).await.unwrap();
-        assert_eq!(admission, TransactionAdmission::FailedCheck);
-
-        // Neither resubmission reached the primary.
-        assert!(rx_unconfirmed_transaction.try_recv().is_err());
     }
 
     #[tokio::test]
