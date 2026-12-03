@@ -1702,18 +1702,24 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             tx.execution().map(|execution| execution.global_state_root()),
             tx.fee_transition().map(|fee| fee.global_state_root()),
         ];
-        // A failed lookup counts as known, so that the check reports the error.
-        let knows_state_roots =
-            || state_roots.iter().flatten().all(|root| self.ledger.contains_state_root(root).unwrap_or(true));
+        let knows_state_roots = || -> anyhow::Result<bool> {
+            for root in state_roots.iter().flatten() {
+                if !self.ledger.contains_state_root(root)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        // A failed lookup ends the wait; the lookup after the wait returns its error.
         let deadline = tokio::time::Instant::now() + STATE_ROOT_WAIT;
-        while !knows_state_roots() && tokio::time::Instant::now() < deadline {
+        while !knows_state_roots().unwrap_or(true) && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(STATE_ROOT_POLL).await;
         }
 
         // Check if the node is within sync leniency.
         let is_within_sync_leniency = self.routing.is_within_sync_leniency();
 
-        let checked = match knows_state_roots() {
+        let checked = match knows_state_roots()? {
             false => Err(anyhow!("Transaction '{tx_id}' refers to a global state root that this node does not know")),
             true => {
                 let verification_slot = queued.start().await?;
