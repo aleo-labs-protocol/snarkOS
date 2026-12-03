@@ -549,11 +549,16 @@ impl<N: Network> Consensus<N> {
     /// pool for the BFT as `AlreadyQueued`.
     ///
     /// The caller must have checked the transaction's fee; it is not checked again here. The BFT worker checks
-    /// the transaction in full before it enters a batch.
-    pub async fn submit_unconfirmed_transaction(&self, transaction: Transaction<N>) -> Result<TransactionAdmission> {
+    /// the transaction in full before it enters a batch. The callback runs once that check passes, as for
+    /// `add_unconfirmed_transaction`; it is dropped unless the transaction is inserted.
+    pub async fn submit_unconfirmed_transaction(
+        &self,
+        transaction: Transaction<N>,
+        on_verified: impl FnOnce() + Send + Sync + 'static,
+    ) -> Result<TransactionAdmission> {
         let transaction_id = transaction.id();
         let admission = self
-            .queue_unconfirmed_transaction(transaction, Via::Client, Box::new(|| {}))
+            .queue_unconfirmed_transaction(transaction, Via::Client, Box::new(on_verified))
             .await?
             .expect("only the gossip path consults the recently-seen cache or holds a transaction back");
         if admission == TransactionAdmission::Inserted {
@@ -1712,6 +1717,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_submitted_transaction_runs_its_callback_once_the_worker_accepts_it() {
+        let mut rng = TestRng::default();
+        let (consensus, PrimaryReceiver { mut rx_unconfirmed_transaction, .. }, state_root) =
+            sample_running_consensus(&mut rng).await;
+        let transaction = with_state_root(sample_execution_transaction(&mut rng), state_root);
+        let verified = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let submission = {
+            let (consensus, transaction, verified) = (consensus.clone(), transaction.clone(), verified.clone());
+            tokio::spawn(async move {
+                let on_verified = move || verified.store(true, std::sync::atomic::Ordering::SeqCst);
+                consensus.submit_unconfirmed_transaction(transaction, on_verified).await
+            })
+        };
+        let (id, _, callback) = tokio::time::timeout(Duration::from_secs(10), rx_unconfirmed_transaction.recv())
+            .await
+            .expect("the submission never reached the primary")
+            .expect("the channel is open");
+        assert_eq!(id, transaction.id());
+        // The callback waits for the worker's check.
+        assert!(!verified.load(std::sync::atomic::Ordering::SeqCst));
+
+        callback.send(Ok(true)).ok();
+        let admission = submission.await.expect("the submission panicked").expect("the submission failed");
+        assert_eq!(admission, TransactionAdmission::Inserted);
+        assert!(verified.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
     async fn a_cancelled_submission_does_not_lose_the_transactions_taken_from_the_queue() {
         let mut rng = TestRng::default();
         let (consensus, PrimaryReceiver { mut rx_unconfirmed_transaction, .. }, state_root) =
@@ -1731,7 +1765,7 @@ mod tests {
         // The submission takes every transaction from the queue, and waits for the primary to answer the first.
         let caller = {
             let (consensus, submitted) = (consensus.clone(), submitted.clone());
-            tokio::spawn(async move { consensus.submit_unconfirmed_transaction(submitted).await })
+            tokio::spawn(async move { consensus.submit_unconfirmed_transaction(submitted, || {}).await })
         };
         let (first_id, _, first_callback) =
             tokio::time::timeout(Duration::from_secs(10), rx_unconfirmed_transaction.recv())

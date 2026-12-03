@@ -1518,7 +1518,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     ///
     /// | header           | node      | meaning                                                  |
     /// |------------------|-----------|----------------------------------------------------------|
-    /// | `mempool`        | validator | inserted in this node's memory pool                      |
+    /// | `mempool`        | validator | inserted in this node's memory pool; relayed once its BFT worker has checked it |
     /// | `already_queued` | validator | already in this node's memory pool, or on its way to a batch |
     /// | `relayed`        | client    | sent to at least one peer, validators first              |
     /// | `in_ledger`      | any       | already accepted in a block; nothing was done            |
@@ -1667,9 +1667,16 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         });
 
         let admission = match &self.consensus {
-            // A validator admits the transaction to its memory pool, then gossips it.
+            // A validator admits the transaction to its memory pool, and relays it once its BFT worker has checked it
+            // in full. The callback holds only the router: the memory pool that keeps it belongs to this node.
             Some(consensus) => {
-                let admission = match consensus.submit_unconfirmed_transaction(tx).await? {
+                let router = self.routing.router().clone();
+                let on_verified = move || {
+                    router.propagate(message, &[]);
+                    #[cfg(feature = "metrics")]
+                    metrics::increment_counter_1(metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED, "site", "rest");
+                };
+                match consensus.submit_unconfirmed_transaction(tx, on_verified).await? {
                     TransactionAdmission::Inserted => ADMISSION_MEMPOOL,
                     TransactionAdmission::AlreadyQueued => ADMISSION_ALREADY_QUEUED,
                     TransactionAdmission::InLedger => {
@@ -1691,9 +1698,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                         .with_code(codes::POOL_FULL)
                         .with_retry_after(POOL_FULL_RETRY_AFTER));
                     }
-                };
-                self.routing.propagate_submission(message);
-                admission
+                }
             }
             // A client relays the transaction, and must reach at least one peer.
             None => {
@@ -1703,11 +1708,11 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                     ))
                     .with_code(codes::NO_PEERS));
                 }
+                #[cfg(feature = "metrics")]
+                metrics::increment_counter_1(metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED, "site", "rest");
                 ADMISSION_RELAYED
             }
         };
-        #[cfg(feature = "metrics")]
-        metrics::increment_counter_1(metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED, "site", "rest");
 
         // A syncing node verified against an older state; only a caller that asked for the check is told so.
         let status = match !is_within_sync_leniency && check_transaction {
