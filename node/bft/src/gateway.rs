@@ -1211,7 +1211,8 @@ impl<N: Network> Gateway<N> {
                     Ok(hdl) => Some(hdl),
                     Err(ConnectError::SelfConnect { .. })
                     | Err(ConnectError::AlreadyConnected { .. })
-                    | Err(ConnectError::AlreadyConnecting { .. }) => None,
+                    | Err(ConnectError::AlreadyConnecting { .. })
+                    | Err(ConnectError::BannedIp { .. }) => None,
                     Err(err) => {
                         warn!("Could not initiate connection to trusted validator at '{validator_ip}' - {err}");
                         None
@@ -2464,6 +2465,47 @@ mod prop_tests {
 
         assert!(!gateway.supports_status_replies(old_peer));
         assert!(gateway.supports_status_replies(new_peer));
+    }
+
+    /// Tests that the gateway removes a validator it bans from block sync and from the resolver
+    /// once the connection closes, so that the handshake accepts its Aleo address after the ban.
+    #[tokio::test]
+    async fn test_ip_ban_removes_validator_from_sync_and_resolver() {
+        use crate::helpers::init_sync_channels;
+        use snarkos_node_tcp::protocols::Disconnect;
+        use snarkvm::prelude::{Address, Rng};
+        use std::time::Duration;
+
+        let rng = &mut TestRng::default();
+        let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+        let ledger = Arc::new(MockLedgerService::new(committee));
+        let storage = Storage::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 10).unwrap();
+        let account = Account::new(rng).unwrap();
+        // Outside development mode, so that `ip_ban_peer` bans.
+        let gateway =
+            Gateway::new(account, storage, ledger, None, &[], false, NodeDataDir::new_test(None), None).unwrap();
+        let (sync_sender, mut sync_receiver) = init_sync_channels();
+        assert!(gateway.sync_sender.set(sync_sender).is_ok());
+        gateway.enable_disconnect().await;
+
+        // Open a TCP connection, so that the disconnect callback runs once it closes.
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = socket.local_addr().unwrap();
+        gateway.tcp().connect(peer_addr).await.unwrap();
+        let peer_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5001);
+        let address = Address::<CurrentNetwork>::new(rng.random());
+        gateway.insert_connected_peer(peer_ip, peer_addr, address);
+
+        gateway.ip_ban_peer(peer_ip, None);
+        assert!(gateway.is_ip_banned(peer_ip.ip()));
+
+        let removal = tokio::time::timeout(Duration::from_secs(5), sync_receiver.rx_block_sync_remove_peer.recv());
+        let (removed_peer, callback) = removal.await.unwrap().unwrap();
+        assert_eq!(removed_peer, peer_ip);
+        let _ = callback.send(());
+        assert_eq!(gateway.resolve_to_listener(&peer_addr), None);
+        assert!(!gateway.is_connected_address(address));
+        assert!(gateway.peer_pool().read().get(&peer_ip).is_none());
     }
 
     #[proptest]

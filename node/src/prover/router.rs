@@ -211,6 +211,12 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Prover<N, C> {
                 warn!("Peer '{peer_ip}' sent invalid block locators: {error}");
                 return false;
             }
+            // The peer can disconnect while its `Ping` is handled, after the disconnect callback
+            // removed it from block sync.
+            if !self.router().is_connected(peer_ip) {
+                self.sync.remove_peer(&peer_ip);
+                return true;
+            }
         }
 
         // Send a `Pong` message to the peer.
@@ -299,5 +305,44 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Prover<N, C> {
         _transaction: Transaction<N>,
     ) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snarkos_node_sync::locators::BlockLocators;
+    use snarkos_utilities::{NodeDataDir, SignalHandler};
+    use snarkvm::prelude::{FromBytes, MainnetV0, TestRng, block::Block, store::helpers::memory::ConsensusMemory};
+
+    type CurrentNetwork = MainnetV0;
+
+    #[tokio::test]
+    async fn test_ping_from_disconnected_peer_leaves_no_locators() {
+        let genesis = Block::<CurrentNetwork>::from_bytes_le(CurrentNetwork::genesis_bytes()).unwrap();
+        let account = Account::<CurrentNetwork>::new(&mut TestRng::default()).unwrap();
+        let prover = Prover::<CurrentNetwork, ConsensusMemory<CurrentNetwork>>::new(
+            "127.0.0.1:0".parse().unwrap(),
+            account,
+            &[],
+            genesis.clone(),
+            NodeDataDir::new_test(None),
+            false,
+            None,
+            SignalHandler::new(None),
+        )
+        .await
+        .unwrap();
+
+        let tip = 12;
+        let hash = |height: u32| match height {
+            0 => (0, genesis.hash()),
+            _ => (height, Field::<CurrentNetwork>::from_u32(height).into()),
+        };
+        let locators = BlockLocators::new((0..=tip).map(hash).collect(), [hash(0)].into_iter().collect()).unwrap();
+
+        let peer_ip = "127.0.0.1:4130".parse().unwrap();
+        assert!(prover.ping(peer_ip, Ping::new(NodeType::Client, Some(locators), Some(0))));
+        assert_eq!(prover.sync.greatest_peer_block_height(), None);
     }
 }
