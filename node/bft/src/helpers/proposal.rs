@@ -169,8 +169,7 @@ impl<N: Network> Proposal<N> {
         if self.signers.contains(&signer) {
             return Ok(false);
         }
-        // Verify the signature. If the signature is not valid, return an error.
-        // Note: This check ensures the peer's address matches the address of the signature.
+        // Reject the signature unless it is valid for the batch ID and signed by `signer`.
         if signature.verify_and_recover_signer(&[self.batch_id()]) != Some(signer) {
             bail!("Signature verification failed")
         }
