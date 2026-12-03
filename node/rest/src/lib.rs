@@ -269,6 +269,8 @@ pub struct Rest<N: Network, C: ConsensusStorage<N>, R: Routing<N>> {
     verification_slots: Arc<VerificationSlots>,
     /// A cache containing recently requested blocks.
     block_cache: Arc<Mutex<BlockCache<N>>>,
+    /// When this client last wrote each recently submitted transaction to a peer.
+    recent_relays: Arc<Mutex<LruCache<N::TransactionID, std::time::Instant>>>,
     /// The latest `programs/summary` body, shared by all route prefixes.
     programs_summary: Arc<ProgramsSummaryCache>,
     /// The upstream for the routes of the removed `history` feature, if `--history-compat-mode` is set.
@@ -310,6 +312,7 @@ impl<N: Network, C: 'static + ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> 
             handles: Default::default(),
             verification_slots: Arc::new(VerificationSlots::new(rest_verification_limits)),
             block_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(BLOCK_CACHE_SIZE).unwrap()))),
+            recent_relays: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(routes::RECENT_RELAYS).unwrap()))),
             programs_summary: Default::default(),
             history_compat,
         };
@@ -915,6 +918,7 @@ mod route_tests {
                 num_verifying_solutions: 1,
             })),
             block_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(BLOCK_CACHE_SIZE).unwrap()))),
+            recent_relays: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(routes::RECENT_RELAYS).unwrap()))),
             programs_summary: Default::default(),
             history_compat: None,
         }
@@ -1910,7 +1914,61 @@ mod route_tests {
             transaction_id: transaction.id(),
             transaction: Data::Object(transaction),
         });
-        assert_eq!(rest.routing.propagate_submission(message), 0);
+        assert!(rest.routing.propagate_submission(message).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_relay_succeeds_once_one_write_succeeds() {
+        use tokio::sync::oneshot;
+        let timeout = Duration::from_millis(200);
+
+        assert!(!routes::any_write_succeeds(vec![], timeout).await);
+
+        // A failed write and a dropped one.
+        let (failed, failed_rx) = oneshot::channel();
+        let (dropped, dropped_rx) = oneshot::channel::<std::io::Result<()>>();
+        failed.send(Err(std::io::Error::other("the peer disconnected"))).unwrap();
+        drop(dropped);
+        assert!(!routes::any_write_succeeds(vec![failed_rx, dropped_rx], timeout).await);
+
+        // A write that never finishes, and one that succeeds.
+        let (_pending, pending_rx) = oneshot::channel();
+        let (written, written_rx) = oneshot::channel();
+        written.send(Ok(())).unwrap();
+        assert!(routes::any_write_succeeds(vec![pending_rx, written_rx], timeout).await);
+
+        // A write that never finishes.
+        let (_pending, pending_rx) = oneshot::channel();
+        assert!(!routes::any_write_succeeds(vec![pending_rx], timeout).await);
+    }
+
+    #[tokio::test]
+    async fn a_client_answers_a_resubmission_it_relayed_recently_without_sending_it_again() {
+        use snarkvm::prelude::{Address, Literal, U64, Value};
+
+        let (ledger, private_key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        let transaction = tokio::task::spawn_blocking(move || {
+            let rng = &mut TestRng::default();
+            let recipient = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap();
+            let inputs = [Value::from(Literal::Address(recipient)), Value::from(Literal::U64(U64::new(1)))];
+            let locator = ("credits.aleo", "transfer_public");
+            ledger.vm().execute(&private_key, locator, inputs.into_iter(), None, 0, None, rng).unwrap()
+        })
+        .await
+        .expect("the ledger task panicked");
+        let body = serde_json::to_string(&transaction).unwrap();
+
+        // This client has no peer, so it cannot relay the transaction.
+        let (status, _, response) = broadcast(&rest, "", body.clone()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{response}");
+        assert_eq!(error_code(&response).as_deref(), Some(codes::NO_PEERS), "{response}");
+
+        // Within the cooldown of a relay that succeeded, the client answers without sending it again.
+        rest.recent_relays.lock().put(transaction.id(), std::time::Instant::now());
+        let (status, headers, response) = broadcast(&rest, "", body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(headers.get(routes::ADMISSION).unwrap(), "relayed");
     }
 
     #[tokio::test]

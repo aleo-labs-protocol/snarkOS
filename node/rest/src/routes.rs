@@ -279,7 +279,7 @@ pub(crate) const ADMISSION: HeaderName = HeaderName::from_static("x-snarkos-admi
 const ADMISSION_MEMPOOL: &str = "mempool";
 /// The transaction was already in this validator's memory pool, or on its way to a batch.
 const ADMISSION_ALREADY_QUEUED: &str = "already_queued";
-/// This client sent the transaction to at least one peer.
+/// This client wrote the transaction to at least one peer.
 const ADMISSION_RELAYED: &str = "relayed";
 /// The transaction was already accepted in a block.
 const ADMISSION_IN_LEDGER: &str = "in_ledger";
@@ -292,6 +292,31 @@ const POOL_FULL_RETRY_AFTER: Duration = Duration::from_secs(5);
 pub(crate) const STATE_ROOT_WAIT: Duration = Duration::from_secs(5);
 /// How often `transaction_broadcast` checks for the global state root while it waits.
 const STATE_ROOT_POLL: Duration = Duration::from_millis(250);
+
+/// How long a client waits for one peer's write of a submitted transaction to succeed.
+const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a client answers a resubmission of a transaction it relayed without sending it again.
+pub(crate) const RESEND_COOLDOWN: Duration = Duration::from_secs(10);
+/// The number of transactions whose last relay a client remembers.
+pub(crate) const RECENT_RELAYS: usize = 1 << 12;
+
+/// Returns `true` once one of the writes succeeds, or `false` if every write fails or `timeout` passes first.
+pub(crate) async fn any_write_succeeds(
+    writes: Vec<tokio::sync::oneshot::Receiver<std::io::Result<()>>>,
+    timeout: Duration,
+) -> bool {
+    let mut writes: tokio::task::JoinSet<_> = writes.into_iter().collect();
+    tokio::time::timeout(timeout, async move {
+        while let Some(result) = writes.join_next().await {
+            if matches!(result, Ok(Ok(Ok(())))) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
 
 /// The success response of `transaction_broadcast`: the transaction ID as the body, and how it was
 /// admitted as the `x-snarkos-admission` header.
@@ -1520,7 +1545,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// |------------------|-----------|----------------------------------------------------------|
     /// | `mempool`        | validator | inserted in this node's memory pool; relayed once its BFT worker has checked it |
     /// | `already_queued` | validator | already in this node's memory pool, or on its way to a batch |
-    /// | `relayed`        | client    | sent to at least one peer, validators first              |
+    /// | `relayed`        | client    | written to at least one peer, validators first; a resubmission within `RESEND_COOLDOWN` is not sent again |
     /// | `in_ledger`      | any       | already accepted in a block; nothing was done            |
     ///
     /// With `check_transaction=true`, a node outside sync leniency answers 203 instead of 200, because it
@@ -1700,16 +1725,23 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                     }
                 }
             }
-            // A client relays the transaction, and must reach at least one peer.
+            // A client relays the transaction, and must write it to at least one peer. It does not send a
+            // transaction it relayed within `RESEND_COOLDOWN` again.
             None => {
-                if self.routing.propagate_submission(message) == 0 {
-                    return Err(RestError::service_unavailable(anyhow!(
-                        "Transaction '{tx_id}' is valid, but this node has no peer to relay it to"
-                    ))
-                    .with_code(codes::NO_PEERS));
+                let relayed_recently =
+                    self.recent_relays.lock().get(&tx_id).is_some_and(|relayed| relayed.elapsed() < RESEND_COOLDOWN);
+                if !relayed_recently {
+                    let writes = self.routing.propagate_submission(message);
+                    if !any_write_succeeds(writes, RELAY_WRITE_TIMEOUT).await {
+                        return Err(RestError::service_unavailable(anyhow!(
+                            "Transaction '{tx_id}' is valid, but this node could not send it to any peer"
+                        ))
+                        .with_code(codes::NO_PEERS));
+                    }
+                    self.recent_relays.lock().put(tx_id, std::time::Instant::now());
+                    #[cfg(feature = "metrics")]
+                    metrics::increment_counter_1(metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED, "site", "rest");
                 }
-                #[cfg(feature = "metrics")]
-                metrics::increment_counter_1(metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED, "site", "rest");
                 ADMISSION_RELAYED
             }
         };
