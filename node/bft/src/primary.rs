@@ -1367,6 +1367,33 @@ impl<N: Network> Primary<N> {
         }
     }
 
+    /// Returns `true` if `peer_ip` is an authorized validator and the certificate ID that `certificate`
+    /// claims is in storage. `process_batch_certificate_from_peer` does nothing more with such a certificate.
+    ///
+    /// Hazard: a buffer is not decoded or checked. Its ID is read from the batch header's `batch_id` field,
+    /// so a peer can claim any ID. Use the result only to drop a certificate, never to accept one.
+    fn is_stored_certificate_from_validator(
+        &self,
+        peer_ip: SocketAddr,
+        certificate: &Data<BatchCertificate<N>>,
+    ) -> bool {
+        let claimed_id = match certificate {
+            Data::Object(certificate) => Some(certificate.id()),
+            // The certificate version, the batch header version, then the batch ID. A version
+            // this layout does not know yields `None`, so the caller decodes the certificate in full.
+            Data::Buffer(bytes) => {
+                let mut reader = &bytes[..];
+                match (u8::read_le(&mut reader), u8::read_le(&mut reader)) {
+                    (Ok(1), Ok(1)) => Field::read_le(&mut reader).ok(),
+                    _ => None,
+                }
+            }
+        };
+        // An unauthorized peer is left to `process_batch_certificate_from_peer`, which disconnects it.
+        claimed_id.is_some_and(|id| self.storage.contains_certificate(id))
+            && self.gateway.is_authorized_validator_ip(peer_ip)
+    }
+
     /// Processes a batch certificate from a peer.
     ///
     /// This method performs the following steps:
@@ -1546,6 +1573,10 @@ impl<N: Network> Primary<N> {
                 {
                     let self__ = self_.clone();
                     self_.spawn(async move {
+                        // Skip a certificate the node already stores before its signatures are verified.
+                        if self__.is_stored_certificate_from_validator(peer_ip, &primary_certificate) {
+                            return;
+                        }
                         // Deserialize the primary certificate in the primary ping.
                         let Ok(primary_certificate) = spawn_blocking!(primary_certificate.deserialize_blocking())
                         else {
@@ -4003,6 +4034,95 @@ mod tests {
             }
             assert!(primary.storage.contains_certificate(certificate_id));
         }
+    }
+
+    /// Returns `certificate` as the gateway passes it on from a `PrimaryPing`.
+    fn ping_certificate(certificate: &BatchCertificate<CurrentNetwork>) -> Data<BatchCertificate<CurrentNetwork>> {
+        let bytes = Data::Object(certificate.clone()).to_bytes_le().unwrap();
+        let data = Data::read_le(&bytes[..]).unwrap();
+        assert!(matches!(data, Data::Buffer(_)));
+        data
+    }
+
+    /// Returns `certificate` as the gateway passes it on from a `PrimaryPing`, with its last signature corrupted.
+    fn corrupt_ping_certificate(
+        certificate: &BatchCertificate<CurrentNetwork>,
+    ) -> Data<BatchCertificate<CurrentNetwork>> {
+        let mut bytes = certificate.to_bytes_le().unwrap();
+        let offset = bytes.len() - Signature::<CurrentNetwork>::size_in_bytes();
+        bytes[offset] ^= 1;
+        let data = Data::Buffer(Bytes::from(bytes));
+        assert!(data.clone().deserialize_blocking().is_err());
+        data
+    }
+
+    #[test]
+    fn test_primary_ping_skips_stored_certificate() {
+        let round = 3;
+        let mut rng = TestRng::default();
+        let (primary, accounts) = primary_without_handlers(&mut rng);
+        map_account_addresses(&primary, &accounts);
+        let peer_ip = accounts[1].0;
+        store_certificate_chain(&primary, &accounts, round, &mut rng);
+        let certificate = primary.storage.get_certificates_for_round(round - 1).pop().unwrap();
+
+        assert!(primary.is_stored_certificate_from_validator(peer_ip, &ping_certificate(&certificate)));
+        assert!(primary.is_stored_certificate_from_validator(peer_ip, &Data::Object(certificate.clone())));
+        // The checked decode rejects these bytes, so a skip means they were not decoded or verified.
+        assert!(primary.is_stored_certificate_from_validator(peer_ip, &corrupt_ping_certificate(&certificate)));
+
+        // A peer that is not an authorized validator is left to the full check, which disconnects it.
+        let outsider_ip = SocketAddr::from(([127, 0, 0, 1], 6000));
+        assert!(!primary.is_stored_certificate_from_validator(outsider_ip, &ping_certificate(&certificate)));
+    }
+
+    #[test]
+    fn test_primary_ping_checks_new_certificate() {
+        let round = 3;
+        let mut rng = TestRng::default();
+        let (primary, accounts) = primary_without_handlers(&mut rng);
+        map_account_addresses(&primary, &accounts);
+        let peer_ip = accounts[1].0;
+        let previous_certificate_ids = store_certificate_chain(&primary, &accounts, round, &mut rng);
+        let (certificate, _) =
+            create_batch_certificate(accounts[1].1.address(), &accounts, round, previous_certificate_ids, &mut rng);
+
+        // A new certificate is not skipped, and its checked decode accepts it.
+        let data = ping_certificate(&certificate);
+        assert!(!primary.is_stored_certificate_from_validator(peer_ip, &data));
+        let decoded = data.deserialize_blocking().unwrap();
+        assert_eq!(decoded.to_bytes_le().unwrap(), certificate.to_bytes_le().unwrap());
+
+        // A corrupted new certificate is not skipped, so its checked decode rejects it.
+        assert!(!primary.is_stored_certificate_from_validator(peer_ip, &corrupt_ping_certificate(&certificate)));
+    }
+
+    #[test]
+    fn test_primary_ping_does_not_skip_malformed_bytes() {
+        let round = 3;
+        let mut rng = TestRng::default();
+        let (primary, accounts) = primary_without_handlers(&mut rng);
+        map_account_addresses(&primary, &accounts);
+        let peer_ip = accounts[1].0;
+        store_certificate_chain(&primary, &accounts, round, &mut rng);
+        let certificate = primary.storage.get_certificates_for_round(round - 1).pop().unwrap();
+        let bytes = certificate.to_bytes_le().unwrap();
+
+        // Truncated bytes.
+        for length in [0, 1, 2, 33] {
+            let data = Data::Buffer(Bytes::copy_from_slice(&bytes[..length]));
+            assert!(!primary.is_stored_certificate_from_validator(peer_ip, &data));
+        }
+        // An unknown certificate version or batch header version.
+        for index in [0, 1] {
+            let mut bytes = bytes.clone();
+            bytes[index] = 2;
+            assert!(!primary.is_stored_certificate_from_validator(peer_ip, &Data::Buffer(Bytes::from(bytes))));
+        }
+        // A batch ID that is not a canonical field element.
+        let mut bytes = bytes.clone();
+        bytes[2..34].fill(0xff);
+        assert!(!primary.is_stored_certificate_from_validator(peer_ip, &Data::Buffer(Bytes::from(bytes))));
     }
 
     // -----------------------------------------------------------------------
