@@ -43,8 +43,11 @@ pub async fn client_with<C: ConsensusStorage<CurrentNetwork>>(
         None,
         10,
         RestVerificationLimits::max::<CurrentNetwork, C>(),
-        None,  // No history compatibility mode.
-        false, // Do not write JSON history.
+        None,   // No history compatibility mode.
+        false,  // Do not write JSON history.
+        vec![], // Do not record program finalize history.
+        false,  // Do not record all program history.
+        false,  // Do not accept reduced history coverage.
         authority_retention,
         Account::<CurrentNetwork>::from_str("APrivateKey1zkp2oVPTci9kKcUprnbzMwq95Di1MQERpYBhEeqvkrDirK1").unwrap(),
         &[],
@@ -84,6 +87,7 @@ pub async fn validator() -> Validator<CurrentNetwork, ConsensusMemory<CurrentNet
         RestVerificationLimits::max::<CurrentNetwork, ConsensusMemory<CurrentNetwork>>(),
         None,  // No history compatibility mode.
         false, // Do not write JSON history.
+        false, // Do not accept reduced history coverage.
         Default::default(),
         Account::<CurrentNetwork>::from_str("APrivateKey1zkp2oVPTci9kKcUprnbzMwq95Di1MQERpYBhEeqvkrDirK1").unwrap(),
         &[],

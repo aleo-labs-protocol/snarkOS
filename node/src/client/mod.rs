@@ -48,10 +48,10 @@ use snarkvm::{
         puzzle::{Puzzle, Solution, SolutionID},
         store::{ConsensusStorage, StorageMode},
     },
-    prelude::{VM, block::Transaction},
+    prelude::{ProgramID, VM, block::Transaction},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use core::future::Future;
 use lru::LruCache;
 use std::{
@@ -135,6 +135,9 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
         rest_verification_limits: RestVerificationLimits,
         history_api_url: Option<String>,
         history_json: bool,
+        history_programs: Vec<ProgramID<N>>,
+        archival: bool,
+        allow_history_change: bool,
         authority_retention: AuthorityRetention,
         account: Account<N>,
         trusted_peers: &[SocketAddr],
@@ -163,6 +166,36 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
         if history_json {
             ledger.vm().finalize_store().set_record_history_json(true);
         }
+        let (warning, coverage_dropped) = ledger
+            .vm()
+            .finalize_store()
+            .configure_history(history_programs.clone(), archival)
+            .with_context(|| "Failed to configure program history")?;
+        ensure!(
+            !coverage_dropped || allow_history_change,
+            "{} Restart with `--allow-history-change` to accept reduced coverage.",
+            warning.as_deref().unwrap_or("Program history coverage would shrink.")
+        );
+        if let Some(warning) = warning {
+            warn!("{warning}");
+        }
+        let history_coverage = if archival {
+            "all programs".to_string()
+        } else if history_programs.is_empty() {
+            "off".to_string()
+        } else {
+            history_programs.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+        };
+        let height = ledger.latest_height();
+        info!("Preparing program history at block {height} (coverage: {history_coverage})...");
+        let started = Instant::now();
+        // The baseline copies every mapping value of each newly covered program.
+        {
+            let ledger = ledger.clone();
+            spawn_blocking!(ledger.vm().finalize_store().prepare_history_baseline(ledger.latest_height()))
+        }
+        .with_context(|| "Failed to prepare program history")?;
+        info!("Program history prepared at block {height} in {:.2?}", started.elapsed());
 
         // Initialize the ledger service.
         let ledger_service = Arc::new(CoreLedgerService::<N, C>::new(ledger.clone(), signal_handler.clone()));
