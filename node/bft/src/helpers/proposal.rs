@@ -173,6 +173,9 @@ impl<N: Network> Proposal<N> {
             return Ok(None);
         }
         // Reject the signature unless it is valid for the batch ID.
+        // Hazard: `verify_and_recover_signer` takes only published signatures; an added endorsement goes into the
+        // batch certificate, and its signer's compute key is public through the signer's batch headers. A signature
+        // that is not added is known to the peer that sent it.
         let Some(signer) = signature.verify_and_recover_signer(&[self.batch_id()]) else {
             bail!("Signature verification failed")
         };
@@ -430,6 +433,11 @@ pub(crate) mod tests {
         // A valid signature by a non-member, claimed for a member, returns its signer.
         let signature = outsider_key.sign(&[batch_id], rng).unwrap();
         assert_eq!(proposal.add_signature(signer, signature, &committee).unwrap(), Some(outsider));
+
+        // A signature by a non-member that carries the claimed member's compute key.
+        let member_compute_key = private_keys[1].sign(&[batch_id], rng).unwrap().compute_key();
+        let signature = Signature::from((signature.challenge(), signature.response(), member_compute_key));
+        assert!(proposal.add_signature(signer, signature, &committee).is_err());
 
         // A valid signature by the author, claimed for a member, returns the author.
         let author = Address::try_from(&private_keys[0]).unwrap();
