@@ -19,7 +19,7 @@ use crate::commands::aleo_literal_to_fields;
 use snarkvm::{
     ledger::{block::ConfirmedTransaction, committee::Committee},
     prelude::{Address, Literal, Network, Plaintext, Signature, Value},
-    synthesizer::process::deployment_freeze::{
+    synthesizer::process::aleo_protocol_controls::{
         ACTION_FREEZE,
         ACTION_THAW,
         DEPLOYMENT_FREEZE_CONSENSUS_VERSION,
@@ -454,7 +454,7 @@ mod tests {
     use super::*;
     use snarkvm::{
         prelude::{MainnetV0, PrivateKey, TestRng},
-        synthesizer::process::deployment_freeze::COMMITTEE_LIST_LENGTH,
+        synthesizer::process::aleo_protocol_controls::COMMITTEE_LIST_LENGTH,
     };
 
     type CurrentNetwork = MainnetV0;

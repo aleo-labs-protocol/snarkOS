@@ -2413,7 +2413,7 @@ mod tests {
             test_helpers::sample_deployment_transaction,
         },
         prelude::{Address, Signature, ToBytes},
-        synthesizer::process::deployment_freeze::FreezeWindow,
+        synthesizer::process::aleo_protocol_controls::FreezeWindow,
     };
 
     use bytes::Bytes;

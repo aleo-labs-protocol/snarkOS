@@ -36,7 +36,7 @@ use snarkvm::{
         block::Transaction,
     },
     synthesizer::{
-        process::deployment_freeze::is_built_in_program,
+        process::aleo_protocol_controls::is_built_in_program,
         program::{FinalizeGlobalState, StackTrait},
         vm::{History, MappingName},
     },
@@ -2416,7 +2416,7 @@ mod route_error_tests {
     /// error is converted with `?`. Other failures keep their status codes.
     #[test]
     fn frozen_deployment_refusals_map_to_unprocessable_entity() {
-        use snarkvm::synthesizer::process::deployment_freeze::FreezeWindow;
+        use snarkvm::synthesizer::process::aleo_protocol_controls::FreezeWindow;
         let frozen = || check_deployment_not_frozen(Some(FreezeWindow { start: 20, end: 30 })).unwrap_err();
 
         for is_within_sync_leniency in [true, false] {

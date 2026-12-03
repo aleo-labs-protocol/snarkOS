@@ -24,7 +24,7 @@ use snarkvm::{
         puzzle::{Solution, SolutionID},
     },
     prelude::{Address, ConsensusVersion, Field, Network, Result},
-    synthesizer::process::deployment_freeze::FreezeWindow,
+    synthesizer::process::aleo_protocol_controls::FreezeWindow,
 };
 
 use indexmap::IndexMap;

@@ -59,7 +59,7 @@ use snarkvm::{
         consensus_config_value_by_version,
         transaction_compute_spend_in_microcredits,
     },
-    synthesizer::process::deployment_freeze::FreezeWindow,
+    synthesizer::process::aleo_protocol_controls::FreezeWindow,
 };
 
 use anyhow::{anyhow, ensure};

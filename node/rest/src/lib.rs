@@ -872,7 +872,7 @@ mod route_tests {
         },
         prelude::{Address, Identifier, MainnetV0, Plaintext, PrivateKey, Program, Transaction, Value},
         synthesizer::{
-            process::deployment_freeze::{FreezeWindow, PROTOCOL_CONTROLS_PROGRAM_ID},
+            process::aleo_protocol_controls::{FreezeWindow, PROTOCOL_CONTROLS_PROGRAM_ID},
             program::FinalizeStoreTrait,
         },
         utilities::TestRng,

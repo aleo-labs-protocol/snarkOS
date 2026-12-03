@@ -30,7 +30,7 @@ use snarkvm::{
         store::ConsensusStorage,
     },
     prelude::{Address, ConsensusVersion, Field, Network, Result, narwhal::BatchCertificate},
-    synthesizer::process::deployment_freeze::FreezeWindow,
+    synthesizer::process::aleo_protocol_controls::FreezeWindow,
 };
 
 use async_trait::async_trait;

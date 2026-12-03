@@ -23,7 +23,7 @@
 use snarkvm::{
     ledger::{Transaction, narwhal::Data},
     prelude::{Network, Result},
-    synthesizer::process::deployment_freeze::FreezeWindow,
+    synthesizer::process::aleo_protocol_controls::FreezeWindow,
 };
 
 use std::{

@@ -60,7 +60,7 @@ use snarkvm::{
         store::StorageMode,
     },
     prelude::*,
-    synthesizer::process::deployment_freeze::FreezeWindow,
+    synthesizer::process::aleo_protocol_controls::FreezeWindow,
     utilities::flatten_error,
 };
 

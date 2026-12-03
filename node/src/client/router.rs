@@ -365,7 +365,7 @@ mod tests {
             store::{StorageMode, helpers::memory::ConsensusMemory},
         },
         prelude::{FromBytes, MainnetV0, TestRng},
-        synthesizer::process::deployment_freeze::FreezeWindow,
+        synthesizer::process::aleo_protocol_controls::FreezeWindow,
     };
 
     use std::str::FromStr;

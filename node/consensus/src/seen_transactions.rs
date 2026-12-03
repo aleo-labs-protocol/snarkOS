@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use lru::LruCache;
-use snarkvm::{prelude::Network, synthesizer::process::deployment_freeze::FreezeWindow};
+use snarkvm::{prelude::Network, synthesizer::process::aleo_protocol_controls::FreezeWindow};
 use std::num::NonZeroUsize;
 
 /// The recently-seen unconfirmed transactions, and whether each one is a deployment.
