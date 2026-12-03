@@ -56,7 +56,7 @@ use axum::{
         Method,
         Request,
         StatusCode,
-        header::{CONTENT_TYPE, LINK},
+        header::{CONTENT_TYPE, LINK, RETRY_AFTER},
     },
     middleware,
     response::Response,
@@ -346,8 +346,9 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             .allow_origin(Any)
             .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
             .allow_headers([CONTENT_TYPE])
-            // Let browser clients read the v1 deprecation notice, and how a broadcast transaction was admitted.
-            .expose_headers([DEPRECATION, LINK, routes::ADMISSION]);
+            // Let browser clients read the v1 deprecation notice, how a broadcast transaction was admitted, and when
+            // to retry.
+            .expose_headers([DEPRECATION, LINK, RETRY_AFTER, routes::ADMISSION]);
 
         // Prepare the rate limiting setup.
         let governor_config = GovernorConfigBuilder::default()
@@ -1915,6 +1916,20 @@ mod route_tests {
             transaction: Data::Object(transaction),
         });
         assert!(rest.routing.propagate_submission(message).is_empty());
+    }
+
+    #[tokio::test]
+    async fn browser_clients_can_read_retry_after() {
+        let rest = sample_rest().await;
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/v2/mainnet/block/height/latest")
+            .header("origin", "https://wallet.example")
+            .body(Body::empty())
+            .unwrap();
+        let response = rest.build_versioned_router(TEST_RPS).oneshot(request).await.unwrap();
+        let exposed = response.headers().get("access-control-expose-headers").unwrap().to_str().unwrap().to_lowercase();
+        assert!(exposed.split(',').any(|header| header.trim() == "retry-after"), "{exposed}");
     }
 
     #[tokio::test]
