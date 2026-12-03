@@ -3238,6 +3238,8 @@ mod tests {
 
     /// A store whose handler is aborted by `shut_down` keeps the lock until its write finishes, so
     /// `shut_down`'s own store cannot write the same `.tmp` file at the same time.
+    /// Shuttle's `tokio` has no blocking thread pool to hold the write back in.
+    #[cfg(not(shuttle))]
     #[test]
     fn test_aborted_store_holds_lock_until_write_finishes() {
         // A single blocking thread, so the store's write can be held back while its handler is aborted.
