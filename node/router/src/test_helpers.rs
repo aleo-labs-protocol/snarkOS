@@ -107,7 +107,7 @@ impl<N: Network> PeerPoolHandling<N> for TestRouter<N> {
     }
 
     fn is_dev(&self) -> bool {
-        true
+        self.router().is_dev()
     }
 
     fn trusted_peers_only(&self) -> bool {
@@ -294,7 +294,7 @@ pub fn sample_genesis_block<N: Network>() -> Block<N> {
     Block::<N>::from_bytes_le(N::genesis_bytes()).unwrap()
 }
 
-/// Initializes a router of the given node type.
+/// Initializes a router of the given node type, in development mode.
 ///
 /// Setting `listening_port = 0` results in a random port being assigned. No listener is bound
 /// until `initialize_routing` is called, so a router built here does not touch the network.
@@ -304,6 +304,23 @@ pub async fn sample_router(
     max_peers: u16,
     trusted_peers: &[SocketAddr],
     trusted_peers_only: bool,
+    rng: &mut TestRng,
+) -> TestRouter<CurrentNetwork> {
+    new_router(node_type, listening_port, max_peers, trusted_peers, trusted_peers_only, true, rng).await
+}
+
+/// Initializes a client router outside development mode, so that `ip_ban_peer` bans.
+pub async fn non_dev_client(listening_port: u16, max_peers: u16, rng: &mut TestRng) -> TestRouter<CurrentNetwork> {
+    new_router(NodeType::Client, listening_port, max_peers, &[], false, false, rng).await
+}
+
+async fn new_router(
+    node_type: NodeType,
+    listening_port: u16,
+    max_peers: u16,
+    trusted_peers: &[SocketAddr],
+    trusted_peers_only: bool,
+    is_dev: bool,
     rng: &mut TestRng,
 ) -> TestRouter<CurrentNetwork> {
     let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
@@ -317,7 +334,7 @@ pub async fn sample_router(
         max_peers,
         trusted_peers_only,
         NodeDataDir::new_test(None),
-        true,
+        is_dev,
     )
     .await
     .expect("couldn't create router")

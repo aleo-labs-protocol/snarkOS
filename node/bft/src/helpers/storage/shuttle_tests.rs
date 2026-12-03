@@ -17,17 +17,18 @@
 //! Run them with `cargo shuttle-test -p snarkos-node-bft --lib shuttle_tests`.
 //!
 //! Each test samples its certificates once. It then runs its closure many times, each time on a
-//! new storage and with another order of the steps of its threads; see [`check`]. A failure
-//! prints the schedule that replays it, which `shuttle::replay` takes. The random scheduler also
-//! prints its seed, which `SHUTTLE_RANDOM_SEED` takes.
+//! new storage and with another order of the steps of its threads; see [`check`].
 //!
-//! Hazard: shuttle switches threads only at the locks and atomics of `snarkos_utilities`. A
-//! thread that samples or signs inside a closure makes each run slow and tests nothing more.
+//! Hazard: shuttle switches threads only at the types that the cfg swaps. A thread that samples
+//! or signs inside a closure makes each run slow and tests nothing more.
 
-use super::{tests::sample_transmissions, *};
+use super::{
+    tests::{sample_certificate_with_transmission_ids, sample_transmissions},
+    *,
+};
 use snarkos_node_bft_ledger_service::MockLedgerService;
 use snarkos_node_bft_storage_service::BFTMemoryService;
-use snarkos_utilities::shuttle::{self, thread};
+use snarkos_utilities::{shuttle::thread, shuttle_test::check};
 use snarkvm::{
     ledger::{
         committee::{Committee, test_helpers::sample_committee_and_keys_for_round},
@@ -41,12 +42,8 @@ type Certificate = BatchCertificate<CurrentNetwork>;
 type Transmissions = HashMap<TransmissionID<CurrentNetwork>, Transmission<CurrentNetwork>>;
 type InsertResult = Result<(), CheckCertificateError>;
 
-/// The number of thread orders that each test runs with each scheduler.
+/// The number of thread orders that each test of this module runs with each scheduler.
 const ITERATIONS: usize = 5_000;
-
-/// The depth of the PCT scheduler, which changes the priorities of the threads at
-/// `PCT_DEPTH - 1` points.
-const PCT_DEPTH: usize = 3;
 
 /// The number of committee members, which is the smallest one that tolerates a fault.
 const NUM_MEMBERS: usize = 4;
@@ -85,19 +82,26 @@ impl Fixture {
         let (transmissions, _) = sample_transmissions(&certificate, &mut self.rng);
         (certificate, transmissions)
     }
-}
 
-/// Runs `test` under two schedulers, each with new seeds.
-///
-/// The PCT scheduler runs one thread until a random point, and then prefers another one. It
-/// finds the orders in which one thread stops between two particular steps while another one
-/// runs to its end. The random scheduler picks a thread at every step, so its threads advance
-/// together, and it almost never produces those orders.
-fn check(test: impl Fn() + Send + Sync + 'static) {
-    let test = Arc::new(test);
-    let pct_test = test.clone();
-    shuttle::check_pct(move || pct_test(), ITERATIONS, PCT_DEPTH);
-    shuttle::check_random(move || test(), ITERATIONS);
+    /// Samples a certificate like [`Self::certificate`], with the given transmission IDs.
+    fn certificate_with_transmission_ids(
+        &mut self,
+        author: usize,
+        round: u64,
+        previous_certificate_ids: IndexSet<Field<CurrentNetwork>>,
+        transmission_ids: IndexSet<TransmissionID<CurrentNetwork>>,
+    ) -> Certificate {
+        let author = self.private_keys[author];
+        let signers: Vec<_> = self.private_keys.iter().copied().filter(|key| *key != author).collect();
+        sample_certificate_with_transmission_ids(
+            round,
+            &author,
+            &signers,
+            previous_certificate_ids,
+            transmission_ids,
+            &mut self.rng,
+        )
+    }
 }
 
 /// Returns an empty storage whose GC round is 0.
@@ -173,7 +177,7 @@ fn same_certificate_inserted_twice() {
     let certificate = fixture.certificate(0, 1, Default::default());
     let committee = fixture.committee;
 
-    check(move || {
+    check(ITERATIONS, move || {
         let storage = new_storage(&committee, 1);
 
         let inserts = [spawn_insert(&storage, &certificate), spawn_insert(&storage, &certificate)];
@@ -196,7 +200,7 @@ fn two_certificates_of_one_author_and_round() {
     assert_ne!(certificates[0].0.id(), certificates[1].0.id());
     let committee = fixture.committee;
 
-    check(move || {
+    check(ITERATIONS, move || {
         let storage = new_storage(&committee, 1);
 
         let inserts = [spawn_insert(&storage, &certificates[0]), spawn_insert(&storage, &certificates[1])];
@@ -220,7 +224,7 @@ fn insertion_during_garbage_collection_of_its_round() {
     let certificate = fixture.certificate(0, 1, Default::default());
     let committee = fixture.committee;
 
-    check(move || {
+    check(ITERATIONS, move || {
         let storage = new_storage(&committee, 1);
 
         let insert = spawn_insert(&storage, &certificate);
@@ -249,7 +253,7 @@ fn insertion_during_garbage_collection_of_the_previous_round() {
     let certificate = fixture.certificate(0, 2, previous_certificate_ids);
     let committee = fixture.committee;
 
-    check(move || {
+    check(ITERATIONS, move || {
         let storage = new_storage(&committee, 1);
         for (previous_certificate, transmissions) in &previous_certificates {
             storage
@@ -267,6 +271,42 @@ fn insertion_during_garbage_collection_of_the_previous_round() {
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(storage.gc_round(), 1);
         assert_eq!(storage.rounds_iter().map(|(round, _)| round).collect::<Vec<_>>(), [2]);
+        assert_at_rest(&storage);
+    });
+}
+
+/// A task inserts a certificate while garbage collection removes the only other certificate that
+/// has its transmissions. The task provides no transmission, because the storage has them all.
+/// The storage keeps the certificate with its transmissions, or it does not keep the certificate.
+#[test]
+fn insertion_during_garbage_collection_of_its_transmissions() {
+    let mut fixture = Fixture::new();
+    let previous_certificates: Vec<_> =
+        (0..NUM_MEMBERS).map(|author| fixture.certificate(author, 1, Default::default())).collect();
+    let previous_certificate_ids = previous_certificates.iter().map(|(certificate, _)| certificate.id()).collect();
+    let transmission_ids = previous_certificates[1].0.transmission_ids().clone();
+    let certificate = fixture.certificate_with_transmission_ids(0, 2, previous_certificate_ids, transmission_ids);
+    let certificate = (certificate, Transmissions::new());
+    let committee = fixture.committee;
+
+    check(ITERATIONS, move || {
+        let storage = new_storage(&committee, 1);
+        for (previous_certificate, transmissions) in &previous_certificates {
+            storage
+                .insert_certificate(previous_certificate.clone(), transmissions.clone(), Default::default())
+                .unwrap();
+        }
+
+        let insert = spawn_insert(&storage, &certificate);
+        let garbage_collection = spawn_garbage_collection(&storage, 2);
+        let reader = spawn_reader(&storage);
+        let result = insert.join().unwrap();
+        garbage_collection.join().unwrap();
+        reader.join().unwrap();
+
+        assert!(matches!(result, Ok(()) | Err(CheckCertificateError::MissingTransmission { .. })), "{result:?}");
+        assert_eq!(storage.contains_certificate(certificate.0.id()), result.is_ok());
+        assert_eq!(storage.gc_round(), 1);
         assert_at_rest(&storage);
     });
 }
