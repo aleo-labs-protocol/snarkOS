@@ -142,8 +142,8 @@ const BLOCK_CACHE_SIZE: usize = 128;
 /// Recently requested blocks, serialized, with their heights.
 type BlockCache<N> = LruCache<<N as Network>::BlockHash, (u32, ErasedJson)>;
 
-/// A client's recent relays of submitted transactions, by transaction ID and the checksum of its bytes.
-type RecentRelays<N> = LruCache<(<N as Network>::TransactionID, <N as Network>::TransmissionChecksum), routes::Relay>;
+/// A client's recent relays of submitted transactions, by transaction ID, with the checksum of the bytes relayed.
+type RecentRelays<N> = LruCache<<N as Network>::TransactionID, (<N as Network>::TransmissionChecksum, routes::Relay)>;
 
 /// Permits that keep a REST verification in a type's queue and in a concurrent slot.
 ///
@@ -272,7 +272,7 @@ pub struct Rest<N: Network, C: ConsensusStorage<N>, R: Routing<N>> {
     verification_slots: Arc<VerificationSlots>,
     /// A cache containing recently requested blocks.
     block_cache: Arc<Mutex<BlockCache<N>>>,
-    /// The recent relays of submitted transactions by this client, by transaction ID and the checksum of its bytes.
+    /// The recent relays of submitted transactions by this client, by transaction ID.
     recent_relays: Arc<Mutex<RecentRelays<N>>>,
     /// The latest `programs/summary` body, shared by all route prefixes.
     programs_summary: Arc<ProgramsSummaryCache>,
@@ -1993,12 +1993,12 @@ mod route_tests {
         )
         .unwrap();
         assert_eq!(substituted.id(), transaction.id());
-        let key = |transaction: &Transaction<CurrentNetwork>| {
+        let checksum = |transaction: &Transaction<CurrentNetwork>| {
             let bytes = transaction.to_bytes_le().unwrap();
-            let checksum = Data::<Transaction<CurrentNetwork>>::Buffer(bytes.into()).to_checksum::<CurrentNetwork>();
-            (transaction.id(), checksum.unwrap())
+            Data::<Transaction<CurrentNetwork>>::Buffer(bytes.into()).to_checksum::<CurrentNetwork>().unwrap()
         };
-        assert_ne!(key(&substituted), key(&transaction));
+        assert_ne!(checksum(&substituted), checksum(&transaction));
+        let id = transaction.id();
         let body = serde_json::to_string(&transaction).unwrap();
 
         // This client has no peer, so it cannot relay a transaction itself.
@@ -2007,17 +2007,25 @@ mod route_tests {
         assert_eq!(error_code(&response).as_deref(), Some(codes::NO_PEERS), "{response}");
 
         // Within the cooldown of a relay of the same bytes that succeeded, the client answers without sending them
-        // again. Bytes with a different proof do not share that relay.
-        rest.recent_relays.lock().put(key(&transaction), routes::Relay::Written(std::time::Instant::now()));
+        // again. Bytes with a different proof do not share that relay, and are not relayed until the cooldown ends.
+        let written = routes::Relay::Written(std::time::Instant::now());
+        rest.recent_relays.lock().put(id, (checksum(&transaction), written));
         let (status, headers, response) = broadcast(&rest, "", body.clone()).await;
         assert_eq!(status, StatusCode::OK, "{response}");
         assert_eq!(headers.get(routes::ADMISSION).unwrap(), "relayed");
-        let (status, _, response) = broadcast(&rest, "", serde_json::to_string(&substituted).unwrap()).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{response}");
+        let substituted_body = serde_json::to_string(&substituted).unwrap();
+        let (status, headers, response) = broadcast(&rest, "", substituted_body.clone()).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{response}");
+        assert_eq!(error_code(&response).as_deref(), Some(codes::RELAY_COOLDOWN), "{response}");
+        assert!(headers.get("retry-after").is_some());
 
-        // A resubmission of the same bytes while their relay runs waits for that relay's result.
+        // A resubmission of the same bytes while their relay runs waits for that relay's result. Other bytes with the
+        // same ID are not relayed meanwhile.
         let (result, receiver) = tokio::sync::watch::channel(None);
-        rest.recent_relays.lock().put(key(&transaction), routes::Relay::Pending(receiver));
+        rest.recent_relays.lock().put(id, (checksum(&transaction), routes::Relay::Pending(receiver)));
+        let (status, _, response) = broadcast(&rest, "", substituted_body).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{response}");
+        assert_eq!(error_code(&response).as_deref(), Some(codes::RELAY_COOLDOWN), "{response}");
         let waiting = tokio::spawn({
             let rest = rest.clone();
             async move { broadcast(&rest, "", body).await }
@@ -2031,7 +2039,7 @@ mod route_tests {
 
         // When that relay fails, the waiting resubmission gets the failure.
         let (result, receiver) = tokio::sync::watch::channel(None);
-        rest.recent_relays.lock().put(key(&transaction), routes::Relay::Pending(receiver));
+        rest.recent_relays.lock().put(id, (checksum(&transaction), routes::Relay::Pending(receiver)));
         let waiting = tokio::spawn({
             let (rest, body) = (rest.clone(), serde_json::to_string(&transaction).unwrap());
             async move { broadcast(&rest, "", body).await }

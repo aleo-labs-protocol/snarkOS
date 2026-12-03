@@ -319,6 +319,18 @@ pub(crate) const RESEND_COOLDOWN: Duration = Duration::from_secs(10);
 /// The number of transactions whose last relay a client remembers.
 pub(crate) const RECENT_RELAYS: usize = 1 << 12;
 
+/// What a client's broadcast does about relaying a transaction.
+enum RelayRole {
+    /// The same bytes were written to a peer within `RESEND_COOLDOWN`.
+    Written,
+    /// Another request relays the same bytes; wait for its result.
+    Wait(tokio::sync::watch::Receiver<Option<bool>>),
+    /// Relay the bytes, and send the result to requests that wait for it.
+    Send(tokio::sync::watch::Sender<Option<bool>>),
+    /// Other bytes with the same transaction ID were relayed recently, or are being relayed; retry after this long.
+    Busy(Duration),
+}
+
 /// A client's relay of a submitted transaction's bytes.
 #[derive(Clone, Debug)]
 pub(crate) enum Relay {
@@ -1645,7 +1657,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// | 400    | `malformed_body`, `too_large`           |
     /// | 409    | `already_rejected`, `already_aborted`   |
     /// | 422    | `invalid_transaction`, `fee_transaction`|
-    /// | 429    | `verification_busy`                     |
+    /// | 429    | `verification_busy`, `relay_cooldown`   |
     /// | 503    | `node_syncing`, `pool_full` (with `Retry-After`), `no_peers` |
     ///
     /// If this node does not know the transaction's global state root yet, the route waits up to
@@ -1823,30 +1835,43 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             }
             // A client relays the transaction, and must write it to at least one peer. The same bytes, submitted
             // again while that relay runs or within `RESEND_COOLDOWN` of its success, share its result and are not
-            // sent again. The transaction ID does not commit to the proofs, so the relay is keyed by the bytes too.
+            // sent again. The transaction ID does not commit to the proofs, so other bytes with the same ID are not
+            // relayed in that time.
             None => {
-                let key = (tx_id, data.to_checksum::<N>()?);
+                let checksum = data.to_checksum::<N>()?;
                 let role = {
                     let mut relays = self.recent_relays.lock();
-                    match relays.get(&key) {
-                        Some(Relay::Written(written)) if written.elapsed() < RESEND_COOLDOWN => None,
-                        Some(Relay::Pending(result)) => Some(Err(result.clone())),
+                    match relays.get(&tx_id) {
+                        Some((relayed, Relay::Written(written))) if written.elapsed() < RESEND_COOLDOWN => {
+                            match *relayed == checksum {
+                                true => RelayRole::Written,
+                                false => RelayRole::Busy(RESEND_COOLDOWN.saturating_sub(written.elapsed())),
+                            }
+                        }
+                        Some((relayed, Relay::Pending(result))) => match *relayed == checksum {
+                            true => RelayRole::Wait(result.clone()),
+                            false => RelayRole::Busy(RESEND_COOLDOWN),
+                        },
                         _ => {
                             let (result, receiver) = tokio::sync::watch::channel(None);
-                            relays.put(key, Relay::Pending(receiver));
-                            Some(Ok(result))
+                            relays.put(tx_id, (checksum, Relay::Pending(receiver)));
+                            RelayRole::Send(result)
                         }
                     }
                 };
                 let written = match role {
-                    // A relay of these bytes succeeded within the cooldown.
-                    None => true,
-                    // Another request relays these bytes; wait for its result.
-                    Some(Err(mut result)) => {
+                    RelayRole::Written => true,
+                    RelayRole::Busy(retry_after) => {
+                        return Err(RestError::too_many_requests(anyhow!(
+                            "This node relayed other bytes for transaction '{tx_id}' recently"
+                        ))
+                        .with_code(codes::RELAY_COOLDOWN)
+                        .with_retry_after(retry_after.max(Duration::from_secs(1))));
+                    }
+                    RelayRole::Wait(mut result) => {
                         result.wait_for(Option::is_some).await.map(|written| *written == Some(true)).unwrap_or(false)
                     }
-                    // This request relays the bytes.
-                    Some(Ok(result)) => {
+                    RelayRole::Send(result) => {
                         let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
                             transaction_id: tx_id,
                             transaction: data,
@@ -1856,8 +1881,8 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                         {
                             let mut relays = self.recent_relays.lock();
                             match written {
-                                true => relays.put(key, Relay::Written(std::time::Instant::now())),
-                                false => relays.pop(&key),
+                                true => relays.put(tx_id, (checksum, Relay::Written(std::time::Instant::now()))),
+                                false => relays.pop(&tx_id),
                             };
                         }
                         result.send_replace(Some(written));
