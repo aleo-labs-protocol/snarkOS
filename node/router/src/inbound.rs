@@ -37,6 +37,7 @@ use snarkvm::{
         ConsensusVersion,
         FromBytes,
         Network,
+        ToBytes,
         block::{Block, Header, Transaction},
         puzzle::Solution,
     },
@@ -417,8 +418,7 @@ pub trait Inbound<N: Network>: Reading + Outbound<N> {
 }
 
 /// Deserializes the transaction in an `UnconfirmedTransaction` message. Returns it with a copy of the message that
-/// holds only the transaction's bytes: the message is relayed later, so bytes that follow the transaction would
-/// otherwise stay in memory and be relayed with it.
+/// holds the transaction's own serialization, which is what the node keeps and relays later.
 async fn deserialize_unconfirmed_transaction<N: Network>(
     message: UnconfirmedTransaction<N>,
 ) -> Result<(Transaction<N>, UnconfirmedTransaction<N>)> {
@@ -433,12 +433,11 @@ async fn deserialize_unconfirmed_transaction<N: Network>(
         Data::Buffer(bytes) => bytes,
     };
     spawn_blocking(move || {
-        let mut reader = &bytes[..];
-        let transaction = Transaction::read_le(&mut reader)?;
-        let bytes = match reader.len() {
-            0 => bytes,
-            num_trailing_bytes => bytes[..bytes.len() - num_trailing_bytes].to_vec().into(),
-        };
+        let transaction = Transaction::read_le(&bytes[..])?;
+        // The message keeps the transaction's own serialization, not the bytes received. Those can be longer:
+        // the reader ignores bytes after the transaction, and a transaction that repeats a transition decodes to
+        // the same transaction with the repeats removed.
+        let bytes = transaction.to_bytes_le()?.into();
         Ok((transaction, UnconfirmedTransaction { transaction_id, transaction: Data::Buffer(bytes) }))
     })
     .await?
@@ -448,10 +447,36 @@ async fn deserialize_unconfirmed_transaction<N: Network>(
 mod tests {
     use super::*;
 
-    use snarkvm::{
-        ledger::test_helpers::sample_execution_transaction_with_fee,
-        prelude::{TestRng, ToBytes},
-    };
+    use snarkvm::{ledger::test_helpers::sample_execution_transaction_with_fee, prelude::TestRng};
+
+    #[tokio::test]
+    async fn a_repeated_transition_is_not_relayed() {
+        let transaction = sample_execution_transaction_with_fee(false, &mut TestRng::default(), 0);
+        let bytes = transaction.to_bytes_le().unwrap();
+        // Encode the execution with its first transition twice.
+        let execution = transaction.execution().unwrap();
+        let execution_bytes = execution.to_bytes_le().unwrap();
+        let transition_bytes = execution.transitions().next().unwrap().to_bytes_le().unwrap();
+        assert_eq!(execution_bytes[2..2 + transition_bytes.len()], transition_bytes[..]);
+        let mut repeated = execution_bytes[..2].to_vec();
+        repeated[1] += 1;
+        repeated.extend(&transition_bytes);
+        repeated.extend(&execution_bytes[2..]);
+        let start = bytes.windows(execution_bytes.len()).position(|window| window == execution_bytes).unwrap();
+        let mut encoded = bytes[..start].to_vec();
+        encoded.extend(&repeated);
+        encoded.extend(&bytes[start + execution_bytes.len()..]);
+        assert!(encoded.len() > bytes.len());
+        let message =
+            UnconfirmedTransaction { transaction_id: transaction.id(), transaction: Data::Buffer(encoded.into()) };
+
+        let (deserialized, serialized) = deserialize_unconfirmed_transaction(message).await.unwrap();
+        assert_eq!(deserialized, transaction);
+        match serialized.transaction {
+            Data::Buffer(relayed) => assert_eq!(relayed, bytes),
+            Data::Object(_) => panic!("The message should hold the transaction's bytes"),
+        }
+    }
 
     #[tokio::test]
     async fn bytes_after_an_unconfirmed_transaction_are_dropped() {
