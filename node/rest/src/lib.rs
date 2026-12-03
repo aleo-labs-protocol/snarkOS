@@ -32,7 +32,12 @@ mod routes;
 
 mod version;
 
-use snarkos_node_bft_ledger_service::{DeploymentFreezeCache, check_deployment_not_frozen};
+use snarkos_node_bft_ledger_service::{
+    DeploymentFreezeCache,
+    DeploymentsFrozen,
+    check_deployment_not_frozen,
+    check_unless_frozen,
+};
 use snarkos_node_cdn::CdnBlockSync;
 use snarkos_node_consensus::Consensus;
 use snarkos_node_router::{

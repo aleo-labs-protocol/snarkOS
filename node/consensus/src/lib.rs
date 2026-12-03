@@ -43,7 +43,7 @@ use snarkos_node_bft::{
     },
     spawn_blocking,
 };
-use snarkos_node_bft_ledger_service::{LedgerService, check_deployment_not_frozen};
+use snarkos_node_bft_ledger_service::{DeploymentsFrozen, LedgerService, check_deployment_not_frozen};
 use snarkos_node_bft_storage_service::BFTPersistentStorage;
 use snarkos_node_sync::{BlockSync, Ping};
 use snarkos_utilities::{
@@ -825,6 +825,7 @@ impl<N: Network> Consensus<N> {
             }
             let Queued { transaction, on_verified } = queued;
             let transaction_id = transaction.id();
+            let is_deploy = transaction.is_deploy();
             // Determine the type of the transaction. The fee type is technically not possible here.
             let tx_type_str = match transaction {
                 Transaction::Deploy(..) => "deployment",
@@ -834,11 +835,25 @@ impl<N: Network> Consensus<N> {
             trace!("Adding unconfirmed {tx_type_str} transaction '{}' to the memory pool...", fmt_id(transaction_id));
             // Send the unconfirmed transaction to the primary, and run the callback once it is verified.
             match self.primary_sender.send_unconfirmed_transaction(transaction_id, Data::Object(transaction)).await {
+                // A freeze can pass after the worker accepts a deployment, so read it again before the
+                // callback relays the deployment. The primary drops it from the ready queue instead of
+                // proposing it.
+                Ok(true)
+                    if is_deploy
+                        && let Err(err) = check_deployment_not_frozen(self.ledger.deployment_freeze_policy()) =>
+                {
+                    debug!("Not relaying unconfirmed deployment '{}' - {err}", fmt_id(transaction_id))
+                }
                 Ok(true) => on_verified(),
                 Ok(false) => debug!(
                     "Unable to add unconfirmed {tx_type_str} transaction '{}' to the memory pool. Already exists.",
                     fmt_id(transaction_id)
                 ),
+                // A freeze passed while the worker checked the deployment. It is forgotten as seen by the
+                // first drain of the freeze, so its owner can send it again after the thaw.
+                Err(err) if DeploymentsFrozen::is_in(&err) => {
+                    debug!("Not adding unconfirmed deployment '{}' - {err}", fmt_id(transaction_id))
+                }
                 Err(err) => {
                     // If the BFT is synced, then log the warning.
                     if self.bft.is_synced() {

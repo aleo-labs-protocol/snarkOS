@@ -522,7 +522,8 @@ impl<N: Network> Worker<N> {
         // Turn deployments away while they are frozen, before any check of the fee or proofs. Consensus
         // drops queued deployments before sending them here, but not the transmissions it reinserts
         // after it fails to advance to a block.
-        if is_deployment(&transaction) {
+        let is_deploy = is_deployment(&transaction);
+        if is_deploy {
             check_deployment_not_frozen(self.ledger.deployment_freeze_policy())?;
         }
         // Check if the transaction ID exists.
@@ -535,10 +536,16 @@ impl<N: Network> Worker<N> {
         // Check that the transaction is well-formed and unique.
         #[cfg(feature = "metrics")]
         let timer = metrics::TransactionCheckTimer::start("worker", &transaction);
-        let result = self.ledger.check_transaction_basic(transaction_id, transaction).await;
+        // The ledger reads the deployment freeze again when the check is about to start, since a freeze
+        // can pass while the transaction waits to be deserialized or for a thread to check it.
+        let result = self.ledger.check_transaction_for_admission(transaction_id, transaction).await;
         #[cfg(feature = "metrics")]
         timer.finish(&result);
         result?;
+        // A freeze can also pass during the check. Read it again before the deployment can be proposed.
+        if is_deploy {
+            check_deployment_not_frozen(self.ledger.deployment_freeze_policy())?;
+        }
         // Adds the transaction to the ready queue.
         if self.ready.write().insert(transmission_id, transmission) {
             trace!(
@@ -1185,6 +1192,57 @@ mod tests {
         assert!(worker.ready.read().contains(transmission_id));
     }
 
+    /// Has a freeze pass after the first `unfrozen_reads` reads of the policy, sends a deployment to the
+    /// worker's local admission, and checks that it is turned away after `expected_checks` checks.
+    async fn check_freeze_passes_during_admission(unfrozen_reads: usize, expected_checks: usize) {
+        let rng = &mut TestRng::default();
+        // Sample a committee.
+        let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+        let committee_clone = committee.clone();
+        // Setup the mock gateway and a ledger whose policy changes to a freeze after some reads.
+        let gateway = MockGateway::default();
+        let mut mock_ledger = MockLedger::default();
+        mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
+        mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
+        mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        mock_ledger.expect_deployment_freeze_policy().returning(move || {
+            match reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < unfrozen_reads {
+                true => None,
+                false => Some(FreezeWindow { start: 20, end: 30 }),
+            }
+        });
+        mock_ledger.expect_check_transaction_basic().times(expected_checks).returning(|_, _| Ok(()));
+        let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
+        // Initialize the storage.
+        let storage = Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
+
+        // Create the Worker.
+        let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
+        let deployment = sample_deployment_transaction(2, 0, false, true, rng);
+        let transaction_id = deployment.id();
+        let deployment = Data::Buffer(deployment.to_bytes_le().unwrap().into());
+        let checksum = deployment.to_checksum::<CurrentNetwork>().unwrap();
+        let transmission_id = TransmissionID::Transaction(transaction_id, checksum);
+
+        let error = worker.process_unconfirmed_transaction(transaction_id, deployment).await.unwrap_err();
+        assert!(error.to_string().contains("frozen") && error.to_string().contains("30"), "{error}");
+        assert!(!worker.ready.read().contains(transmission_id));
+    }
+
+    /// A freeze that passes after the worker's first read, while the deployment waits to be deserialized
+    /// or for a thread, keeps the deployment from being checked.
+    #[cfg_attr(not(shuttle), tokio::test)]
+    async fn test_deployment_freeze_passes_before_check() {
+        check_freeze_passes_during_admission(1, 0).await;
+    }
+
+    /// A freeze that passes while the deployment is checked keeps it out of the ready queue.
+    #[cfg_attr(not(shuttle), tokio::test)]
+    async fn test_deployment_freeze_passes_during_check() {
+        check_freeze_passes_during_admission(2, 1).await;
+    }
+
     #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_flood_transmission_requests() {
         let rng = &mut TestRng::default();
@@ -1504,6 +1562,16 @@ mod tests {
         #[test]
         fn test_deployments_frozen() {
             check_async(ITERATIONS, super::test_deployments_frozen);
+        }
+
+        #[test]
+        fn test_deployment_freeze_passes_before_check() {
+            check_async(ITERATIONS, super::test_deployment_freeze_passes_before_check);
+        }
+
+        #[test]
+        fn test_deployment_freeze_passes_during_check() {
+            check_async(ITERATIONS, super::test_deployment_freeze_passes_during_check);
         }
 
         #[test]

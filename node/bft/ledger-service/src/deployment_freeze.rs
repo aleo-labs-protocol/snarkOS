@@ -22,7 +22,7 @@
 
 use snarkvm::{
     ledger::{Transaction, narwhal::Data},
-    prelude::{Network, Result, anyhow},
+    prelude::{Network, Result},
     synthesizer::process::deployment_freeze::FreezeWindow,
 };
 
@@ -34,21 +34,49 @@ use std::{
 /// How often a failed read of the deployment freeze is logged as a warning. Others are logged at debug.
 const FAILURE_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Returns the error for a deployment that arrives while deployments are frozen.
-fn deployment_frozen_error(freeze: FreezeWindow) -> anyhow::Error {
-    anyhow!(
-        "Deployments are frozen by validator vote (aleo_protocol_controls.aleo) until block {}; from that block, create the deployment transaction again and send the new one",
-        freeze.end
-    )
+/// The error for a deployment that arrives while deployments are frozen.
+///
+/// It is a type of its own, so that callers can tell a policy refusal from a failed check, for
+/// example to answer a REST request with 422 whatever the sync status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "Deployments are frozen by validator vote (aleo_protocol_controls.aleo) until block {end}; from that block, create the deployment transaction again and send the new one"
+)]
+pub struct DeploymentsFrozen {
+    /// The first height after the freeze.
+    pub end: u32,
+}
+
+impl DeploymentsFrozen {
+    /// Returns `true` if `error`, or an error it wraps, is a [`DeploymentsFrozen`].
+    pub fn is_in(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| cause.is::<Self>())
+    }
 }
 
 /// Returns an error if a deployment arrives while `policy`, the freeze window that applies to the
 /// next block, is set. Callers that may see other transactions check that it is a deployment first.
 pub fn check_deployment_not_frozen(policy: Option<FreezeWindow>) -> Result<()> {
     match policy {
-        Some(freeze) => Err(deployment_frozen_error(freeze)),
+        Some(freeze) => Err(DeploymentsFrozen { end: freeze.end }.into()),
         None => Ok(()),
     }
+}
+
+/// Runs `check` on a transaction, unless it is a deployment and `policy` reports a freeze when the
+/// check is about to start.
+///
+/// Callers run this inside the blocking task that verifies the transaction, so that a freeze that
+/// passes while the task waits for a thread keeps the verification from running.
+pub fn check_unless_frozen<T>(
+    is_deploy: bool,
+    policy: impl FnOnce() -> Option<FreezeWindow>,
+    check: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if is_deploy {
+        check_deployment_not_frozen(policy())?;
+    }
+    check()
 }
 
 /// Returns `true` if the transaction is a deployment, without deserializing a buffered transaction.
@@ -143,9 +171,33 @@ impl<N: Network> DeploymentFreezeCache<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snarkvm::prelude::{MainnetV0, TestRng, ToBytes};
+    use snarkvm::prelude::{MainnetV0, TestRng, ToBytes, anyhow};
 
     type CurrentNetwork = MainnetV0;
+
+    /// A freeze reported when the check is about to start keeps a deployment from being checked, and
+    /// the refusal is recognized through added context. Other transactions are checked whatever the policy.
+    #[test]
+    fn test_check_unless_frozen() {
+        let freeze = FreezeWindow { start: 20, end: 30 };
+        let error = check_unless_frozen(true, || Some(freeze), || -> Result<()> { panic!("must not be checked") })
+            .unwrap_err()
+            .context("while admitting a deployment");
+        assert!(DeploymentsFrozen::is_in(&error), "{error:?}");
+        assert!(format!("{error:#}").contains("until block 30"), "{error:#}");
+
+        let mut checks = 0;
+        let mut check = || {
+            checks += 1;
+            Ok(())
+        };
+        check_unless_frozen(true, || None, &mut check).unwrap();
+        check_unless_frozen(false, || Some(freeze), &mut check).unwrap();
+        assert_eq!(checks, 2);
+        // A failed check is not a freeze refusal.
+        let error = check_unless_frozen(true, || None, || -> Result<()> { Err(anyhow!("invalid proof")) }).unwrap_err();
+        assert!(!DeploymentsFrozen::is_in(&error));
+    }
 
     #[test]
     fn test_policy_reads_once_per_tip() {

@@ -24,6 +24,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
+use snarkos_node_bft_ledger_service::DeploymentsFrozen;
 use std::{fmt, time::Duration};
 
 /// The machine-readable `code` values of `SerializedRestError`.
@@ -41,6 +42,9 @@ pub mod codes {
     pub const ALREADY_ABORTED: &str = "already_aborted";
     /// 422: the transaction failed verification.
     pub const INVALID_TRANSACTION: &str = "invalid_transaction";
+    /// 422: the transaction is a deployment, and deployments are frozen by validator vote. Create the
+    /// deployment transaction again once the freeze ends.
+    pub const DEPLOYMENTS_FROZEN: &str = "deployments_frozen";
     /// 429: too many verifications are in progress on this node.
     pub const VERIFICATION_BUSY: &str = "verification_busy";
     /// 503: the node is syncing and cannot verify against the latest state.
@@ -245,6 +249,10 @@ impl PartialEq<StatusCode> for RestError {
 
 impl From<anyhow::Error> for RestError {
     fn from(err: anyhow::Error) -> Self {
+        // A deployment refused because deployments are frozen is a policy refusal, not a server error.
+        if DeploymentsFrozen::is_in(&err) {
+            return Self::UnprocessableEntity(err).with_code(codes::DEPLOYMENTS_FROZEN);
+        }
         // Default to 500 Internal Server Error
         Self::InternalServerError(err)
     }

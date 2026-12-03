@@ -19,6 +19,7 @@ use crate::{
     DeploymentFreezeCache,
     LedgerService,
     LedgerUpdateService,
+    check_unless_frozen,
     deserialize_solution_strict,
     deserialize_transaction_strict,
     fmt_id,
@@ -542,14 +543,7 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
         transaction_id: N::TransactionID,
         transaction: Transaction<N>,
     ) -> Result<()> {
-        // Ensure the transaction ID matches in the transaction.
-        if transaction_id != transaction.id() {
-            bail!("Invalid transaction - expected {transaction_id}, found {}", transaction.id());
-        }
-        // Check if the transmission is a fee transaction.
-        if transaction.is_fee() {
-            bail!("Invalid transaction - 'Transaction::fee' type is not valid at this stage ({})", transaction.id());
-        }
+        check_transaction_id_and_kind(transaction_id, &transaction)?;
         // Check the transaction is well-formed.
         let ledger = self.ledger.clone();
         spawn_blocking!(ledger.check_transaction_basic(&transaction, None, &mut rand::rng()))
@@ -572,6 +566,25 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
     /// Returns `true` if the ledger contains the given serial number.
     fn contains_serial_number(&self, serial_number: &Field<N>) -> Result<bool> {
         self.ledger.contains_serial_number(serial_number)
+    }
+
+    /// Checks a transaction that this node admits from its own memory pool. The deployment freeze is
+    /// read again inside the blocking task, just before the check, so a freeze that passes while the
+    /// task waits for a thread keeps the deployment from being verified.
+    async fn check_transaction_for_admission(
+        &self,
+        transaction_id: N::TransactionID,
+        transaction: Transaction<N>,
+    ) -> Result<()> {
+        check_transaction_id_and_kind(transaction_id, &transaction)?;
+        // Check the transaction is well-formed, unless it is a deployment and deployments are frozen.
+        let ledger = self.ledger.clone();
+        let deployment_freeze = self.deployment_freeze.clone();
+        spawn_blocking!(check_unless_frozen(
+            transaction.is_deploy(),
+            || deployment_freeze.policy(&ledger),
+            || ledger.check_transaction_basic(&transaction, None, &mut rand::rng()),
+        ))
     }
 
     fn check_block_subdag(
@@ -621,4 +634,20 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
     fn is_stopped(&self) -> bool {
         self.stoppable.is_stopped()
     }
+}
+
+/// Ensures that the transaction has the expected ID and is not a fee transaction, before it is checked.
+fn check_transaction_id_and_kind<N: Network>(
+    transaction_id: N::TransactionID,
+    transaction: &Transaction<N>,
+) -> Result<()> {
+    // Ensure the transaction ID matches in the transaction.
+    if transaction_id != transaction.id() {
+        bail!("Invalid transaction - expected {transaction_id}, found {}", transaction.id());
+    }
+    // Check if the transmission is a fee transaction.
+    if transaction.is_fee() {
+        bail!("Invalid transaction - 'Transaction::fee' type is not valid at this stage ({})", transaction.id());
+    }
+    Ok(())
 }

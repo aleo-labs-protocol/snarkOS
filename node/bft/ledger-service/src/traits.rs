@@ -183,6 +183,23 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     /// Returns `true` if the ledger contains the given serial number.
     fn contains_serial_number(&self, serial_number: &Field<N>) -> Result<bool>;
 
+    /// Checks a transaction that this node admits from its own memory pool, as
+    /// [`Self::check_transaction_basic`] does, but turns a deployment away if deployments are frozen
+    /// when the check is about to start.
+    ///
+    /// Only local admission uses this. A transaction in a peer's batch proposal or certificate is
+    /// checked with [`Self::check_transaction_basic`], so a node still signs over and stores it.
+    async fn check_transaction_for_admission(
+        &self,
+        transaction_id: N::TransactionID,
+        transaction: Transaction<N>,
+    ) -> Result<()> {
+        if transaction.is_deploy() {
+            crate::check_deployment_not_frozen(self.deployment_freeze_policy())?;
+        }
+        self.check_transaction_basic(transaction_id, transaction).await
+    }
+
     /// Start a transactional update to the ledger.
     ///
     /// Note: This may block and should only be called from a blocking task.
