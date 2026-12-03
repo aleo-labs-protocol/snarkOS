@@ -103,13 +103,13 @@ struct AwaitingStateRoot<N: Network> {
     num_entries: usize,
     /// The total serialized size of the transactions held back in either list, including any being checked.
     num_bytes: usize,
-    /// The block height at which the entries were last checked.
-    checked_height: u32,
+    /// The block height at which the entries were last checked, or `None` if the next pass must check them.
+    checked_height: Option<u32>,
 }
 
 impl<N: Network> Default for AwaitingStateRoot<N> {
     fn default() -> Self {
-        Self { entries: Vec::new(), resolved: Vec::new(), num_entries: 0, num_bytes: 0, checked_height: 0 }
+        Self { entries: Vec::new(), resolved: Vec::new(), num_entries: 0, num_bytes: 0, checked_height: None }
     }
 }
 
@@ -687,10 +687,10 @@ impl<N: Network> Consensus<N> {
             if awaiting.entries.is_empty() && awaiting.resolved.is_empty() {
                 return Vec::new();
             }
-            match awaiting.checked_height == height {
+            match awaiting.checked_height == Some(height) {
                 true => Vec::new(),
                 false => {
-                    awaiting.checked_height = height;
+                    awaiting.checked_height = Some(height);
                     std::mem::take(&mut awaiting.entries)
                 }
             }
@@ -713,6 +713,11 @@ impl<N: Network> Consensus<N> {
             }
         }
         let mut awaiting = self.awaiting_state_root.lock();
+        // A pass at a newer height may have checked the entries while this pass checked its own. The entries this
+        // pass returns were not checked at that height, so the next pass checks all entries.
+        if !waiting.is_empty() && awaiting.checked_height != Some(height) {
+            awaiting.checked_height = None;
+        }
         awaiting.entries.extend(waiting);
         awaiting.resolved.extend(resolved);
         // Take the transactions that fit, in the order their roots became known.
