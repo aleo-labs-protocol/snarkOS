@@ -1519,6 +1519,43 @@ mod tests {
         assert_eq!(consensus.pending_fee_checks.available_permits(), MAX_PENDING_FEE_CHECKS);
     }
 
+    #[tokio::test]
+    async fn a_transaction_returned_by_an_older_sweep_is_checked_again_at_the_same_height() {
+        let mut rng = TestRng::default();
+        let waiting = sample_execution_transaction(&mut rng);
+        let later = sample_execution_transaction(&mut rng);
+        let state_root = waiting.fee_transition().unwrap().global_state_root();
+        let later_state_root = later.fee_transition().unwrap().global_state_root();
+        let ledger = Arc::new(
+            MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root, later_state_root]),
+        );
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+        consensus.admit_unconfirmed_transaction(waiting.clone(), noop()).await.unwrap();
+
+        // Sweep A finds the root unknown, and pauses before it returns the transaction.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        ledger.pause_next_lookup_of_state_root(state_root, barrier.clone());
+        let sweep_a = {
+            let consensus = consensus.clone();
+            std::thread::spawn(move || consensus.take_awaited_transactions(10))
+        };
+        barrier.wait();
+        // Meanwhile another transaction is held back, the root becomes known in the next block, and sweep B checks
+        // the held-back transactions at the new height.
+        consensus.admit_unconfirmed_transaction(later, noop()).await.unwrap();
+        ledger.learn_state_root(&state_root);
+        ledger.advance_height();
+        assert!(consensus.take_awaited_transactions(10).iter().all(|queued| queued.transaction.id() != waiting.id()));
+        // Sweep A returns the transaction.
+        barrier.wait();
+        assert!(sweep_a.join().unwrap().is_empty());
+
+        // A later pass at the same height checks it again, and takes it.
+        let ready = consensus.take_awaited_transactions(10);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].transaction.id(), waiting.id());
+    }
+
     /// Waits up to 10 s for the condition to hold.
     async fn wait_until(condition: impl Fn() -> bool) {
         tokio::time::timeout(Duration::from_secs(10), async {

@@ -32,7 +32,11 @@ use snarkos_utilities::locks::parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, HashSet},
     ops::Range,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use tracing::*;
 
@@ -57,6 +61,9 @@ pub struct MockLedgerService<N: Network> {
     spent_serial_numbers: HashSet<Field<N>>,
     /// The global state roots the ledger does not contain.
     unknown_state_roots: Mutex<HashSet<N::StateRoot>>,
+    /// A global state root whose next lookup, once answered, waits twice on the barrier: once to signal the
+    /// caller, and once to resume.
+    paused_state_root: Mutex<Option<(N::StateRoot, Arc<Barrier>)>>,
     /// The number of fee checks run.
     num_fee_checks: AtomicUsize,
 }
@@ -74,6 +81,7 @@ impl<N: Network> MockLedgerService<N> {
             invalid_fee_transaction_ids: Default::default(),
             spent_serial_numbers: Default::default(),
             unknown_state_roots: Default::default(),
+            paused_state_root: Default::default(),
             num_fee_checks: Default::default(),
         }
     }
@@ -138,6 +146,11 @@ impl<N: Network> MockLedgerService<N> {
     /// Makes the ledger contain the given global state root.
     pub fn learn_state_root(&self, state_root: &N::StateRoot) {
         self.unknown_state_roots.lock().remove(state_root);
+    }
+
+    /// Pauses the next lookup of the given global state root after it is answered (see `paused_state_root`).
+    pub fn pause_next_lookup_of_state_root(&self, state_root: N::StateRoot, barrier: Arc<Barrier>) {
+        *self.paused_state_root.lock() = Some((state_root, barrier));
     }
 
     /// Advances the latest block height by one.
@@ -293,7 +306,19 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
 
     /// Returns `true`, unless the mock was configured not to know the global state root.
     fn contains_state_root(&self, state_root: &N::StateRoot) -> Result<bool> {
-        Ok(!self.unknown_state_roots.lock().contains(state_root))
+        let contains = !self.unknown_state_roots.lock().contains(state_root);
+        let barrier = {
+            let mut paused = self.paused_state_root.lock();
+            match paused.as_ref() {
+                Some((paused_root, _)) if paused_root == state_root => paused.take().map(|(_, barrier)| barrier),
+                _ => None,
+            }
+        };
+        if let Some(barrier) = barrier {
+            barrier.wait();
+            barrier.wait();
+        }
+        Ok(contains)
     }
 
     /// Ensures that the given transmission is not a fee and matches the given transmission ID.
