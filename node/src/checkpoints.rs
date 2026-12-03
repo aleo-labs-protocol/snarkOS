@@ -62,8 +62,7 @@ pub(crate) fn spawn_auto_checkpoints<N: Network>(
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
 
-            // Skip if we've already created a checkpoint during this run, and the
-            // number of blocks baked since then is lower than the configured threshold.
+            // Skip while fewer than CHECKPOINT_BLOCK_FREQUENCY blocks have passed since the last known checkpoint.
             let current_height = ledger.vm().block_store().current_block_height();
             if last_checkpoint_height.is_some_and(|checkpoint_height| {
                 current_height.saturating_sub(checkpoint_height) < CHECKPOINT_BLOCK_FREQUENCY
@@ -95,7 +94,7 @@ pub(crate) fn spawn_auto_checkpoints<N: Network>(
                 Ok(true) => last_checkpoint_height = Some(current_height),
                 Ok(false) => (),
                 Err(error) => {
-                    warn!("The automatic ledger checkpoint task failed: {error}");
+                    error!("Automatic ledger checkpoints stopped: {error}. No further checkpoints will be taken");
                     return;
                 }
             }
@@ -116,7 +115,6 @@ fn prune_auto_checkpoints(auto_checkpoint_path: &Path) {
         }
     };
     for entry in checkpoint_dir {
-        // Handle possible IO errors.
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
@@ -125,14 +123,15 @@ fn prune_auto_checkpoints(auto_checkpoint_path: &Path) {
             }
         };
 
-        // Skip non-directories.
         let path = entry.path();
         if !path.is_dir() {
             continue;
         }
 
         // Recognize checkpoints by the "checkpoint_height" name.
-        let file_name = entry.file_name().into_string().unwrap(); // can't fail - we create Unicode filenames
+        let Ok(file_name) = entry.file_name().into_string() else {
+            continue;
+        };
         let mut name_iter = file_name.split("_");
         if name_iter.next() != Some("checkpoint") {
             continue;
@@ -180,5 +179,29 @@ mod tests {
 
         let seeded_height = existing_startup_checkpoint_height(base_dir.path(), startup_height);
         assert_eq!(seeded_height, None);
+    }
+
+    #[test]
+    fn pruning_skips_unrelated_directories_and_keeps_newest_checkpoints() {
+        #[cfg(target_os = "linux")]
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+        let base_dir = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "linux")]
+        let unrelated_dir = base_dir.path().join(OsString::from_vec(vec![0xff]));
+        #[cfg(not(target_os = "linux"))]
+        let unrelated_dir = base_dir.path().join("unrelated");
+        fs::create_dir(&unrelated_dir).unwrap();
+        for height in 0..=super::MAX_AUTO_CHECKPOINTS {
+            fs::create_dir(base_dir.path().join(format!("checkpoint_{height}"))).unwrap();
+        }
+
+        super::prune_auto_checkpoints(base_dir.path());
+
+        assert!(unrelated_dir.is_dir());
+        assert!(!base_dir.path().join("checkpoint_0").exists());
+        for height in 1..=super::MAX_AUTO_CHECKPOINTS {
+            assert!(base_dir.path().join(format!("checkpoint_{height}")).is_dir());
+        }
     }
 }
