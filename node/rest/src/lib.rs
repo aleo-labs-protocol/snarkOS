@@ -1730,7 +1730,7 @@ mod route_tests {
     }
 
     #[tokio::test]
-    async fn broadcasting_waits_for_an_unknown_state_root_then_verifies() {
+    async fn broadcasting_waits_for_an_unknown_state_root_then_rejects_the_transaction() {
         let rest = sample_rest().await;
         let transaction = sample_transaction_with_unknown_state_root();
 

@@ -565,13 +565,14 @@ impl<N: Network> Consensus<N> {
             .expect("only the gossip path consults the recently-seen cache or holds a transaction back");
         if admission == TransactionAdmission::Inserted {
             trace!("Received unconfirmed transaction '{}' from a client in the queue", fmt_id(transaction_id));
-            // The transaction is in the memory pool whether or not this succeeds.
-            // Not in the caller's task: cancelling the caller would lose the transactions taken from the queue.
+            // The transaction is in the memory pool, so the caller does not wait for the BFT worker's checks of the
+            // transactions taken from it. A task of its own runs them, so that no caller can cancel them.
             let consensus = self.clone();
-            let processed = tokio::spawn(async move { consensus.process_unconfirmed_transactions().await }).await;
-            if let Err(err) = processed.map_err(anyhow::Error::from).and_then(|result| result) {
-                warn!("Failed to process the unconfirmed transactions: {}", flatten_error(err));
-            }
+            tokio::spawn(async move {
+                if let Err(err) = consensus.process_unconfirmed_transactions().await {
+                    warn!("Failed to process the unconfirmed transactions: {}", flatten_error(err));
+                }
+            });
         }
         Ok(admission)
     }
@@ -1729,13 +1730,13 @@ mod tests {
         let transaction = with_state_root(sample_execution_transaction(&mut rng), state_root);
         let verified = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-        let submission = {
-            let (consensus, transaction, verified) = (consensus.clone(), transaction.clone(), verified.clone());
-            tokio::spawn(async move {
-                let on_verified = move || verified.store(true, std::sync::atomic::Ordering::SeqCst);
-                consensus.submit_unconfirmed_transaction(transaction, on_verified).await
-            })
+        // The submission returns once the transaction is in the memory pool, before the worker's check.
+        let on_verified = {
+            let verified = verified.clone();
+            move || verified.store(true, std::sync::atomic::Ordering::SeqCst)
         };
+        let admission = consensus.submit_unconfirmed_transaction(transaction.clone(), on_verified).await.unwrap();
+        assert_eq!(admission, TransactionAdmission::Inserted);
         let (id, _, callback) = tokio::time::timeout(Duration::from_secs(10), rx_unconfirmed_transaction.recv())
             .await
             .expect("the submission never reached the primary")
@@ -1745,9 +1746,7 @@ mod tests {
         assert!(!verified.load(std::sync::atomic::Ordering::SeqCst));
 
         callback.send(Ok(true)).ok();
-        let admission = submission.await.expect("the submission panicked").expect("the submission failed");
-        assert_eq!(admission, TransactionAdmission::Inserted);
-        assert!(verified.load(std::sync::atomic::Ordering::SeqCst));
+        wait_until(|| verified.load(std::sync::atomic::Ordering::SeqCst)).await;
     }
 
     #[tokio::test]
@@ -1767,7 +1766,8 @@ mod tests {
                 .expect("the queue has room");
         }
 
-        // The submission takes every transaction from the queue, and waits for the primary to answer the first.
+        // The submission queues its transaction, and a task of its own takes every transaction from the queue and waits
+        // for the primary to answer the first.
         let caller = {
             let (consensus, submitted) = (consensus.clone(), submitted.clone());
             tokio::spawn(async move { consensus.submit_unconfirmed_transaction(submitted, || {}).await })
@@ -1779,9 +1779,9 @@ mod tests {
                 .expect("the channel is open");
         assert_eq!(consensus.transactions_queue.read().transactions().count(), 0);
 
-        // The caller is cancelled, and the primary answers afterwards.
+        // The caller is cancelled if it has not returned yet, and the primary answers afterwards.
         caller.abort();
-        assert!(caller.await.expect_err("the caller was aborted").is_cancelled());
+        let _ = caller.await;
         first_callback.send(Ok(true)).ok();
 
         // The other transactions taken from the queue still reach the primary.
