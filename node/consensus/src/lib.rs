@@ -85,6 +85,8 @@ const CAPACITY_FOR_SOLUTIONS: usize = 1 << 10;
 const MAX_DEPLOYMENTS_PER_INTERVAL: usize = 1;
 /// The maximum number of fee checks that run at once when transactions are added to the memory pool.
 const MAX_PARALLEL_FEE_CHECKS: usize = 16;
+/// The maximum number of transactions that wait for a fee check or run one. A transaction over this limit is rejected.
+const MAX_PENDING_FEE_CHECKS: usize = 2 * MAX_PARALLEL_FEE_CHECKS;
 /// The maximum number of transactions held back until this node learns their global state root.
 const MAX_AWAITING_STATE_ROOT: usize = 1 << 10;
 /// The maximum total serialized size, in bytes, of the transactions held back until this node learns their
@@ -159,6 +161,8 @@ pub struct Consensus<N: Network> {
     awaiting_state_root: Arc<Mutex<AwaitingStateRoot<N>>>,
     /// Bounds the fee checks that run at once.
     fee_check_slots: Arc<Semaphore>,
+    /// Bounds the transactions that wait for a fee check or run one.
+    pending_fee_checks: Arc<Semaphore>,
     #[cfg(feature = "metrics")]
     transmissions_tracker: Arc<Mutex<metrics::TransmissionTracker<N>>>,
     /// The spawned handles.
@@ -226,6 +230,7 @@ impl<N: Network> Consensus<N> {
             seen_transactions: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(1 << 16).unwrap()))),
             awaiting_state_root: Default::default(),
             fee_check_slots: Arc::new(Semaphore::new(MAX_PARALLEL_FEE_CHECKS)),
+            pending_fee_checks: Arc::new(Semaphore::new(MAX_PENDING_FEE_CHECKS)),
             #[cfg(feature = "metrics")]
             // Cover the inbound queues plus transmissions already handed to the BFT: up to
             // `MAX_TRANSMISSIONS_TOLERANCE` in the workers, and as many again in certificates awaiting commit.
@@ -459,10 +464,10 @@ impl<N: Network> Consensus<N> {
     ///
     /// The callback runs once the BFT worker has checked the transaction and added it to its ready
     /// queue, so the caller may propagate the transaction. It is dropped if the transaction was
-    /// recently seen, is rejected or evicted by the queue, fails a check, or its global state root
-    /// stays unknown to this node. A transaction the queue rejects or evicts, or whose global state
-    /// root stays unknown, is forgotten by the seen cache, so it can be resubmitted; one that fails a
-    /// check stays seen.
+    /// recently seen, is rejected or evicted by the queue, finds too many transactions waiting for a fee
+    /// check, fails a check, or its global state root stays unknown to this node. A transaction that is
+    /// rejected or evicted before a check, or whose global state root stays unknown, is forgotten by the
+    /// seen cache, so it can be resubmitted; one that fails a check stays seen.
     pub async fn add_unconfirmed_transaction(
         &self,
         transaction: Transaction<N>,
@@ -534,6 +539,14 @@ impl<N: Network> Consensus<N> {
                 self.await_state_root(Queued { transaction, on_verified }, size);
                 return Ok(());
             }
+            // Reject the transaction if too many wait for a fee check. It is forgotten by the seen cache, so it can
+            // be resubmitted.
+            let Ok(_pending_fee_check) = self.pending_fee_checks.try_acquire() else {
+                self.seen_transactions.lock().pop(&transaction_id);
+                #[cfg(feature = "metrics")]
+                metrics::record_mempool_transaction(kind, "rejected_fee_checks_busy");
+                bail!("Too many transactions wait for a fee check");
+            };
             // Check the fee before the transaction can displace a queued one. A transaction that fails stays
             // seen, so an invalid fee cannot be replayed cheaply.
             let transaction = match self.check_fee(transaction).await {
@@ -1481,6 +1494,29 @@ mod tests {
         // The admission finishes, and the transaction reaches the memory pool. The drain that follows panics,
         // because the primary does not run in this test.
         wait_until(|| consensus.contains_transaction(&transaction.id())).await;
+    }
+
+    #[tokio::test]
+    async fn a_transaction_over_the_pending_fee_check_limit_is_rejected_and_forgotten() {
+        let mut rng = TestRng::default();
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+        let transaction = sample_execution_transaction(&mut rng);
+
+        // While the limit is reached, the transaction is rejected before its fee check, and forgotten.
+        let pending = consensus.pending_fee_checks.try_acquire_many(MAX_PENDING_FEE_CHECKS as u32).unwrap();
+        for _ in 0..2 {
+            assert!(consensus.admit_unconfirmed_transaction(transaction.clone(), noop()).await.is_err());
+            assert!(!is_seen(&consensus, &transaction.id()));
+        }
+        assert_eq!(ledger.num_fee_checks(), 0);
+
+        // Once the pending checks finish, a resubmission is checked and queued.
+        drop(pending);
+        consensus.admit_unconfirmed_transaction(transaction.clone(), noop()).await.unwrap();
+        assert_eq!(ledger.num_fee_checks(), 1);
+        assert!(consensus.contains_transaction(&transaction.id()));
+        assert_eq!(consensus.pending_fee_checks.available_permits(), MAX_PENDING_FEE_CHECKS);
     }
 
     /// Waits up to 10 s for the condition to hold.
