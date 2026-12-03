@@ -2028,6 +2028,20 @@ mod route_tests {
         let (status, headers, response) = waiting.await.unwrap();
         assert_eq!(status, StatusCode::OK, "{response}");
         assert_eq!(headers.get(routes::ADMISSION).unwrap(), "relayed");
+
+        // When that relay fails, the waiting resubmission gets the failure.
+        let (result, receiver) = tokio::sync::watch::channel(None);
+        rest.recent_relays.lock().put(key(&transaction), routes::Relay::Pending(receiver));
+        let waiting = tokio::spawn({
+            let (rest, body) = (rest.clone(), serde_json::to_string(&transaction).unwrap());
+            async move { broadcast(&rest, "", body).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!waiting.is_finished(), "the resubmission did not wait for the relay");
+        result.send_replace(Some(false));
+        let (status, _, response) = waiting.await.unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{response}");
+        assert_eq!(error_code(&response).as_deref(), Some(codes::NO_PEERS), "{response}");
     }
 
     #[tokio::test]
