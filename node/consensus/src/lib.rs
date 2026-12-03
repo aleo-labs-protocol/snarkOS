@@ -156,6 +156,26 @@ impl<N: Network> AwaitingStateRoot<N> {
             false => false,
         }
     }
+
+    /// Drops the held-back deployments, including those whose global state root is now known, and returns
+    /// their IDs. A deployment taken out to be checked is not here; it is dropped by a later call.
+    fn drop_deployments(&mut self) -> Vec<N::TransactionID> {
+        let mut dropped = Vec::new();
+        let mut num_bytes_dropped = 0;
+        let mut keep = |queued: &Queued<N>, size: usize| match queued.transaction.is_deploy() {
+            true => {
+                dropped.push(queued.transaction.id());
+                num_bytes_dropped += size;
+                false
+            }
+            false => true,
+        };
+        self.entries.retain(|(queued, _, size)| keep(queued, *size));
+        self.resolved.retain(|(queued, size)| keep(queued, *size));
+        self.num_entries -= dropped.len();
+        self.num_bytes -= num_bytes_dropped;
+        dropped
+    }
 }
 
 type BftRunArgs<N> = Arc<Mutex<Option<(ConsensusSender<N>, PrimaryReceiver<N>)>>>;
@@ -497,9 +517,10 @@ impl<N: Network> Consensus<N> {
     /// The callback runs once the BFT worker has checked the transaction and added it to its ready
     /// queue, so the caller may propagate the transaction. It is dropped if the transaction was
     /// recently seen, is rejected or evicted by the queue, finds too many transactions waiting for a fee
-    /// check, fails a check, or its global state root stays unknown to this node. A transaction that is
-    /// rejected or evicted before a check, or whose global state root stays unknown, is forgotten by the
-    /// seen cache, so it can be resubmitted; one that fails a check stays seen.
+    /// check, fails a check, or its global state root stays unknown to this node, and for a deployment
+    /// that a freeze drops. A transaction that is rejected or evicted before a check, whose global state
+    /// root stays unknown, or that a freeze drops, is forgotten by the seen cache, so it can be
+    /// resubmitted; one that fails a check stays seen.
     pub async fn add_unconfirmed_transaction(
         &self,
         transaction: Transaction<N>,
@@ -731,12 +752,14 @@ impl<N: Network> Consensus<N> {
     /// Processes unconfirmed transactions in the mempool, and passes them to the BFT layer
     /// (if sufficient space is available).
     async fn process_unconfirmed_transactions(&self) -> Result<()> {
-        // While deployments are frozen, drop the queued deployments instead of sending them to the BFT,
-        // even when the memory pool is full. Nothing is charged, and their owners can send them again
-        // after the freeze. The worker also refuses them.
+        // While deployments are frozen, drop the queued deployments, and those held back until this node
+        // learns their global state root, instead of sending them to the BFT, even when the memory pool is
+        // full. Nothing is charged, and their owners can send them again after the freeze. The worker also
+        // refuses them.
         if let Some(freeze) = self.ledger.deployment_freeze_policy() {
-            // Drop the queued deployments. The queue lock is released before the seen cache is locked.
-            let dropped = self.transactions_queue.write().deployments.clear();
+            // Drop the deployments. Each lock is released before the next is taken.
+            let mut dropped = self.transactions_queue.write().deployments.clear();
+            dropped.extend(self.awaiting_state_root.lock().drop_deployments());
             // Forget the deployments seen so far (once per freeze), including those dropped from the
             // BFT's ready queue, and the ones just dropped, which may have been recorded after the
             // first forget. So a resend after the freeze is not ignored as recently seen.
@@ -745,8 +768,14 @@ impl<N: Network> Consensus<N> {
             seen_transactions.forget(&dropped);
             drop(seen_transactions);
             if !dropped.is_empty() {
+                // A dropped deployment can no longer reach a block from this node, so stop tracking it.
+                #[cfg(feature = "metrics")]
+                metrics::untrack_transmissions(
+                    &self.transmissions_tracker,
+                    dropped.iter().map(|transaction_id| metrics::TrackedId::Transaction(*transaction_id)),
+                );
                 debug!(
-                    "Dropped {} queued deployments - deployments are frozen until block {}",
+                    "Dropped {} queued or held-back deployments - deployments are frozen until block {}",
                     dropped.len(),
                     freeze.end
                 );
@@ -924,7 +953,7 @@ impl<N: Network> Consensus<N> {
     }
 
     /// Takes up to `capacity` held-back transactions whose global state root this node now knows, and at most
-    /// `MAX_DEPLOYMENTS_PER_INTERVAL` deployments among them. Checks the unknown roots once per block height. A
+    /// `MAX_DEPLOYMENTS_PER_INTERVAL` deployments among them, or none while deployments are frozen. Checks the unknown roots once per block height. A
     /// transaction whose root is known but that does not fit stays held back, however long it has waited, and can
     /// be taken by any later call. Drops a transaction whose root is still unknown after
     /// `MAX_STATE_ROOT_WAIT_BLOCKS`, and forgets it in the seen cache so that it can be resubmitted.
@@ -968,12 +997,18 @@ impl<N: Network> Consensus<N> {
         }
         awaiting.entries.extend(waiting);
         awaiting.resolved.extend(resolved);
-        // Take the transactions that fit, in the order their roots became known.
+        // Take the transactions that fit, in the order their roots became known. No deployment is taken while
+        // deployments are frozen: it stays held back until the next call drops and forgets it, or sends it
+        // after the thaw. The policy is read under the lock, as for the queue.
+        let max_deployments = match self.ledger.deployment_freeze_policy() {
+            Some(_) => 0,
+            None => MAX_DEPLOYMENTS_PER_INTERVAL,
+        };
         let mut ready = Vec::new();
         let mut num_deployments = 0;
         for (queued, size) in std::mem::take(&mut awaiting.resolved) {
             let is_deployment = queued.transaction.is_deploy();
-            if ready.len() < capacity && (!is_deployment || num_deployments < MAX_DEPLOYMENTS_PER_INTERVAL) {
+            if ready.len() < capacity && (!is_deployment || num_deployments < max_deployments) {
                 num_deployments += usize::from(is_deployment);
                 num_entries_released += 1;
                 num_bytes_released += size;
@@ -1936,5 +1971,48 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    fn queued(transaction: &Transaction<CurrentNetwork>) -> Queued<CurrentNetwork> {
+        Queued { transaction: transaction.clone(), on_verified: Box::new(|| ()) }
+    }
+
+    /// A freeze drops the held-back deployments, whether or not their global state root is known yet,
+    /// keeps the executions, and releases the dropped deployments' count and bytes.
+    #[test]
+    fn test_awaiting_state_root_drops_deployments() {
+        let rng = &mut TestRng::default();
+        let unresolved_deployment =
+            snarkvm::ledger::test_helpers::sample_deployment_transaction(2, 0, false, true, rng);
+        let resolved_deployment = snarkvm::ledger::test_helpers::sample_deployment_transaction(2, 0, false, false, rng);
+        let unresolved_execution = sample_execution_transaction(rng);
+        let resolved_execution = sample_execution_transaction(rng);
+
+        let mut awaiting = AwaitingStateRoot::<CurrentNetwork>::default();
+        for (transaction, size) in [
+            (&unresolved_deployment, 100),
+            (&resolved_deployment, 200),
+            (&unresolved_execution, 10),
+            (&resolved_execution, 20),
+        ] {
+            assert!(awaiting.push(queued(transaction), 1, size));
+        }
+        // The global state roots of the second deployment and the second execution become known.
+        let (unresolved, resolved): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut awaiting.entries).into_iter().partition(|(queued, ..)| {
+                [unresolved_deployment.id(), unresolved_execution.id()].contains(&queued.transaction.id())
+            });
+        awaiting.entries = unresolved;
+        awaiting.resolved = resolved.into_iter().map(|(queued, _, size)| (queued, size)).collect();
+
+        assert_eq!(awaiting.drop_deployments(), vec![unresolved_deployment.id(), resolved_deployment.id()]);
+        assert_eq!(awaiting.num_entries, 2);
+        assert_eq!(awaiting.num_bytes, 30);
+        let entry_ids = awaiting.entries.iter().map(|(queued, ..)| queued.transaction.id()).collect_vec();
+        assert_eq!(entry_ids, vec![unresolved_execution.id()]);
+        let resolved_ids = awaiting.resolved.iter().map(|(queued, _)| queued.transaction.id()).collect_vec();
+        assert_eq!(resolved_ids, vec![resolved_execution.id()]);
+        // Nothing is left to drop.
+        assert!(awaiting.drop_deployments().is_empty());
     }
 }
