@@ -50,6 +50,7 @@ use rand::seq::IteratorRandom;
 
 use std::{future::Future, net::SocketAddr, sync::Arc};
 use tokio::{sync::oneshot, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
 
 /// Where a transmission from a peer comes from. It decides which checks `Worker::insert_transmission_from_peer` applies.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -84,6 +85,8 @@ pub struct Worker<N: Network> {
     pending: Arc<Pending<TransmissionID<N>, Transmission<N>>>,
     /// The spawned handles.
     handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    /// Cancelled on shutdown; the worker's short-lived tasks run until it is.
+    shutdown: CancellationToken,
 }
 
 impl<N: Network> Worker<N> {
@@ -108,6 +111,7 @@ impl<N: Network> Worker<N> {
             ready: Default::default(),
             pending: Default::default(),
             handles: Default::default(),
+            shutdown: CancellationToken::new(),
         })
     }
 
@@ -306,7 +310,7 @@ impl<N: Network> Worker<N> {
         }
         // Attempt to fetch the transmission from the peer.
         let self_ = self.clone();
-        tokio::spawn(async move {
+        self.spawn_until_shutdown(async move {
             // Send a transmission request to the peer.
             match self_.send_transmission_request(peer_ip, transmission_id).await {
                 // If the transmission was fetched, then process it.
@@ -444,7 +448,7 @@ impl<N: Network> Worker<N> {
                     TransmissionSource::PeerProposal => "peer_proposal",
                 };
                 let self_ = self.clone();
-                tokio::spawn(async move {
+                self.spawn_until_shutdown(async move {
                     #[cfg(feature = "metrics")]
                     let timer = metrics::TransactionCheckTimer::start(site, &tx);
                     let _result = self_.ledger.check_transaction_basic(tx_id, tx).await;
@@ -704,7 +708,7 @@ impl<N: Network> Worker<N> {
         if let Some(transmission) = self.get_transmission(transmission_id) {
             // Send the transmission response to the peer.
             let self_ = self.clone();
-            tokio::spawn(async move {
+            self.spawn_until_shutdown(async move {
                 self_.gateway.send(peer_ip, Event::TransmissionResponse((transmission_id, transmission).into())).await;
             });
         }
@@ -715,9 +719,22 @@ impl<N: Network> Worker<N> {
         self.handles.lock().push(tokio::spawn(future));
     }
 
+    /// Spawns a short-lived task with the given future. It is not tracked in `handles` (which is never
+    /// pruned), but it ends as soon as the worker shuts down, so it cannot outlive the node. Without
+    /// this, a transmission fetch started just before shutdown waits out `MAX_FETCH_TIMEOUT` for a
+    /// response that can no longer arrive.
+    fn spawn_until_shutdown<T: Future<Output = ()> + Send + 'static>(&self, future: T) {
+        let shutdown = self.shutdown.clone();
+        tokio::spawn(async move {
+            shutdown.run_until_cancelled(future).await;
+        });
+    }
+
     /// Shuts down the worker.
     pub(crate) fn shut_down(&self) {
         trace!("Shutting down worker {}...", self.id);
+        // Stop the short-lived tasks.
+        self.shutdown.cancel();
         // Abort the tasks.
         self.handles.lock().iter().for_each(|handle| handle.abort());
     }
