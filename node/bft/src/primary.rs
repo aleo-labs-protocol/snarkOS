@@ -44,6 +44,7 @@ use crate::{
         init_worker_channels,
         is_awaiting_ledger_sync,
         now,
+        spawn_until_cancelled,
     },
     spawn_blocking,
     sync::SyncCallback,
@@ -202,6 +203,9 @@ pub struct Primary<N: Network> {
 
     /// The handles for all background tasks spawned by this primary.
     handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    /// Cancelled first on shutdown; every task of `spawn` ends at its next await once it is, including
+    /// one that a message handler spawns while `shut_down` runs.
+    shutdown: CancellationToken,
 
     /// The node configuration directory.
     node_data_dir: NodeDataDir,
@@ -277,6 +281,7 @@ impl<N: Network> Primary<N> {
             resend_token: Default::default(),
             skipped_while_syncing: Default::default(),
             handles: Default::default(),
+            shutdown: Default::default(),
             proposal_task: Default::default(),
             round_increment_notify: Default::default(),
             proposal_notify: Default::default(),
@@ -2326,7 +2331,7 @@ impl<N: Network> Primary<N> {
     fn spawn<T: Future<Output = ()> + Send + 'static>(&self, future: T) {
         let mut handles = self.handles.lock();
         handles.retain(|handle| !handle.is_finished());
-        handles.push(tokio::spawn(future));
+        handles.push(spawn_until_cancelled(&self.shutdown, future));
     }
 
     /// Stores the current proposal cache to disk, leaving the in-memory state unchanged.
@@ -2374,13 +2379,17 @@ impl<N: Network> Primary<N> {
             return;
         }
         info!("Shutting down the primary...");
+        // End the tasks at their next await, including those that message handlers spawn while this
+        // runs. A batch signature that `process_batch_propose_from_peer` records in the proposal cache
+        // from here on is not sent; the record still keeps this node from signing that round again.
+        self.shutdown.cancel();
         // Remove the callback.
         self.primary_callback.clear();
         // Shut down the sync service.
         self.sync.shut_down().await;
         // Shut down the workers.
         self.workers().iter().for_each(|worker| worker.shut_down());
-        // Abort the tasks.
+        // Abort the tasks that the token has not ended yet, and drop their handles.
         self.handles.lock().drain(..).for_each(|handle| handle.abort());
         // Save the current proposal cache to disk, taking the snapshot under the proposal cache lock.
         // Only a Certifying batch is persisted; a Certified batch will appear in pending_certificates.
