@@ -32,6 +32,12 @@ mod routes;
 
 mod version;
 
+use snarkos_node_bft_ledger_service::{
+    DeploymentFreezeCache,
+    DeploymentsFrozen,
+    check_deployment_not_frozen,
+    check_unless_frozen,
+};
 use snarkos_node_cdn::CdnBlockSync;
 use snarkos_node_consensus::Consensus;
 use snarkos_node_router::{
@@ -273,6 +279,8 @@ pub struct Rest<N: Network, C: ConsensusStorage<N>, R: Routing<N>> {
     programs_summary: Arc<ProgramsSummaryCache>,
     /// The upstream for the routes of the removed `history` feature, if `--history-compat-mode` is set.
     history_compat: Option<Arc<HistoryCompat>>,
+    /// The deployment freeze policy, read at most once per block.
+    deployment_freeze: Arc<DeploymentFreezeCache<N>>,
 }
 
 impl<N: Network, C: 'static + ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
@@ -288,6 +296,7 @@ impl<N: Network, C: 'static + ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> 
         cdn_sync: Option<Arc<CdnBlockSync>>,
         block_sync: Arc<BlockSync<N>>,
         rest_verification_limits: RestVerificationLimits,
+        deployment_freeze: Arc<DeploymentFreezeCache<N>>,
     ) -> Result<Self> {
         let rest_verification_limits = RestVerificationLimits::new::<N, C>(
             rest_verification_limits.num_verifying_deploys,
@@ -312,6 +321,7 @@ impl<N: Network, C: 'static + ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> 
             block_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(BLOCK_CACHE_SIZE).unwrap()))),
             programs_summary: Default::default(),
             history_compat,
+            deployment_freeze,
         };
         // Spawn the server.
         server.spawn_server(rest_ip, rest_rps).await?;
@@ -861,7 +871,10 @@ mod route_tests {
             test_helpers::sample_genesis_committee,
         },
         prelude::{Address, Identifier, MainnetV0, Plaintext, PrivateKey, Program, Value},
-        synthesizer::program::FinalizeStoreTrait,
+        synthesizer::{
+            process::aleo_protocol_controls::{FreezeWindow, PROTOCOL_CONTROLS_PROGRAM_ID},
+            program::FinalizeStoreTrait,
+        },
         utilities::TestRng,
     };
 
@@ -920,6 +933,7 @@ mod route_tests {
             block_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(BLOCK_CACHE_SIZE).unwrap()))),
             programs_summary: Default::default(),
             history_compat: None,
+            deployment_freeze: Default::default(),
         }
     }
 
@@ -936,14 +950,53 @@ mod route_tests {
     /// hand does not carry, so this attaches one; without it every request fails the rate limiter's
     /// key extractor rather than reaching a handler.
     async fn request(rest: &CurrentRest, method: Method, uri: &str) -> (StatusCode, String) {
-        let mut request = Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();
+        let request = Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();
+        send_request(rest.build_routes(TEST_RPS), request).await
+    }
+
+    /// Issues a POST request with a JSON body against the routes, as [`request`] does.
+    async fn post_json<T: serde::Serialize>(rest: &CurrentRest, uri: &str, body: &T) -> (StatusCode, String) {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(body).unwrap()))
+            .unwrap();
+        send_request(rest.build_routes(TEST_RPS), request).await
+    }
+
+    /// Sends the request through the router, with the `ConnectInfo` that the governor layer needs,
+    /// and returns the status and the body.
+    async fn send_request(router: axum::Router, mut request: Request<Body>) -> (StatusCode, String) {
         request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4130))));
 
-        let response = rest.build_routes(TEST_RPS).oneshot(request).await.unwrap();
+        let response = router.oneshot(request).await.unwrap();
         let status = response.status();
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
 
-        (status, String::from_utf8(body.to_vec()).unwrap())
+        (status, String::from_utf8_lossy(&body).to_string())
+    }
+
+    #[tokio::test]
+    async fn transaction_broadcast_refuses_deployments_while_frozen() {
+        let rest = sample_rest().await;
+        let rng = &mut TestRng::default();
+        let deployment = snarkvm::ledger::test_helpers::sample_deployment_transaction(2, 0, false, true, rng);
+
+        // During a freeze, a deployment is refused at once, before the route waits for its global state root,
+        // with the end height and its own code.
+        rest.deployment_freeze.set_policy_at(rest.ledger.latest_hash(), Some(FreezeWindow { start: 20, end: 30 }));
+        let (status, body) = post_json(&rest, "/transaction/broadcast", &deployment).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::DEPLOYMENTS_FROZEN), "{body}");
+        assert!(body.contains("30"), "{body}");
+
+        // After a thaw or expiry, the freeze no longer refuses it. This ledger doesn't know the sample's global
+        // state root, so the route then refuses it as invalid, after waiting for that root.
+        rest.deployment_freeze.set_policy_at(rest.ledger.latest_hash(), None);
+        let (status, body) = post_json(&rest, "/transaction/broadcast", &deployment).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
     }
 
     #[tokio::test]
@@ -952,6 +1005,32 @@ mod route_tests {
         let (status, body) = get(&rest, "/program/credits.aleo/history/ranges").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, "[]");
+    }
+
+    #[tokio::test]
+    async fn program_routes_serve_the_built_in_freeze_program() {
+        let rest = sample_rest().await;
+        let id = PROTOCOL_CONTROLS_PROGRAM_ID;
+
+        // The program is built in and never deployed, so the routes serve the VM's copy at edition 0.
+        let (status, body) = get(&rest, &format!("/program/{id}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("submit_votes"), "{body}");
+        let (status, body) = get(&rest, &format!("/program/{id}?metadata=true")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains(r#""edition":0"#) && body.contains(r#""transaction_id":null"#), "{body}");
+        let (status, body) = get(&rest, &format!("/program/{id}/latest_edition")).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "0"));
+        let (status, body) = get(&rest, &format!("/program/{id}/0")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = get(&rest, &format!("/program/{id}/amendment_count")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // It has no other edition, and other programs that are not deployed are still not found.
+        let (status, body) = get(&rest, &format!("/program/{id}/1")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let (status, body) = get(&rest, "/program/not_deployed.aleo").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     }
 
     #[tokio::test]
@@ -1234,14 +1313,7 @@ mod route_tests {
     /// Sends a request through an already-built router, so that state held by its layers -- the
     /// rate limiter in particular -- persists across calls.
     async fn send(router: &axum::Router, uri: &str) -> (StatusCode, String) {
-        let mut request = Request::builder().uri(uri).body(Body::empty()).unwrap();
-        request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4130))));
-
-        let response = router.clone().oneshot(request).await.unwrap();
-        let status = response.status();
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-
-        (status, String::from_utf8_lossy(&body).to_string())
+        send_request(router.clone(), Request::builder().uri(uri).body(Body::empty()).unwrap()).await
     }
 
     #[tokio::test]

@@ -25,6 +25,7 @@ use snarkvm::{
         puzzle::{Solution, SolutionID},
     },
     prelude::{Address, ConsensusVersion, Field, Network, Result, Zero, bail, consensus_config_value},
+    synthesizer::process::aleo_protocol_controls::FreezeWindow,
 };
 
 use indexmap::IndexMap;
@@ -66,6 +67,8 @@ pub struct MockLedgerService<N: Network> {
     paused_state_root: Mutex<Option<(N::StateRoot, Arc<Barrier>)>>,
     /// The number of fee checks run.
     num_fee_checks: AtomicUsize,
+    /// The deployment freeze the ledger reports for the next block.
+    deployment_freeze: Mutex<Option<FreezeWindow>>,
 }
 
 impl<N: Network> MockLedgerService<N> {
@@ -83,6 +86,7 @@ impl<N: Network> MockLedgerService<N> {
             unknown_state_roots: Default::default(),
             paused_state_root: Default::default(),
             num_fee_checks: Default::default(),
+            deployment_freeze: Default::default(),
         }
     }
 
@@ -163,6 +167,17 @@ impl<N: Network> MockLedgerService<N> {
     /// Returns the number of fee checks run.
     pub fn num_fee_checks(&self) -> usize {
         self.num_fee_checks.load(Ordering::Relaxed)
+    }
+
+    /// Reports the given deployment freeze for the next block.
+    pub fn with_deployment_freeze(self, freeze: FreezeWindow) -> Self {
+        self.set_deployment_freeze(Some(freeze));
+        self
+    }
+
+    /// Reports the given deployment freeze, or none, for the next block from now on.
+    pub fn set_deployment_freeze(&self, freeze: Option<FreezeWindow>) {
+        *self.deployment_freeze.lock() = freeze;
     }
 }
 
@@ -353,6 +368,10 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
 
     /// Returns the transaction, unless the mock was configured to fail its fee check.
     async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
+        // As the core ledger does, refuse a deployment during a freeze before the check.
+        if transaction.is_deploy() {
+            crate::check_deployment_not_frozen(self.deployment_freeze_policy())?;
+        }
         self.num_fee_checks.fetch_add(1, Ordering::Relaxed);
         if self.invalid_fee_transaction_ids.contains(&transaction.id()) {
             bail!("[MockLedgerService] Invalid fee in transaction {}", fmt_id(transaction.id()));
@@ -392,6 +411,11 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
     fn is_stopped(&self) -> bool {
         // No ledger to check against.
         false
+    }
+
+    /// Returns the configured deployment freeze.
+    fn deployment_freeze_policy(&self) -> Option<FreezeWindow> {
+        *self.deployment_freeze.lock()
     }
 }
 

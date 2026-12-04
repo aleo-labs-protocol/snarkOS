@@ -24,6 +24,7 @@ use snarkvm::{
         puzzle::{Solution, SolutionID},
     },
     prelude::{Address, ConsensusVersion, Field, Network, Result},
+    synthesizer::process::aleo_protocol_controls::FreezeWindow,
 };
 
 use indexmap::IndexMap;
@@ -157,6 +158,12 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     /// Checks the given solution is well-formed.
     async fn check_solution_basic(&self, solution_id: SolutionID<N>, solution: Data<Solution<N>>) -> Result<()>;
 
+    /// Returns the deployment freeze window if deployments are frozen for the next block.
+    /// This is node policy: such a node turns deployments away instead of admitting, forwarding or proposing them.
+    fn deployment_freeze_policy(&self) -> Option<FreezeWindow> {
+        None
+    }
+
     /// Checks the given transaction is well-formed and unique.
     async fn check_transaction_basic(
         &self,
@@ -171,10 +178,30 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     ///
     /// A transaction without a fee is checked in full, as by [`Self::check_transaction_basic`], so the
     /// VM decides whether it is exempt from the fee.
+    ///
+    /// Only the memory pool's admission uses this. A deployment is refused, unchecked, if deployments are
+    /// frozen when the check is about to start.
     async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>>;
 
     /// Returns `true` if the ledger contains the given serial number.
     fn contains_serial_number(&self, serial_number: &Field<N>) -> Result<bool>;
+
+    /// Checks a transaction that this node admits from its own memory pool, as
+    /// [`Self::check_transaction_basic`] does, but turns a deployment away if deployments are frozen
+    /// when the check is about to start.
+    ///
+    /// Only local admission uses this. A transaction in a peer's batch proposal or certificate is
+    /// checked with [`Self::check_transaction_basic`], so a node still signs over and stores it.
+    async fn check_transaction_for_admission(
+        &self,
+        transaction_id: N::TransactionID,
+        transaction: Transaction<N>,
+    ) -> Result<()> {
+        if transaction.is_deploy() {
+            crate::check_deployment_not_frozen(self.deployment_freeze_policy())?;
+        }
+        self.check_transaction_basic(transaction_id, transaction).await
+    }
 
     /// Start a transactional update to the ledger.
     ///

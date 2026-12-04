@@ -36,6 +36,7 @@ use snarkvm::{
         block::Transaction,
     },
     synthesizer::{
+        process::aleo_protocol_controls::is_built_in_program,
         program::{FinalizeGlobalState, StackTrait},
         vm::{History, MappingName},
     },
@@ -1016,16 +1017,20 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         Path(id): Path<ProgramID<N>>,
         metadata: Query<Metadata>,
     ) -> Result<ErasedJson, RestError> {
-        // Get the program from the ledger.
-        let program = rest
-            .ledger
-            .get_program(id)
-            .with_context(|| format!("Failed to find program `{id}`"))
-            .map_err(map_missing_resource_error)?;
+        // Get the program from the ledger, or the built-in program.
+        let program = match rest.ledger.get_program(id) {
+            Ok(program) => program,
+            Err(error) => match rest.built_in_program(&id) {
+                Some(program) => program,
+                None => {
+                    return Err(map_missing_resource_error(error.context(format!("Failed to find program `{id}`"))));
+                }
+            },
+        };
         // Check if metadata is requested and return the program with metadata if so.
         if metadata.metadata.unwrap_or(false) {
             // Get the edition of the program.
-            let edition = rest.ledger.get_latest_edition_for_program(&id)?;
+            let edition = rest.latest_edition_for_program(&id)?;
             return rest.return_program_with_metadata(program, edition);
         }
         // Return the program without metadata.
@@ -1039,12 +1044,13 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         Path((id, edition)): Path<(ProgramID<N>, u16)>,
         metadata: Query<Metadata>,
     ) -> Result<ErasedJson, RestError> {
-        // Get the program from the ledger.
-        match rest
+        // Get the program from the ledger, or the built-in program, whose only edition is 0.
+        let program = rest
             .ledger
             .try_get_program_for_edition(&id, edition)
             .with_context(|| format!("Failed get program `{id}` for edition {edition}"))?
-        {
+            .or_else(|| if edition == 0 { rest.built_in_program(&id) } else { None });
+        match program {
             Some(program) => {
                 // Check if metadata is requested and return the program with metadata if so.
                 if metadata.metadata.unwrap_or(false) {
@@ -1088,12 +1094,31 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         })))
     }
 
+    /// Returns a built-in program that the deployment store does not hold. `aleo_protocol_controls.aleo`
+    /// is loaded by every process but never deployed, so the ledger does not have it; `credits.aleo`
+    /// is in the store.
+    fn built_in_program(&self, id: &ProgramID<N>) -> Option<Program<N>> {
+        if !is_built_in_program(id) {
+            return None;
+        }
+        self.ledger.vm().process().get_stack(id).ok().map(|stack| stack.program().clone())
+    }
+
+    /// Returns the latest edition of a program: the ledger's, or 0 for a built-in program.
+    fn latest_edition_for_program(&self, id: &ProgramID<N>) -> Result<u16, RestError> {
+        match self.ledger.get_latest_edition_for_program(id) {
+            Ok(edition) => Ok(edition),
+            Err(_) if self.built_in_program(id).is_some() => Ok(0),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// GET /<network>/program/{programID}/latest_edition
     pub(crate) async fn get_latest_program_edition(
         State(rest): State<Self>,
         Path(id): Path<ProgramID<N>>,
     ) -> Result<ErasedJson, RestError> {
-        Ok(ErasedJson::new(rest.ledger.get_latest_edition_for_program(&id)?))
+        Ok(ErasedJson::new(rest.latest_edition_for_program(&id)?))
     }
 
     /// GET /<network>/programs/summary
@@ -1222,7 +1247,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         Path(id): Path<ProgramID<N>>,
     ) -> Result<ErasedJson, RestError> {
         // Get the latest edition.
-        let edition = rest.ledger.get_latest_edition_for_program(&id)?;
+        let edition = rest.latest_edition_for_program(&id)?;
         // Get the amendment count for this program and edition.
         let amendment_count =
             rest.ledger.vm().block_store().transaction_store().get_amendment_count(&id, edition)?.unwrap_or(0);
@@ -1631,7 +1656,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// |--------|-----------------------------------------|
     /// | 400    | `malformed_body`, `too_large`           |
     /// | 409    | `already_rejected`, `already_aborted`   |
-    /// | 422    | `invalid_transaction`                   |
+    /// | 422    | `invalid_transaction`, `deployments_frozen` |
     /// | 429    | `verification_busy`                     |
     /// | 503    | `node_syncing`, `pool_full` (with `Retry-After`), `no_peers` |
     ///
@@ -1652,6 +1677,12 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             }
             Err(other_rejection) => return Err(other_rejection.into()),
         };
+
+        // Turn deployments away while they are frozen, before any other check. The refusal is a 422 with the
+        // code `deployments_frozen` (see `From<anyhow::Error> for RestError`).
+        if tx.is_deploy() {
+            check_deployment_not_frozen(rest.deployment_freeze.policy(&rest.ledger))?;
+        }
 
         // If the transaction exceeds the transaction size limit, return an error.
         // The buffer is initially roughly sized to hold a `transfer_public`,
@@ -1725,25 +1756,39 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                 let verification_slot = queued.start().await?;
                 // Perform the check in a blocking task, handing the transaction back on success.
                 let ledger = self.ledger.clone();
+                let deployment_freeze = self.deployment_freeze.clone();
                 tokio::task::spawn_blocking(move || {
                     // Hold the slot until the check finishes, even if the client disconnects.
                     let _verification_slot = verification_slot;
-                    #[cfg(feature = "metrics")]
-                    let timer = metrics::TransactionCheckTimer::start("rest", &tx);
-                    let result = match tx.fee_transition() {
-                        Some(fee) => fee
-                            .serial_numbers()
-                            .try_for_each(|serial_number| match ledger.contains_serial_number(serial_number)? {
-                                true => Err(anyhow!("Transaction '{tx_id}' pays its fee with a spent record")),
-                                false => Ok(()),
-                            })
-                            .and_then(|()| ledger.vm().check_fee(&tx, None, false)),
-                        // The full check applies the VM's fee exemption.
-                        None => ledger.check_transaction_basic(&tx, None, &mut rand::rng()),
-                    };
-                    #[cfg(feature = "metrics")]
-                    timer.finish(&result);
-                    result.map(|()| tx)
+                    // A freeze can pass while the broadcast waits for a global state root, a verification slot or
+                    // a thread, so read it again just before the check.
+                    check_unless_frozen(
+                        tx.is_deploy(),
+                        || deployment_freeze.policy(&ledger),
+                        || {
+                            #[cfg(feature = "metrics")]
+                            let timer = metrics::TransactionCheckTimer::start("rest", &tx);
+                            let result = match tx.fee_transition() {
+                                Some(fee) => fee
+                                    .serial_numbers()
+                                    .try_for_each(|serial_number| {
+                                        match ledger.contains_serial_number(serial_number)? {
+                                            true => {
+                                                Err(anyhow!("Transaction '{tx_id}' pays its fee with a spent record"))
+                                            }
+                                            false => Ok(()),
+                                        }
+                                    })
+                                    .and_then(|()| ledger.vm().check_fee(&tx, None, false)),
+                                // The full check applies the VM's fee exemption.
+                                None => ledger.check_transaction_basic(&tx, None, &mut rand::rng()),
+                            };
+                            #[cfg(feature = "metrics")]
+                            timer.finish(&result);
+                            result
+                        },
+                    )
+                    .map(|()| tx)
                 })
                 .await
                 .map_err(|err| RestError::internal_server_error(anyhow!(err).context("Tokio error")))?
@@ -1751,6 +1796,8 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         };
         let tx = match checked {
             Ok(tx) => tx,
+            // A deployment refused because a freeze passed is a 422 whatever the sync status.
+            Err(err) if DeploymentsFrozen::is_in(&err) => return Err(err.into()),
             Err(err) => {
                 // A block may have taken the transaction while it waited; its inputs are then spent, and the check
                 // fails for that reason alone.
@@ -1769,6 +1816,11 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                 };
             }
         };
+        // A freeze can also pass during the check. Read it again before a validator admits the deployment, which
+        // then answers a refusal with a 422 too, or a client relays it.
+        if tx.is_deploy() {
+            check_deployment_not_frozen(self.deployment_freeze.policy(&self.ledger))?;
+        }
 
         // Prepare the unconfirmed transaction message, reusing the serialized bytes.
         let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
@@ -2353,6 +2405,24 @@ mod route_error_tests {
         let err = map_missing_resource_error(anyhow::anyhow!(message));
         assert_eq!(err, StatusCode::NOT_FOUND);
         assert_eq!(err.to_string(), message);
+    }
+
+    /// A deployment refused because deployments are frozen is answered with 422 when the error is
+    /// converted, from verification or from the memory pool's admission, wherever it sits in the error
+    /// chain. Other failures stay 500.
+    #[test]
+    fn frozen_deployment_refusals_map_to_unprocessable_entity() {
+        use snarkvm::synthesizer::process::aleo_protocol_controls::FreezeWindow;
+        let frozen = || check_deployment_not_frozen(Some(FreezeWindow { start: 20, end: 30 })).unwrap_err();
+
+        let err = RestError::from(frozen());
+        assert_eq!(err, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err.code(), Some(codes::DEPLOYMENTS_FROZEN));
+        assert!(err.to_string().contains("until block 30"), "{err}");
+        let err = RestError::from(frozen().context("Unable to admit the transaction"));
+        assert_eq!(err, StatusCode::UNPROCESSABLE_ENTITY);
+
+        assert_eq!(RestError::from(anyhow::anyhow!("disk I/O failed")), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]

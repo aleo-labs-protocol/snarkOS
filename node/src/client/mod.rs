@@ -23,6 +23,7 @@ use crate::{
 };
 
 use snarkos_account::Account;
+use snarkos_node_bft_ledger_service::{DeploymentFreezeCache, check_deployment_not_frozen};
 use snarkos_node_network::{ConnectionMode, NodeType, PeerPoolHandling};
 use snarkos_node_rest::{Rest, RestVerificationLimits};
 use snarkos_node_router::{
@@ -142,6 +143,8 @@ pub struct Client<N: Network, C: ConsensusStorage<N>> {
     ping: Arc<Ping<N>>,
     /// The signal handling logic.
     signal_handler: Arc<SignalHandler>,
+    /// The deployment freeze policy, read at most once per block.
+    deployment_freeze: Arc<DeploymentFreezeCache<N>>,
 }
 
 impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
@@ -259,6 +262,7 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
             num_state_root_retry_bytes_waiting: Default::default(),
             handles: Default::default(),
             signal_handler: signal_handler.clone(),
+            deployment_freeze: ledger_service.deployment_freeze().clone(),
         };
 
         // Perform sync with CDN (if enabled).
@@ -280,6 +284,7 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                     cdn_sync.clone(),
                     sync,
                     rest_verification_limits,
+                    node.deployment_freeze.clone(),
                 )
                 .await?,
             );
@@ -512,6 +517,13 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                     let _node = node.clone();
                     // For each deployment, spawn a task to verify it.
                     tokio::task::spawn_blocking(move || {
+                        // Drop a deployment queued before a freeze passed: it is neither verified nor
+                        // propagated. Peers turn away a deployment relayed as a freeze passes.
+                        if let Err(error) = check_deployment_not_frozen(_node.deployment_freeze.policy(&_node.ledger)) {
+                            debug!("Dropping a deployment from peer_ip {peer_ip} - {error}");
+                            _node.num_verifying_deploys.fetch_sub(1, Relaxed);
+                            return;
+                        }
                         // First collect the state root.
                         let Some(state_root) = transaction.fee_transition().map(|t| t.global_state_root()) else {
                             debug!("Failed to access global state root for deployment from peer_ip {peer_ip}");

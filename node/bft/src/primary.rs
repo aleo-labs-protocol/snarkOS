@@ -51,7 +51,12 @@ use crate::{
 
 use snarkos_account::Account;
 use snarkos_node_bft_events::PrimaryPing;
-use snarkos_node_bft_ledger_service::{LedgerService, deserialize_transaction_strict};
+use snarkos_node_bft_ledger_service::{
+    LedgerService,
+    check_deployment_not_frozen,
+    deserialize_transaction_strict,
+    is_deployment,
+};
 #[cfg(test)]
 use snarkos_node_network::ConnectionMode;
 use snarkos_node_network::PeerPoolHandling;
@@ -749,6 +754,19 @@ impl<N: Network> Primary<N> {
                     // Reinsert the transmission into the worker.
                     worker.insert_front(id, transmission);
                     continue 'outer;
+                }
+
+                // Do not propose a deployment while deployments are frozen. It is dropped from the
+                // ready queue, before any other check and before its spend is computed (which would
+                // build its stack). Consensus forgets having seen it, so it can be sent again after the
+                // freeze. The policy is read for each deployment (it is cached per tip), so a freeze or
+                // thaw that commits while the proposal is built applies to the deployments after it.
+                if let Transmission::Transaction(transaction) = &transmission
+                    && is_deployment(transaction)
+                    && let Err(e) = check_deployment_not_frozen(self.ledger.deployment_freeze_policy())
+                {
+                    trace!("Proposing - Skipping and discarding transaction '{}' - {e}", fmt_id(id));
+                    continue;
                 }
 
                 // Check if the ledger already contains the transmission.
@@ -2392,8 +2410,10 @@ mod tests {
             Ledger,
             committee::{Committee, MIN_VALIDATOR_STAKE},
             store::{StorageMode, helpers::memory::ConsensusMemory},
+            test_helpers::sample_deployment_transaction,
         },
-        prelude::{Address, Signature},
+        prelude::{Address, Signature, ToBytes},
+        synthesizer::process::aleo_protocol_controls::FreezeWindow,
     };
 
     use bytes::Bytes;
@@ -2438,6 +2458,7 @@ mod tests {
         primary_with_ledger(account_index, accounts, MockLedgerService::new_at_height(committee, height))
     }
 
+    // Returns a primary over the given ledger.
     fn primary_with_ledger(
         account_index: usize,
         accounts: &[(SocketAddr, Account<CurrentNetwork>)],
@@ -2517,14 +2538,12 @@ mod tests {
         num_transactions: u64,
         rng: &mut TestRng,
     ) -> Proposal<CurrentNetwork> {
-        let mut transmission_ids = IndexSet::new();
         let mut transmissions = IndexMap::new();
 
         // Prepare the solution and insert into the sets.
         let (solution_id, solution) = sample_unconfirmed_solution(rng);
         let solution_checksum = solution.to_checksum::<CurrentNetwork>().unwrap();
         let solution_transmission_id = (solution_id, solution_checksum).into();
-        transmission_ids.insert(solution_transmission_id);
         transmissions.insert(solution_transmission_id, Transmission::Solution(solution));
 
         // Prepare the transactions and insert into the sets.
@@ -2532,19 +2551,29 @@ mod tests {
             let (transaction_id, transaction) = sample_unconfirmed_transaction(rng);
             let transaction_checksum = transaction.to_checksum::<CurrentNetwork>().unwrap();
             let transaction_transmission_id = (&transaction_id, &transaction_checksum).into();
-            transmission_ids.insert(transaction_transmission_id);
             transmissions.insert(transaction_transmission_id, Transmission::Transaction(transaction));
         }
 
-        // Retrieve the private key.
-        let private_key = author.private_key();
+        create_test_proposal_with(author, committee, round, previous_certificate_ids, timestamp, transmissions, rng)
+    }
+
+    // Creates a proposal of the given transmissions, signed by `author`.
+    fn create_test_proposal_with(
+        author: &Account<CurrentNetwork>,
+        committee: Committee<CurrentNetwork>,
+        round: u64,
+        previous_certificate_ids: IndexSet<Field<CurrentNetwork>>,
+        timestamp: i64,
+        transmissions: IndexMap<TransmissionID<CurrentNetwork>, Transmission<CurrentNetwork>>,
+        rng: &mut TestRng,
+    ) -> Proposal<CurrentNetwork> {
         // Sign the batch header.
         let batch_header = BatchHeader::new(
-            private_key,
+            author.private_key(),
             round,
             timestamp,
             committee.id(),
-            transmission_ids,
+            transmissions.keys().copied().collect(),
             previous_certificate_ids,
             rng,
         )
@@ -2695,6 +2724,136 @@ mod tests {
         // Try to propose a batch again. This time, it should succeed.
         assert!(primary.propose_batch().await.is_ok());
         assert!(primary.proposed_batch.read().is_proposed());
+    }
+
+    /// While deployments are frozen, a deployment in the ready queue is dropped instead of proposed.
+    #[test_log::test(tokio::test)]
+    async fn test_propose_batch_drops_frozen_deployments() {
+        let mut rng = TestRng::default();
+        let (accounts, committee) = sample_committee(&mut rng);
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V1).unwrap();
+        let ledger = MockLedgerService::new_at_height(committee, height)
+            .with_deployment_freeze(FreezeWindow { start: 20, end: 30 });
+        let primary = primary_with_ledger(0, &accounts, ledger);
+
+        // A peer's batch can bring a deployment into the ready queue during a freeze, as can a
+        // transmission that consensus reinserts.
+        let deployment = sample_deployment_transaction(2, 0, false, true, &mut rng);
+        let id = deployment.id();
+        let deployment = Data::Object(deployment);
+        let deployment_id = TransmissionID::Transaction(id, deployment.to_checksum::<CurrentNetwork>().unwrap());
+        primary.workers()[0].process_transmission_from_peer(
+            accounts[1].0,
+            deployment_id,
+            Transmission::Transaction(deployment),
+        );
+        // An execution is not affected.
+        let (transaction_id, transaction) = sample_unconfirmed_transaction(&mut rng);
+        primary.workers()[0].process_unconfirmed_transaction(transaction_id, transaction).await.unwrap();
+        assert_eq!(primary.workers()[0].num_transmissions(), 2);
+
+        // The deployment is dropped from the ready queue and left out of the proposal.
+        assert!(primary.propose_batch().await.unwrap());
+        let proposed_batch = primary.proposed_batch.read();
+        let transmissions = proposed_batch.as_proposal().unwrap().transmissions();
+        assert_eq!(transmissions.len(), 1);
+        assert!(!transmissions.contains_key(&deployment_id));
+        assert_eq!(primary.workers()[0].num_transmissions(), 0);
+    }
+
+    /// While deployments are frozen, a peer's batch proposal that holds a deployment is signed like any
+    /// other. The freeze stops this node from proposing deployments, never from signing over one: a
+    /// validator that refused would withhold its signature from an honest peer that has not seen the
+    /// freeze yet, and enough of them would stall the round.
+    ///
+    /// The deployment is then in the worker's ready queue, like every transmission fetched for a peer's
+    /// batch, and this node's own next proposal drops it there (see
+    /// `test_propose_batch_drops_frozen_deployments`). So when the certificate of the peer's batch
+    /// arrives, `fetch_missing_transmissions` asks the peer that sent it for the deployment again, as
+    /// for any transmission this node no longer holds. That is one extra fetch, not a stall: the
+    /// certificate's sender holds every transmission of a batch it certified. If the sender withholds
+    /// it, this node does not store the certificate, so only the sender's own batch is lost; once the
+    /// sender serves it, the certificate is stored with the deployment, which storage then serves.
+    #[test_log::test(tokio::test)]
+    async fn test_batch_propose_from_peer_with_frozen_deployment() {
+        let mut rng = TestRng::default();
+        let (accounts, committee) = sample_committee(&mut rng);
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V1).unwrap();
+        let ledger = MockLedgerService::new_at_height(committee.clone(), height)
+            .with_deployment_freeze(FreezeWindow { start: 20, end: 30 });
+        let primary = primary_with_ledger(0, &accounts, ledger);
+
+        // A proposal from a peer that holds a deployment, serialized as it arrives over the network,
+        // and an execution.
+        let deployment = sample_deployment_transaction(2, 0, false, true, &mut rng);
+        let deployment_id = deployment.id();
+        let deployment = Data::Buffer(deployment.to_bytes_le().unwrap().into());
+        let deployment_transmission_id =
+            TransmissionID::Transaction(deployment_id, deployment.to_checksum::<CurrentNetwork>().unwrap());
+        let (execution_id, execution) = sample_unconfirmed_transaction(&mut rng);
+        let execution_transmission_id =
+            TransmissionID::Transaction(execution_id, execution.to_checksum::<CurrentNetwork>().unwrap());
+        let transmissions = IndexMap::from([
+            (deployment_transmission_id, Transmission::Transaction(deployment.clone())),
+            (execution_transmission_id, Transmission::Transaction(execution)),
+        ]);
+        let round = 1;
+        let peer_account = &accounts[1];
+        let peer_ip = peer_account.0;
+        let timestamp = now() + MIN_BATCH_DELAY.as_secs() as i64;
+        let proposal = create_test_proposal_with(
+            &peer_account.1,
+            committee,
+            round,
+            Default::default(),
+            timestamp,
+            transmissions,
+            &mut rng,
+        );
+
+        // The primary holds the transmissions, as it would after fetching them from the author.
+        for (transmission_id, transmission) in proposal.transmissions() {
+            primary.workers()[0].process_transmission_from_peer(peer_ip, *transmission_id, transmission.clone())
+        }
+        // The author must be known to resolver to pass propose checks.
+        primary.gateway.resolver().write().insert_peer(peer_ip, peer_ip, Some(peer_account.1.address()));
+
+        // The primary signs the proposal, and keeps the deployment.
+        primary.process_batch_propose_from_peer(peer_ip, (*proposal.batch_header()).clone().into()).await.unwrap();
+        assert!(primary.signed_proposals.read().get(&peer_account.1.address()).is_some());
+        assert!(primary.workers()[0].contains_transmission(deployment_transmission_id));
+
+        // The primary's own proposal leaves the deployment out, and drops it from the ready queue.
+        assert!(primary.propose_batch().await.unwrap());
+        {
+            let proposed_batch = primary.proposed_batch.read();
+            let transmissions = proposed_batch.as_proposal().unwrap().transmissions();
+            assert!(!transmissions.contains_key(&deployment_transmission_id));
+            assert!(transmissions.contains_key(&execution_transmission_id));
+        }
+        assert!(!primary.workers()[0].contains_transmission(deployment_transmission_id));
+
+        // The certificate of the peer's batch arrives. While its author withholds the deployment, the
+        // fetch fails and the certificate is not stored.
+        let signatures = peer_signatures_for_batch(
+            peer_account.1.address(),
+            &accounts,
+            proposal.batch_header().batch_id(),
+            &mut rng,
+        );
+        let certificate = BatchCertificate::from(proposal.batch_header().clone(), signatures).unwrap();
+        assert!(primary.sync_with_certificate_from_peer(peer_ip, certificate.clone()).await.is_err());
+        assert!(!primary.storage.contains_certificate(certificate.id()));
+        // Once the author serves it, the certificate is stored with the deployment, which this node can
+        // then serve to others from storage.
+        primary.workers()[0].process_transmission_from_peer(
+            peer_ip,
+            deployment_transmission_id,
+            Transmission::Transaction(deployment),
+        );
+        primary.sync_with_certificate_from_peer(peer_ip, certificate.clone()).await.unwrap();
+        assert!(primary.storage.contains_certificate(certificate.id()));
+        assert!(primary.storage.get_transmission(deployment_transmission_id).is_some());
     }
 
     /// A transmission that storage only knows as aborted was already decided by a block, and storage

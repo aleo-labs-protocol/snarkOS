@@ -5828,6 +5828,7 @@ dependencies = [
  "shuttle-tokio-impl",
  "snarkos-account",
  "snarkos-node-bft",
+ "snarkos-node-bft-ledger-service",
  "snarkos-node-cdn",
  "snarkos-node-consensus",
  "snarkos-node-metrics",
