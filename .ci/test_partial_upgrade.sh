@@ -301,7 +301,20 @@ upgrade_stop="Validators holding at least a third of the stake run ConsensusVers
 outdated_peer="The peer's consensus version for height [0-9]+ is behind ours"
 # The release binary leaves a task running when it shuts down this way.
 surplus_tasks="There are [0-9]+ surplus live tasks"
-expected_errors="$upgrade_stop|$outdated_peer|$surplus_tasks|$RELEASE_CERTIFICATE_SYNC_RACE_ERROR"
+# The penultimate node keeps the ledger that the release binary extended past the activation
+# height. If the new version changes the finalize root at activation, as V24 does, the new version
+# derives a different block at that height from the same certificates, so the last node refuses
+# the penultimate node's block there and derives its own.
+stale_activation_block="Finalize root is incorrect in block ${new_consensus_height} \\("
+expected_errors="$upgrade_stop|$outdated_peer|$surplus_tasks|$stale_activation_block|$RELEASE_CERTIFICATE_SYNC_RACE_ERROR"
+
+# Only the last node syncs from the penultimate node's stale ledger.
+for ((node_index = 0; node_index < last_node; node_index++)); do
+  if grep -E "ERROR.*$stale_activation_block" "$log_dir/validator-$node_index.log"; then
+    log "❌ Test failed! Validator #${node_index} refused a block for its finalize root."
+    exit 1
+  fi
+done
 
 # Only the release validators may log the surplus task error, and only the release binary may log
 # the certificate sync race error.
