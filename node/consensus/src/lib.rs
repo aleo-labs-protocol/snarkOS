@@ -95,6 +95,28 @@ const MAX_AWAITING_STATE_ROOT_BYTES: usize = 64 << 20;
 /// The number of blocks a transaction is held back for an unknown global state root before it is dropped.
 const MAX_STATE_ROOT_WAIT_BLOCKS: u32 = 3;
 
+/// What became of a transaction submitted with `Consensus::submit_unconfirmed_transaction`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransactionAdmission {
+    /// The transaction is now in the memory pool.
+    Inserted,
+    /// The transaction is already in the memory pool, or in the BFT on its way to a batch.
+    AlreadyQueued,
+    /// A transaction with this ID is in the ledger, as accepted, rejected or aborted.
+    InLedger,
+    /// The memory pool is full, and the transaction's priority fee is too low to evict another.
+    PoolFull,
+}
+
+/// Where an unconfirmed transaction came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Via {
+    /// A peer, by gossip.
+    Gossip,
+    /// A client of this node, such as the REST API, that checked the transaction's fee.
+    Client,
+}
+
 /// Transactions held back from the BFT worker until this node learns their global state root.
 struct AwaitingStateRoot<N: Network> {
     /// Each transaction whose global state root is unknown, with the block height at which it was held back and
@@ -401,7 +423,9 @@ impl<N: Network> Consensus<N> {
         }
 
         // Try to process the unconfirmed solutions in the memory pool.
-        self.process_unconfirmed_solutions().await
+        // Not in the caller's task: cancelling the caller would lose the solutions taken from the queue.
+        let consensus = self.clone();
+        tokio::spawn(async move { consensus.process_unconfirmed_solutions().await }).await?
     }
 
     /// Processes unconfirmed solutions in the mempool, and passes them to the BFT layer
@@ -486,125 +510,202 @@ impl<N: Network> Consensus<N> {
         .await?
     }
 
-    /// Adds the given unconfirmed transaction to the memory pool, or holds it back until this node knows
-    /// its global state root (see [`Self::add_unconfirmed_transaction`]). Returns `true` if the transaction
-    /// entered the queue, and `false` if it was seen recently, was already queued, or is held back.
+    /// Adds the given unconfirmed transaction from a peer to the memory pool, or holds it back until this
+    /// node knows its global state root (see [`Self::add_unconfirmed_transaction`]).
+    ///
+    /// This is the gossip path: a transaction seen recently is skipped without error, and every
+    /// outcome other than an insertion is an error. Returns `true` if the transaction entered the queue,
+    /// and `false` if it was seen recently or is held back.
     async fn admit_unconfirmed_transaction(
         &self,
         transaction: Transaction<N>,
         on_verified: OnVerified,
     ) -> Result<bool> {
+        let transaction_id = transaction.id();
+        let Some(admission) = self.queue_unconfirmed_transaction(transaction, Via::Gossip, on_verified).await? else {
+            // The transaction was seen recently, or is held back.
+            return Ok(false);
+        };
+        match admission {
+            TransactionAdmission::Inserted => {
+                trace!("Received unconfirmed transaction '{}' in the queue", fmt_id(transaction_id));
+                Ok(true)
+            }
+            TransactionAdmission::AlreadyQueued => {
+                bail!("Transaction '{}' exists in the memory pool", fmt_id(transaction_id))
+            }
+            TransactionAdmission::InLedger => {
+                bail!("Transaction '{}' exists in the ledger (skipping)", fmt_id(transaction_id))
+            }
+            TransactionAdmission::PoolFull => bail!("The memory pool is full"),
+        }
+    }
+
+    /// Submits a transaction that a client of this node sent, for example over REST, to the memory
+    /// pool, and returns what became of it.
+    ///
+    /// Unlike `add_unconfirmed_transaction`, this does not consult the recently-seen cache, which
+    /// deduplicates gossip: a resubmission gets the transaction's current state. Only an inserted
+    /// transaction is recorded in that cache, so a transaction rejected for a full pool is evaluated
+    /// again when it is resubmitted. It also reports a transaction that has already left the memory
+    /// pool for the BFT as `AlreadyQueued`.
+    ///
+    /// The caller must have checked the transaction's fee; it is not checked again here. The BFT worker checks
+    /// the transaction in full before it enters a batch. The callback runs once that check passes, as for
+    /// `add_unconfirmed_transaction`; it is dropped unless the transaction is inserted.
+    pub async fn submit_unconfirmed_transaction(
+        &self,
+        transaction: Transaction<N>,
+        on_verified: impl FnOnce() + Send + Sync + 'static,
+    ) -> Result<TransactionAdmission> {
+        let transaction_id = transaction.id();
+        let admission = self
+            .queue_unconfirmed_transaction(transaction, Via::Client, Box::new(on_verified))
+            .await?
+            .expect("only the gossip path consults the recently-seen cache or holds a transaction back");
+        if admission == TransactionAdmission::Inserted {
+            trace!("Received unconfirmed transaction '{}' from a client in the queue", fmt_id(transaction_id));
+            // The transaction is in the memory pool, so the caller does not wait for the BFT worker's checks of the
+            // transactions taken from it. A task of its own runs them, so that no caller can cancel them.
+            let consensus = self.clone();
+            tokio::spawn(async move {
+                if let Err(err) = consensus.process_unconfirmed_transactions().await {
+                    warn!("Failed to process the unconfirmed transactions: {}", flatten_error(err));
+                }
+            });
+        }
+        Ok(admission)
+    }
+
+    /// Queues the given unconfirmed transaction, and returns what became of it.
+    ///
+    /// On the gossip path, returns `None` for a transaction seen recently, or held back until this node
+    /// knows its global state root. Before any proof work, a transaction the full pool would reject is
+    /// rejected and forgotten by the seen cache, so it can be resubmitted. Then the fee is checked, so a
+    /// transaction cannot displace another from the queue on an invalid fee; a transaction that fails
+    /// stays seen. A valid fee attached to an invalid deployment or execution is still queued, and fails
+    /// the BFT worker's full check when it is dequeued.
+    async fn queue_unconfirmed_transaction(
+        &self,
+        transaction: Transaction<N>,
+        via: Via,
+        on_verified: OnVerified,
+    ) -> Result<Option<TransactionAdmission>> {
+        let transaction_id = transaction.id();
         // Calculate the transmission checksum.
         let bytes = transaction.to_bytes_le()?;
         let size = bytes.len();
         let checksum = Data::<Transaction<N>>::Buffer(bytes.into()).to_checksum::<N>()?;
+        let transmission_id = TransmissionID::Transaction(transaction_id, checksum);
         #[cfg(feature = "metrics")]
         let kind = metrics::transaction_kind(&transaction);
-        // Queue the unconfirmed transaction.
-        {
-            let transaction_id = transaction.id();
 
-            // Check that the transaction is not a fee transaction.
-            if transaction.is_fee() {
-                #[cfg(feature = "metrics")]
-                metrics::record_mempool_transaction(kind, "rejected_fee_transaction");
-                bail!("Transaction '{}' is a fee transaction (skipping)", fmt_id(transaction_id));
+        // Check that the transaction is not a fee transaction.
+        if transaction.is_fee() {
+            #[cfg(feature = "metrics")]
+            metrics::record_mempool_transaction(kind, "rejected_fee_transaction");
+            bail!("Transaction '{}' is a fee transaction (skipping)", fmt_id(transaction_id));
+        }
+        // Check if the transaction was recently seen.
+        if via == Via::Gossip && self.seen_transactions.lock().put(transaction_id, ()).is_some() {
+            #[cfg(feature = "metrics")]
+            metrics::record_mempool_transaction(kind, "recently_seen");
+            return Ok(None);
+        }
+        // Check if the transaction already exists in the ledger.
+        if self.ledger.contains_transmission(&transmission_id)? {
+            #[cfg(feature = "metrics")]
+            metrics::record_mempool_transaction(kind, "in_ledger");
+            return Ok(Some(TransactionAdmission::InLedger));
+        }
+        // Check that the transaction is not in the mempool, nor, for a client, already in the BFT.
+        if self.contains_transaction(&transaction_id)
+            || (via == Via::Client
+                && self.bft.primary().workers().iter().any(|worker| worker.contains_transmission(transmission_id)))
+        {
+            #[cfg(feature = "metrics")]
+            metrics::record_mempool_transaction(kind, "already_queued");
+            return Ok(Some(TransactionAdmission::AlreadyQueued));
+        }
+        let priority_fee = transaction.priority_fee_amount()?;
+        let transaction = match via {
+            Via::Client => transaction,
+            Via::Gossip => {
+                // Before any proof work, check that the memory pool would admit the transaction.
+                if !self.transactions_queue.read().would_admit(transaction.is_execute(), priority_fee) {
+                    self.seen_transactions.lock().pop(&transaction_id);
+                    #[cfg(feature = "metrics")]
+                    {
+                        metrics::record_mempool_transaction(kind, "rejected_pool_full");
+                        metrics::increment_counter(metrics::consensus::DROPPED_TRANSACTIONS);
+                    }
+                    return Ok(Some(TransactionAdmission::PoolFull));
+                }
+                // Hold back a transaction whose global state root this node does not know yet: its fee check
+                // would fail. The BFT worker checks it in full once this node knows the root.
+                if !self.knows_state_roots(&transaction) {
+                    #[cfg(feature = "metrics")]
+                    metrics::record_mempool_transaction(kind, "awaiting_state_root");
+                    self.await_state_root(Queued { transaction, on_verified }, size);
+                    return Ok(None);
+                }
+                // Reject the transaction if too many wait for a fee check. It is forgotten by the seen cache, so it
+                // can be resubmitted.
+                let Ok(_pending_fee_check) = self.pending_fee_checks.try_acquire() else {
+                    self.seen_transactions.lock().pop(&transaction_id);
+                    #[cfg(feature = "metrics")]
+                    metrics::record_mempool_transaction(kind, "rejected_fee_checks_busy");
+                    bail!("Too many transactions wait for a fee check");
+                };
+                match self.check_fee(transaction).await {
+                    Ok(transaction) => transaction,
+                    Err(err) => {
+                        #[cfg(feature = "metrics")]
+                        metrics::record_mempool_transaction(kind, "rejected_invalid_fee");
+                        return Err(err);
+                    }
+                }
             }
-            // Check if the transaction was recently seen.
-            if self.seen_transactions.lock().put(transaction_id, ()).is_some() {
-                #[cfg(feature = "metrics")]
-                metrics::record_mempool_transaction(kind, "recently_seen");
-                // If the transaction was recently seen, return early.
-                return Ok(false);
-            }
-            // Check if the transaction already exists in the ledger.
-            if self.ledger.contains_transmission(&TransmissionID::Transaction(transaction_id, checksum))? {
-                #[cfg(feature = "metrics")]
-                metrics::record_mempool_transaction(kind, "in_ledger");
-                bail!("Transaction '{}' exists in the ledger (skipping)", fmt_id(transaction_id));
-            }
-            // Check that the transaction is not in the mempool.
-            if self.contains_transaction(&transaction_id) {
-                #[cfg(feature = "metrics")]
-                metrics::record_mempool_transaction(kind, "already_queued");
-                bail!("Transaction '{}' exists in the memory pool", fmt_id(transaction_id));
-            }
-            let priority_fee = transaction.priority_fee_amount()?;
-            // Before any proof work, check that the memory pool would admit the transaction. A transaction
-            // rejected here is forgotten by the seen cache, so it can be resubmitted.
-            if !self.transactions_queue.read().would_admit(transaction.is_execute(), priority_fee) {
-                self.seen_transactions.lock().pop(&transaction_id);
+        };
+        // Add the transaction to the memory pool, with its callback. The queue decides capacity again.
+        let insertion = self.transactions_queue.write().insert(transaction_id, transaction, priority_fee, on_verified);
+        #[cfg(feature = "metrics")]
+        metrics::record_mempool_transaction(kind, match insertion {
+            Ok(QueueInsertion::Inserted | QueueInsertion::InsertedWithEviction(_)) => "accepted",
+            Ok(QueueInsertion::Duplicate) => "already_queued",
+            // The queue returns an error only when it is full.
+            Err(_) => "rejected_pool_full",
+        });
+        // Forget an evicted transaction, so it can be resubmitted: the BFT worker never checked it.
+        if let Ok(QueueInsertion::InsertedWithEviction(evicted_id)) = insertion {
+            self.seen_transactions.lock().pop(&evicted_id);
+            #[cfg(feature = "metrics")]
+            metrics::untrack_transmissions(&self.transmissions_tracker, [metrics::TrackedId::Transaction(evicted_id)]);
+        }
+        match insertion {
+            Ok(QueueInsertion::Inserted | QueueInsertion::InsertedWithEviction(_)) => {
                 #[cfg(feature = "metrics")]
                 {
-                    metrics::record_mempool_transaction(kind, "rejected_pool_full");
-                    metrics::increment_counter(metrics::consensus::DROPPED_TRANSACTIONS);
+                    metrics::increment_counter(metrics::consensus::UNCONFIRMED_TRANSACTIONS);
+                    metrics::track_transmission(
+                        &self.transmissions_tracker,
+                        metrics::TrackedId::Transaction(transaction_id),
+                    );
                 }
-                bail!("The memory pool is full");
+                if via == Via::Client {
+                    self.seen_transactions.lock().put(transaction_id, ());
+                }
+                Ok(Some(TransactionAdmission::Inserted))
             }
-            // Hold back a transaction whose global state root this node does not know yet: its fee check
-            // would fail. The BFT worker checks it in full once this node knows the root.
-            if !self.knows_state_roots(&transaction) {
-                #[cfg(feature = "metrics")]
-                metrics::record_mempool_transaction(kind, "awaiting_state_root");
-                self.await_state_root(Queued { transaction, on_verified }, size);
-                return Ok(false);
-            }
-            // Reject the transaction if too many wait for a fee check. It is forgotten by the seen cache, so it can
-            // be resubmitted.
-            let Ok(_pending_fee_check) = self.pending_fee_checks.try_acquire() else {
-                self.seen_transactions.lock().pop(&transaction_id);
-                #[cfg(feature = "metrics")]
-                metrics::record_mempool_transaction(kind, "rejected_fee_checks_busy");
-                bail!("Too many transactions wait for a fee check");
-            };
-            // Check the fee before the transaction can displace a queued one. A transaction that fails stays
-            // seen, so an invalid fee cannot be replayed cheaply.
-            let transaction = match self.check_fee(transaction).await {
-                Ok(transaction) => transaction,
-                Err(err) => {
-                    #[cfg(feature = "metrics")]
-                    metrics::record_mempool_transaction(kind, "rejected_invalid_fee");
-                    return Err(err);
-                }
-            };
-            // Add the transaction to the memory pool, with its callback. The queue decides capacity again.
-            let insertion =
-                self.transactions_queue.write().insert(transaction_id, transaction, priority_fee, on_verified);
-            // Forget a transaction the queue rejected or evicted, so it can be resubmitted: the BFT worker never
-            // checked it. A transaction that failed a check, or that the BFT already had, stays seen.
-            match insertion {
-                Ok(QueueInsertion::InsertedWithEviction(evicted_id)) => {
-                    self.seen_transactions.lock().pop(&evicted_id);
-                }
-                Err(_) => {
+            // A duplicate was counted and tracked when its first copy was queued.
+            Ok(QueueInsertion::Duplicate) => Ok(Some(TransactionAdmission::AlreadyQueued)),
+            // The queue returns an error only when it is full. Forget the transaction, so it can be resubmitted.
+            Err(_) => {
+                if via == Via::Gossip {
                     self.seen_transactions.lock().pop(&transaction_id);
                 }
-                Ok(QueueInsertion::Inserted | QueueInsertion::Duplicate) => {}
+                Ok(Some(TransactionAdmission::PoolFull))
             }
-            #[cfg(feature = "metrics")]
-            metrics::record_mempool_transaction(kind, match insertion {
-                Ok(QueueInsertion::Inserted | QueueInsertion::InsertedWithEviction(_)) => "accepted",
-                Ok(QueueInsertion::Duplicate) => "already_queued",
-                // The queue returns an error only when it is full.
-                Err(_) => "rejected_pool_full",
-            });
-            // A duplicate was counted and tracked when its first copy was queued.
-            #[cfg(feature = "metrics")]
-            if matches!(insertion, Ok(QueueInsertion::Inserted | QueueInsertion::InsertedWithEviction(_))) {
-                metrics::increment_counter(metrics::consensus::UNCONFIRMED_TRANSACTIONS);
-                // An evicted transaction can no longer reach a block from this node, so stop tracking it.
-                if let Ok(QueueInsertion::InsertedWithEviction(evicted_id)) = insertion {
-                    let evicted = metrics::TrackedId::Transaction(evicted_id);
-                    metrics::untrack_transmissions(&self.transmissions_tracker, [evicted]);
-                }
-                metrics::track_transmission(
-                    &self.transmissions_tracker,
-                    metrics::TrackedId::Transaction(transaction_id),
-                );
-            }
-            let inserted = matches!(insertion?, QueueInsertion::Inserted | QueueInsertion::InsertedWithEviction(_));
-            trace!("Received unconfirmed transaction '{}' in the queue", fmt_id(transaction_id));
-            Ok(inserted)
         }
     }
 
@@ -1202,20 +1303,75 @@ mod tests {
         sample_execution_transaction_with_priority_fee,
     };
 
-    use snarkos_node_bft_ledger_service::MockLedgerService;
+    use snarkos_node_bft_ledger_service::{CoreLedgerService, MockLedgerService};
     use snarkos_node_network::{ConnectionMode, NodeType};
     use snarkos_node_router::test_helpers::sample_router;
+    use snarkos_utilities::SimpleStoppable;
     use snarkvm::{
-        ledger::{committee::test_helpers::sample_committee, test_helpers::sample_execution_transaction_with_fee},
+        ledger::{
+            Ledger,
+            block::{Execution, Fee},
+            committee::test_helpers::sample_committee,
+            puzzle::PartialSolution,
+            store::helpers::memory::ConsensusMemory,
+            test_helpers::{sample_execution_transaction_with_fee, sample_genesis_block},
+        },
         prelude::{MainnetV0, TestRng},
     };
-    use std::time::Duration;
+    use std::{collections::HashSet, fmt::Debug, hash::Hash, net::Ipv4Addr, time::Duration};
+    use tokio::sync::{mpsc, oneshot};
 
     type CurrentNetwork = MainnetV0;
 
     /// Returns a consensus instance over the given ledger. Its handlers are not started, so nothing reaches the BFT.
     async fn sample_consensus(
         ledger: Arc<MockLedgerService<CurrentNetwork>>,
+        rng: &mut TestRng,
+    ) -> Consensus<CurrentNetwork> {
+        sample_consensus_at(ledger, None, rng).await
+    }
+
+    /// Returns a consensus instance whose BFT runs, over a ledger at snarkVM's sample genesis block, the receiver of
+    /// what the consensus sends to its primary, and the ledger's global state root. The BFT receives on channels of
+    /// its own, and the consensus handlers are not started.
+    async fn sample_running_consensus(
+        rng: &mut TestRng,
+    ) -> (Consensus<CurrentNetwork>, PrimaryReceiver<CurrentNetwork>, <CurrentNetwork as Network>::StateRoot) {
+        let genesis = sample_genesis_block(rng);
+        let ledger = tokio::task::spawn_blocking(move || {
+            Ledger::<CurrentNetwork, ConsensusMemory<CurrentNetwork>>::load(genesis, StorageMode::new_test(None))
+        })
+        .await
+        .expect("the ledger task panicked")
+        .expect("couldn't load the ledger");
+        let state_root = ledger.latest_state_root();
+        let ledger = Arc::new(CoreLedgerService::new(ledger, SimpleStoppable::new()));
+        let consensus = sample_consensus_at(ledger, Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))), rng).await;
+        let (_, primary_receiver) = consensus.bft_run_args.lock().take().expect("the BFT has not run yet");
+        let (bft_sender, bft_receiver) = init_primary_channels();
+        consensus.bft.clone().run(None, None, bft_sender, bft_receiver).await.expect("couldn't run the BFT");
+        (consensus, primary_receiver, state_root)
+    }
+
+    /// Returns the execution transaction with the given global state root for its execution and its fee. Its proofs do
+    /// not verify, which neither the memory pool nor these tests check.
+    fn with_state_root(
+        transaction: Transaction<CurrentNetwork>,
+        state_root: <CurrentNetwork as Network>::StateRoot,
+    ) -> Transaction<CurrentNetwork> {
+        let Transaction::Execute(_, _, execution, Some(fee)) = transaction else {
+            unreachable!("the sample is an execution with a fee")
+        };
+        let execution = Execution::from(execution.transitions().cloned(), state_root, execution.proof().cloned())
+            .expect("the sample's transitions form an execution");
+        let fee = Fee::from_unchecked(fee.transition().clone(), state_root, fee.proof().cloned());
+        Transaction::from_execution(execution, Some(fee)).expect("the execution and fee form a transaction")
+    }
+
+    /// Returns a consensus instance over the given ledger, with its gateway at the given address.
+    async fn sample_consensus_at(
+        ledger: Arc<dyn LedgerService<CurrentNetwork>>,
+        ip: Option<SocketAddr>,
         rng: &mut TestRng,
     ) -> Consensus<CurrentNetwork> {
         let router = sample_router(NodeType::Validator, 0, 10, &[], false, rng).await;
@@ -1225,7 +1381,7 @@ mod tests {
             Account::new(rng).unwrap(),
             ledger,
             block_sync,
-            None,
+            ip,
             &[],
             false,
             StorageMode::new_test(None),
@@ -1564,6 +1720,130 @@ mod tests {
         let ready = consensus.take_awaited_transactions(10);
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].transaction.id(), waiting.id());
+    }
+
+    #[tokio::test]
+    async fn a_submitted_transaction_runs_its_callback_once_the_worker_accepts_it() {
+        let mut rng = TestRng::default();
+        let (consensus, PrimaryReceiver { mut rx_unconfirmed_transaction, .. }, state_root) =
+            sample_running_consensus(&mut rng).await;
+        let transaction = with_state_root(sample_execution_transaction(&mut rng), state_root);
+        let verified = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // The submission returns once the transaction is in the memory pool, before the worker's check.
+        let on_verified = {
+            let verified = verified.clone();
+            move || verified.store(true, std::sync::atomic::Ordering::SeqCst)
+        };
+        let admission = consensus.submit_unconfirmed_transaction(transaction.clone(), on_verified).await.unwrap();
+        assert_eq!(admission, TransactionAdmission::Inserted);
+        let (id, _, callback) = tokio::time::timeout(Duration::from_secs(10), rx_unconfirmed_transaction.recv())
+            .await
+            .expect("the submission never reached the primary")
+            .expect("the channel is open");
+        assert_eq!(id, transaction.id());
+        // The callback waits for the worker's check.
+        assert!(!verified.load(std::sync::atomic::Ordering::SeqCst));
+
+        callback.send(Ok(true)).ok();
+        wait_until(|| verified.load(std::sync::atomic::Ordering::SeqCst)).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_submission_does_not_lose_the_transactions_taken_from_the_queue() {
+        let mut rng = TestRng::default();
+        let (consensus, PrimaryReceiver { mut rx_unconfirmed_transaction, .. }, state_root) =
+            sample_running_consensus(&mut rng).await;
+        let transactions: Vec<_> =
+            (0..3).map(|_| with_state_root(sample_execution_transaction(&mut rng), state_root)).collect();
+        let (submitted, queued) = transactions.split_last().expect("there are transactions");
+        for transaction in queued {
+            let priority_fee = transaction.priority_fee_amount().expect("the sample has a public fee");
+            consensus
+                .transactions_queue
+                .write()
+                .insert(transaction.id(), transaction.clone(), priority_fee, noop())
+                .expect("the queue has room");
+        }
+
+        // The submission queues its transaction, and a task of its own takes every transaction from the queue and waits
+        // for the primary to answer the first.
+        let caller = {
+            let (consensus, submitted) = (consensus.clone(), submitted.clone());
+            tokio::spawn(async move { consensus.submit_unconfirmed_transaction(submitted, || {}).await })
+        };
+        let (first_id, _, first_callback) =
+            tokio::time::timeout(Duration::from_secs(10), rx_unconfirmed_transaction.recv())
+                .await
+                .expect("the submission never reached the primary")
+                .expect("the channel is open");
+        assert_eq!(consensus.transactions_queue.read().transactions().count(), 0);
+
+        // The caller is cancelled if it has not returned yet, and the primary answers afterwards.
+        caller.abort();
+        let _ = caller.await;
+        first_callback.send(Ok(true)).ok();
+
+        // The other transactions taken from the queue still reach the primary.
+        let rest = transactions.iter().map(|transaction| transaction.id()).filter(|id| *id != first_id).collect();
+        answer_hand_offs(&mut rx_unconfirmed_transaction, rest).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_caller_does_not_lose_the_solutions_taken_from_the_queue() {
+        let mut rng = TestRng::default();
+        let (consensus, PrimaryReceiver { mut rx_unconfirmed_solution, .. }, _) =
+            sample_running_consensus(&mut rng).await;
+        let solutions: Vec<_> = (0..3)
+            .map(|_| {
+                let private_key = PrivateKey::<CurrentNetwork>::new(&mut rng).expect("couldn't sample a private key");
+                let address = Address::try_from(private_key).expect("a private key has an address");
+                let partial_solution = PartialSolution::new(rng.random(), address, rng.random())
+                    .expect("couldn't sample a partial solution");
+                Solution::new(partial_solution, rng.random())
+            })
+            .collect();
+        let (added, queued) = solutions.split_last().expect("there are solutions");
+        for solution in queued {
+            consensus.solutions_queue.lock().push(solution.id(), *solution);
+        }
+
+        // The caller takes every solution from the queue, and waits for the primary to answer the first.
+        let caller = {
+            let (consensus, added) = (consensus.clone(), *added);
+            tokio::spawn(async move { consensus.add_unconfirmed_solution(added).await })
+        };
+        let (first_id, _, first_callback) =
+            tokio::time::timeout(Duration::from_secs(10), rx_unconfirmed_solution.recv())
+                .await
+                .expect("the solution never reached the primary")
+                .expect("the channel is open");
+        assert_eq!(consensus.solutions_queue.lock().len(), 0);
+
+        // The caller is cancelled, and the primary answers afterwards.
+        caller.abort();
+        assert!(caller.await.expect_err("the caller was aborted").is_cancelled());
+        first_callback.send(Ok(true)).ok();
+
+        // The other solutions taken from the queue still reach the primary.
+        let rest = solutions.iter().map(|solution| solution.id()).filter(|id| *id != first_id).collect();
+        answer_hand_offs(&mut rx_unconfirmed_solution, rest).await;
+    }
+
+    /// Answers each hand-off to the primary as a success until every given ID has arrived. Panics after 10 s.
+    async fn answer_hand_offs<Id: Eq + Hash + Debug, Item>(
+        receiver: &mut mpsc::Receiver<(Id, Item, oneshot::Sender<Result<bool>>)>,
+        mut ids: HashSet<Id>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !ids.is_empty() {
+                let (id, _, callback) = receiver.recv().await.expect("the channel is open");
+                assert!(ids.remove(&id), "unexpected hand-off of {id:?}");
+                callback.send(Ok(true)).ok();
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{} items taken from the queue never reached the primary", ids.len()));
     }
 
     #[tokio::test]

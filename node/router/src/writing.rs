@@ -64,8 +64,25 @@ impl<N: Network> Router<N> {
     ///
     /// This returns None, if the peer does not exist or disconnected.
     pub fn send(&self, peer_ip: SocketAddr, message: Message<N>) -> Option<oneshot::Receiver<io::Result<()>>> {
-        // Determine whether to send the message.
-        if !self.can_send(peer_ip, &message) {
+        self.send_inner(peer_ip, message, true)
+    }
+
+    /// Sends the given message to the specified peer like `send`, even if this node sent the
+    /// same unconfirmed transaction or solution to that peer before. The send is still recorded,
+    /// so later gossip of the same item is deduplicated.
+    pub fn send_again(&self, peer_ip: SocketAddr, message: Message<N>) -> Option<oneshot::Receiver<io::Result<()>>> {
+        self.send_inner(peer_ip, message, false)
+    }
+
+    fn send_inner(
+        &self,
+        peer_ip: SocketAddr,
+        message: Message<N>,
+        skip_if_sent_before: bool,
+    ) -> Option<oneshot::Receiver<io::Result<()>>> {
+        // Determine whether to send the message. `can_send` also records an unconfirmed item as
+        // sent, and is false either for a disconnected peer or for an item sent to it before.
+        if !self.can_send(peer_ip, &message) && (skip_if_sent_before || !self.is_connected(peer_ip)) {
             return None;
         }
         // Resolve the listener IP to the (ambiguous) peer address.

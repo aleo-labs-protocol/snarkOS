@@ -16,7 +16,8 @@
 use crate::{PeerPoolHandling, Router, messages::Message};
 use snarkvm::prelude::Network;
 
-use std::net::SocketAddr;
+use std::{io, net::SocketAddr};
+use tokio::sync::oneshot;
 
 pub trait Outbound<N: Network> {
     /// Returns a reference to the router.
@@ -35,6 +36,18 @@ pub trait Outbound<N: Network> {
     /// Sends the given message to every connected peer, excluding the sender and any specified peer IPs.
     fn propagate(&self, message: Message<N>, excluded_peers: &[SocketAddr]) {
         self.router().propagate(message, excluded_peers)
+    }
+
+    /// Sends a transaction or solution that a client of this node submitted to every connected peer,
+    /// validators first, even to peers this node sent it to before. Returns one receiver per peer the
+    /// message was queued for; each receives the result of that peer's write.
+    fn propagate_submission(&self, message: Message<N>) -> Vec<oneshot::Receiver<io::Result<()>>> {
+        let mut connected_peers = self.router().get_connected_peers();
+        connected_peers.sort_by_key(|peer| !peer.node_type.is_validator());
+        connected_peers
+            .into_iter()
+            .filter_map(|peer| self.router().send_again(peer.listener_addr, message.clone()))
+            .collect()
     }
 
     /// Sends the given message to every connected validator, excluding the sender and any specified IPs.

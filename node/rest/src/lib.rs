@@ -56,7 +56,7 @@ use axum::{
         Method,
         Request,
         StatusCode,
-        header::{CONTENT_TYPE, LINK},
+        header::{CONTENT_TYPE, LINK, RETRY_AFTER},
     },
     middleware,
     response::Response,
@@ -189,18 +189,34 @@ impl VerificationLane {
 
     /// Rejects immediately when this lane's queue is already full.
     pub(crate) async fn acquire(&self) -> Result<VerificationSlot, RestError> {
-        let queued = self
-            .queued
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| RestError::too_many_requests(anyhow::anyhow!("Too many verifications in progress")))?;
-        let concurrent = self
-            .concurrent
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| RestError::too_many_requests(anyhow::anyhow!("Too many verifications in progress")))?;
-        Ok(VerificationSlot { _queued: queued, _concurrent: concurrent })
+        self.reserve()?.start().await
+    }
+
+    /// Takes a place in this lane's queue without waiting, or rejects when the queue is already full.
+    pub(crate) fn reserve(&self) -> Result<QueuedVerification, RestError> {
+        let queued = self.queued.clone().try_acquire_owned().map_err(|_| verification_busy())?;
+        Ok(QueuedVerification { queued, concurrent: self.concurrent.clone() })
+    }
+}
+
+/// The error for a verification that finds its lane full.
+fn verification_busy() -> RestError {
+    RestError::too_many_requests(anyhow::anyhow!("Too many verifications in progress"))
+        .with_code(codes::VERIFICATION_BUSY)
+}
+
+/// A place in a verification lane's queue, held while a verification waits to start.
+#[derive(Debug)]
+pub(crate) struct QueuedVerification {
+    queued: OwnedSemaphorePermit,
+    concurrent: Arc<Semaphore>,
+}
+
+impl QueuedVerification {
+    /// Waits for a concurrent slot in the lane, keeping the place in its queue.
+    pub(crate) async fn start(self) -> Result<VerificationSlot, RestError> {
+        let concurrent = self.concurrent.acquire_owned().await.map_err(|_| verification_busy())?;
+        Ok(VerificationSlot { _queued: self.queued, _concurrent: concurrent })
     }
 }
 
@@ -327,8 +343,9 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             .allow_origin(Any)
             .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
             .allow_headers([CONTENT_TYPE])
-            // Let browser clients read the v1 deprecation notice.
-            .expose_headers([DEPRECATION, LINK]);
+            // Let browser clients read the v1 deprecation notice, how a broadcast transaction was admitted, and when
+            // to retry.
+            .expose_headers([DEPRECATION, LINK, RETRY_AFTER, routes::ADMISSION]);
 
         // Prepare the rate limiting setup.
         let governor_config = GovernorConfigBuilder::default()
@@ -832,15 +849,18 @@ mod route_tests {
     use super::*;
     use snarkos_node_bft_ledger_service::MockLedgerService;
     use snarkos_node_network::ConnectionMode;
-    use snarkos_node_router::test_helpers::{TestRouter, client, sample_genesis_block};
+    use snarkos_node_router::{
+        Outbound,
+        test_helpers::{TestRouter, client, sample_genesis_block},
+    };
     use snarkvm::{
         ledger::{
-            block::{Header, Transactions},
+            block::{Execution, Header, Transaction, Transactions},
             committee::test_helpers::sample_committee,
             store::{StorageMode, helpers::memory::ConsensusMemory},
             test_helpers::sample_genesis_committee,
         },
-        prelude::{Identifier, MainnetV0, Plaintext, PrivateKey, Program, Transaction, Value},
+        prelude::{Address, Identifier, MainnetV0, Plaintext, PrivateKey, Program, Value},
         synthesizer::program::FinalizeStoreTrait,
         utilities::TestRng,
     };
@@ -1622,6 +1642,308 @@ mod route_tests {
 
         // The waiter returns the height-1 body instead of rebuilding.
         assert_eq!(body.unwrap(), built);
+    }
+
+    /// Posts `body` to `transaction/broadcast` on v2, with the given query string.
+    async fn broadcast(rest: &CurrentRest, query: &str, body: String) -> (StatusCode, http::HeaderMap, String) {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/v2/mainnet/transaction/broadcast{query}"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4130))));
+
+        let response = rest.build_versioned_router(TEST_RPS).oneshot(request).await.unwrap();
+        let (status, headers) = (response.status(), response.headers().clone());
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, headers, String::from_utf8_lossy(&body).to_string())
+    }
+
+    /// Returns the `code` of a v2 error body.
+    fn error_code(body: &str) -> Option<String> {
+        serde_json::from_str::<SerializedRestError>(body).ok()?.code
+    }
+
+    /// Returns a transaction that is not in the genesis ledger and whose proof cannot verify: the transitions
+    /// of two genesis transactions under one proof.
+    fn sample_unverifiable_transaction() -> Transaction<CurrentNetwork> {
+        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let mut executions = genesis.transactions().iter().filter_map(|confirmed| match confirmed.transaction() {
+            Transaction::Execute(_, _, execution, _) => Some(execution.clone()),
+            _ => None,
+        });
+        let (first, second) = (executions.next().unwrap(), executions.next().unwrap());
+        let transitions = first.transitions().chain(second.transitions()).cloned().collect::<Vec<_>>();
+        let execution =
+            Execution::from(transitions.into_iter(), first.global_state_root(), first.proof().cloned()).unwrap();
+        Transaction::from_execution(execution, None).unwrap()
+    }
+
+    /// Returns the transitions of a genesis execution under a global state root that the ledger does not contain.
+    fn sample_transaction_with_unknown_state_root() -> Transaction<CurrentNetwork> {
+        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let execution = genesis
+            .transactions()
+            .iter()
+            .find_map(|confirmed| match confirmed.transaction() {
+                Transaction::Execute(_, _, execution, _) => Some(execution.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let state_root = Field::<CurrentNetwork>::from_u64(1).into();
+        let execution =
+            Execution::from(execution.transitions().cloned(), state_root, execution.proof().cloned()).unwrap();
+        Transaction::from_execution(execution, None).unwrap()
+    }
+
+    #[tokio::test]
+    async fn broadcasting_an_accepted_transaction_is_an_idempotent_success() {
+        let rest = sample_rest().await;
+        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let transaction = genesis.transactions().iter().next().unwrap().transaction().clone();
+
+        // `check_transaction=false` is ignored, so it gets the same answer.
+        for query in ["", "?check_transaction=true", "?check_transaction=false"] {
+            let (status, headers, body) = broadcast(&rest, query, serde_json::to_string(&transaction).unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{query}: {body}");
+            assert_eq!(headers.get(routes::ADMISSION).unwrap(), "in_ledger", "{query}");
+            let id: <CurrentNetwork as Network>::TransactionID = serde_json::from_str(&body).unwrap();
+            assert_eq!(id, transaction.id(), "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn broadcasting_an_invalid_transaction_is_unprocessable_even_without_check_transaction() {
+        let rest = sample_rest().await;
+        let transaction = sample_unverifiable_transaction();
+
+        for query in ["", "?check_transaction=false"] {
+            let (status, headers, body) = broadcast(&rest, query, serde_json::to_string(&transaction).unwrap()).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {body}");
+            assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{query}: {body}");
+            // Verification rejected it; it was not merely a body that failed to deserialize.
+            let message = serde_json::from_str::<SerializedRestError>(&body).unwrap().message;
+            assert_eq!(message, "Invalid transaction", "{query}: {body}");
+            assert!(headers.get(routes::ADMISSION).is_none(), "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn broadcasting_waits_for_an_unknown_state_root_then_rejects_the_transaction() {
+        let rest = sample_rest().await;
+        let transaction = sample_transaction_with_unknown_state_root();
+
+        let start = std::time::Instant::now();
+        let (status, _, body) = broadcast(&rest, "", serde_json::to_string(&transaction).unwrap()).await;
+        assert!(start.elapsed() >= routes::STATE_ROOT_WAIT);
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_takes_a_place_in_the_verification_queue_before_it_waits_for_a_state_root() {
+        let rest = sample_rest().await;
+        let transaction = sample_transaction_with_unknown_state_root();
+
+        // Fill the queue of the execution lane.
+        let queued = rest.verification_slots.executions.queued.available_permits();
+        let _held: Vec<_> =
+            (0..queued).map(|_| rest.verification_slots.executions.queued.try_acquire().unwrap()).collect();
+
+        let start = std::time::Instant::now();
+        let (status, _, body) = broadcast(&rest, "", serde_json::to_string(&transaction).unwrap()).await;
+        assert!(start.elapsed() < routes::STATE_ROOT_WAIT, "the broadcast waited before it was rejected");
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::VERIFICATION_BUSY), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_that_a_block_takes_while_it_waits_is_answered_from_the_ledger() {
+        use snarkvm::prelude::{Address, Identifier, Literal, Plaintext, ProgramID, U64, Value};
+
+        let (ledger, private_key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        // A transfer that leaves its payer less than its fee, so that its fee check fails once a block takes it.
+        let transaction = {
+            let ledger = ledger.clone();
+            tokio::task::spawn_blocking(move || {
+                let rng = &mut TestRng::default();
+                let payer = Address::try_from(&private_key).unwrap();
+                let recipient = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap();
+                let credits = ProgramID::<CurrentNetwork>::from_str("credits.aleo").unwrap();
+                let account = Identifier::<CurrentNetwork>::from_str("account").unwrap();
+                let key = Plaintext::<CurrentNetwork>::from_str(&payer.to_string()).unwrap();
+                let balance = match ledger.vm().finalize_store().get_value_confirmed(credits, account, &key).unwrap() {
+                    Some(Value::Plaintext(Plaintext::Literal(Literal::U64(balance), _))) => *balance,
+                    other => panic!("the payer has no public balance: {other:?}"),
+                };
+                let mut transfer = |amount: u64| {
+                    let inputs =
+                        [Value::from(Literal::Address(recipient)), Value::from(Literal::U64(U64::new(amount)))];
+                    let locator = ("credits.aleo", "transfer_public");
+                    ledger.vm().execute(&private_key, locator, inputs.into_iter(), None, 0, None, rng).unwrap()
+                };
+                let fee = *transfer(1).fee_amount().unwrap();
+                transfer(balance - fee - fee / 2)
+            })
+            .await
+            .expect("the ledger task panicked")
+        };
+
+        // Hold the only concurrent slot, so the broadcast waits for it in the queue.
+        let held = rest.verification_slots.executions.acquire().await.unwrap();
+        let queued = rest.verification_slots.executions.queued.available_permits();
+        let pending = tokio::spawn({
+            let (rest, body) = (rest.clone(), serde_json::to_string(&transaction).unwrap());
+            async move { broadcast(&rest, "", body).await }
+        });
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while rest.verification_slots.executions.queued.available_permits() != queued - 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the broadcast never queued");
+
+        // A block takes the transaction, then the check runs.
+        advance(&ledger, &private_key, vec![transaction.clone()]).await;
+        drop(held);
+        let (status, headers, body) = pending.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(headers.get(routes::ADMISSION).unwrap(), "in_ledger");
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_runs_to_the_end_after_its_client_disconnects() {
+        let rest = sample_rest().await;
+        let queued = rest.verification_slots.executions.queued.available_permits();
+        let wait_for_queued = |permits: usize| {
+            let rest = rest.clone();
+            tokio::time::timeout(Duration::from_secs(120), async move {
+                while rest.verification_slots.executions.queued.available_permits() != permits {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+
+        // Hold the only concurrent permit, so the broadcast queues for it.
+        let held = rest.verification_slots.executions.acquire().await.unwrap();
+        let body = serde_json::to_string(&sample_unverifiable_transaction()).unwrap();
+        let client = tokio::spawn({
+            let rest = rest.clone();
+            async move { broadcast(&rest, "", body).await }
+        });
+        wait_for_queued(queued - 2).await.expect("the broadcast never queued to verify");
+
+        // The client disconnects, but the broadcast stays queued.
+        client.abort();
+        assert!(client.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(rest.verification_slots.executions.queued.available_permits(), queued - 2);
+
+        // It verifies, and then gives its permit back.
+        drop(held);
+        wait_for_queued(queued).await.expect("the broadcast did not finish after its client disconnected");
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_is_admitted_on_its_fee() {
+        let (ledger, private_key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        let transaction = tokio::task::spawn_blocking(move || {
+            let rng = &mut TestRng::default();
+            let inputs = [
+                Value::from_str(&Address::try_from(&private_key).unwrap().to_string()).unwrap(),
+                Value::from_str("1u64").unwrap(),
+            ];
+            let valid = ledger
+                .vm()
+                .execute(&private_key, ("credits.aleo", "transfer_public"), inputs.into_iter(), None, 0, None, rng)
+                .unwrap();
+            // The proof of a genesis execution: the fee stays valid, and the execution proof cannot verify.
+            let proof = ledger
+                .get_block(0)
+                .unwrap()
+                .transactions()
+                .iter()
+                .find_map(|confirmed| {
+                    confirmed.transaction().execution().and_then(|execution| execution.proof().cloned())
+                })
+                .unwrap();
+            let execution = valid.execution().unwrap();
+            let execution =
+                Execution::from(execution.transitions().cloned(), execution.global_state_root(), Some(proof)).unwrap();
+            let transaction = Transaction::from_execution(execution, valid.fee_transition()).unwrap();
+            assert!(ledger.check_transaction_basic(&transaction, None, rng).is_err());
+            transaction
+        })
+        .await
+        .expect("the transaction task panicked");
+
+        // The fee check passes, and the test client has no peer to relay to.
+        let (status, _, body) = broadcast(&rest, "", serde_json::to_string(&transaction).unwrap()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::NO_PEERS), "{body}");
+    }
+
+    #[tokio::test]
+    async fn broadcasting_a_malformed_body_is_a_bad_request_with_a_code() {
+        let rest = sample_rest().await;
+        let (status, _, body) = broadcast(&rest, "", "{ not json".to_string()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::MALFORMED_BODY), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_client_with_no_peers_reaches_none() {
+        let rest = sample_rest().await;
+        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let transaction = genesis.transactions().iter().next().unwrap().transaction().clone();
+        let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
+            transaction_id: transaction.id(),
+            transaction: Data::Object(transaction),
+        });
+        assert!(rest.routing.propagate_submission(message).is_empty());
+    }
+
+    #[tokio::test]
+    async fn browser_clients_can_read_retry_after() {
+        let rest = sample_rest().await;
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/v2/mainnet/block/height/latest")
+            .header("origin", "https://wallet.example")
+            .body(Body::empty())
+            .unwrap();
+        let response = rest.build_versioned_router(TEST_RPS).oneshot(request).await.unwrap();
+        let exposed = response.headers().get("access-control-expose-headers").unwrap().to_str().unwrap().to_lowercase();
+        assert!(exposed.split(',').any(|header| header.trim() == "retry-after"), "{exposed}");
+    }
+
+    #[tokio::test]
+    async fn a_relay_succeeds_once_one_write_succeeds() {
+        use tokio::sync::oneshot;
+        let timeout = Duration::from_millis(200);
+
+        assert!(!routes::any_write_succeeds(vec![], timeout).await);
+
+        // A failed write and a dropped one.
+        let (failed, failed_rx) = oneshot::channel();
+        let (dropped, dropped_rx) = oneshot::channel::<std::io::Result<()>>();
+        failed.send(Err(std::io::Error::other("the peer disconnected"))).unwrap();
+        drop(dropped);
+        assert!(!routes::any_write_succeeds(vec![failed_rx, dropped_rx], timeout).await);
+
+        // A write that never finishes, and one that succeeds.
+        let (_pending, pending_rx) = oneshot::channel();
+        let (written, written_rx) = oneshot::channel();
+        written.send(Ok(())).unwrap();
+        assert!(routes::any_write_succeeds(vec![pending_rx, written_rx], timeout).await);
+
+        // A write that never finishes.
+        let (_pending, pending_rx) = oneshot::channel();
+        assert!(!routes::any_write_succeeds(vec![pending_rx], timeout).await);
     }
 
     #[tokio::test]

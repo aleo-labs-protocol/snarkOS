@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use super::*;
+use snarkos_node_consensus::TransactionAdmission;
 use snarkos_node_network::PeerPoolHandling;
 use snarkos_node_router::messages::UnconfirmedSolution;
 use snarkos_node_sync::BftSyncMode;
@@ -289,6 +290,62 @@ pub(crate) struct BackupPath {
 pub(crate) struct Metadata {
     metadata: Option<bool>,
     all: Option<bool>,
+}
+
+/// The response header that says how a broadcast transaction was admitted.
+pub(crate) const ADMISSION: HeaderName = HeaderName::from_static("x-snarkos-admission");
+/// The transaction is now in this validator's memory pool.
+const ADMISSION_MEMPOOL: &str = "mempool";
+/// The transaction was already in this validator's memory pool, or on its way to a batch.
+const ADMISSION_ALREADY_QUEUED: &str = "already_queued";
+/// This client wrote the transaction to at least one peer.
+const ADMISSION_RELAYED: &str = "relayed";
+/// The transaction was already accepted in a block.
+const ADMISSION_IN_LEDGER: &str = "in_ledger";
+
+/// How long a submitter should wait after a full memory pool before retrying.
+const POOL_FULL_RETRY_AFTER: Duration = Duration::from_secs(5);
+
+/// How long `transaction_broadcast` waits for this node to learn a transaction's global state root
+/// before verifying it. A node one block behind typically receives the block within a few seconds.
+pub(crate) const STATE_ROOT_WAIT: Duration = Duration::from_secs(5);
+/// How often `transaction_broadcast` checks for the global state root while it waits.
+const STATE_ROOT_POLL: Duration = Duration::from_millis(250);
+
+/// How long a client waits for one peer's write of a submitted transaction to succeed.
+const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Returns `true` once one of the writes succeeds, or `false` if every write fails or `timeout` passes first.
+pub(crate) async fn any_write_succeeds(
+    writes: Vec<tokio::sync::oneshot::Receiver<std::io::Result<()>>>,
+    timeout: Duration,
+) -> bool {
+    let mut writes: tokio::task::JoinSet<_> = writes.into_iter().collect();
+    tokio::time::timeout(timeout, async move {
+        while let Some(result) = writes.join_next().await {
+            if matches!(result, Ok(Ok(Ok(())))) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// The success response of `transaction_broadcast`: the transaction ID as the body, and how it was
+/// admitted as the `x-snarkos-admission` header.
+pub(crate) struct BroadcastResponse<N: Network> {
+    status: StatusCode,
+    admission: &'static str,
+    transaction_id: N::TransactionID,
+}
+
+impl<N: Network> axum::response::IntoResponse for BroadcastResponse<N> {
+    fn into_response(self) -> axum::response::Response {
+        (self.status, [(ADMISSION, HeaderValue::from_static(self.admission))], ErasedJson::new(self.transaction_id))
+            .into_response()
+    }
 }
 
 /// The query object for `transaction_broadcast`.
@@ -1551,36 +1608,38 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     }
 
     /// POST /<network>/transaction/broadcast
-    /// POST /<network>/transaction/broadcast?check_transaction={true}
     ///
-    /// Transaction Broadcast Flow
+    /// The route checks each transaction's fee, as gossip does; a validator's BFT worker checks the transaction
+    /// in full before it enters a batch. A transaction without a fee is checked in full. A transaction whose global
+    /// state root this node still does not know after the wait below is rejected. The `check_transaction` query
+    /// parameter only selects the 203 below.
     ///
-    /// /transaction/broadcast
-    ///         |
-    ///    +----+---------------------------+
-    ///    |                               |
-    ///    v                               v
-    /// Without Query Params        With Query Param
-    ///                                check_transaction=true
-    ///    |                               |
-    ///    +---------+                     +---------+
-    ///    |         |                     |         |
-    ///    v         v                     v         v
-    /// Synced   Not Synced            Synced   Not Synced
-    ///    |         |                     |         |
-    ///    v         v                     v         v
-    ///   200       200        check_transaction  check_transaction
-    ///                           +---------+        +---------+
-    ///                           |         |        |         |
-    ///                           v         v        v         v
-    ///                          200       422      203       503
+    /// A 2xx means the transaction passed that check against this node's state and this node took custody of
+    /// it. The `x-snarkos-admission` header says how:
     ///
-    /// The transaction is propagated to peers only after the node has verified it: on a validator once
-    /// the BFT worker has checked it; on a client once this route has checked it (`check_transaction`),
-    /// and otherwise through the node's inbound handler.
+    /// | header           | node      | meaning                                                  |
+    /// |------------------|-----------|----------------------------------------------------------|
+    /// | `mempool`        | validator | inserted in this node's memory pool; relayed once its BFT worker has checked it |
+    /// | `already_queued` | validator | already in this node's memory pool, or on its way to a batch |
+    /// | `relayed`        | client    | written to at least one peer, validators first                |
+    /// | `in_ledger`      | any       | already accepted in a block; nothing was done            |
+    ///
+    /// With `check_transaction=true`, a node outside sync leniency answers 203 instead of 200, because it
+    /// verified against an older state.
+    ///
+    /// | status | `code`                                  |
+    /// |--------|-----------------------------------------|
+    /// | 400    | `malformed_body`, `too_large`           |
+    /// | 409    | `already_rejected`, `already_aborted`   |
+    /// | 422    | `invalid_transaction`                   |
+    /// | 429    | `verification_busy`                     |
+    /// | 503    | `node_syncing`, `pool_full` (with `Retry-After`), `no_peers` |
+    ///
+    /// If this node does not know the transaction's global state root yet, the route waits up to
+    /// `STATE_ROOT_WAIT` for it before verifying, since the node may be a block behind the transaction's
+    /// author.
     pub(crate) async fn transaction_broadcast(
         State(rest): State<Self>,
-        ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
         check_transaction: Query<CheckTransaction>,
         json_result: Result<Json<Transaction<N>>, JsonRejection>,
     ) -> Result<impl axum::response::IntoResponse, RestError> {
@@ -1588,7 +1647,8 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             Ok(json) => json,
             Err(JsonRejection::JsonDataError(err)) => {
                 // For JsonDataError, return 422 to let transaction validation handle it
-                return Err(RestError::unprocessable_entity(anyhow!("Invalid transaction data: {err}")));
+                return Err(RestError::unprocessable_entity(anyhow!("Invalid transaction data: {err}"))
+                    .with_code(codes::INVALID_TRANSACTION));
             }
             Err(other_rejection) => return Err(other_rejection.into()),
         };
@@ -1599,89 +1659,202 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         // TODO: Should this be a blocking task?
         let mut bytes = Vec::with_capacity(3000);
         if tx.write_le(LimitedWriter::new(&mut bytes, N::LATEST_MAX_TRANSACTION_SIZE())).is_err() {
-            return Err(RestError::bad_request(anyhow!("Transaction size exceeds the byte limit")));
+            return Err(
+                RestError::bad_request(anyhow!("Transaction size exceeds the byte limit")).with_code(codes::TOO_LARGE)
+            );
         }
+
         let tx_id = tx.id();
 
-        // Check if the node is within sync leniency.
-        let is_within_sync_leniency = rest.routing.is_within_sync_leniency();
+        // A transaction in the ledger cannot be verified again, since its inputs are spent, so
+        // answer from the ledger first.
+        if let Some(admission) = rest.transaction_in_ledger(&tx_id)? {
+            return Ok(admission);
+        }
 
-        // Determine if we need to check the transaction.
+        // Take a place in the verification queue before anything waits, so the broadcasts waiting for a global
+        // state root or a verifier are bounded.
+        let queued = match tx.is_execute() {
+            true => rest.verification_slots.executions.reserve()?,
+            false => rest.verification_slots.deploys.reserve()?,
+        };
+
+        // The rest runs in a task of its own, so a client that disconnects cannot cancel the relay of a
+        // transaction this node has checked.
         let check_transaction = check_transaction.check_transaction.unwrap_or(false);
-
-        let tx = if check_transaction {
-            let verification_slot = if tx.is_execute() {
-                rest.verification_slots.executions.acquire().await?
-            } else {
-                rest.verification_slots.deploys.acquire().await?
-            };
-
-            // Perform the check in a blocking task, handing the transaction back on success.
-            let ledger = rest.ledger.clone();
-            match tokio::task::spawn_blocking(move || {
-                // Hold the slot until verification finishes, even if the client disconnects.
-                let _verification_slot = verification_slot;
-                #[cfg(feature = "metrics")]
-                let timer = metrics::TransactionCheckTimer::start("rest", &tx);
-                let result = ledger.check_transaction_basic(&tx, None, &mut rand::rng());
-                #[cfg(feature = "metrics")]
-                timer.finish(&result);
-                result.map(|()| tx)
-            })
+        tokio::spawn(rest.admit_broadcast(tx, tx_id, bytes, check_transaction, queued))
             .await
-            {
-                Ok(Ok(tx)) => tx,
-                Ok(Err(err)) => {
-                    return match is_within_sync_leniency {
-                        // The transaction failed to verify.
-                        true => Err(RestError::unprocessable_entity(err.context("Invalid transaction"))),
-                        // The node is out of sync and may not be able to properly validate the transaction.
-                        false => Err(RestError::service_unavailable(
-                            err.context("Unable to validate transaction (node is syncing)"),
-                        )),
-                    };
+            .map_err(|err| RestError::internal_server_error(anyhow!(err).context("Tokio error")))?
+    }
+
+    /// Waits for the transaction's global state roots, checks the transaction, admits it to the memory pool of a
+    /// validator, and relays it.
+    async fn admit_broadcast(
+        self,
+        tx: Transaction<N>,
+        tx_id: N::TransactionID,
+        bytes: Vec<u8>,
+        check_transaction: bool,
+        queued: QueuedVerification,
+    ) -> Result<BroadcastResponse<N>, RestError> {
+        // Wait a little for a global state root this node does not know yet; the check fails without it.
+        let state_roots = [
+            tx.execution().map(|execution| execution.global_state_root()),
+            tx.fee_transition().map(|fee| fee.global_state_root()),
+        ];
+        let knows_state_roots = || -> anyhow::Result<bool> {
+            for root in state_roots.iter().flatten() {
+                if !self.ledger.contains_state_root(root)? {
+                    return Ok(false);
                 }
-                Err(err) => return Err(RestError::internal_server_error(anyhow!(err).context("Tokio error"))),
             }
-        } else {
-            tx
+            Ok(true)
+        };
+        // A failed lookup ends the wait; the lookup after the wait returns its error.
+        let deadline = tokio::time::Instant::now() + STATE_ROOT_WAIT;
+        while !knows_state_roots().unwrap_or(true) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(STATE_ROOT_POLL).await;
+        }
+
+        // Check if the node is within sync leniency.
+        let is_within_sync_leniency = self.routing.is_within_sync_leniency();
+
+        let checked = match knows_state_roots()? {
+            false => Err(anyhow!("Transaction '{tx_id}' refers to a global state root that this node does not know")),
+            true => {
+                let verification_slot = queued.start().await?;
+                // Perform the check in a blocking task, handing the transaction back on success.
+                let ledger = self.ledger.clone();
+                tokio::task::spawn_blocking(move || {
+                    // Hold the slot until the check finishes, even if the client disconnects.
+                    let _verification_slot = verification_slot;
+                    #[cfg(feature = "metrics")]
+                    let timer = metrics::TransactionCheckTimer::start("rest", &tx);
+                    let result = match tx.fee_transition() {
+                        Some(fee) => fee
+                            .serial_numbers()
+                            .try_for_each(|serial_number| match ledger.contains_serial_number(serial_number)? {
+                                true => Err(anyhow!("Transaction '{tx_id}' pays its fee with a spent record")),
+                                false => Ok(()),
+                            })
+                            .and_then(|()| ledger.vm().check_fee(&tx, None, false)),
+                        // The full check applies the VM's fee exemption.
+                        None => ledger.check_transaction_basic(&tx, None, &mut rand::rng()),
+                    };
+                    #[cfg(feature = "metrics")]
+                    timer.finish(&result);
+                    result.map(|()| tx)
+                })
+                .await
+                .map_err(|err| RestError::internal_server_error(anyhow!(err).context("Tokio error")))?
+            }
+        };
+        let tx = match checked {
+            Ok(tx) => tx,
+            Err(err) => {
+                // A block may have taken the transaction while it waited; its inputs are then spent, and the check
+                // fails for that reason alone.
+                if let Some(response) = self.transaction_in_ledger(&tx_id)? {
+                    return Ok(response);
+                }
+                return match is_within_sync_leniency {
+                    // The transaction failed to verify.
+                    true => Err(RestError::unprocessable_entity(err.context("Invalid transaction"))
+                        .with_code(codes::INVALID_TRANSACTION)),
+                    // The node is out of sync and may not be able to properly validate the transaction.
+                    false => Err(RestError::service_unavailable(
+                        err.context("Unable to validate transaction (node is syncing)"),
+                    )
+                    .with_code(codes::NODE_SYNCING)),
+                };
+            }
         };
 
         // Prepare the unconfirmed transaction message, reusing the serialized bytes.
-        let serialized = UnconfirmedTransaction { transaction_id: tx_id, transaction: Data::Buffer(bytes.into()) };
+        let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
+            transaction_id: tx_id,
+            transaction: Data::Buffer(bytes.into()),
+        });
 
-        match &rest.consensus {
-            // If the consensus module is enabled, add the unconfirmed transaction to the memory pool,
-            // and broadcast it once the BFT worker has verified it.
+        let admission = match &self.consensus {
+            // A validator admits the transaction to its memory pool, and relays it once its BFT worker has checked it
+            // in full. The callback holds only the router: the memory pool that keeps it belongs to this node.
             Some(consensus) => {
-                // The callback holds only the router: the memory pool that keeps it belongs to this node.
-                let router = rest.routing.router().clone();
+                let router = self.routing.router().clone();
                 let on_verified = move || {
-                    router.propagate(Message::UnconfirmedTransaction(serialized), &[]);
+                    router.propagate(message, &[]);
                     #[cfg(feature = "metrics")]
                     metrics::increment_counter_1(metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED, "site", "rest");
                 };
-                consensus.add_unconfirmed_transaction(tx, on_verified).await?;
+                match consensus.submit_unconfirmed_transaction(tx, on_verified).await? {
+                    TransactionAdmission::Inserted => ADMISSION_MEMPOOL,
+                    TransactionAdmission::AlreadyQueued => ADMISSION_ALREADY_QUEUED,
+                    TransactionAdmission::InLedger => {
+                        // The transaction reached the ledger after the check above.
+                        return self
+                            .transaction_in_ledger(&tx_id)?
+                            .ok_or_else(|| anyhow!("Transaction '{tx_id}' left the ledger").into());
+                    }
+                    TransactionAdmission::PoolFull => {
+                        return Err(RestError::service_unavailable(anyhow!(
+                            "The memory pool is full, and the priority fee of transaction '{tx_id}' is too low to evict another"
+                        ))
+                        .with_code(codes::POOL_FULL)
+                        .with_retry_after(POOL_FULL_RETRY_AFTER));
+                    }
+                }
             }
-            // Otherwise, broadcast the transaction if it was checked above.
-            None if check_transaction => {
-                rest.routing.propagate(Message::UnconfirmedTransaction(serialized), &[]);
+            // A client relays the transaction, and must write it to at least one peer.
+            None => {
+                drop(tx);
+                if !any_write_succeeds(self.routing.propagate_submission(message), RELAY_WRITE_TIMEOUT).await {
+                    return Err(RestError::service_unavailable(anyhow!(
+                        "Transaction '{tx_id}' is valid, but this node could not send it to any peer"
+                    ))
+                    .with_code(codes::NO_PEERS));
+                }
                 #[cfg(feature = "metrics")]
                 metrics::increment_counter_1(metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED, "site", "rest");
+                ADMISSION_RELAYED
             }
-            // Otherwise, hand it to the node's inbound handler, which verifies it before relaying.
-            None => {
-                rest.routing.unconfirmed_transaction(peer_addr, serialized, tx).await;
-            }
-        }
+        };
 
-        // Determine if the node is synced and if the transaction was checked.
-        match !is_within_sync_leniency && check_transaction {
-            // If the node is not synced and we validated the transaction, return a 203.
-            true => Ok((StatusCode::NON_AUTHORITATIVE_INFORMATION, ErasedJson::new(tx_id))),
-            // Otherwise, return a 200.
-            false => Ok((StatusCode::OK, ErasedJson::new(tx_id))),
+        // A syncing node verified against an older state; only a caller that asked for the check is told so.
+        let status = match !is_within_sync_leniency && check_transaction {
+            true => StatusCode::NON_AUTHORITATIVE_INFORMATION,
+            false => StatusCode::OK,
+        };
+        Ok(BroadcastResponse { status, admission, transaction_id: tx_id })
+    }
+
+    /// Returns the broadcast response for a transaction that is already in the ledger: a 200 if it
+    /// was accepted, or a 409 if it was rejected or aborted. Returns `None` if it is not in the ledger.
+    fn transaction_in_ledger(&self, tx_id: &N::TransactionID) -> Result<Option<BroadcastResponse<N>>, RestError> {
+        // Look the ID up first, then classify it: the ID index also holds rejected and aborted IDs, so a block that
+        // commits between the two lookups cannot turn a rejection into an acceptance.
+        if !self.ledger.contains_transaction_id(tx_id)? {
+            return Ok(None);
         }
+        let block_store = self.ledger.vm().block_store();
+        if block_store.contains_rejected_or_aborted_transaction_id(tx_id)? {
+            let block_hash = block_store
+                .find_block_hash(tx_id)?
+                .ok_or_else(|| anyhow!("The block of transaction '{tx_id}' is missing"))?;
+            let height = self.ledger.get_height(&block_hash)?;
+            let aborted =
+                block_store.get_block_aborted_transaction_ids(&block_hash)?.unwrap_or_default().contains(tx_id);
+            return Err(match aborted {
+                true => {
+                    RestError::conflict(anyhow!("Transaction '{tx_id}' was aborted in block {height} ({block_hash})"))
+                        .with_code(codes::ALREADY_ABORTED)
+                }
+                false => RestError::conflict(anyhow!(
+                    "Transaction '{tx_id}' was rejected in block {height} ({block_hash}), and its fee was charged"
+                ))
+                .with_code(codes::ALREADY_REJECTED),
+            });
+        }
+        Ok(Some(BroadcastResponse { status: StatusCode::OK, admission: ADMISSION_IN_LEDGER, transaction_id: *tx_id }))
     }
 
     /// POST /<network>/solution/broadcast
