@@ -1,7 +1,14 @@
 #!/bin/bash
 
 ####################################################
-# Backwards-compatibility upgrade test:
+# Backwards-compatibility upgrade test: a coordinated upgrade.
+#
+# A new consensus version activates at a fixed block height, and validators are expected to
+# upgrade before it, one at a time, while the network keeps producing blocks. This test witnesses
+# that: nodes on the latest release and on this build run together, a release node restarted into
+# a network of upgraded nodes still joins it, every node upgrades before the activation height, and
+# the network crosses that height on the new version with every node in agreement. A fork at any
+# point is a failure. test_partial_upgrade.sh covers the validator that misses the upgrade.
 #
 # 1. Download latest snarkOS release source from GitHub.
 # 2. Build it with its devnet feature via `ci_cargo_install_snarkos`
@@ -163,31 +170,6 @@ function stop_node() {
       kill -9 "$pid" || true
     fi
   fi
-}
-
-# Build heights string: for L, we want exactly L entries: 0,5,6,...,L+3, the shape of snarkVM's
-# TEST_CONSENSUS_VERSION_HEIGHTS.
-function build_consensus_heights() {
-  local lcv="$1"
-
-  if ! is_integer "$lcv" || (( lcv <= 0 )); then
-    echo ""
-    return 0
-  fi
-
-  local heights=""
-  local i=0
-  while (( i < lcv )); do
-    local h=$(( i == 0 ? 0 : i + 4 ))
-    if [ -z "$heights" ]; then
-      heights="$h"
-    else
-      heights="$heights,$h"
-    fi
-    i=$((i + 1))
-  done
-
-  echo "$heights"
 }
 
 # Build heights string for PR when its latest_consensus_version differs from release:
