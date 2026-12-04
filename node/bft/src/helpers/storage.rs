@@ -1275,6 +1275,23 @@ impl<N: Network> Storage<N> {
         assert_eq!(batch_ids.len(), num_entries, "a batch ID is in no round");
     }
 
+    /// Asserts that `transmissions` knows every transmission ID of every stored certificate, as a
+    /// transmission or as an aborted ID.
+    ///
+    /// This must hold at any time for a reader that holds the read lock of `rounds`.
+    pub(crate) fn assert_certificates_have_transmissions(&self) {
+        let _rounds = self.rounds.read();
+        let certificates = self.certificates.read();
+
+        for (id, certificate) in certificates.iter() {
+            for transmission_id in certificate.transmission_ids() {
+                let is_known = self.contains_retrievable_transmission(*transmission_id)
+                    || self.contains_aborted_transmission(*transmission_id);
+                assert!(is_known, "transmission {transmission_id} of the stored certificate {id} is missing");
+            }
+        }
+    }
+
     /// Returns the ledger service.
     pub fn ledger(&self) -> &Arc<dyn LedgerService<N>> {
         &self.ledger
@@ -1353,6 +1370,7 @@ pub(crate) mod tests {
         transmissions: &HashMap<TransmissionID<N>, (Transmission<N>, IndexSet<Field<N>>)>,
     ) {
         storage.assert_maps_agree();
+        storage.assert_certificates_have_transmissions();
         // Ensure the rounds are well-formed.
         assert_eq!(storage.rounds_iter().collect::<Vec<_>>(), *rounds);
         // Ensure the certificates are well-formed.

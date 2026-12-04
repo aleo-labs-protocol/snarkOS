@@ -125,10 +125,14 @@ fn spawn_garbage_collection(storage: &Storage<CurrentNetwork>, round: u64) -> th
     thread::spawn(move || storage.garbage_collect_certificates(round).unwrap())
 }
 
-/// Starts a thread that reads the certificate maps while the other threads change them.
+/// Starts a thread that reads the certificate maps, and then the transmissions of the stored
+/// certificates, while the other threads change them.
 fn spawn_reader(storage: &Storage<CurrentNetwork>) -> thread::JoinHandle<()> {
     let storage = storage.clone();
-    thread::spawn(move || storage.assert_maps_agree())
+    thread::spawn(move || {
+        storage.assert_maps_agree();
+        storage.assert_certificates_have_transmissions();
+    })
 }
 
 /// Asserts that one of the two insertions stored its certificate, and that the other one failed
@@ -152,18 +156,22 @@ fn assert_at_rest(storage: &Storage<CurrentNetwork>) {
     }
 
     let transmissions: HashMap<_, _> = storage.transmissions_iter().collect();
+    let certificates: HashMap<_, _> = storage.certificates_iter().collect();
     for (transmission_id, (_, certificate_ids)) in &transmissions {
         assert!(!certificate_ids.is_empty(), "{transmission_id} belongs to no certificate");
         for certificate_id in certificate_ids {
+            let Some(certificate) = certificates.get(certificate_id) else {
+                panic!("{transmission_id} belongs to a missing certificate");
+            };
             assert!(
-                storage.contains_certificate(*certificate_id),
-                "{transmission_id} belongs to a missing certificate"
+                certificate.transmission_ids().contains(transmission_id),
+                "{transmission_id} belongs to certificate {certificate_id}, which does not declare it"
             );
         }
     }
-    for (certificate_id, certificate) in storage.certificates_iter() {
+    for (certificate_id, certificate) in &certificates {
         for transmission_id in certificate.transmission_ids() {
-            let stored = transmissions.get(transmission_id).is_some_and(|(_, ids)| ids.contains(&certificate_id));
+            let stored = transmissions.get(transmission_id).is_some_and(|(_, ids)| ids.contains(certificate_id));
             assert!(stored, "{transmission_id} of certificate {certificate_id} is missing");
         }
     }
