@@ -334,10 +334,17 @@ if [ -z "$recipient" ] || [ "$recipient" = "null" ]; then
   exit 1
 fi
 
-rejected_execute_result=$(snarkos developer execute --dev-key 0 --network "$network_id" \
+# With `--wait`, the CLI fails on a rejected transaction, and its error names the transaction.
+if rejected_execute_result=$(snarkos developer execute --dev-key 0 --network "$network_id" \
   --broadcast --endpoint="http://$localhost:3030" --wait --timeout 60 \
-  credits.aleo transfer_public "$recipient" 18446744073709551615u64)
-rejected_tx=$(echo "$rejected_execute_result" | tail -n 1)
+  credits.aleo transfer_public "$recipient" 18446744073709551615u64 2>&1); then
+  log "❌ Test failed! Expected --wait to fail on a rejected transaction, but it succeeded: $rejected_execute_result"
+  exit 1
+fi
+if ! rejected_tx=$(grep -oE 'Execution at1[0-9a-z]+ was rejected' <<< "$rejected_execute_result" | awk '{print $2}'); then
+  log "❌ Test failed! Expected --wait to report the rejected transaction, but it printed: $rejected_execute_result"
+  exit 1
+fi
 
 rest_rejected=$(curl -s "http://$localhost:3030/v2/$network_name/transaction/confirmed/$rejected_tx")
 rest_status=$(jq --raw-output '.status' <<< "$rest_rejected")
