@@ -638,9 +638,11 @@ done
 
 log "Upgrade test passed: all nodes upgraded to PR snarkos, the network kept advancing, and every node's consensus version matches the configured schedule."
 
-# The release binary leaves the metrics exporter's upkeep task running when it shuts down, so
-# validator 0, the one node with metrics, logs this ERROR when it stops to upgrade.
 surplus_tasks="There are [0-9]+ surplus live tasks"
+# The release binary leaves the metrics exporter's upkeep task running when it shuts down, so
+# validator 0, the one node with metrics, logs this ERROR when it stops to upgrade. No other
+# surplus task error is expected.
+release_metrics_leak="There are 1 surplus live tasks"
 
 # Stop upgraded validator 0, so that the checks below cover how this build shuts down with metrics.
 # `stop_node` falls back to SIGKILL, after which the log shows no shutdown at all, so require the
@@ -652,8 +654,8 @@ if ! wait "$validator_0_pid"; then
   exit 1
 fi
 
-# Only the release binary may log the certificate sync race error or the surplus task error. Clients
-# do not sync certificates.
+# Only the release binary may log the certificate sync race error, and only validator 0's release
+# binary may log the surplus task error. Clients do not sync certificates.
 for ((node_index = 0; node_index < total_validators + total_clients; node_index++)); do
   if (( node_index < total_validators )); then
     node_log="$log_dir/validator-$node_index.log"
@@ -668,9 +670,14 @@ for ((node_index = 0; node_index < total_validators + total_clients; node_index+
     log "❌ Test failed! Upgraded node index ${node_index} left surplus live tasks."
     exit 1
   fi
+  if (( node_index != 0 )) && grep -E "ERROR.*($surplus_tasks)" "$node_log"; then
+    log "❌ Test failed! Node index ${node_index} left surplus live tasks."
+    exit 1
+  fi
 done
 
-expected_errors="$RELEASE_CERTIFICATE_SYNC_RACE_ERROR|$surplus_tasks"
+# The checks above leave this line only in validator 0's log, from its release binary.
+expected_errors="$RELEASE_CERTIFICATE_SYNC_RACE_ERROR|$release_metrics_leak"
 # A release validator logs this ERROR once two upgraded validators schedule the new version.
 if [ -n "$NEW_VERSION_HEIGHT" ]; then
   expected_errors="$expected_errors|This node stops before building block [0-9]+, [0-9]+ blocks before that height; upgrade snarkOS before then"
