@@ -37,7 +37,7 @@ use crate::helpers::{
 };
 
 use snarkvm::{
-    ledger::store::helpers::memory::BlockMemory,
+    ledger::{block::ConfirmedTransaction, store::helpers::memory::BlockMemory},
     package::Package,
     prelude::{query::Query, *},
     utilities::{VmHalt, try_vm_runtime},
@@ -422,22 +422,15 @@ impl Developer {
         }
     }
 
-    /// Helper function to send a GET request to an endpoint and await the response.
-    fn http_get<N: Network>(base_url: &http::Uri, route: &str) -> Result<Option<ureq::Body>> {
-        let (endpoint, _api_version) = Self::build_endpoint::<N>(base_url, route)?;
-        debug!("Issuing GET request to \"{endpoint}\"");
-
-        let result = ureq::get(&endpoint).config().http_status_as_error(false).build().call().map_err(|err| err.into());
-
-        Self::handle_ureq_result(result).with_context(|| format!("HTTP GET request to {endpoint} failed"))
-    }
-
-    /// Wait for a transaction to be confirmed by the network.
+    /// Waits for a transaction to be confirmed in a block, and returns the confirmed transaction.
+    ///
+    /// For a rejected transaction, `transaction/confirmed/{id}` with the original ID returns the
+    /// confirmed transaction with a rejected type.
     fn wait_for_transaction_confirmation<N: Network>(
         endpoint: &Uri,
         transaction_id: &N::TransactionID,
         timeout_seconds: u64,
-    ) -> Result<()> {
+    ) -> Result<ConfirmedTransaction<N>> {
         // The polled URL, not the broadcast URL, decides how a response is read.
         let api_version = api_version_of(endpoint.path()).context("The endpoint URL must end in an API version")?;
         let start_time = Instant::now();
@@ -446,11 +439,14 @@ impl Developer {
 
         while start_time.elapsed() < timeout_duration {
             // Check if transaction exists in a confirmed block
-            let result = Self::http_get::<N>(endpoint, &format!("transaction/{transaction_id}"));
+            let result = Self::http_get_json::<N, ConfirmedTransaction<N>>(
+                endpoint,
+                &format!("transaction/confirmed/{transaction_id}"),
+            );
 
             match api_version {
                 ApiVersion::V1 => match result {
-                    Ok(Some(_)) => return Ok(()),
+                    Ok(Some(confirmed)) => return Ok(confirmed),
                     Ok(None) => {
                         // Transaction not found yet, continue polling.
                     }
@@ -462,7 +458,7 @@ impl Developer {
                 ApiVersion::V2 => {
                     // With the V2 API, we can differentiate between benign errors and fatal errors.
                     match result.with_context(|| "Failed to check transaction status")? {
-                        Some(_) => return Ok(()),
+                        Some(confirmed) => return Ok(confirmed),
                         None => {
                             // Transaction not found yet, continue polling.
                         }
@@ -475,6 +471,24 @@ impl Developer {
 
         // Timeout reached
         bail!("❌ Transaction {transaction_id} was not confirmed within {timeout_seconds} seconds");
+    }
+
+    /// Fails if the confirmed transaction was rejected.
+    ///
+    /// A rejected deployment or execution is still included in a block, but only its fee is applied.
+    fn ensure_accepted<N: Network>(
+        confirmed: &ConfirmedTransaction<N>,
+        transaction_id: &N::TransactionID,
+    ) -> Result<()> {
+        match confirmed {
+            ConfirmedTransaction::AcceptedDeploy(..) | ConfirmedTransaction::AcceptedExecute(..) => Ok(()),
+            ConfirmedTransaction::RejectedDeploy(..) => {
+                bail!("❌ Deployment {transaction_id} was rejected, and only its fee was paid")
+            }
+            ConfirmedTransaction::RejectedExecute(..) => {
+                bail!("❌ Execution {transaction_id} was rejected, and only its fee was paid")
+            }
+        }
     }
 
     /// Gets the latest eidtion of an Aleo program.
@@ -610,7 +624,9 @@ impl Developer {
                         let endpoint = endpoint
                             .context("Cannot wait for confirmation of a transaction built from a static query")?;
                         println!("⏳ Waiting for transaction confirmation (timeout: {timeout}s)...");
-                        Self::wait_for_transaction_confirmation::<N>(endpoint, &transaction_id, timeout)?;
+                        let confirmed =
+                            Self::wait_for_transaction_confirmation::<N>(endpoint, &transaction_id, timeout)?;
+                        Self::ensure_accepted(&confirmed, &transaction_id)?;
 
                         match transaction {
                             Transaction::Deploy(..) => {
@@ -655,7 +671,17 @@ impl Developer {
 mod tests {
     use super::*;
 
-    use snarkvm::{console::network::TestnetV0, ledger::test_helpers::CurrentNetwork, prelude::query::QueryTrait};
+    use snarkvm::{
+        console::network::TestnetV0,
+        ledger::test_helpers::{
+            CurrentNetwork,
+            sample_execution_transaction_with_fee,
+            sample_fee_public_transaction,
+            sample_rejected_deployment,
+            sample_rejected_execution,
+        },
+        prelude::query::QueryTrait,
+    };
 
     const STATIC_QUERY: &str =
         r#"{"state_root": "sr1dz06ur5spdgzkguh4pr42mvft6u3nwsg5drh9rdja9v8jpcz3czsls9geg", "height": 14}"#;
@@ -757,5 +783,47 @@ mod tests {
         let payload = std::panic::catch_unwind(|| Developer::catch_halt(|| -> Result<()> { panic!("a bug") }))
             .expect_err("A panic that is not a halt keeps unwinding");
         assert_eq!(payload.downcast_ref::<&str>(), Some(&"a bug"));
+    }
+
+    /// Reads a confirmed transaction from its JSON, as `wait_for_transaction_confirmation` does.
+    fn from_response(confirmed: &ConfirmedTransaction<CurrentNetwork>) -> ConfirmedTransaction<CurrentNetwork> {
+        serde_json::from_str(&serde_json::to_string(confirmed).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn test_ensure_accepted_accepts_an_accepted_execution() {
+        let rng = &mut TestRng::default();
+        let transaction = sample_execution_transaction_with_fee(false, rng, 0);
+        let transaction_id = transaction.id();
+        let confirmed = ConfirmedTransaction::accepted_execute(0, transaction, vec![]).unwrap();
+
+        Developer::ensure_accepted(&from_response(&confirmed), &transaction_id).unwrap();
+    }
+
+    #[test]
+    fn test_ensure_accepted_fails_on_a_rejected_execution() {
+        let rng = &mut TestRng::default();
+        let fee = sample_fee_public_transaction(rng);
+        let rejected = sample_rejected_execution(rng);
+        let transaction_id = rejected.to_unconfirmed_id(&fee.fee_transition()).unwrap().into();
+        let confirmed = ConfirmedTransaction::rejected_execute(0, fee, rejected, vec![]).unwrap();
+
+        let error = Developer::ensure_accepted(&from_response(&confirmed), &transaction_id).unwrap_err();
+        assert_eq!(error.to_string(), format!("❌ Execution {transaction_id} was rejected, and only its fee was paid"));
+    }
+
+    #[test]
+    fn test_ensure_accepted_fails_on_a_rejected_deployment() {
+        let rng = &mut TestRng::default();
+        let fee = sample_fee_public_transaction(rng);
+        let rejected = sample_rejected_deployment(1, 0, false, rng);
+        let transaction_id = rejected.to_unconfirmed_id(&fee.fee_transition()).unwrap().into();
+        let confirmed = ConfirmedTransaction::rejected_deploy(0, fee, rejected, vec![]).unwrap();
+
+        let error = Developer::ensure_accepted(&from_response(&confirmed), &transaction_id).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("❌ Deployment {transaction_id} was rejected, and only its fee was paid")
+        );
     }
 }

@@ -81,12 +81,13 @@ pub fn check_unless_frozen<T>(
 
 /// Returns `true` if the transaction is a deployment, without deserializing a buffered transaction.
 ///
-/// A serialized transaction starts with its version byte and then its variant byte, which is `0`
-/// for a deployment.
+/// A serialized transaction starts with its version (1) and its variant (0 for a deployment). Bytes
+/// with another version do not deserialize, so this returns `false` for them, and they are rejected
+/// when deserialized. The router, the worker, and the primary all use this check.
 pub fn is_deployment<N: Network>(transaction: &Data<Transaction<N>>) -> bool {
     match transaction {
         Data::Object(transaction) => transaction.is_deploy(),
-        Data::Buffer(bytes) => bytes.get(1) == Some(&0),
+        Data::Buffer(bytes) => bytes.starts_with(&[1, 0]),
     }
 }
 
@@ -260,14 +261,30 @@ mod tests {
 
     #[test]
     fn test_is_deployment() {
+        use snarkvm::ledger::test_helpers::{
+            sample_deployment_transaction,
+            sample_execution_transaction_with_fee,
+            sample_fee_public_transaction,
+        };
+        let buffer = |bytes: Vec<u8>| Data::<Transaction<CurrentNetwork>>::Buffer(bytes.into());
+
         let rng = &mut TestRng::default();
-        let deployment = snarkvm::ledger::test_helpers::sample_deployment_transaction(2, 0, false, true, rng);
-        let execution = snarkvm::ledger::test_helpers::sample_execution_transaction_with_fee(true, rng, 0);
-        for (transaction, expected) in [(deployment, true), (execution, false)] {
-            let buffer = Data::<Transaction<CurrentNetwork>>::Buffer(transaction.to_bytes_le().unwrap().into());
-            assert_eq!(is_deployment(&buffer), expected);
-            assert_eq!(is_deployment(&Data::Object(transaction)), expected);
+        let deployment = sample_deployment_transaction(2, 0, false, true, rng);
+        let execution = sample_execution_transaction_with_fee(true, rng, 0);
+        let fee = sample_fee_public_transaction(rng);
+        // The bytes snarkVM writes are read the same as the transaction they encode.
+        for (transaction, expected) in [(&deployment, true), (&execution, false), (&fee, false)] {
+            assert_eq!(is_deployment(&buffer(transaction.to_bytes_le().unwrap())), expected);
+            assert_eq!(is_deployment(&Data::Object(transaction.clone())), expected);
         }
+
+        // Bytes with another transaction version are not taken for a deployment.
+        let mut bytes = deployment.to_bytes_le().unwrap();
+        bytes[0] = 2;
+        assert!(!is_deployment(&buffer(bytes)));
+        // Nor are bytes too short to hold a version and a variant.
+        assert!(!is_deployment(&buffer(vec![])));
+        assert!(!is_deployment(&buffer(vec![1])));
     }
 
     #[test]

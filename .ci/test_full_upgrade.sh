@@ -1,7 +1,14 @@
 #!/bin/bash
 
 ####################################################
-# Backwards-compatibility upgrade test:
+# Backwards-compatibility upgrade test: a coordinated upgrade.
+#
+# A new consensus version activates at a fixed block height, and validators are expected to
+# upgrade before it, one at a time, while the network keeps producing blocks. This test witnesses
+# that: nodes on the latest release and on this build run together, a release node restarted into
+# a network of upgraded nodes still joins it, every node upgrades before the activation height, and
+# the network crosses that height on the new version with every node in agreement. A fork at any
+# point is a failure. test_partial_upgrade.sh covers the validator that misses the upgrade.
 #
 # 1. Download latest snarkOS release source from GitHub.
 # 2. Build it with its devnet feature via `ci_cargo_install_snarkos`
@@ -163,31 +170,6 @@ function stop_node() {
       kill -9 "$pid" || true
     fi
   fi
-}
-
-# Build heights string: for L, we want exactly L entries: 0,5,6,...,L+3, the shape of snarkVM's
-# TEST_CONSENSUS_VERSION_HEIGHTS.
-function build_consensus_heights() {
-  local lcv="$1"
-
-  if ! is_integer "$lcv" || (( lcv <= 0 )); then
-    echo ""
-    return 0
-  fi
-
-  local heights=""
-  local i=0
-  while (( i < lcv )); do
-    local h=$(( i == 0 ? 0 : i + 4 ))
-    if [ -z "$heights" ]; then
-      heights="$h"
-    else
-      heights="$heights,$h"
-    fi
-    i=$((i + 1))
-  done
-
-  echo "$heights"
 }
 
 # Build heights string for PR when its latest_consensus_version differs from release:
@@ -563,6 +545,9 @@ for node_index in $(seq 0 $((total_validators+total_clients-1))); do
   log "=============================="
 
   stop_node "$node_index"
+  # Log timestamps have one-second resolution. Wait a second, so that every line the release binary
+  # logged falls before the upgrade time.
+  sleep 1
   UPGRADED_AT[node_index]=$(epoch_now)
   start_node "$SNARKOS_CURRENT_BIN" "$node_index" "$role" "$log_file"
 
@@ -635,15 +620,46 @@ done
 
 log "Upgrade test passed: all nodes upgraded to PR snarkos, the network kept advancing, and every node's consensus version matches the configured schedule."
 
-# Only the release binary may log the certificate sync race error. Clients do not sync certificates.
-for ((node_index = 0; node_index < total_validators; node_index++)); do
-  if log_has_error_since "$log_dir/validator-$node_index.log" "${UPGRADED_AT[node_index]}" "$RELEASE_CERTIFICATE_SYNC_RACE_ERROR"; then
-    log "❌ Test failed! Upgraded validator #${node_index} logged a certificate sync race as an error."
+surplus_tasks="There are [0-9]+ surplus live tasks"
+# The release binary leaves the metrics exporter's upkeep task running when it shuts down, so
+# validator 0, the one node with metrics, logs this ERROR when it stops to upgrade. No other
+# surplus task error is expected.
+release_metrics_leak="There are 1 surplus live tasks"
+
+# Stop upgraded validator 0, so that the checks below cover how this build shuts down with metrics.
+# `stop_node` falls back to SIGKILL, after which the log shows no shutdown at all, so require the
+# node to exit cleanly.
+validator_0_pid=${PIDS[0]}
+stop_node 0
+if ! wait "$validator_0_pid"; then
+  log "❌ Test failed! Upgraded validator 0 did not shut down cleanly."
+  exit 1
+fi
+
+# Only the release binary may log the certificate sync race error, and only validator 0's release
+# binary may log the surplus task error. Clients do not sync certificates.
+for ((node_index = 0; node_index < total_validators + total_clients; node_index++)); do
+  if (( node_index < total_validators )); then
+    node_log="$log_dir/validator-$node_index.log"
+    if log_has_error_since "$node_log" "${UPGRADED_AT[node_index]}" "$RELEASE_CERTIFICATE_SYNC_RACE_ERROR"; then
+      log "❌ Test failed! Upgraded validator #${node_index} logged a certificate sync race as an error."
+      exit 1
+    fi
+  else
+    node_log="$log_dir/client-$((node_index - total_validators)).log"
+  fi
+  if log_has_error_since "$node_log" "${UPGRADED_AT[node_index]}" "$surplus_tasks"; then
+    log "❌ Test failed! Upgraded node index ${node_index} left surplus live tasks."
+    exit 1
+  fi
+  if (( node_index != 0 )) && grep -E "ERROR.*($surplus_tasks)" "$node_log"; then
+    log "❌ Test failed! Node index ${node_index} left surplus live tasks."
     exit 1
   fi
 done
 
-expected_errors="$RELEASE_CERTIFICATE_SYNC_RACE_ERROR"
+# The checks above leave this line only in validator 0's log, from its release binary.
+expected_errors="$RELEASE_CERTIFICATE_SYNC_RACE_ERROR|$release_metrics_leak"
 # A release validator logs this ERROR once two upgraded validators schedule the new version.
 if [ -n "$NEW_VERSION_HEIGHT" ]; then
   expected_errors="$expected_errors|This node stops before building block [0-9]+, [0-9]+ blocks before that height; upgrade snarkOS before then"
