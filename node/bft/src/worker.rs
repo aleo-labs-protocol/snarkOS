@@ -22,7 +22,7 @@ use crate::{
     ProposedBatchState,
     Transport,
     events::{Event, TransmissionRequest, TransmissionResponse},
-    helpers::{Pending, Ready, Storage, WorkerReceiver, fmt_id, max_redundant_requests},
+    helpers::{Pending, Ready, Storage, WorkerReceiver, fmt_id, max_redundant_requests, spawn_until_cancelled},
     spawn_blocking,
 };
 use snarkos_node_bft_ledger_service::{
@@ -85,7 +85,7 @@ pub struct Worker<N: Network> {
     pending: Arc<Pending<TransmissionID<N>, Transmission<N>>>,
     /// The spawned handles.
     handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
-    /// Cancelled on shutdown; the worker's short-lived tasks run until it is.
+    /// Cancelled on shutdown; the untracked tasks of `spawn_until_shutdown` run until it is.
     shutdown: CancellationToken,
 }
 
@@ -111,7 +111,7 @@ impl<N: Network> Worker<N> {
             ready: Default::default(),
             pending: Default::default(),
             handles: Default::default(),
-            shutdown: CancellationToken::new(),
+            shutdown: Default::default(),
         })
     }
 
@@ -719,15 +719,10 @@ impl<N: Network> Worker<N> {
         self.handles.lock().push(tokio::spawn(future));
     }
 
-    /// Spawns a short-lived task with the given future. It is not tracked in `handles` (which is never
-    /// pruned), but it ends as soon as the worker shuts down, so it cannot outlive the node. Without
-    /// this, a transmission fetch started just before shutdown waits out `MAX_FETCH_TIMEOUT` for a
-    /// response that can no longer arrive.
+    /// Spawns a short-lived task with the given future. It is not tracked in `handles`, which is never
+    /// pruned, but it ends when the worker shuts down, so it cannot outlive the node.
     fn spawn_until_shutdown<T: Future<Output = ()> + Send + 'static>(&self, future: T) {
-        let shutdown = self.shutdown.clone();
-        tokio::spawn(async move {
-            shutdown.run_until_cancelled(future).await;
-        });
+        spawn_until_cancelled(&self.shutdown, future);
     }
 
     /// Shuts down the worker.
