@@ -37,12 +37,12 @@ features = [ "console", "ledger", "metrics" ]
 
 [target.'cfg(not(shuttle))'.dependencies.tokio]
 workspace = true
-features = [ "rt" ]
+features = [ "rt", "sync" ]
 
 [target.'cfg(shuttle)'.dependencies.tokio]
 package = "shuttle-tokio-impl"
 version = "0.1.2"
-features = [ "rt" ]
+features = [ "rt", "sync" ]
 
 [dependencies.tracing]
 workspace = true
