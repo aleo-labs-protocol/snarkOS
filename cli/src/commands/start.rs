@@ -488,6 +488,11 @@ impl Start {
         #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
         log_msm_cutoff("CUDA", snarkvm::algorithms::msm::CUDA_MIN_BASES_VAR, VariableBase::cuda_min_bases())?;
 
+        // The metrics exporter runs on a thread of its own, which outlives this runtime, so stop it
+        // however startup or the node ends.
+        #[cfg(feature = "metrics")]
+        let _metrics_shutdown = metrics::MetricsShutdownGuard;
+
         // Initialize the runtime.
         let runtime = Self::runtime();
         let handle = runtime.handle().clone();

@@ -828,6 +828,31 @@ function compute_throughput {
 # shellcheck disable=SC2034
 RELEASE_CERTIFICATE_SYNC_RACE_ERROR="Failed to insert certificate '[0-9]+\\.\\.' from block [0-9]+ — Certificate (with this author in round [0-9]+ is already in storage|round [0-9]+ already exists in storage|round [0-9]+ is at or below the GC round [0-9]+)"
 
+# Build heights string: for L, we want exactly L entries: 0,5,6,...,L+3, the shape of snarkVM's
+# TEST_CONSENSUS_VERSION_HEIGHTS.
+function build_consensus_heights() {
+  local lcv="$1"
+
+  if ! is_integer "$lcv" || (( lcv <= 0 )); then
+    echo ""
+    return 0
+  fi
+
+  local heights=""
+  local i=0
+  while (( i < lcv )); do
+    local h=$(( i == 0 ? 0 : i + 4 ))
+    if [ -z "$heights" ]; then
+      heights="$h"
+    else
+      heights="$heights,$h"
+    fi
+    i=$((i + 1))
+  done
+
+  echo "$heights"
+}
+
 # Release binary will be installed here via `cargo install --root`.
 SNARKOS_RELEASE_DIR="${SNARKOS_RELEASE_DIR:-$PWD/.ci/release-snarkos}"
 SNARKOS_RELEASE_BIN="${SNARKOS_RELEASE_BIN:-$SNARKOS_RELEASE_DIR/bin/snarkos}"
