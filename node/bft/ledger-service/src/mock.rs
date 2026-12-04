@@ -368,6 +368,10 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
 
     /// Returns the transaction, unless the mock was configured to fail its fee check.
     async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
+        // As the core ledger does, refuse a deployment during a freeze before the check.
+        if transaction.is_deploy() {
+            crate::check_deployment_not_frozen(self.deployment_freeze_policy())?;
+        }
         self.num_fee_checks.fetch_add(1, Ordering::Relaxed);
         if self.invalid_fee_transaction_ids.contains(&transaction.id()) {
             bail!("[MockLedgerService] Invalid fee in transaction {}", fmt_id(transaction.id()));

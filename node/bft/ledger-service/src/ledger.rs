@@ -553,13 +553,20 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
     /// thread, and returns the transaction.
     async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
         let ledger = self.ledger.clone();
+        let deployment_freeze = self.deployment_freeze.clone();
         spawn_blocking!({
-            let result = match transaction.fee_transition() {
-                // A transaction without a fee is checked in full: the VM applies its own fee exemption.
-                None => ledger.check_transaction_basic(&transaction, None, &mut rand::rng()),
-                Some(_) => ledger.vm().check_fee(&transaction, None, false),
-            };
-            result.map(|()| transaction)
+            // A freeze can pass while the admission waits for a fee check slot or a thread, so the freeze is read
+            // again just before the check.
+            check_unless_frozen(
+                transaction.is_deploy(),
+                || deployment_freeze.policy(&ledger),
+                || match transaction.fee_transition() {
+                    // A transaction without a fee is checked in full: the VM applies its own fee exemption.
+                    None => ledger.check_transaction_basic(&transaction, None, &mut rand::rng()),
+                    Some(_) => ledger.vm().check_fee(&transaction, None, false),
+                },
+            )
+            .map(|()| transaction)
         })
     }
 

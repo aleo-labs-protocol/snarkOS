@@ -699,6 +699,14 @@ impl<N: Network> Consensus<N> {
                 };
                 match self.check_fee(transaction).await {
                     Ok(transaction) => transaction,
+                    // A freeze passed while the admission waited for its fee check. Forget the deployment, so it
+                    // can be sent again after the thaw.
+                    Err(err) if DeploymentsFrozen::is_in(&err) => {
+                        self.forget_unchecked_transaction(transaction_id);
+                        #[cfg(feature = "metrics")]
+                        metrics::record_mempool_transaction(kind, "rejected_deployments_frozen");
+                        return Err(err);
+                    }
                     Err(err) => {
                         #[cfg(feature = "metrics")]
                         metrics::record_mempool_transaction(kind, "rejected_invalid_fee");
@@ -1771,6 +1779,38 @@ mod tests {
         // The admission finishes, and the transaction reaches the memory pool. The drain that follows panics,
         // because the primary does not run in this test.
         wait_until(|| consensus.contains_transaction(&transaction.id())).await;
+    }
+
+    /// A freeze that passes while a deployment waits for a fee check slot stops the check, and the deployment
+    /// can be sent again after the thaw.
+    #[tokio::test]
+    async fn a_freeze_that_passes_during_the_wait_for_a_fee_check_refuses_the_deployment() {
+        let mut rng = TestRng::default();
+        let deployment = sample_deployment_transaction(&mut rng);
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        // Hold every fee check slot, so that the admission waits for one.
+        let slots = consensus.fee_check_slots.acquire_many(MAX_PARALLEL_FEE_CHECKS as u32).await.unwrap();
+        let admission = {
+            let (consensus, deployment) = (consensus.clone(), deployment.clone());
+            tokio::spawn(async move { consensus.admit_unconfirmed_transaction(deployment, noop()).await })
+        };
+        wait_until(|| is_seen(&consensus, &deployment.id())).await;
+        // A freeze passes, then the slots are released.
+        ledger.set_deployment_freeze(Some(FREEZE));
+        drop(slots);
+        let error = admission.await.unwrap().unwrap_err();
+        assert!(DeploymentsFrozen::is_in(&error), "{error}");
+        assert_eq!(ledger.num_fee_checks(), 0);
+        assert!(!is_seen(&consensus, &deployment.id()));
+        assert!(!consensus.contains_transaction(&deployment.id()));
+
+        // After the thaw, the same deployment is checked and admitted.
+        ledger.set_deployment_freeze(None);
+        assert!(consensus.admit_unconfirmed_transaction(deployment.clone(), noop()).await.unwrap());
+        assert_eq!(ledger.num_fee_checks(), 1);
+        assert!(consensus.contains_transaction(&deployment.id()));
     }
 
     #[tokio::test]

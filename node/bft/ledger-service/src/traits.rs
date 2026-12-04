@@ -178,6 +178,9 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     ///
     /// A transaction without a fee is checked in full, as by [`Self::check_transaction_basic`], so the
     /// VM decides whether it is exempt from the fee.
+    ///
+    /// Only the memory pool's admission uses this. A deployment is refused, unchecked, if deployments are
+    /// frozen when the check is about to start.
     async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>>;
 
     /// Returns `true` if the ledger contains the given serial number.
