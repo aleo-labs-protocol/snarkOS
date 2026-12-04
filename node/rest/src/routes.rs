@@ -49,12 +49,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_with::skip_serializing_none;
-use std::{
-    collections::HashMap,
-    fs,
-    str::FromStr,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::{collections::HashMap, fs, str::FromStr};
 
 use rayon::prelude::*;
 use version::VersionInfo;
@@ -1661,7 +1656,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// |--------|-----------------------------------------|
     /// | 400    | `malformed_body`, `too_large`           |
     /// | 409    | `already_rejected`, `already_aborted`   |
-    /// | 422    | `invalid_transaction`                   |
+    /// | 422    | `invalid_transaction`, `deployments_frozen` |
     /// | 429    | `verification_busy`                     |
     /// | 503    | `node_syncing`, `pool_full` (with `Retry-After`), `no_peers` |
     ///
@@ -1683,16 +1678,11 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             Err(other_rejection) => return Err(other_rejection.into()),
         };
 
-        // Turn deployments away while they are frozen, before any other check, and before the
-        // transaction reaches the memory pool or is broadcast. A freeze can pass while the transaction
-        // waits for a verification slot or is verified, so this is checked again after each.
-        let is_deploy = tx.is_deploy();
-        let check_not_frozen = || match is_deploy {
-            true => check_deployment_not_frozen(rest.deployment_freeze.policy(&rest.ledger))
-                .map_err(RestError::unprocessable_entity),
-            false => Ok(()),
-        };
-        check_not_frozen()?;
+        // Turn deployments away while they are frozen, before any other check. The refusal is a 422 with the
+        // code `deployments_frozen` (see `From<anyhow::Error> for RestError`).
+        if tx.is_deploy() {
+            check_deployment_not_frozen(rest.deployment_freeze.policy(&rest.ledger))?;
+        }
 
         // If the transaction exceeds the transaction size limit, return an error.
         // The buffer is initially roughly sized to hold a `transfer_public`,
@@ -1766,25 +1756,39 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                 let verification_slot = queued.start().await?;
                 // Perform the check in a blocking task, handing the transaction back on success.
                 let ledger = self.ledger.clone();
+                let deployment_freeze = self.deployment_freeze.clone();
                 tokio::task::spawn_blocking(move || {
                     // Hold the slot until the check finishes, even if the client disconnects.
                     let _verification_slot = verification_slot;
-                    #[cfg(feature = "metrics")]
-                    let timer = metrics::TransactionCheckTimer::start("rest", &tx);
-                    let result = match tx.fee_transition() {
-                        Some(fee) => fee
-                            .serial_numbers()
-                            .try_for_each(|serial_number| match ledger.contains_serial_number(serial_number)? {
-                                true => Err(anyhow!("Transaction '{tx_id}' pays its fee with a spent record")),
-                                false => Ok(()),
-                            })
-                            .and_then(|()| ledger.vm().check_fee(&tx, None, false)),
-                        // The full check applies the VM's fee exemption.
-                        None => ledger.check_transaction_basic(&tx, None, &mut rand::rng()),
-                    };
-                    #[cfg(feature = "metrics")]
-                    timer.finish(&result);
-                    result.map(|()| tx)
+                    // A freeze can pass while the broadcast waits for a global state root, a verification slot or
+                    // a thread, so read it again just before the check.
+                    check_unless_frozen(
+                        tx.is_deploy(),
+                        || deployment_freeze.policy(&ledger),
+                        || {
+                            #[cfg(feature = "metrics")]
+                            let timer = metrics::TransactionCheckTimer::start("rest", &tx);
+                            let result = match tx.fee_transition() {
+                                Some(fee) => fee
+                                    .serial_numbers()
+                                    .try_for_each(|serial_number| {
+                                        match ledger.contains_serial_number(serial_number)? {
+                                            true => {
+                                                Err(anyhow!("Transaction '{tx_id}' pays its fee with a spent record"))
+                                            }
+                                            false => Ok(()),
+                                        }
+                                    })
+                                    .and_then(|()| ledger.vm().check_fee(&tx, None, false)),
+                                // The full check applies the VM's fee exemption.
+                                None => ledger.check_transaction_basic(&tx, None, &mut rand::rng()),
+                            };
+                            #[cfg(feature = "metrics")]
+                            timer.finish(&result);
+                            result
+                        },
+                    )
+                    .map(|()| tx)
                 })
                 .await
                 .map_err(|err| RestError::internal_server_error(anyhow!(err).context("Tokio error")))?
@@ -1792,6 +1796,8 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         };
         let tx = match checked {
             Ok(tx) => tx,
+            // A deployment refused because a freeze passed is a 422 whatever the sync status.
+            Err(err) if DeploymentsFrozen::is_in(&err) => return Err(err.into()),
             Err(err) => {
                 // A block may have taken the transaction while it waited; its inputs are then spent, and the check
                 // fails for that reason alone.
@@ -1810,7 +1816,11 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                 };
             }
         };
-        check_not_frozen()?;
+        // A freeze can also pass during the check. Read it again before a validator admits the deployment, which
+        // then answers a refusal with a 422 too, or a client relays it.
+        if tx.is_deploy() {
+            check_deployment_not_frozen(self.deployment_freeze.policy(&self.ledger))?;
+        }
 
         // Prepare the unconfirmed transaction message, reusing the serialized bytes.
         let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
@@ -2407,6 +2417,7 @@ mod route_error_tests {
 
         let err = RestError::from(frozen());
         assert_eq!(err, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err.code(), Some(codes::DEPLOYMENTS_FROZEN));
         assert!(err.to_string().contains("until block 30"), "{err}");
         let err = RestError::from(frozen().context("Unable to admit the transaction"));
         assert_eq!(err, StatusCode::UNPROCESSABLE_ENTITY);

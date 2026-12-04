@@ -1998,6 +1998,9 @@ mod tests {
 
         let error = consensus.admit_unconfirmed_transaction(deployment.clone(), noop()).await.unwrap_err();
         assert!(DeploymentsFrozen::is_in(&error), "{error}");
+        // A client's submission, such as a REST broadcast, is refused the same way.
+        let error = consensus.submit_unconfirmed_transaction(deployment.clone(), || {}).await.unwrap_err();
+        assert!(DeploymentsFrozen::is_in(&error), "{error}");
         assert!(!consensus.contains_transaction(&deployment.id()));
         assert!(!is_seen(&consensus, &deployment.id()));
         assert_eq!(ledger.num_fee_checks(), 0);

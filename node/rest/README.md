@@ -33,6 +33,7 @@ An error carries a `code` in its JSON body:
 | 400 | `malformed_body`, `too_large` | The body is not JSON, or the transaction is too large. | Fix the request. |
 | 409 | `already_rejected`, `already_aborted` | A block rejected or aborted the transaction. A rejected transaction paid its fee. | Do not resend it. |
 | 422 | `invalid_transaction` | The JSON is not a transaction, the fee is invalid, or a transaction without a fee failed the full check. It is also the answer when this node still does not know the transaction's global state root after waiting 5 s. | Do not resend it unchanged. |
+| 422 | `deployments_frozen` | The transaction is a deployment, and validators have voted to freeze deployments. The message says the block at which the freeze ends. | Create the deployment transaction again from that block, and send the new one. |
 | 429 | `verification_busy` | Too many broadcasts wait for a check on this node. | Retry later. |
 | 429 | none | The per-IP rate limit. | Retry after `Retry-After`. |
 | 503 | `pool_full` | The memory pool is full, and the priority fee is too low to evict another transaction. | Retry after `Retry-After`, or resubmit with a higher priority fee. |

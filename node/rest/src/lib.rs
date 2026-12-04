@@ -870,7 +870,7 @@ mod route_tests {
             store::{StorageMode, helpers::memory::ConsensusMemory},
             test_helpers::sample_genesis_committee,
         },
-        prelude::{Address, Identifier, MainnetV0, Plaintext, PrivateKey, Program, Transaction, Value},
+        prelude::{Address, Identifier, MainnetV0, Plaintext, PrivateKey, Program, Value},
         synthesizer::{
             process::aleo_protocol_controls::{FreezeWindow, PROTOCOL_CONTROLS_PROGRAM_ID},
             program::FinalizeStoreTrait,
@@ -982,25 +982,21 @@ mod route_tests {
         let rest = sample_rest().await;
         let rng = &mut TestRng::default();
         let deployment = snarkvm::ledger::test_helpers::sample_deployment_transaction(2, 0, false, true, rng);
-        let execution = snarkvm::ledger::test_helpers::sample_execution_transaction_with_fee(true, rng, 0);
 
-        // The genesis-only ledger is before the freeze version, so the ledger read finds no freeze.
-        let (status, body) = post_json(&rest, "/transaction/broadcast", &deployment).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-
-        // During a freeze, a deployment is refused at once, with the end height, and is not broadcast.
+        // During a freeze, a deployment is refused at once, before the route waits for its global state root,
+        // with the end height and its own code.
         rest.deployment_freeze.set_policy_at(rest.ledger.latest_hash(), Some(FreezeWindow { start: 20, end: 30 }));
         let (status, body) = post_json(&rest, "/transaction/broadcast", &deployment).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-        assert!(body.contains("frozen") && body.contains("30"), "{body}");
-        // An execution is not affected.
-        let (status, body) = post_json(&rest, "/transaction/broadcast", &execution).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::DEPLOYMENTS_FROZEN), "{body}");
+        assert!(body.contains("30"), "{body}");
 
-        // After a thaw or expiry, deployments are accepted again.
+        // After a thaw or expiry, the freeze no longer refuses it. This ledger doesn't know the sample's global
+        // state root, so the route then refuses it as invalid, after waiting for that root.
         rest.deployment_freeze.set_policy_at(rest.ledger.latest_hash(), None);
         let (status, body) = post_json(&rest, "/transaction/broadcast", &deployment).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
     }
 
     #[tokio::test]
