@@ -519,16 +519,17 @@ impl<N: Network> Worker<N> {
         let transmission_id = TransmissionID::Transaction(transaction_id, checksum);
         // Remove the transaction from the pending queue.
         self.pending.remove(transmission_id, Some(transmission.clone()));
-        // Turn deployments away while they are frozen, before any check of the fee or proofs. Consensus
-        // drops queued deployments before sending them here, but not the transmissions it reinserts
-        // after it fails to advance to a block.
-        let is_deploy = is_deployment(&transaction);
-        if is_deploy {
-            check_deployment_not_frozen(self.ledger.deployment_freeze_policy())?;
-        }
         // Check if the transaction ID exists.
         if self.contains_transmission(transmission_id) {
             return Ok(false);
+        }
+        // Turn deployments away while they are frozen, before any check of the fee or proofs. Consensus
+        // drops queued deployments before sending them here, but not the transmissions it reinserts
+        // after it fails to advance to a block. One already held, from a peer's batch, is reported as
+        // held instead: the primary drops it at the next proposal.
+        let is_deploy = is_deployment(&transaction);
+        if is_deploy {
+            check_deployment_not_frozen(self.ledger.deployment_freeze_policy())?;
         }
         // Deserialize the transaction. If the transaction exceeds the maximum size, then return an error.
         let transaction = spawn_blocking!(deserialize_transaction_strict(transaction))?;
@@ -1188,8 +1189,10 @@ mod tests {
         assert!(!worker.ready.read().contains(transmission_id));
 
         // A deployment in a peer's batch proposal is still stored, so this node never refuses to sign over it.
-        worker.process_transmission_from_peer(peer_ip, transmission_id, Transmission::Transaction(deployment));
+        worker.process_transmission_from_peer(peer_ip, transmission_id, Transmission::Transaction(deployment.clone()));
         assert!(worker.ready.read().contains(transmission_id));
+        // Submitted again through the memory pool, the deployment is reported as already held, not refused.
+        assert!(!worker.process_unconfirmed_transaction(transaction_id, deployment).await.unwrap());
     }
 
     /// Has a freeze pass after the first `unfrozen_reads` reads of the policy, sends a deployment to the

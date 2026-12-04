@@ -509,13 +509,6 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                     continue;
                 }
 
-                // Drop deployments queued before a freeze passed. They are neither checked nor propagated.
-                if let Err(error) = check_deployment_not_frozen(node.deployment_freeze.policy(&node.ledger)) {
-                    let mut deploy_queue = node.deploy_queue.lock();
-                    debug!("Dropping {} queued deployments - {error}", deploy_queue.len());
-                    deploy_queue.clear();
-                }
-
                 // Try to verify deployments.
                 while let Some((_, (peer_ip, serialized, transaction, attempts))) = node.deploy_queue.lock().pop_lru()
                 {
@@ -524,11 +517,9 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                     let _node = node.clone();
                     // For each deployment, spawn a task to verify it.
                     tokio::task::spawn_blocking(move || {
-                        // A freeze may have passed since the queue was checked. Check again before
-                        // verifying the deployment or relaying it.
-                        let check_not_frozen =
-                            || check_deployment_not_frozen(_node.deployment_freeze.policy(&_node.ledger));
-                        if let Err(error) = check_not_frozen() {
+                        // Drop a deployment queued before a freeze passed: it is neither verified nor
+                        // propagated. Peers turn away a deployment relayed as a freeze passes.
+                        if let Err(error) = check_deployment_not_frozen(_node.deployment_freeze.policy(&_node.ledger)) {
                             debug!("Dropping a deployment from peer_ip {peer_ip} - {error}");
                             _node.num_verifying_deploys.fetch_sub(1, Relaxed);
                             return;
@@ -560,10 +551,6 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                         #[cfg(feature = "metrics")]
                         timer.finish(&result);
                         match result {
-                            // A freeze that passed during verification stops the relay.
-                            Ok(_) if let Err(error) = check_not_frozen() => {
-                                debug!("Not relaying the deployment from peer_ip {peer_ip} - {error}");
-                            }
                             Ok(_) => {
                                 // Propagate the `UnconfirmedTransaction`.
                                 _node.propagate(Message::UnconfirmedTransaction(serialized), &[peer_ip]);

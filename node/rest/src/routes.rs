@@ -138,20 +138,6 @@ fn map_missing_resource_error(err: anyhow::Error) -> RestError {
     if is_missing_resource { RestError::not_found(err) } else { RestError::from(err) }
 }
 
-/// Returns the error for a transaction that `transaction/broadcast` failed to verify. A deployment
-/// refused because deployments are frozen is answered with 422, whatever the sync status.
-fn verification_error(err: anyhow::Error, is_within_sync_leniency: bool) -> RestError {
-    if DeploymentsFrozen::is_in(&err) {
-        return RestError::unprocessable_entity(err);
-    }
-    match is_within_sync_leniency {
-        // The transaction failed to verify.
-        true => RestError::unprocessable_entity(err.context("Invalid transaction")),
-        // The node is out of sync and may not be able to properly validate the transaction.
-        false => RestError::service_unavailable(err.context("Unable to validate transaction (node is syncing)")),
-    }
-}
-
 /// Whether the store has pruned a range of blocks, by its authority-pruning watermark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RangePruning {
@@ -2411,24 +2397,20 @@ mod route_error_tests {
         assert_eq!(err.to_string(), message);
     }
 
-    /// A deployment refused because deployments are frozen is answered with 422: when verification
-    /// refuses it, whatever the sync status, and when the memory pool's admission refuses it and the
-    /// error is converted with `?`. Other failures keep their status codes.
+    /// A deployment refused because deployments are frozen is answered with 422 when the error is
+    /// converted, from verification or from the memory pool's admission, wherever it sits in the error
+    /// chain. Other failures stay 500.
     #[test]
     fn frozen_deployment_refusals_map_to_unprocessable_entity() {
         use snarkvm::synthesizer::process::aleo_protocol_controls::FreezeWindow;
         let frozen = || check_deployment_not_frozen(Some(FreezeWindow { start: 20, end: 30 })).unwrap_err();
 
-        for is_within_sync_leniency in [true, false] {
-            let err = verification_error(frozen(), is_within_sync_leniency);
-            assert_eq!(err, StatusCode::UNPROCESSABLE_ENTITY);
-            assert!(err.to_string().contains("until block 30"), "{err}");
-        }
+        let err = RestError::from(frozen());
+        assert_eq!(err, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(err.to_string().contains("until block 30"), "{err}");
         let err = RestError::from(frozen().context("Unable to admit the transaction"));
         assert_eq!(err, StatusCode::UNPROCESSABLE_ENTITY);
 
-        assert_eq!(verification_error(anyhow::anyhow!("invalid proof"), true), StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(verification_error(anyhow::anyhow!("invalid proof"), false), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(RestError::from(anyhow::anyhow!("disk I/O failed")), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
