@@ -202,6 +202,9 @@ pub struct Primary<N: Network> {
 
     /// The handles for all background tasks spawned by this primary.
     handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    /// Cancelled first on shutdown. Every task of `spawn` runs until it is, so a task spawned while
+    /// `shut_down` drains `handles` (a receive loop draining queued channel items in one poll) still ends.
+    shutdown: CancellationToken,
 
     /// The node configuration directory.
     node_data_dir: NodeDataDir,
@@ -277,6 +280,7 @@ impl<N: Network> Primary<N> {
             resend_token: Default::default(),
             skipped_while_syncing: Default::default(),
             handles: Default::default(),
+            shutdown: CancellationToken::new(),
             proposal_task: Default::default(),
             round_increment_notify: Default::default(),
             proposal_notify: Default::default(),
@@ -2324,9 +2328,12 @@ impl<N: Network> Primary<N> {
 impl<N: Network> Primary<N> {
     /// Spawns a task with the given future; it should only be used for long-running tasks.
     fn spawn<T: Future<Output = ()> + Send + 'static>(&self, future: T) {
+        let shutdown = self.shutdown.clone();
         let mut handles = self.handles.lock();
         handles.retain(|handle| !handle.is_finished());
-        handles.push(tokio::spawn(future));
+        handles.push(tokio::spawn(async move {
+            shutdown.run_until_cancelled(future).await;
+        }));
     }
 
     /// Stores the current proposal cache to disk, leaving the in-memory state unchanged.
@@ -2374,6 +2381,8 @@ impl<N: Network> Primary<N> {
             return;
         }
         info!("Shutting down the primary...");
+        // End the tasks, including those spawned while the handles below are drained.
+        self.shutdown.cancel();
         // Remove the callback.
         self.primary_callback.clear();
         // Shut down the sync service.
