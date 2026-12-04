@@ -18,7 +18,16 @@ use crate::{
     NodeType,
     PeerPoolHandling,
     Router,
-    messages::{ChallengeRequest, ChallengeResponse, DisconnectReason, Message, MessageCodec, MessageTrait},
+    messages::{
+        ChallengeRequest,
+        ChallengeResponse,
+        DisconnectReason,
+        FRAME_LENGTH_PREFIX_SIZE,
+        Message,
+        MessageCodec,
+        MessageTrait,
+        frame_body_size,
+    },
 };
 use snarkos_node_network::{ConnectingPeerGuard, get_repo_commit_hash, log_repo_sha_comparison};
 use snarkos_node_tcp::{ConnectError, ConnectionSide, P2P, Tcp};
@@ -28,12 +37,16 @@ use snarkvm::{
 };
 
 use anyhow::{Result, anyhow};
-use futures::SinkExt;
 
 use std::{io, net::SocketAddr};
-use tokio::net::TcpStream;
-use tokio_stream::StreamExt;
-use tokio_util::codec::Framed;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
+use tokio_util::{
+    bytes::BytesMut,
+    codec::{Decoder, Encoder},
+};
 
 impl<N: Network> P2P for Router<N> {
     /// Returns a reference to the TCP instance.
@@ -71,14 +84,71 @@ macro_rules! expect_message {
     }};
 }
 
+/// A connection's stream for the duration of the handshake.
+///
+/// The connection's reader takes over the stream after the handshake, with a buffer of its own. A
+/// peer may send its first message directly behind its last handshake message, and bytes that the
+/// handshake read beyond that message would be lost to the reader. This type therefore reads each
+/// message exactly, where a `Framed` reads whatever the socket holds.
+struct HandshakeStream<'a, N: Network> {
+    stream: &'a mut TcpStream,
+    codec: MessageCodec<N>,
+}
+
+impl<'a, N: Network> HandshakeStream<'a, N> {
+    fn new(stream: &'a mut TcpStream) -> Self {
+        Self { stream, codec: MessageCodec::handshake() }
+    }
+
+    async fn send(&mut self, message: Message<N>) -> io::Result<()> {
+        let mut frame = BytesMut::new();
+        self.codec.encode(message, &mut frame)?;
+        self.stream.write_all(&frame).await?;
+        self.stream.flush().await
+    }
+
+    /// Returns the next message from the peer, or `None` if the peer closed the connection before
+    /// the first byte of one. Reads the message's frame from the stream, and not a byte beyond it.
+    async fn try_next(&mut self) -> io::Result<Option<Message<N>>> {
+        let mut length_prefix = [0u8; FRAME_LENGTH_PREFIX_SIZE];
+        let mut num_read = 0;
+        while num_read < length_prefix.len() {
+            match self.stream.read(&mut length_prefix[num_read..]).await? {
+                0 if num_read == 0 => return Ok(None),
+                0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+                n => num_read += n,
+            }
+        }
+
+        // The peer chooses this size and is not authenticated yet, so it is checked before it sizes
+        // an allocation.
+        let body_size = frame_body_size(length_prefix);
+        if body_size > self.codec.max_frame_length() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the handshake message is too large ({body_size} bytes)"),
+            ));
+        }
+
+        let mut frame = BytesMut::zeroed(FRAME_LENGTH_PREFIX_SIZE + body_size);
+        frame[..FRAME_LENGTH_PREFIX_SIZE].copy_from_slice(&length_prefix);
+        self.stream.read_exact(&mut frame[FRAME_LENGTH_PREFIX_SIZE..]).await?;
+
+        match self.codec.decode(&mut frame)? {
+            Some(message) => Ok(Some(message)),
+            None => Err(io::Error::new(io::ErrorKind::InvalidData, "the handshake message's frame is incomplete")),
+        }
+    }
+}
+
 /// Send the given message to the peer.
 async fn send<N: Network>(
-    framed: &mut Framed<&mut TcpStream, MessageCodec<N>>,
+    stream: &mut HandshakeStream<'_, N>,
     peer_addr: SocketAddr,
     message: Message<N>,
 ) -> io::Result<()> {
     trace!("Sending '{}' to '{peer_addr}'", message.name());
-    framed.send(message).await
+    stream.send(message).await
 }
 
 impl<N: Network> Router<N> {
@@ -163,7 +233,7 @@ impl<N: Network> Router<N> {
         let connecting = self.add_connecting_peer(peer_addr)?;
 
         // Construct the stream.
-        let mut framed = Framed::new(stream, MessageCodec::<N>::handshake());
+        let mut stream = HandshakeStream::new(stream);
 
         // Determine the snarkOS SHA to send to the peer.
         let current_block_height = self.ledger.latest_block_height();
@@ -180,14 +250,14 @@ impl<N: Network> Router<N> {
         // Send a challenge request to the peer.
         let our_request =
             ChallengeRequest::new(self.local_ip().port(), self.node_type, self.address(), our_nonce, snarkos_sha);
-        send(&mut framed, peer_addr, Message::ChallengeRequest(our_request)).await?;
+        send(&mut stream, peer_addr, Message::ChallengeRequest(our_request)).await?;
 
         /* Step 2: Receive the peer's challenge response followed by the challenge request. */
 
         // Listen for the challenge response message.
-        let peer_response = expect_message!(Message::ChallengeResponse, framed, peer_addr);
+        let peer_response = expect_message!(Message::ChallengeResponse, stream, peer_addr);
         // Listen for the challenge request message.
-        let peer_request = expect_message!(Message::ChallengeRequest, framed, peer_addr);
+        let peer_request = expect_message!(Message::ChallengeRequest, stream, peer_addr);
 
         // Verify the challenge response. If a disconnect reason was returned, send the disconnect message and abort.
         if let Some(reason) = self
@@ -202,13 +272,13 @@ impl<N: Network> Router<N> {
             )
             .await
         {
-            send(&mut framed, peer_addr, reason.into()).await?;
+            send(&mut stream, peer_addr, reason.into()).await?;
             return Err(reason.into_connect_error(peer_addr));
         }
 
         // Verify the challenge request. If a disconnect reason was returned, send the disconnect message and abort.
         if let Some(reason) = self.verify_challenge_request(peer_addr, &peer_request) {
-            send(&mut framed, peer_addr, reason.into()).await?;
+            send(&mut stream, peer_addr, reason.into()).await?;
             return Err(reason.into_connect_error(peer_addr));
         }
 
@@ -227,7 +297,7 @@ impl<N: Network> Router<N> {
             signature: Data::Object(our_signature),
             nonce: response_nonce,
         };
-        send(&mut framed, peer_addr, Message::ChallengeResponse(our_response)).await?;
+        send(&mut stream, peer_addr, Message::ChallengeResponse(our_response)).await?;
 
         Ok((peer_request, connecting))
     }
@@ -241,12 +311,12 @@ impl<N: Network> Router<N> {
         restrictions_id: Field<N>,
     ) -> Result<(ChallengeRequest<N>, ConnectingPeerGuard<'a, N>), ConnectError> {
         // Construct the stream.
-        let mut framed = Framed::new(stream, MessageCodec::<N>::handshake());
+        let mut stream = HandshakeStream::new(stream);
 
         /* Step 1: Receive the challenge request. */
 
         // Wait for the challenge request message.
-        let peer_request = expect_message!(Message::ChallengeRequest, framed, peer_addr);
+        let peer_request = expect_message!(Message::ChallengeRequest, stream, peer_addr);
 
         // Determine the snarkOS SHA to send to the peer.
         let current_block_height = self.ledger.latest_block_height();
@@ -261,7 +331,7 @@ impl<N: Network> Router<N> {
 
         // Knowing the peer's listening address, ensure it is allowed to connect.
         if let Err(reason) = self.ensure_peer_is_allowed(listener_addr) {
-            send(&mut framed, peer_addr, reason.into()).await?;
+            send(&mut stream, peer_addr, reason.into()).await?;
             return Err(reason.into_connect_error(listener_addr));
         }
 
@@ -270,7 +340,7 @@ impl<N: Network> Router<N> {
 
         // Verify the challenge request. If a disconnect reason was returned, send the disconnect message and abort.
         if let Some(reason) = self.verify_challenge_request(peer_addr, &peer_request) {
-            send(&mut framed, peer_addr, reason.into()).await?;
+            send(&mut stream, peer_addr, reason.into()).await?;
             return Err(reason.into_connect_error(peer_addr));
         }
 
@@ -291,19 +361,19 @@ impl<N: Network> Router<N> {
             signature: Data::Object(our_signature),
             nonce: response_nonce,
         };
-        send(&mut framed, peer_addr, Message::ChallengeResponse(our_response)).await?;
+        send(&mut stream, peer_addr, Message::ChallengeResponse(our_response)).await?;
 
         // Sample a random nonce.
         let our_nonce: u64 = rand::random();
         // Send the challenge request.
         let our_request =
             ChallengeRequest::new(self.local_ip().port(), self.node_type, self.address(), our_nonce, snarkos_sha);
-        send(&mut framed, peer_addr, Message::ChallengeRequest(our_request)).await?;
+        send(&mut stream, peer_addr, Message::ChallengeRequest(our_request)).await?;
 
         /* Step 3: Receive the challenge response. */
 
         // Wait for the challenge response message.
-        let peer_response = expect_message!(Message::ChallengeResponse, framed, peer_addr);
+        let peer_response = expect_message!(Message::ChallengeResponse, stream, peer_addr);
 
         // Verify the challenge response. If a disconnect reason was returned, send the disconnect message and abort.
         if let Some(reason) = self
@@ -318,7 +388,7 @@ impl<N: Network> Router<N> {
             )
             .await
         {
-            send(&mut framed, peer_addr, reason.into()).await?;
+            send(&mut stream, peer_addr, reason.into()).await?;
             Err(reason.into_connect_error(peer_addr))
         } else {
             Ok((peer_request, connecting))
@@ -410,5 +480,123 @@ impl<N: Network> Router<N> {
             return Some(DisconnectReason::InvalidChallengeResponse);
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::messages::PeerRequest;
+    use snarkvm::prelude::MainnetV0 as CurrentNetwork;
+
+    use std::time::Duration;
+    use tokio::{net::TcpListener, time::timeout};
+
+    /// How long a test waits for the handshake stream to return.
+    const READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Returns the two ends of a connection: the one the handshake reads, and the peer's.
+    async fn connection() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        (stream, peer)
+    }
+
+    /// Returns the next message on the given stream, as the handshake reads it.
+    async fn try_next(stream: &mut TcpStream) -> io::Result<Option<Message<CurrentNetwork>>> {
+        let mut stream = HandshakeStream::<CurrentNetwork>::new(stream);
+        timeout(READ_TIMEOUT, stream.try_next()).await.expect("the handshake stream did not return")
+    }
+
+    fn encoded(message: Message<CurrentNetwork>) -> BytesMut {
+        let mut frame = BytesMut::new();
+        MessageCodec::<CurrentNetwork>::handshake().encode(message, &mut frame).unwrap();
+        frame
+    }
+
+    #[tokio::test]
+    async fn handshake_stream_leaves_bytes_behind_a_message_on_the_stream() {
+        let (mut stream, mut peer) = connection().await;
+        let mut bytes = encoded(Message::PeerRequest(PeerRequest));
+        bytes.extend_from_slice(b"behind");
+        peer.write_all(&bytes).await.unwrap();
+
+        assert!(matches!(try_next(&mut stream).await, Ok(Some(Message::PeerRequest(..)))));
+
+        let mut behind = [0u8; 6];
+        timeout(READ_TIMEOUT, stream.read_exact(&mut behind)).await.unwrap().unwrap();
+        assert_eq!(&behind, b"behind");
+    }
+
+    #[tokio::test]
+    async fn handshake_stream_reads_a_message_that_arrives_in_pieces() {
+        let (mut stream, mut peer) = connection().await;
+        let frame = encoded(Message::PeerRequest(PeerRequest));
+
+        let read = tokio::spawn(async move { try_next(&mut stream).await });
+        for byte in frame {
+            peer.write_all(&[byte]).await.unwrap();
+            peer.flush().await.unwrap();
+            tokio::task::yield_now().await;
+        }
+
+        assert!(matches!(read.await.unwrap(), Ok(Some(Message::PeerRequest(..)))));
+    }
+
+    /// The peer sends only the length prefix and keeps the connection open, so a stream that waited
+    /// for the frame's body would not return.
+    #[tokio::test]
+    async fn handshake_stream_rejects_an_oversized_frame_at_its_length_prefix() {
+        let limit = MessageCodec::<CurrentNetwork>::handshake().max_frame_length();
+
+        for body_size in [limit as u32 + 1, u32::MAX] {
+            let (mut stream, mut peer) = connection().await;
+            peer.write_all(&body_size.to_le_bytes()).await.unwrap();
+
+            let error = try_next(&mut stream).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[tokio::test]
+    async fn handshake_stream_rejects_a_frame_without_a_body() {
+        let (mut stream, mut peer) = connection().await;
+        peer.write_all(&0u32.to_le_bytes()).await.unwrap();
+
+        let error = try_next(&mut stream).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn handshake_stream_returns_none_when_the_peer_closes_between_messages() {
+        let (mut stream, peer) = connection().await;
+        drop(peer);
+
+        assert!(matches!(try_next(&mut stream).await, Ok(None)));
+    }
+
+    #[tokio::test]
+    async fn handshake_stream_fails_when_the_peer_closes_inside_the_length_prefix() {
+        let (mut stream, mut peer) = connection().await;
+        peer.write_all(&[1, 0]).await.unwrap();
+        peer.shutdown().await.unwrap();
+        drop(peer);
+
+        let error = try_next(&mut stream).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn handshake_stream_fails_when_the_peer_closes_inside_the_body() {
+        let (mut stream, mut peer) = connection().await;
+        let frame = encoded(Message::PeerRequest(PeerRequest));
+        peer.write_all(&frame[..frame.len() - 1]).await.unwrap();
+        peer.shutdown().await.unwrap();
+        drop(peer);
+
+        let error = try_next(&mut stream).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 }
