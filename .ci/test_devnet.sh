@@ -341,8 +341,7 @@ if rejected_execute_result=$(snarkos developer execute --dev-key 0 --network "$n
   log "❌ Test failed! Expected --wait to fail on a rejected transaction, but it succeeded: $rejected_execute_result"
   exit 1
 fi
-rejected_tx=$(grep -oE 'Execution at1[0-9a-z]+ was rejected' <<< "$rejected_execute_result" | awk '{print $2}')
-if [ -z "$rejected_tx" ]; then
+if ! rejected_tx=$(grep -oE 'Execution at1[0-9a-z]+ was rejected' <<< "$rejected_execute_result" | awk '{print $2}'); then
   log "❌ Test failed! Expected --wait to report the rejected transaction, but it printed: $rejected_execute_result"
   exit 1
 fi
