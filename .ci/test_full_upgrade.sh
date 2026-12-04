@@ -643,7 +643,14 @@ log "Upgrade test passed: all nodes upgraded to PR snarkos, the network kept adv
 surplus_tasks="There are [0-9]+ surplus live tasks"
 
 # Stop upgraded validator 0, so that the checks below cover how this build shuts down with metrics.
+# `stop_node` falls back to SIGKILL, after which the log shows no shutdown at all, so require the
+# node to exit cleanly.
+validator_0_pid=${PIDS[0]}
 stop_node 0
+if ! wait "$validator_0_pid"; then
+  log "❌ Test failed! Upgraded validator 0 did not shut down cleanly."
+  exit 1
+fi
 
 # Only the release binary may log the certificate sync race error or the surplus task error. Clients
 # do not sync certificates.

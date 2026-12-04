@@ -35,7 +35,7 @@ use std::{
     sync::{
         Arc,
         OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -45,6 +45,8 @@ use tokio::sync::Notify;
 
 /// Stops the metrics exporter; see [`shut_down_metrics`].
 static EXPORTER_STOP: OnceLock<Arc<Notify>> = OnceLock::new();
+/// Whether [`shut_down_metrics`] has stopped the metrics exporter.
+static EXPORTER_STOPPED: AtomicBool = AtomicBool::new(false);
 
 /// Initializes the metrics and starts the metrics exporter.
 ///
@@ -124,7 +126,11 @@ pub fn initialize_metrics(ip: Option<SocketAddr>) {
         .recv()
         .expect("the metrics exporter's thread stopped")
         .expect("can't build the prometheus exporter");
-    metrics::set_global_recorder(recorder).expect("can't install the prometheus recorder");
+    if let Err(error) = metrics::set_global_recorder(recorder) {
+        // Nothing else holds this exporter's stop handle, so stop it here.
+        stop.notify_one();
+        panic!("can't install the prometheus recorder: {error:?}");
+    }
     if EXPORTER_STOP.set(stop).is_err() {
         // Note: unreachable in practice, as installing the recorder twice fails above.
         tracing::warn!("The metrics exporter was already initialized");
@@ -148,12 +154,26 @@ pub fn initialize_metrics(ip: Option<SocketAddr>) {
     set_build_info();
 }
 
-/// Stops the metrics exporter, if one was started.
+/// Stops the metrics exporter, if one was started. Calls after the first do nothing.
 pub fn shut_down_metrics() {
-    if let Some(stop) = EXPORTER_STOP.get() {
+    if let Some(stop) = EXPORTER_STOP.get()
+        && !EXPORTER_STOPPED.swap(true, Ordering::Relaxed)
+    {
         tracing::info!("Shutting down the metrics exporter...");
         // Note: `notify_one` stores a permit, so the exporter stops even if it is not waiting yet.
         stop.notify_one();
+    }
+}
+
+/// Stops the metrics exporter when dropped; see [`shut_down_metrics`].
+///
+/// The exporter runs on a thread of its own, which outlives the runtime that started the node. A caller
+/// holds this guard so that the exporter stops however the node's startup or run ends.
+pub struct MetricsShutdownGuard;
+
+impl Drop for MetricsShutdownGuard {
+    fn drop(&mut self) {
+        shut_down_metrics();
     }
 }
 
