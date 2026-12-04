@@ -33,15 +33,18 @@ use std::{
     collections::{BTreeMap, HashMap},
     net::SocketAddr,
     sync::{
+        Arc,
         OnceLock,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
+    thread,
     time::Instant,
 };
-use tokio::task::JoinHandle;
+use tokio::sync::Notify;
 
-/// The handle to the task running the metrics exporter.
-static EXPORTER_TASK: OnceLock<JoinHandle<()>> = OnceLock::new();
+/// Stops the metrics exporter; see [`shut_down_metrics`].
+static EXPORTER_STOP: OnceLock<Arc<Notify>> = OnceLock::new();
 
 /// Initializes the metrics and starts the metrics exporter.
 ///
@@ -49,9 +52,6 @@ static EXPORTER_TASK: OnceLock<JoinHandle<()>> = OnceLock::new();
 pub fn initialize_metrics(ip: Option<SocketAddr>) {
     // Build the Prometheus recorder and exporter.
     //
-    // Note: this is `PrometheusBuilder::install` spelled out, so that the handle to the exporter
-    // task can be retained. `install` spawns the task and immediately drops its handle, which
-    // leaves the exporter running after the node has shut down; see `shut_down_metrics`.
     // Seconds-scale latency buckets, shared by all `*_secs` histograms (including `BLOCK_LAG`) plus
     // `TRANSMISSION_LATENCY`.
     // Unitless count buckets, for the `snarkos_bft_subdag_*` histograms.
@@ -82,20 +82,51 @@ pub fn initialize_metrics(ip: Option<SocketAddr>) {
             COUNT_BUCKETS,
         )
         .expect("can't set the subdag count histogram buckets");
-    let (recorder, exporter) = if let Some(ip) = ip { builder.with_http_listener(ip) } else { builder }
-        .build()
+    let builder = if let Some(ip) = ip { builder.with_http_listener(ip) } else { builder };
+
+    // Run the exporter on a runtime and a thread of its own. `PrometheusBuilder::build` spawns an
+    // upkeep task and drops its handle, and the HTTP listener spawns a task for each connection.
+    // On the node's runtime, these tasks would outlive the node, and its shutdown would report
+    // them as surplus. Stopping this runtime stops all of them; see `shut_down_metrics`.
+    let stop = Arc::new(Notify::new());
+    let exporter_stop = stop.clone();
+    let (recorder_sender, recorder_receiver) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("metrics-exporter".to_string())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("can't build the metrics exporter's runtime");
+            runtime.block_on(async move {
+                // Note: `build` must run on this runtime, as it spawns the upkeep task.
+                let exporter = match builder.build() {
+                    Ok((recorder, exporter)) => {
+                        let _ = recorder_sender.send(Ok(recorder));
+                        exporter
+                    }
+                    Err(error) => {
+                        let _ = recorder_sender.send(Err(error));
+                        return;
+                    }
+                };
+                tokio::spawn(async move {
+                    if let Err(error) = exporter.await {
+                        tracing::error!("The metrics exporter has failed: {error:?}");
+                    }
+                });
+                exporter_stop.notified().await;
+            });
+            // Note: dropping the runtime here stops the exporter, its upkeep, and its connections.
+        })
+        .expect("can't start the metrics exporter's thread");
+    let recorder = recorder_receiver
+        .recv()
+        .expect("the metrics exporter's thread stopped")
         .expect("can't build the prometheus exporter");
     metrics::set_global_recorder(recorder).expect("can't install the prometheus recorder");
-
-    // Spawn the exporter, retaining its handle so that it can be stopped on shutdown.
-    let task = tokio::spawn(async move {
-        if let Err(error) = exporter.await {
-            tracing::error!("The metrics exporter has failed: {error:?}");
-        }
-    });
-    if let Err(task) = EXPORTER_TASK.set(task) {
+    if EXPORTER_STOP.set(stop).is_err() {
         // Note: unreachable in practice, as installing the recorder twice fails above.
-        task.abort();
         tracing::warn!("The metrics exporter was already initialized");
     }
 
@@ -117,11 +148,12 @@ pub fn initialize_metrics(ip: Option<SocketAddr>) {
     set_build_info();
 }
 
-/// Stops the task running the metrics exporter, if one was started.
+/// Stops the metrics exporter, if one was started.
 pub fn shut_down_metrics() {
-    if let Some(task) = EXPORTER_TASK.get() {
+    if let Some(stop) = EXPORTER_STOP.get() {
         tracing::info!("Shutting down the metrics exporter...");
-        task.abort();
+        // Note: `notify_one` stores a permit, so the exporter stops even if it is not waiting yet.
+        stop.notify_one();
     }
 }
 
