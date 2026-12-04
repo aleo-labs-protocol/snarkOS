@@ -203,8 +203,8 @@ pub struct Primary<N: Network> {
 
     /// The handles for all background tasks spawned by this primary.
     handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
-    /// Cancelled first on shutdown; every task of `spawn` runs until it is, including one spawned
-    /// while `shut_down` drains `handles`.
+    /// Cancelled first on shutdown; every task of `spawn` ends at its next await once it is, including
+    /// one that a message handler spawns while `shut_down` runs.
     shutdown: CancellationToken,
 
     /// The node configuration directory.
@@ -2386,7 +2386,9 @@ impl<N: Network> Primary<N> {
             return;
         }
         info!("Shutting down the primary...");
-        // End the tasks, including those spawned while the handles below are drained.
+        // End the tasks at their next await, including those that message handlers spawn while this
+        // runs. A batch signature that `process_batch_propose_from_peer` records in the proposal cache
+        // from here on is not sent; the record still keeps this node from signing that round again.
         self.shutdown.cancel();
         // Remove the callback.
         self.primary_callback.clear();
@@ -2394,7 +2396,7 @@ impl<N: Network> Primary<N> {
         self.sync.shut_down().await;
         // Shut down the workers.
         self.workers().iter().for_each(|worker| worker.shut_down());
-        // Abort the tasks.
+        // Abort the tasks that the token has not ended yet, and drop their handles.
         self.handles.lock().drain(..).for_each(|handle| handle.abort());
         // Save the current proposal cache to disk, taking the snapshot under the proposal cache lock.
         // Only a Certifying batch is persisted; a Certified batch will appear in pending_certificates.
