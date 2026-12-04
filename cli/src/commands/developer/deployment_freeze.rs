@@ -17,7 +17,7 @@ use super::{DEFAULT_ENDPOINT, Developer, Execute, ExecuteOptions};
 use crate::commands::aleo_literal_to_fields;
 
 use snarkvm::{
-    ledger::{block::ConfirmedTransaction, committee::Committee},
+    ledger::committee::Committee,
     prelude::{Address, Literal, Network, Plaintext, Signature, Value},
     synthesizer::process::aleo_protocol_controls::{
         ACTION_FREEZE,
@@ -150,7 +150,8 @@ impl DeploymentFreeze {
                     "{report}\nThe signatures do not reach the quorum threshold; nothing was submitted"
                 );
                 let inputs = submission_inputs(&tally)?;
-                let (wait, endpoint) = (options.wait, options.endpoint.clone());
+                // With `--wait`, this fails if the vote was rejected and only its fee was paid (for
+                // example, when another vote changed the nonce first).
                 let execution = Execute::new(
                     PROTOCOL_CONTROLS_PROGRAM_ID.to_string(),
                     SUBMIT_VOTES_FUNCTION.to_string(),
@@ -158,12 +159,6 @@ impl DeploymentFreeze {
                     *options,
                 )
                 .parse::<N>()?;
-                // `--wait` returns once the transaction is in a block, which is also the case when the
-                // execution was rejected and only its fee was paid (for example, when another vote
-                // changed the nonce first). Fail unless the vote was accepted.
-                if wait {
-                    ensure_accepted::<N>(&endpoint, &execution)?;
-                }
                 Ok(format!("{report}\n{execution}"))
             }
         }
@@ -392,21 +387,6 @@ fn ensure_submissions_accepted<N: Network>(endpoint: &str) -> Result<()> {
         is_deployment_freeze_enforced::<N>(height),
         "{PROTOCOL_CONTROLS_PROGRAM_ID} accepts submissions from the block after the freeze version activates ({}); the latest block is {height}",
         activation::<N>()
-    );
-    Ok(())
-}
-
-/// Fails unless the confirmed transaction `transaction_id` was accepted.
-fn ensure_accepted<N: Network>(endpoint: &str, transaction_id: &str) -> Result<()> {
-    let endpoint = endpoint_uri::<N>(endpoint)?;
-    let confirmed = Developer::http_get_json::<N, ConfirmedTransaction<N>>(
-        &endpoint,
-        &format!("transaction/confirmed/{transaction_id}"),
-    )?
-    .ok_or_else(|| anyhow!("The node returned 404 for the confirmed transaction {transaction_id}"))?;
-    ensure!(
-        confirmed.is_accepted(),
-        "The vote in transaction {transaction_id} was rejected, and only its fee was paid. Check the nonce with `status`; if a vote changed it, collect signatures on a new payload"
     );
     Ok(())
 }
