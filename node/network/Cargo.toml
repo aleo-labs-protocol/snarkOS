@@ -1,6 +1,6 @@
 [package]
 name = "snarkos-node-network"
-version = "5.0.0"
+version = "5.1.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "Network-related objects and traits for nodes"
 homepage = "https://aleo.org"
