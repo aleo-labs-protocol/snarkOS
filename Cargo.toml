@@ -1,6 +1,6 @@
 [package]
 name = "snarkos"
-version = "5.0.0"
+version = "5.1.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "A decentralized operating system"
 homepage = "https://aleo.org"
@@ -49,8 +49,8 @@ unexpected_cfgs = { level = "warn", check-cfg = [ 'cfg(locktick)', 'cfg(shuttle)
 [workspace.dependencies.snarkvm]
 #path = "../snarkVM"
 git = "https://github.com/aleo-labs-protocol/snarkVM.git"
-rev = "7ce7575c316792d605c6c7baf6fc2647b0f4eef2" #staging
-#version = "=4.12.0"
+rev = "4cd949869bc5bb07751e1a952e2b7ac598d2f223" # v5.1.0-rc.1
+#version = "=5.1.0"
 default-features = false
 
 [workspace.dependencies.anyhow]
@@ -196,84 +196,84 @@ version = "0.2"
 
 [workspace.dependencies.snarkos-account]
 path = "account"
-version = "=5.0.0"
+version = "=5.1.0"
 
 [workspace.dependencies.snarkos-cli]
 path = "cli"
-version = "=5.0.0"
+version = "=5.1.0"
 
 [workspace.dependencies.snarkos-display]
 path = "display"
-version = "=5.0.0"
+version = "=5.1.0"
 
 [workspace.dependencies.snarkos-node]
 path = "node"
-version = "=5.0.0"
+version = "=5.1.0"
 
 [workspace.dependencies.snarkos-node-bft]
 path = "node/bft"
-version = "=5.0.0"
+version = "=5.1.0"
 
 [workspace.dependencies.snarkos-node-bft-events]
 path = "node/bft/events"
-version = "=5.0.0"
+version = "=5.1.0"
 
 [workspace.dependencies.snarkos-node-bft-storage-service]
 path = "node/bft/storage-service"
-version = "=5.0.0"
+version = "=5.1.0"
 
 [workspace.dependencies.snarkos-node-bft-ledger-service]
 path = "node/bft/ledger-service"
-version = "=5.0.0"
+version = "=5.1.0"
 default-features = false
 
 [workspace.dependencies.snarkos-node-consensus]
 path = "node/consensus"
-version = "=5.0.0"
+version = "=5.1.0"
 
 [workspace.dependencies.snarkos-node-cdn]
 path = "node/cdn"
-version = "=5.0.0"
+version = "=5.1.0"
 
 [workspace.dependencies.snarkos-node-metrics]
 path = "node/metrics"
-version = "=5.0.0"
+version = "=5.1.0"
 
 [workspace.dependencies.snarkos-node-network]
 path = "node/network"
-version = "=5.0.0"
+version = "=5.1.0"
 
 [workspace.dependencies.snarkos-node-router]
 path = "node/router"
-version = "=5.0.0"
+version = "=5.1.0"
 
 [workspace.dependencies.snarkos-node-router-messages]
 path = "node/router/messages"
-version = "=5.0.0"
+version = "=5.1.0"
 
 [workspace.dependencies.snarkos-node-rest]
 path = "node/rest"
-version = "=5.0.0"
+version = "=5.1.0"
 
 [workspace.dependencies.snarkos-node-sync]
 path = "node/sync"
-version = "=5.0.0"
+version = "=5.1.0"
 
 [workspace.dependencies.snarkos-node-sync-communication-service]
 path = "node/sync/communication-service"
-version = "=5.0.0"
+version = "=5.1.0"
 
 [workspace.dependencies.snarkos-node-sync-locators]
 path = "node/sync/locators"
-version = "=5.0.0"
+version = "=5.1.0"
 
 [workspace.dependencies.snarkos-node-tcp]
 path = "node/tcp"
-version = "=5.0.0"
+version = "=5.1.0"
 
 [workspace.dependencies.snarkos-utilities]
 path = "utilities"
-version = "=5.0.0"
+version = "=5.1.0"
 
 [[bin]]
 name = "snarkos"
