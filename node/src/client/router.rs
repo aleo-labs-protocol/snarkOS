@@ -273,7 +273,7 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Client<N, C> {
         true
     }
 
-    /// Sleeps for a period and then sends a `Ping` message to the peer.
+    /// Reports the `Pong` of the peer to the ping logic.
     fn pong(&self, peer_ip: SocketAddr, _message: Pong) -> bool {
         self.ping.on_pong_received(peer_ip);
         true

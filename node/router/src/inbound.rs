@@ -410,7 +410,7 @@ pub trait Inbound<N: Network>: Reading + Outbound<N> {
     /// Handles a `Ping` message.
     fn ping(&self, peer_ip: SocketAddr, message: Ping<N>) -> bool;
 
-    /// Sleeps for a period and then sends a `Ping` message to the peer.
+    /// Handles a `Pong` message.
     fn pong(&self, peer_ip: SocketAddr, _message: Pong) -> bool;
 
     /// Handles a `PuzzleRequest` message.

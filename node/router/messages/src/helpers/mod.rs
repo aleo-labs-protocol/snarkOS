@@ -14,7 +14,7 @@
 // limitations under the License.
 
 mod codec;
-pub use codec::MessageCodec;
+pub use codec::{FRAME_LENGTH_PREFIX_SIZE, MessageCodec, frame_body_size};
 
 mod disconnect;
 pub use disconnect::DisconnectReason;

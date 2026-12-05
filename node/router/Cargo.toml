@@ -109,9 +109,6 @@ features = [
 workspace = true
 features = [ "codec" ]
 
-[dependencies.tokio-stream]
-version = "0.1"
-
 [dependencies.tracing]
 workspace = true
 

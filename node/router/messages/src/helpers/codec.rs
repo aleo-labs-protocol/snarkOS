@@ -23,6 +23,14 @@ use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 /// The maximum size of a message that can be transmitted during the handshake.
 const MAXIMUM_HANDSHAKE_MESSAGE_SIZE: usize = 1024 * 1024; // 1 MiB
 
+/// The number of bytes in the length prefix that starts every frame of a [`MessageCodec`].
+pub const FRAME_LENGTH_PREFIX_SIZE: usize = 4;
+
+/// Returns the number of bytes that follow the given length prefix in its frame.
+pub fn frame_body_size(length_prefix: [u8; FRAME_LENGTH_PREFIX_SIZE]) -> usize {
+    u32::from_le_bytes(length_prefix) as usize
+}
+
 /// The codec used to decode and encode network `Message`s.
 pub struct MessageCodec<N: Network> {
     codec: LengthDelimitedCodec,
@@ -40,13 +48,22 @@ impl<N: Network> MessageCodec<N> {
         codec
     }
 
+    /// Returns the largest size in bytes that this codec accepts for the body of a frame.
+    pub fn max_frame_length(&self) -> usize {
+        self.codec.max_frame_length()
+    }
+
     /// Builds a codec whose frame-length ceiling is the maximum over the sizes of the message
     /// types in `allowed_ids`.
     fn for_allowed_ids(allowed_ids: impl IntoIterator<Item = MessageId>) -> Self {
         let max_frame_length =
             allowed_ids.into_iter().map(|id| id.max_size::<N>()).max().unwrap_or(MAX_SMALL_MESSAGE_SIZE);
         Self {
-            codec: LengthDelimitedCodec::builder().max_frame_length(max_frame_length).little_endian().new_codec(),
+            codec: LengthDelimitedCodec::builder()
+                .max_frame_length(max_frame_length)
+                .length_field_length(FRAME_LENGTH_PREFIX_SIZE)
+                .little_endian()
+                .new_codec(),
             excluded_ids: &[],
             _phantom: PhantomData,
         }
@@ -317,6 +334,17 @@ mod tests {
     fn small_block_response() -> Message<CurrentNetwork> {
         let request = BlockRequest { start_height: 1, end_height: 2 };
         Message::BlockResponse(BlockResponse::new(request, DataBlocks(vec![]), ConsensusVersion::V12))
+    }
+
+    /// The length prefix of an encoded frame gives the size of the rest of the frame.
+    #[test]
+    fn frame_body_size_matches_the_encoding() {
+        let mut bytes = BytesMut::new();
+        let mut codec = MessageCodec::<CurrentNetwork>::default();
+        codec.encode(Message::Pong(Pong { is_fork: Some(false) }), &mut bytes).unwrap();
+
+        let (length_prefix, body) = bytes.split_at(FRAME_LENGTH_PREFIX_SIZE);
+        assert_eq!(frame_body_size(length_prefix.try_into().unwrap()), body.len());
     }
 
     /// The default codec's frame ceiling is `BlockResponse`'s own cap: it is the largest of every

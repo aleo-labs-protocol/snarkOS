@@ -88,6 +88,10 @@ workspace = true
 workspace = true
 features = [ "test-helpers" ]
 
+[dev-dependencies.snarkos-node-router]
+workspace = true
+features = [ "test-helpers" ]
+
 [dev-dependencies.snarkos-node-sync-locators]
 workspace = true
 features = [ "test-helpers" ]
