@@ -5842,7 +5842,6 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
- "tokio-stream",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
@@ -6032,7 +6031,6 @@ dependencies = [
  "snow",
  "socket2",
  "tokio",
- "tokio-util",
  "tracing",
 ]
 
