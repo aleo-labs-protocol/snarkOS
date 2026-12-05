@@ -208,6 +208,18 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     /// Note: This may block and should only be called from a blocking task.
     fn begin_ledger_update<'a>(&'a self) -> Result<Box<dyn LedgerUpdateService<N> + 'a>, BeginLedgerUpdateError>;
 
+    /// Warms the ledger's verification caches for a block that is queued ahead of the tip: the
+    /// cache of partially verified transactions (deployment certificates, execution and fee proofs)
+    /// and the puzzle's proof-target cache. When the ledger reaches the block, `check_next_block`
+    /// then finds that work memoized and only repeats the cheap checks.
+    ///
+    /// This is best effort. The results are discarded, an error leaves the caches as they were, and
+    /// nothing here decides whether a block is accepted: the block is checked in full when the
+    /// ledger advances to it, exactly as without the warm-up. The default does nothing.
+    ///
+    /// Note: This may block and should only be called from a blocking task.
+    fn prefetch_block_checks(&self, _block: &Block<N>) {}
+
     /// Checks that the subDAG in a given block is valid, but does not fully verify the block.
     fn check_block_subdag(
         &self,

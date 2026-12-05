@@ -65,8 +65,13 @@ use snarkvm::{
 use anyhow::{anyhow, ensure};
 use indexmap::IndexMap;
 use rayon::prelude::*;
+use tracing::debug;
 
-use std::{fmt, ops::Range, sync::Arc};
+use std::{
+    fmt,
+    ops::{Deref, Range},
+    sync::Arc,
+};
 
 /// A core ledger service.
 #[allow(clippy::type_complexity)]
@@ -616,6 +621,34 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
         Ok(Box::new(LedgerUpdate { ledger: self.ledger.clone(), _lock: self.update_lock.lock() }))
     }
 
+    /// Runs the transaction checks and the proof-target computation of the block, so that
+    /// `check_next_block` finds them in the VM's and the puzzle's caches when the ledger reaches it.
+    fn prefetch_block_checks(&self, block: &Block<N>) {
+        let height = block.height();
+
+        // `VM::check_speculate` builds this list and makes this call for the block, so the cache keys match.
+        // A transaction the check rejects, for example one that executes a program a queued block
+        // deploys first, is not cached and is verified in full when the ledger reaches the block.
+        let transactions = block.transactions();
+        if !transactions.is_empty() {
+            let result = transactions
+                .iter()
+                .map(|transaction| transaction.to_rejected_id().map(|rejected_id| (transaction.deref(), rejected_id)))
+                .collect::<Result<Vec<_>>>()
+                .and_then(|transactions| self.ledger.vm().check_transactions(&transactions, &mut rand::rng()));
+            if let Err(error) = result {
+                debug!("Prefetching the transaction checks of block {height} failed: {error}");
+            }
+        }
+
+        // The proof targets are cached by solution ID, and `check_next_block` looks them up the same way.
+        if let Some(solutions) = block.solutions().deref()
+            && let Err(error) = self.ledger.puzzle().get_proof_targets(solutions)
+        {
+            debug!("Prefetching the proof targets of block {height} failed: {error}");
+        }
+    }
+
     /// Returns the spend for a transaction in microcredits.
     /// This is used to limit the amount of compute in the block generation hot
     /// path. This does NOT represent the full costs which a user has to pay.
@@ -657,4 +690,56 @@ fn check_transaction_id_and_kind<N: Network>(
         bail!("Invalid transaction - 'Transaction::fee' type is not valid at this stage ({})", transaction.id());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snarkos_utilities::SimpleStoppable;
+    use snarkvm::{
+        ledger::store::{ConsensusStore, StorageMode, helpers::memory::ConsensusMemory},
+        prelude::{Ledger, MainnetV0, PrivateKey, TestRng, VM, Value},
+    };
+    use std::str::FromStr;
+
+    type CurrentNetwork = MainnetV0;
+    type CurrentLedger = Ledger<CurrentNetwork, ConsensusMemory<CurrentNetwork>>;
+    type CurrentConsensusStore = ConsensusStore<CurrentNetwork, ConsensusMemory<CurrentNetwork>>;
+
+    /// Tests that prefetching the checks of a block ahead of the tip fills the VM's cache of partially
+    /// verified transactions with the block's transactions, and leaves the ledger where it was.
+    #[test]
+    fn test_prefetch_block_checks_fills_transaction_cache() {
+        let rng = &mut TestRng::default();
+        let private_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+
+        // Initialize a ledger at genesis.
+        let store = CurrentConsensusStore::open(StorageMode::new_test(None)).unwrap();
+        let genesis = VM::from(store).unwrap().genesis_beacon(&private_key, rng).unwrap();
+        let ledger = CurrentLedger::load(genesis, StorageMode::new_test(None)).unwrap();
+
+        // Create the next block, with a public transfer.
+        let address = Address::try_from(&private_key).unwrap();
+        let inputs = [Value::from_str(&address.to_string()).unwrap(), Value::from_str("1u64").unwrap()];
+        let transaction = ledger
+            .vm()
+            .execute(&private_key, ("credits.aleo", "transfer_public"), inputs.into_iter(), None, 0, None, rng)
+            .unwrap();
+        let block =
+            ledger.prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![transaction], rng).unwrap();
+        assert_eq!(block.transactions().num_accepted(), 1);
+
+        // Preparing the block verified the transaction, so start from an empty cache.
+        let cache = ledger.vm().partially_verified_transactions();
+        cache.write().clear();
+
+        let service = CoreLedgerService::new(ledger.clone(), SimpleStoppable::new());
+        service.prefetch_block_checks(&block);
+        assert_eq!(cache.read().len(), 1);
+        assert_eq!(ledger.latest_height(), 0);
+
+        // The same call with the warm cache, as the full check of the block makes it, adds nothing.
+        service.prefetch_block_checks(&block);
+        assert_eq!(cache.read().len(), 1);
+    }
 }
