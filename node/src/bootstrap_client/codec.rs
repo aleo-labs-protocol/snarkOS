@@ -95,6 +95,12 @@ impl<N: Network> Encoder<MessageOrEvent<N>> for BootstrapClientCodec<N> {
     }
 }
 
+impl<N: Network> crate::router::HandshakeCodec for BootstrapClientCodec<N> {
+    fn max_frame_length(&self) -> usize {
+        self.codec.max_frame_length()
+    }
+}
+
 impl<N: Network> Decoder for BootstrapClientCodec<N> {
     type Error = std::io::Error;
     type Item = MessageOrEvent<N>;

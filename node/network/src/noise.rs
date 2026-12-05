@@ -28,7 +28,6 @@ use bytes::BytesMut;
 use snow::{Builder, HandshakeState, TransportState, params::NoiseParams};
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio_util::codec::Framed;
 
 /// The Noise handshake pattern used by snarkOS.
 pub const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
@@ -166,7 +165,7 @@ pub async fn write_noise_magic<S: AsyncWrite + Unpin>(stream: &mut S) -> io::Res
 /// Alongside the protocol, this returns the bytes that need to be handed back to the caller's
 /// decoder: empty for [`HandshakeProtocol::Noise`], since the magic is not part of the Noise
 /// stream, and the consumed prefix for [`HandshakeProtocol::Legacy`], where it is the beginning of
-/// the peer's first frame. Use [`prepare_framed`] to feed it back into a codec.
+/// the peer's first frame.
 ///
 /// Note: this reads rather than peeks, as a peek is free to return fewer bytes than requested.
 pub async fn detect_handshake_protocol<S: AsyncRead + Unpin>(
@@ -180,18 +179,6 @@ pub async fn detect_handshake_protocol<S: AsyncRead + Unpin>(
     } else {
         Ok((HandshakeProtocol::Legacy, BytesMut::from(&prefix[..])))
     }
-}
-
-/// Frames the given stream with the given codec, pre-populating the read buffer with bytes that
-/// were consumed from the stream before it was framed.
-///
-/// The router's handshake is length-delimited, so the bytes [`detect_handshake_protocol`] took
-/// from it are the start of its first frame and have to be handed back. The Noise handshake reads
-/// its messages exactly and has no codec to seed.
-pub fn prepare_framed<S: AsyncRead + AsyncWrite, C>(stream: S, codec: C, read_buf: &[u8]) -> Framed<S, C> {
-    let mut framed = Framed::new(stream, codec);
-    framed.read_buffer_mut().extend_from_slice(read_buf);
-    framed
 }
 
 /// Reads one length-prefixed Noise message from the given stream.
