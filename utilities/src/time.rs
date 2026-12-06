@@ -17,7 +17,8 @@
 //!
 //! These are the items of `tokio::time`. Building with `--cfg shuttle` swaps them for a clock
 //! that a test controls; see the `virtual_clock` module for how time moves there, and
-//! [`crate::locks`] for that build.
+//! [`crate::locks`] for that build. `num_timers_at` is only in that build: it reads the timers of
+//! that clock, for a test.
 //!
 //! Hazard: `tokio::time` itself has no clock in that build. Its `sleep` ends as soon as shuttle
 //! runs the task again, its `timeout` ends only when the test expires it, and its `Instant` is

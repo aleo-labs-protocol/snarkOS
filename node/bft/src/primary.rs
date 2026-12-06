@@ -5062,10 +5062,12 @@ mod tests {
             num_certified: usize,
             /// The batch of round 1 expired.
             num_expired: usize,
-            /// The proposal task sent the batch of round 1 again before the certificates of the
-            /// peers arrived.
+            /// The proposal task had sent the batch of round 1 again when the task that sends the
+            /// certificates of the peers ran.
             num_resent_first: usize,
-            /// The certificates of the peers arrived first.
+            /// The proposal task had not sent the batch again when that task ran. Hazard: the
+            /// primary takes the certificates later, and it can send the batch again before that,
+            /// or never.
             num_certificates_first: usize,
         }
 
@@ -5233,16 +5235,19 @@ mod tests {
         }
 
         /// The signatures and the certificates of the peers arrive at the instant at which the
-        /// proposal task sends the batch again. The task sends it before the certificates arrive,
-        /// or the certificates arrive first.
+        /// proposal task sends the batch again. The task sends it before the task that sends the
+        /// certificates runs, or after it.
         #[test]
         fn peers_answer_at_the_rebroadcast() {
             let results = peers_answer_the_proposal(MAX_BATCH_DELAY, MAX_BATCH_DELAY);
             assert_occurred(results.num_certified, "the signatures never came first");
             assert_occurred(results.num_expired, "the certificates never came first");
             // Both orders must occur, or the answers are not at the instant of the rebroadcast.
-            assert_occurred(results.num_resent_first, "the rebroadcast never came before the certificates");
-            assert_occurred(results.num_certificates_first, "the certificates never came before the rebroadcast");
+            assert_occurred(results.num_resent_first, "the rebroadcast never came before the task of the certificates");
+            assert_occurred(
+                results.num_certificates_first,
+                "the task of the certificates never came before the rebroadcast",
+            );
         }
 
         /// The primary has certified its batch. The certificates of the peers arrive at the

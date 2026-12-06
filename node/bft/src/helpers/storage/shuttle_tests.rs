@@ -281,6 +281,7 @@ fn insertion_during_garbage_collection_of_its_round() {
 #[test]
 fn insertion_during_garbage_collection_of_the_previous_round() {
     static NUM_BEFORE_GC: AtomicUsize = AtomicUsize::new(0);
+    static NUM_DURING_GC: AtomicUsize = AtomicUsize::new(0);
     static NUM_AFTER_GC: AtomicUsize = AtomicUsize::new(0);
 
     let mut fixture = Fixture::new();
@@ -301,12 +302,14 @@ fn insertion_during_garbage_collection_of_the_previous_round() {
         let insert = {
             let (storage, certificate, transmissions) = (storage.clone(), certificate.0.clone(), certificate.1.clone());
             thread::spawn(move || {
-                // The GC round at which the insertion starts.
-                match storage.gc_round() {
-                    0 => NUM_BEFORE_GC.fetch_add(1, Ordering::Relaxed),
+                let gc_round_at_start = storage.gc_round();
+                let result = storage.insert_certificate(certificate, transmissions, Default::default());
+                match (gc_round_at_start, storage.gc_round()) {
+                    (0, 0) => NUM_BEFORE_GC.fetch_add(1, Ordering::Relaxed),
+                    (0, _) => NUM_DURING_GC.fetch_add(1, Ordering::Relaxed),
                     _ => NUM_AFTER_GC.fetch_add(1, Ordering::Relaxed),
                 };
-                storage.insert_certificate(certificate, transmissions, Default::default())
+                result
             })
         };
         let garbage_collection = spawn_garbage_collection(&storage, 2);
@@ -321,8 +324,10 @@ fn insertion_during_garbage_collection_of_the_previous_round() {
         assert_at_rest(&storage);
     });
 
-    // The insertion must start on both sides of the new GC round, or the test does not cover the race.
-    assert_occurred(NUM_BEFORE_GC.load(Ordering::Relaxed), "the insertion never started before the new GC round");
+    // The insertion must be on each side of the new GC round, and across it, or the test does not
+    // cover the race.
+    assert_occurred(NUM_BEFORE_GC.load(Ordering::Relaxed), "the insertion never ended before the new GC round");
+    assert_occurred(NUM_DURING_GC.load(Ordering::Relaxed), "the GC round never changed during the insertion");
     assert_occurred(NUM_AFTER_GC.load(Ordering::Relaxed), "the insertion never started after the new GC round");
 }
 

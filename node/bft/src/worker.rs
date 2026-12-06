@@ -1154,6 +1154,44 @@ mod tests {
     }
 
     #[cfg_attr(not(shuttle), tokio::test)]
+    async fn test_process_transaction_malformed() {
+        let rng = &mut test_rng();
+        // Sample a committee.
+        let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+        let committee_clone = committee.clone();
+        // Setup the mock gateway and ledger.
+        let mut gateway = MockGateway::default();
+        gateway.expect_send().returning(|_, _| {
+            let (_tx, rx) = oneshot::channel();
+            Some(rx)
+        });
+        let mut mock_ledger = MockLedger::default();
+        mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
+        mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
+        mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
+        mock_ledger.expect_check_transaction_basic().never();
+        let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
+        // Initialize the storage.
+        let storage = Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
+
+        // Create the Worker.
+        let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
+        // Bytes that are not a transaction, so the worker does not get to the check of the ledger.
+        let transaction_id: <CurrentNetwork as Network>::TransactionID = Field::<CurrentNetwork>::rand(rng).into();
+        let transaction = Data::Buffer(Bytes::from(vec![u8::MAX; 512]));
+        let checksum = transaction.to_checksum::<CurrentNetwork>().unwrap();
+        let transmission_id = TransmissionID::Transaction(transaction_id, checksum);
+        let worker_ = worker.clone();
+        let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
+        let _ = worker_.send_transmission_request(peer_ip, transmission_id).await;
+        assert!(worker.pending.contains(transmission_id));
+        let result = worker.process_unconfirmed_transaction(transaction_id, transaction).await;
+        assert!(result.is_err());
+        assert!(!worker.pending.contains(transmission_id));
+        assert!(!worker.ready.read().contains(transmission_id));
+    }
+
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_deployments_frozen() {
         let rng = &mut test_rng();
         // Sample a committee.
@@ -1563,6 +1601,11 @@ mod tests {
         #[test]
         fn test_process_transaction_nok() {
             check_async(ITERATIONS, super::test_process_transaction_nok);
+        }
+
+        #[test]
+        fn test_process_transaction_malformed() {
+            check_async(ITERATIONS, super::test_process_transaction_malformed);
         }
 
         #[test]
