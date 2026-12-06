@@ -1116,7 +1116,7 @@ mod tests {
 
     #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_transaction_nok() {
-        let mut rng = &mut test_rng();
+        let rng = &mut test_rng();
         // Sample a committee.
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
         let committee_clone = committee.clone();
@@ -1130,17 +1130,17 @@ mod tests {
         mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
         mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
         mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
-        mock_ledger.expect_check_transaction_basic().returning(|_, _| Err(anyhow!("")));
-        // The random transaction below reads as a deployment if its second byte is zero.
-        mock_ledger.expect_deployment_freeze_policy().returning(|| None);
+        mock_ledger.expect_check_transaction_basic().times(1).returning(|_, _| Err(anyhow!("")));
         let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
         // Initialize the storage.
         let storage = Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
 
         // Create the Worker.
         let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
-        let transaction_id: <CurrentNetwork as Network>::TransactionID = Field::<CurrentNetwork>::rand(&mut rng).into();
-        let transaction = Data::Buffer(Bytes::from((0..512).map(|_| rng.random::<u8>()).collect::<Vec<_>>()));
+        // A well-formed transaction, so that the worker gets to the check of the ledger.
+        let transaction = sample_transaction(rng);
+        let transaction_id = transaction.id();
+        let transaction = Data::Object(transaction);
         let checksum = transaction.to_checksum::<CurrentNetwork>().unwrap();
         let transmission_id = TransmissionID::Transaction(transaction_id, checksum);
         let worker_ = worker.clone();
