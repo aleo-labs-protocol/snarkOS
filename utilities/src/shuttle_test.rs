@@ -290,7 +290,7 @@ impl Scheduler for Pct {
 #[cfg(test)]
 mod shuttle_tests {
     use super::*;
-    use crate::time::sleep;
+    use crate::time::{Instant, num_timers_at, sleep, sleep_until};
 
     use ::shuttle::rand::{RngCore, thread_rng};
     use std::{sync::atomic::AtomicUsize, time::Duration};
@@ -362,6 +362,27 @@ mod shuttle_tests {
             assert_eq!(schedule.seed, data_source.reinitialize());
         }
         assert!(scheduler.new_execution().is_none());
+    }
+
+    /// Two tasks wait for one deadline. A third timer for that deadline is dropped, so it does
+    /// not count.
+    #[test]
+    fn num_timers_at_counts_the_timers_that_wait() {
+        check_async(ITERATIONS, || async {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let tasks = [tokio::spawn(sleep_until(deadline)), tokio::spawn(sleep_until(deadline))];
+            tokio::select! {
+                _ = sleep_until(deadline) => unreachable!("the other timer ends first"),
+                _ = sleep(Duration::from_secs(1)) => {}
+            }
+
+            assert_eq!(num_timers_at(deadline), 2);
+            assert_eq!(num_timers_at(deadline + Duration::from_millis(1)), 0);
+            for task in tasks {
+                task.await.unwrap();
+            }
+            assert_eq!(num_timers_at(deadline), 0);
+        });
     }
 
     /// A task waits for an event that never comes, while another task keeps a timer.

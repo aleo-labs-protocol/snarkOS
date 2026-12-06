@@ -29,7 +29,7 @@ pub(crate) mod virtual_clock;
 #[cfg(not(shuttle))]
 pub use ::tokio::time::{Instant, Sleep, Timeout, error, sleep, sleep_until, timeout, timeout_at};
 #[cfg(shuttle)]
-pub use virtual_clock::{Instant, Sleep, Timeout, error, sleep, sleep_until, timeout, timeout_at};
+pub use virtual_clock::{Instant, Sleep, Timeout, error, num_timers_at, sleep, sleep_until, timeout, timeout_at};
 
 /// Returns the system time. Under `--cfg shuttle`, it follows the clock of the test.
 #[cfg(not(shuttle))]
