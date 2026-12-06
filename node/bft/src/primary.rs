@@ -2440,11 +2440,24 @@ mod tests {
     }
 
     // Returns a primary and a list of accounts in the configured committee.
+    /// Returns the directory that holds the node data directories of the tests.
+    ///
+    /// Hazard: a store of the proposal cache syncs its file and its directory. On a disk, the
+    /// syncs take most of the time of an execution of a shuttle test. A `--cfg shuttle` build thus
+    /// uses the memory file system, if the machine has one.
+    fn test_temp_dir() -> std::path::PathBuf {
+        #[cfg(shuttle)]
+        if std::path::Path::new("/dev/shm").is_dir() {
+            return "/dev/shm".into();
+        }
+        std::env::temp_dir()
+    }
+
     /// Returns a fresh, existing node data directory, so that proposal cache stores succeed.
     fn test_node_data_dir() -> NodeDataDir {
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("snarkos-primary-test-{}-{id}", std::process::id()));
+        let dir = test_temp_dir().join(format!("snarkos-primary-test-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         NodeDataDir::new(dir)
     }
@@ -4969,8 +4982,15 @@ mod tests {
                     assert_eq!(certificates.len(), 1);
                     assert_eq!((certificates[0].author(), certificates[0].batch_id()), (author, batch_id));
                     assert_eq!(*primary.proposed_batch.read(), ProposedBatchState::None);
+                    remove_node_data_dir(&primary);
                 });
             });
+        }
+
+        /// Removes the node data directory of the primary. Hazard: each execution of a test
+        /// makes a primary with a directory of its own.
+        fn remove_node_data_dir(primary: &Primary<CurrentNetwork>) {
+            std::fs::remove_dir_all(primary.node_data_dir.path()).unwrap();
         }
 
         /// Returns the certificate of each peer of the primary for round 1, with no transmissions.
@@ -5112,6 +5132,7 @@ mod tests {
 
                     // The handlers wait for events for ever. Let the execution end without them.
                     primary.handles.lock().clear();
+                    remove_node_data_dir(&primary);
                 }
             });
 
@@ -5199,6 +5220,7 @@ mod tests {
 
                     // The handlers wait for events for ever. Let the execution end without them.
                     primary.handles.lock().clear();
+                    remove_node_data_dir(&primary);
                 }
             });
 
