@@ -34,7 +34,8 @@ use ::shuttle::{
 };
 use std::{
     future::Future,
-    sync::{Arc, atomic::Ordering},
+    hash::{BuildHasher, RandomState},
+    sync::{Arc, OnceLock, atomic::Ordering},
 };
 
 /// The depth of the PCT scheduler, which changes the priorities of the threads at
@@ -49,25 +50,68 @@ const STACK_SIZE: usize = 8 * 1024 * 1024;
 /// runs that schedule only.
 const REPLAY_FILE: &str = "SHUTTLE_REPLAY_FILE";
 
+/// The environment variable that holds the seed of the inputs of the tests; see [`input_seed`].
+/// `TestRng::default()` of snarkVM reads the same variable.
+const INPUT_SEED: &str = "TEST_SEED";
+
+/// The environment variable that holds the factor by which [`check`] multiplies its number of
+/// iterations.
+const ITERATIONS_SCALE: &str = "SHUTTLE_ITERATIONS_SCALE";
+
+/// Returns the seed from which the tests of this process sample their inputs, such as keys and
+/// transmissions. It is the value of `TEST_SEED`, or a random one. A failure prints it, and a
+/// replay needs it: a schedule holds the order of the steps of a test, and not its inputs.
+///
+/// Hazard: an input that does not start at this seed is not the same in a replay. Without
+/// `TEST_SEED`, each `TestRng::default()` of snarkVM takes another seed.
+pub fn input_seed() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    *SEED.get_or_init(|| match std::env::var(INPUT_SEED) {
+        Ok(seed) => seed.parse().unwrap_or_else(|_| panic!("{INPUT_SEED} must be a u64, found '{seed}'")),
+        // The keys of each new `RandomState` are random.
+        Err(_) => RandomState::new().hash_one(0u8),
+    })
+}
+
+/// Returns the value of `SHUTTLE_ITERATIONS_SCALE`, which is 1 if not set.
+fn iterations_scale() -> usize {
+    static SCALE: OnceLock<usize> = OnceLock::new();
+    *SCALE.get_or_init(|| match std::env::var(ITERATIONS_SCALE) {
+        Ok(scale) => match scale.parse() {
+            Ok(scale) if scale > 0 => scale,
+            _ => panic!("{ITERATIONS_SCALE} must be a positive integer, found '{scale}'"),
+        },
+        Err(_) => 1,
+    })
+}
+
 /// Prints how to replay a failure when the test that holds it panics. The message of shuttle
 /// names `shuttle::replay`, which runs neither the clock of [`crate::time`] nor [`STACK_SIZE`].
-struct ReplayHint;
+struct ReplayHint {
+    input_seed: u64,
+    iterations_scale: usize,
+}
 
 impl Drop for ReplayHint {
     fn drop(&mut self) {
         if std::thread::panicking() {
             eprintln!(
-                "to replay the failure: save the schedule in a file, put the absolute path of the file in {REPLAY_FILE}, and run this test with `--exact`"
+                "to replay the failure: save the schedule in a file, and run this test with `--exact`, with the absolute path of the file in {REPLAY_FILE}, and with {INPUT_SEED}={}",
+                self.input_seed
             );
+            if self.iterations_scale > 1 {
+                eprintln!("the run had {ITERATIONS_SCALE}={}, which a replay does not need", self.iterations_scale);
+            }
         }
     }
 }
 
 /// Runs `test` under two schedulers, each with new seeds and for `iterations` orders of the
-/// steps of its threads and tasks.
+/// steps of its threads and tasks. `SHUTTLE_ITERATIONS_SCALE` multiplies `iterations`.
 ///
-/// A failure prints the schedule that replays it. To replay it, save it in a file, put the
-/// absolute path of the file in `SHUTTLE_REPLAY_FILE`, and run that test only. If the failure
+/// A failure prints the schedule that replays it, and the seed of the inputs; see [`input_seed`].
+/// To replay it, save the schedule in a file, put the absolute path of the file in
+/// `SHUTTLE_REPLAY_FILE` and the seed in `TEST_SEED`, and run that test only. If the failure
 /// prints two schedules, the last one is the full one. The random scheduler also prints its seed,
 /// which `SHUTTLE_RANDOM_SEED` takes.
 ///
@@ -81,6 +125,17 @@ impl Drop for ReplayHint {
 /// such as the correction of the failure, the replay does not pass: it panics in shuttle with
 /// "schedule ended early" or "scheduled task is not runnable".
 ///
+/// A replay has the inputs of the failure if the test samples them from [`input_seed`] and takes
+/// the time from [`crate::time`], whose clock starts at the same time in each execution. Hazard:
+/// a replay does not repeat these:
+/// - The random numbers that the code under test takes from the OS, such as the nonce of a
+///   signature. The IDs of batches and certificates do not depend on them.
+/// - The order of a `HashMap` or `HashSet` of `std`.
+/// - The time that a test helper of snarkVM reads from the system, such as the timestamp of
+///   `sample_batch_certificate_for_round`.
+/// - A fixture of the `test_fixture` module, which is the one that a test process of the same
+///   binary stored on the same machine.
+///
 /// The PCT scheduler runs one thread until a random point, and then prefers another one. It
 /// finds the orders in which one thread stops between two particular steps while another one
 /// runs to its end. The random scheduler picks a thread at every step, so its threads advance
@@ -90,7 +145,8 @@ impl Drop for ReplayHint {
 ///
 /// A test in which no two threads can run at the same time, and that takes no random data from
 /// shuttle, has one order. It runs once. A `tokio::select!` takes random data: it starts at a
-/// random branch.
+/// random branch. Hazard: a test that samples its inputs from `shuttle::rand` takes random data,
+/// so it runs `iterations` times with each scheduler, also if it has one order.
 pub fn check(iterations: usize, test: impl Fn() + Send + Sync + 'static) {
     let test = Arc::new(test);
     let run = |scheduler: IdleClock<Box<dyn Scheduler + Send>>| {
@@ -105,6 +161,10 @@ pub fn check(iterations: usize, test: impl Fn() + Send + Sync + 'static) {
     };
 
     if let Ok(path) = std::env::var(REPLAY_FILE) {
+        assert!(
+            std::env::var_os(INPUT_SEED).is_some(),
+            "a replay needs the inputs of the failure: put the seed that the failure printed in {INPUT_SEED}"
+        );
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("could not read the schedule in '{path}' (give an absolute path): {error}"));
         // Shuttle prints the schedule between two lines that hold a quotation mark.
@@ -116,7 +176,8 @@ pub fn check(iterations: usize, test: impl Fn() + Send + Sync + 'static) {
         run(IdleClock::new(Box::new(ReplayScheduler::new_from_encoded(&schedule))));
         return;
     }
-    let _replay_hint = ReplayHint;
+    let _replay_hint = ReplayHint { input_seed: input_seed(), iterations_scale: iterations_scale() };
+    let iterations = iterations.saturating_mul(iterations_scale());
 
     let (had_choice, took_random_data) = run(IdleClock::new(Box::new(Pct::new(iterations))));
     if had_choice || took_random_data {
@@ -273,7 +334,7 @@ mod shuttle_tests {
         }
 
         let (num_runs, num_spawns) = (counts.0.load(Ordering::Relaxed), counts.1.load(Ordering::Relaxed));
-        assert_eq!(num_runs, NUM_CHECKS * 2 * ITERATIONS);
+        assert_eq!(num_runs, NUM_CHECKS * 2 * ITERATIONS * iterations_scale());
         assert!(0 < num_spawns && num_spawns < num_runs, "{num_spawns} of {num_runs} runs spawned a thread");
     }
 
