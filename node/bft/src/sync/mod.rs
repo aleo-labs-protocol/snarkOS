@@ -2576,6 +2576,7 @@ mod tests {
     #[cfg(shuttle)]
     mod shuttle_tests {
         use super::*;
+        use crate::test_helpers::test_rng;
         use snarkos_utilities::{
             shuttle_test::{assert_occurred, check_async},
             time::sleep,
@@ -2589,30 +2590,57 @@ mod tests {
         /// The peer that the tests request the certificate from.
         const PEER_IP: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 1234);
 
-        /// Returns a committee, and a certificate of round 1 that its members signed.
-        fn sample_committee_and_certificate() -> (Committee<CurrentNetwork>, BatchCertificate<CurrentNetwork>) {
-            let rng = &mut TestRng::default();
-            let (committee, private_keys) =
-                snarkvm::ledger::committee::test_helpers::sample_committee_and_keys_for_round(0, 5, rng);
-            let batch_header =
-                BatchHeader::new(&private_keys[0], 1, now(), committee.id(), Default::default(), IndexSet::new(), rng)
-                    .unwrap();
-            let signatures =
-                private_keys.iter().skip(1).map(|key| key.sign(&[batch_header.batch_id()], rng).unwrap()).collect();
-            (committee, BatchCertificate::from(batch_header, signatures).unwrap())
+        /// The inputs of a test, which it samples once.
+        #[derive(Clone)]
+        struct Fixture {
+            committee: Committee<CurrentNetwork>,
+            /// A certificate of round 1 that the members of the committee signed.
+            certificate: BatchCertificate<CurrentNetwork>,
+            /// The account of the node, which is not in the committee.
+            account: Account<CurrentNetwork>,
         }
 
-        /// Returns a sync module that has no peers and no certificates.
-        fn new_sync(committee: Committee<CurrentNetwork>) -> Sync<CurrentNetwork> {
-            let ledger = Arc::new(MockLedgerService::new(committee));
-            let max_gc_rounds = BatchHeader::<CurrentNetwork>::MAX_GC_ROUNDS as u64;
-            let storage = Storage::new(ledger.clone(), Arc::new(BFTMemoryService::new()), max_gc_rounds).unwrap();
-            let account = Account::new(&mut TestRng::default()).unwrap();
-            let node_data_dir = NodeDataDir::new_test(None);
-            let gateway =
-                Gateway::new(account, storage.clone(), ledger.clone(), None, &[], false, node_data_dir, None).unwrap();
-            let block_sync = Arc::new(BlockSync::new(ledger.clone(), ConnectionMode::Gateway));
-            Sync::new(gateway, storage, ledger, block_sync)
+        impl Fixture {
+            fn new() -> Self {
+                let rng = &mut test_rng();
+                let (committee, private_keys) =
+                    snarkvm::ledger::committee::test_helpers::sample_committee_and_keys_for_round(0, 5, rng);
+                let batch_header = BatchHeader::new(
+                    &private_keys[0],
+                    1,
+                    now(),
+                    committee.id(),
+                    Default::default(),
+                    IndexSet::new(),
+                    rng,
+                )
+                .unwrap();
+                let signatures =
+                    private_keys.iter().skip(1).map(|key| key.sign(&[batch_header.batch_id()], rng).unwrap()).collect();
+                let certificate = BatchCertificate::from(batch_header, signatures).unwrap();
+                Self { committee, certificate, account: Account::new(rng).unwrap() }
+            }
+
+            /// Returns a sync module that has no peers and no certificates.
+            fn new_sync(&self) -> Sync<CurrentNetwork> {
+                let ledger = Arc::new(MockLedgerService::new(self.committee.clone()));
+                let max_gc_rounds = BatchHeader::<CurrentNetwork>::MAX_GC_ROUNDS as u64;
+                let storage = Storage::new(ledger.clone(), Arc::new(BFTMemoryService::new()), max_gc_rounds).unwrap();
+                let node_data_dir = NodeDataDir::new_test(None);
+                let gateway = Gateway::new(
+                    self.account.clone(),
+                    storage.clone(),
+                    ledger.clone(),
+                    None,
+                    &[],
+                    false,
+                    node_data_dir,
+                    None,
+                )
+                .unwrap();
+                let block_sync = Arc::new(BlockSync::new(ledger.clone(), ConnectionMode::Gateway));
+                Sync::new(gateway, storage, ledger, block_sync)
+            }
         }
 
         /// Puts a request for `certificate_id` that was sent to `peer_ip` into the pending queue,
@@ -2635,9 +2663,9 @@ mod tests {
             static NUM_FETCHED: AtomicUsize = AtomicUsize::new(0);
             static NUM_TIMED_OUT: AtomicUsize = AtomicUsize::new(0);
 
-            let (committee, certificate) = sample_committee_and_certificate();
+            let fixture = Fixture::new();
             check_async(ITERATIONS, move || {
-                let (sync, certificate) = (new_sync(committee.clone()), certificate.clone());
+                let (sync, certificate) = (fixture.new_sync(), fixture.certificate.clone());
                 async move {
                     let earlier_request = insert_sent_request(&sync, certificate.id(), PEER_IP);
 
@@ -2683,9 +2711,9 @@ mod tests {
             static NUM_FETCHED: AtomicUsize = AtomicUsize::new(0);
             static NUM_SENT: AtomicUsize = AtomicUsize::new(0);
 
-            let (committee, certificate) = sample_committee_and_certificate();
+            let fixture = Fixture::new();
             check_async(ITERATIONS, move || {
-                let (sync, certificate) = (new_sync(committee.clone()), certificate.clone());
+                let (sync, certificate) = (fixture.new_sync(), fixture.certificate.clone());
                 async move {
                     let first_request = insert_sent_request(&sync, certificate.id(), PEER_IP);
 
@@ -2735,10 +2763,10 @@ mod tests {
             static NUM_FETCHED: AtomicUsize = AtomicUsize::new(0);
             static NUM_SENT: AtomicUsize = AtomicUsize::new(0);
 
-            let (committee, certificate) = sample_committee_and_certificate();
+            let fixture = Fixture::new();
             check_async(ITERATIONS, move || {
-                let (sync, certificate) = (new_sync(committee.clone()), certificate.clone());
-                let validators: Vec<_> = committee.members().keys().copied().take(2).collect();
+                let (sync, certificate) = (fixture.new_sync(), fixture.certificate.clone());
+                let validators: Vec<_> = fixture.committee.members().keys().copied().take(2).collect();
                 async move {
                     // Two connected validators have the request, which is the number of redundant requests.
                     let sent_peers =

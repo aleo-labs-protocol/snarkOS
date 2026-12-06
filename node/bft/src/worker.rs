@@ -726,7 +726,10 @@ impl<N: Network> Worker<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{helpers::CALLBACK_EXPIRATION_IN_SECS, test_helpers::sample_transaction};
+    use crate::{
+        helpers::CALLBACK_EXPIRATION_IN_SECS,
+        test_helpers::{sample_transaction, test_rng},
+    };
     use snarkos_node_bft_ledger_service::{BeginLedgerUpdateError, LedgerService, LedgerUpdateService};
     use snarkos_node_bft_storage_service::BFTMemoryService;
     use snarkvm::{
@@ -818,7 +821,7 @@ mod tests {
     async fn test_max_redundant_requests() {
         let num_nodes: u16 = CurrentNetwork::MAX_CERTIFICATES.first().unwrap().1;
 
-        let rng = &mut TestRng::default();
+        let rng = &mut test_rng();
         // Sample a committee.
         let committee =
             snarkvm::ledger::committee::test_helpers::sample_committee_for_round_and_size(0, num_nodes, rng);
@@ -837,7 +840,7 @@ mod tests {
 
     #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_transmission() {
-        let rng = &mut TestRng::default();
+        let rng = &mut test_rng();
         // Sample a committee.
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
         let committee_clone = committee.clone();
@@ -875,7 +878,7 @@ mod tests {
 
     #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_transmission_from_ping_respects_capacity() {
-        let rng = &mut TestRng::default();
+        let rng = &mut test_rng();
         // Sample a committee.
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
         let committee_clone = committee.clone();
@@ -922,7 +925,7 @@ mod tests {
 
     #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_transmission_from_peer_ignores_capacity() {
-        let rng = &mut TestRng::default();
+        let rng = &mut test_rng();
         // Sample a committee.
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
         let committee_clone = committee.clone();
@@ -961,7 +964,7 @@ mod tests {
 
     #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_send_transmission() {
-        let rng = &mut TestRng::default();
+        let rng = &mut test_rng();
         // Sample a committee.
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
         let committee_clone = committee.clone();
@@ -1001,7 +1004,7 @@ mod tests {
 
     #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_solution_ok() {
-        let rng = &mut TestRng::default();
+        let rng = &mut test_rng();
         // Sample a committee.
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
         let committee_clone = committee.clone();
@@ -1038,7 +1041,7 @@ mod tests {
 
     #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_solution_nok() {
-        let rng = &mut TestRng::default();
+        let rng = &mut test_rng();
         // Sample a committee.
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
         let committee_clone = committee.clone();
@@ -1075,7 +1078,7 @@ mod tests {
 
     #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_transaction_ok() {
-        let rng = &mut TestRng::default();
+        let rng = &mut test_rng();
         // Sample a committee.
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
         let committee_clone = committee.clone();
@@ -1113,7 +1116,7 @@ mod tests {
 
     #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_transaction_nok() {
-        let mut rng = &mut TestRng::default();
+        let mut rng = &mut test_rng();
         // Sample a committee.
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
         let committee_clone = committee.clone();
@@ -1152,7 +1155,7 @@ mod tests {
 
     #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_deployments_frozen() {
-        let rng = &mut TestRng::default();
+        let rng = &mut test_rng();
         // Sample a committee.
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
         let committee_clone = committee.clone();
@@ -1198,7 +1201,7 @@ mod tests {
     /// Has a freeze pass after the first `unfrozen_reads` reads of the policy, sends a deployment to the
     /// worker's local admission, and checks that it is turned away after `expected_checks` checks.
     async fn check_freeze_passes_during_admission(unfrozen_reads: usize, expected_checks: usize) {
-        let rng = &mut TestRng::default();
+        let rng = &mut test_rng();
         // Sample a committee.
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
         let committee_clone = committee.clone();
@@ -1248,7 +1251,7 @@ mod tests {
 
     #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_flood_transmission_requests() {
-        let rng = &mut TestRng::default();
+        let rng = &mut test_rng();
         // Sample a committee.
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
         let committee_clone = committee.clone();
@@ -1329,7 +1332,7 @@ mod tests {
 
     #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_storage_gc_on_initialization() {
-        let rng = &mut TestRng::default();
+        let rng = &mut test_rng();
 
         for _ in 0..ITERATIONS {
             // Mock the ledger round.
@@ -1382,7 +1385,7 @@ mod tests {
             static NUM_TIMED_OUT: AtomicUsize = AtomicUsize::new(0);
 
             check_async(ITERATIONS, || async {
-                let rng = &mut TestRng::default();
+                let rng = &mut test_rng();
                 let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
                 let committee_clone = committee.clone();
                 let mut gateway = MockGateway::default();
@@ -1448,7 +1451,7 @@ mod tests {
             static NUM_SENT: AtomicUsize = AtomicUsize::new(0);
 
             check_async(ITERATIONS, || async {
-                let rng = &mut TestRng::default();
+                let rng = &mut test_rng();
                 let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
                 let committee_clone = committee.clone();
                 let (request_sender, mut request_receiver) = tokio::sync::mpsc::unbounded_channel();

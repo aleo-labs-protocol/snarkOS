@@ -30,6 +30,18 @@ use std::sync::OnceLock;
 
 type CurrentNetwork = snarkvm::prelude::MainnetV0;
 
+/// Returns the random number generator of a test.
+///
+/// In a `--cfg shuttle` build, it starts at the input seed of the process, so that a replay has
+/// the inputs of the failure; see `snarkos_utilities::shuttle_test::input_seed`. Hazard: each
+/// call there returns a generator with the same numbers.
+pub(crate) fn test_rng() -> TestRng {
+    #[cfg(shuttle)]
+    return TestRng::from_seed(snarkos_utilities::shuttle_test::input_seed());
+    #[cfg(not(shuttle))]
+    TestRng::default()
+}
+
 /// The samples are one fixture: snarkVM builds the transaction from its sample genesis block, which
 /// costs two of the three proofs.
 fn samples(rng: &mut TestRng) -> &'static (Block<CurrentNetwork>, Transaction<CurrentNetwork>) {

@@ -4895,12 +4895,15 @@ mod tests {
     #[cfg(shuttle)]
     mod shuttle_tests {
         use super::*;
-        use crate::helpers::init_primary_channels;
+        use crate::{helpers::init_primary_channels, test_helpers::test_rng};
         use snarkos_utilities::{
             shuttle::future::block_on,
-            shuttle_test::{assert_occurred, check, check_async},
+            shuttle_test::{assert_occurred, check, check_async, input_seed},
             time::{Instant, sleep},
         };
+
+        use rand::SeedableRng;
+        use rand_chacha::ChaChaRng;
         use std::{
             sync::atomic::{AtomicUsize, Ordering},
             time::Duration,
@@ -4914,7 +4917,7 @@ mod tests {
         #[test]
         fn signatures_of_all_peers_arrive_together() {
             let round = 1;
-            let mut rng = TestRng::default();
+            let mut rng = test_rng();
             let (accounts, committee) = sample_committee(&mut rng);
             let author = accounts[0].1.address();
             let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V1).unwrap();
@@ -5010,7 +5013,7 @@ mod tests {
             /// millisecond puts the checks after them.
             const TIME_TO_REST: Duration = Duration::from_millis(2 * MAX_BATCH_DELAY.as_millis() as u64 + 1);
 
-            let mut rng = TestRng::default();
+            let mut rng = test_rng();
             let (accounts, committee) = sample_committee(&mut rng);
             let author = accounts[0].1.address();
             let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V1).unwrap();
@@ -5028,6 +5031,8 @@ mod tests {
                 let (accounts, committee, solution) = (accounts.clone(), committee.clone(), solution.clone());
                 let peer_certificates = peer_certificates.clone();
                 let (num_certified, num_expired) = (num_certified_.clone(), num_expired_.clone());
+                // The nonces of the signatures of the peers. A `TestRng` prints a line when it drops.
+                let mut rng = ChaChaRng::seed_from_u64(input_seed());
                 async move {
                     let primary = primary_with_committee(0, &accounts, committee, height);
                     map_account_addresses(&primary, &accounts);
@@ -5045,7 +5050,7 @@ mod tests {
                         .iter()
                         .skip(1)
                         .map(|(peer_ip, account)| {
-                            let signature = account.sign(&[batch_id], &mut rand::rng()).unwrap();
+                            let signature = account.sign(&[batch_id], &mut rng).unwrap();
                             (*peer_ip, BatchSignature::new(batch_id, signature))
                         })
                         .collect();
@@ -5160,7 +5165,7 @@ mod tests {
             static NUM_PROPOSED_FIRST: AtomicUsize = AtomicUsize::new(0);
             static NUM_CERTIFICATES_FIRST: AtomicUsize = AtomicUsize::new(0);
 
-            let mut rng = TestRng::default();
+            let mut rng = test_rng();
             let (accounts, committee) = sample_committee(&mut rng);
             let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V1).unwrap();
             let peer_certificates = sample_peer_certificates(&accounts, &committee, &mut rng);
