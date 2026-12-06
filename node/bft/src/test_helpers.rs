@@ -44,7 +44,11 @@ pub(crate) fn test_rng() -> TestRng {
 
 /// The samples are one fixture: snarkVM builds the transaction from its sample genesis block, which
 /// costs two of the three proofs.
-fn samples(rng: &mut TestRng) -> &'static (Block<CurrentNetwork>, Transaction<CurrentNetwork>) {
+///
+/// Hazard: only the process that finds no stored fixture builds one. A build that took its random
+/// numbers from the generator of a test would leave that generator at another place than in the
+/// processes that load the fixture.
+fn samples() -> &'static (Block<CurrentNetwork>, Transaction<CurrentNetwork>) {
     static SAMPLES: OnceLock<(Block<CurrentNetwork>, Transaction<CurrentNetwork>)> = OnceLock::new();
     SAMPLES.get_or_init(|| {
         cached_fixture(
@@ -57,6 +61,7 @@ fn samples(rng: &mut TestRng) -> &'static (Block<CurrentNetwork>, Transaction<Cu
             },
             |mut bytes| Some((Block::read_le(&mut bytes).ok()?, Transaction::read_le(&mut bytes).ok()?)),
             || {
+                let rng = &mut test_rng();
                 (
                     test_helpers::sample_genesis_block(rng),
                     test_helpers::sample_execution_transaction_with_fee(false, rng, 0),
@@ -66,9 +71,9 @@ fn samples(rng: &mut TestRng) -> &'static (Block<CurrentNetwork>, Transaction<Cu
     })
 }
 
-/// Returns a sample genesis block. Every call returns the same block, whatever `rng` is.
-pub(crate) fn sample_genesis_block(rng: &mut TestRng) -> Block<CurrentNetwork> {
-    samples(rng).0.clone()
+/// Returns a sample genesis block. Every call returns the same block.
+pub(crate) fn sample_genesis_block() -> Block<CurrentNetwork> {
+    samples().0.clone()
 }
 
 /// Samples an execution transaction with a public fee and an ID of its own.
@@ -77,7 +82,7 @@ pub(crate) fn sample_genesis_block(rng: &mut TestRng) -> Block<CurrentNetwork> {
 /// fee proof is not made for that commitment and does not verify, so this is only for tests in which
 /// nothing verifies the transaction.
 pub(crate) fn sample_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
-    let Transaction::Execute(_, _, execution, Some(fee)) = &samples(rng).1 else {
+    let Transaction::Execute(_, _, execution, Some(fee)) = &samples().1 else {
         unreachable!("the sample is an execution with a fee")
     };
 

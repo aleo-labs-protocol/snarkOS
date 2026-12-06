@@ -50,6 +50,10 @@ const STACK_SIZE: usize = 8 * 1024 * 1024;
 /// runs that schedule only.
 const REPLAY_FILE: &str = "SHUTTLE_REPLAY_FILE";
 
+/// The environment variable from which shuttle takes the seed of its schedulers. A failure of the
+/// random scheduler prints the seed that repeats it.
+const RANDOM_SEED: &str = "SHUTTLE_RANDOM_SEED";
+
 /// The environment variable that holds the seed of the inputs of the tests; see [`input_seed`].
 /// `TestRng::default()` of snarkVM reads the same variable.
 const INPUT_SEED: &str = "TEST_SEED";
@@ -113,7 +117,7 @@ impl Drop for ReplayHint {
 /// To replay it, save the schedule in a file, put the absolute path of the file in
 /// `SHUTTLE_REPLAY_FILE` and the seed in `TEST_SEED`, and run that test only. If the failure
 /// prints two schedules, the last one is the full one. The random scheduler also prints its seed,
-/// which `SHUTTLE_RANDOM_SEED` takes.
+/// which `SHUTTLE_RANDOM_SEED` takes. A run with that variable needs `TEST_SEED` too.
 ///
 /// Hazard: cargo runs a test in the directory of its package, so a relative path does not start
 /// at the directory in which cargo ran.
@@ -129,10 +133,12 @@ impl Drop for ReplayHint {
 /// the time from [`crate::time`], whose clock starts at the same time in each execution. Hazard:
 /// a replay does not repeat these:
 /// - The random numbers that the code under test takes from the OS, such as the nonce of a
-///   signature. The IDs of batches and certificates do not depend on them.
+///   signature, or the choice of the peers that a request goes to. The IDs of batches and
+///   certificates do not depend on them.
 /// - The order of a `HashMap` or `HashSet` of `std`.
 /// - The time that a test helper of snarkVM reads from the system, such as the timestamp of
-///   `sample_batch_certificate_for_round`.
+///   `sample_batch_certificate_for_round`. That time is also years after the one of the clock
+///   of [`crate::time`], and the BFT refuses a timestamp that far in the future.
 /// - A fixture of the `test_fixture` module, which is the one that a test process of the same
 ///   binary stored on the same machine.
 ///
@@ -160,11 +166,13 @@ pub fn check(iterations: usize, test: impl Fn() + Send + Sync + 'static) {
         (had_choice.load(Ordering::Relaxed), took_random_data.load(Ordering::Relaxed))
     };
 
+    let is_replay = std::env::var_os(REPLAY_FILE).is_some() || std::env::var_os(RANDOM_SEED).is_some();
+    assert!(
+        !is_replay || std::env::var_os(INPUT_SEED).is_some(),
+        "a replay needs the inputs of the failure: put the seed that the failure printed in {INPUT_SEED}"
+    );
+
     if let Ok(path) = std::env::var(REPLAY_FILE) {
-        assert!(
-            std::env::var_os(INPUT_SEED).is_some(),
-            "a replay needs the inputs of the failure: put the seed that the failure printed in {INPUT_SEED}"
-        );
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("could not read the schedule in '{path}' (give an absolute path): {error}"));
         // Shuttle prints the schedule between two lines that hold a quotation mark.

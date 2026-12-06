@@ -2439,27 +2439,62 @@ mod tests {
         (accounts, Committee::<CurrentNetwork>::new(1, members).unwrap())
     }
 
-    // Returns a primary and a list of accounts in the configured committee.
-    /// Returns the directory that holds the node data directories of the tests.
+    /// The start of the name of each node data directory of a test. The ID of the process follows it.
+    const NODE_DATA_PREFIX: &str = "snarkos-primary-test-";
+
+    /// The memory file system of the machine.
+    #[cfg(shuttle)]
+    const MEMORY_DIR: &str = "/dev/shm";
+
+    /// Returns a fresh, existing node data directory, so that proposal cache stores succeed.
     ///
     /// Hazard: a store of the proposal cache syncs its file and its directory. On a disk, the
     /// syncs take most of the time of an execution of a shuttle test. A `--cfg shuttle` build thus
-    /// uses the memory file system, if the machine has one.
-    fn test_temp_dir() -> std::path::PathBuf {
-        #[cfg(shuttle)]
-        if std::path::Path::new("/dev/shm").is_dir() {
-            return "/dev/shm".into();
-        }
-        std::env::temp_dir()
-    }
-
-    /// Returns a fresh, existing node data directory, so that proposal cache stores succeed.
+    /// uses the memory file system, if the machine has one that the test can write to.
     fn test_node_data_dir() -> NodeDataDir {
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = test_temp_dir().join(format!("snarkos-primary-test-{}-{id}", std::process::id()));
+        let name = format!("{NODE_DATA_PREFIX}{}-{id}", std::process::id());
+
+        #[cfg(shuttle)]
+        {
+            static REMOVE_OLD: std::sync::Once = std::sync::Once::new();
+            REMOVE_OLD.call_once(remove_node_data_of_ended_processes);
+
+            let dir = std::path::Path::new(MEMORY_DIR).join(&name);
+            if std::fs::create_dir_all(&dir).is_ok() {
+                return NodeDataDir::new(dir);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&dir).unwrap();
         NodeDataDir::new(dir)
+    }
+
+    /// Removes the node data directories that test processes left in the memory file system.
+    ///
+    /// Hazard: an execution that fails does not remove its directory, and neither does a process
+    /// that is killed. Nothing else clears the memory file system before the machine restarts.
+    #[cfg(shuttle)]
+    fn remove_node_data_of_ended_processes() {
+        // Without the list of the processes, each process looks ended.
+        if !std::path::Path::new("/proc/self").exists() {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(MEMORY_DIR) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let process_id = name.to_str().and_then(|name| name.strip_prefix(NODE_DATA_PREFIX)?.split('-').next());
+            let Some(process_id) = process_id.filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+            else {
+                continue;
+            };
+            if !std::path::Path::new("/proc").join(process_id).exists() {
+                // Another test process can remove the same directory.
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
     }
 
     fn primary_with_committee(
@@ -4855,7 +4890,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         let ledger = runtime.block_on(async {
-            let genesis = sample_genesis_block(rng);
+            let genesis = sample_genesis_block();
             let ledger = Arc::new(CoreLedgerService::new(
                 spawn_blocking!(CurrentLedger::load(genesis, StorageMode::new_test(None))).unwrap(),
                 SimpleStoppable::new(),
@@ -4990,7 +5025,8 @@ mod tests {
         /// Removes the node data directory of the primary. Hazard: each execution of a test
         /// makes a primary with a directory of its own.
         fn remove_node_data_dir(primary: &Primary<CurrentNetwork>) {
-            std::fs::remove_dir_all(primary.node_data_dir.path()).unwrap();
+            // The machine can clear its memory file system during a test.
+            let _ = std::fs::remove_dir_all(primary.node_data_dir.path());
         }
 
         /// Returns the certificate of each peer of the primary for round 1, with no transmissions.
