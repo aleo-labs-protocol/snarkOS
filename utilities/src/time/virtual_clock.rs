@@ -64,8 +64,9 @@ const MAX_TIME: Duration = Duration::from_secs(60 * 60);
 /// 2026-01-01 00:00:00 UTC. The timestamps of a test are thus the same in each run of it, and so
 /// are the IDs that depend on them.
 ///
-/// Hazard: the time of the system is years after this one. The BFT refuses a batch or a
-/// certificate whose timestamp a test helper read from the system: it is too far in the future.
+/// Hazard: the time of the system is later than this one, by more than the BFT accepts. The BFT
+/// refuses a batch or a certificate whose timestamp a test helper read from the system: it is
+/// too far in the future.
 const START: Duration = Duration::from_secs(1_767_225_600);
 
 /// The label of the clock task of an execution, which [`IdleClock`] holds back.

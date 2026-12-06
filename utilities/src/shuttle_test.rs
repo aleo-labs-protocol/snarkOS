@@ -137,8 +137,9 @@ impl Drop for ReplayHint {
 ///   certificates do not depend on them.
 /// - The order of a `HashMap` or `HashSet` of `std`.
 /// - The time that a test helper of snarkVM reads from the system, such as the timestamp of
-///   `sample_batch_certificate_for_round`. That time is also years after the one of the clock
-///   of [`crate::time`], and the BFT refuses a timestamp that far in the future.
+///   `sample_batch_certificate_for_round`. That time is also later than the one of the clock
+///   of [`crate::time`], by more than the BFT accepts: it refuses the timestamp as too far in
+///   the future.
 /// - A fixture of the `test_fixture` module, which is the one that a test process of the same
 ///   binary stored on the same machine.
 ///

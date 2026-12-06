@@ -47,7 +47,7 @@ pub(crate) fn test_rng() -> TestRng {
 ///
 /// Hazard: only the process that finds no stored fixture builds one. A build that took its random
 /// numbers from the generator of a test would leave that generator at another place than in the
-/// processes that load the fixture.
+/// processes that load the fixture. `TestRng::default()` would also print a second seed there.
 fn samples() -> &'static (Block<CurrentNetwork>, Transaction<CurrentNetwork>) {
     static SAMPLES: OnceLock<(Block<CurrentNetwork>, Transaction<CurrentNetwork>)> = OnceLock::new();
     SAMPLES.get_or_init(|| {
@@ -61,7 +61,7 @@ fn samples() -> &'static (Block<CurrentNetwork>, Transaction<CurrentNetwork>) {
             },
             |mut bytes| Some((Block::read_le(&mut bytes).ok()?, Transaction::read_le(&mut bytes).ok()?)),
             || {
-                let rng = &mut test_rng();
+                let rng = &mut TestRng::from_seed(0);
                 (
                     test_helpers::sample_genesis_block(rng),
                     test_helpers::sample_execution_transaction_with_fee(false, rng, 0),
