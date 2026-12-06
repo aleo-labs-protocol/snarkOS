@@ -4947,7 +4947,7 @@ mod tests {
         use snarkos_utilities::{
             shuttle::future::block_on,
             shuttle_test::{assert_occurred, check, check_async, input_seed},
-            time::{Instant, sleep},
+            time::{Instant, num_timers_at, sleep},
         };
 
         use rand::SeedableRng;
@@ -5056,14 +5056,31 @@ mod tests {
                 .collect()
         }
 
+        /// The numbers of the executions of [`peers_answer_the_proposal`] that had each result.
+        struct Results {
+            /// The primary certified its batch of round 1.
+            num_certified: usize,
+            /// The batch of round 1 expired.
+            num_expired: usize,
+            /// The proposal task sent the batch of round 1 again before the certificates of the
+            /// peers arrived.
+            num_resent_first: usize,
+            /// The certificates of the peers arrived first.
+            num_certificates_first: usize,
+        }
+
         /// Runs a primary with its handlers from round 1, with one solution in its worker. Its
         /// peers answer the batch that it proposes: their signatures for the batch arrive
         /// `signature_delay` after the proposal, and their certificates of round 1 arrive
         /// `certificate_delay` after it. The certificates of the peers end round 1.
         ///
-        /// Checks the primary once it is at rest, and returns the number of executions in which it
-        /// certified its batch of round 1, and the number of those in which the batch expired.
-        fn peers_answer_the_proposal(signature_delay: Duration, certificate_delay: Duration) -> (usize, usize) {
+        /// If the later answer has a delay, it must come at the instant of a timer of the primary:
+        /// the test asserts that a timer that is not its own waits for that instant. It does not
+        /// show which timer that is.
+        ///
+        /// Checks the primary once it is at rest, and returns the numbers of the executions that
+        /// had each result.
+        fn peers_answer_the_proposal(signature_delay: Duration, certificate_delay: Duration) -> Results {
             /// The time that the primary has to propose its batch of round 2, after the last event.
             /// The timers of the primary end at multiples of the batch delays, and the last
             /// millisecond puts the checks after them.
@@ -5079,14 +5096,14 @@ mod tests {
 
             let peer_certificates = sample_peer_certificates(&accounts, &committee, &mut rng);
 
-            let num_certified = Arc::new(AtomicUsize::new(0));
-            let num_expired = Arc::new(AtomicUsize::new(0));
-            let (num_certified_, num_expired_) = (num_certified.clone(), num_expired.clone());
+            // In the order of the fields of `Results`.
+            let counts: Arc<[AtomicUsize; 4]> = Default::default();
+            let counts_ = counts.clone();
 
             check_async(ITERATIONS, move || {
                 let (accounts, committee, solution) = (accounts.clone(), committee.clone(), solution.clone());
                 let peer_certificates = peer_certificates.clone();
-                let (num_certified, num_expired) = (num_certified_.clone(), num_expired_.clone());
+                let counts = counts_.clone();
                 // The nonces of the signatures of the peers. A `TestRng` prints a line when it drops.
                 let mut rng = ChaChaRng::seed_from_u64(input_seed());
                 async move {
@@ -5122,13 +5139,26 @@ mod tests {
                     };
                     let certificates_arrive = {
                         let sender = sender.tx_batch_certified.clone();
+                        // The proposal task cancels this token when it sends the batch again.
+                        let resend_token = primary.resend_token.lock().clone();
+                        let counts = counts.clone();
                         tokio::spawn(async move {
                             sleep(certificate_delay).await;
+                            counts[if resend_token.is_cancelled() { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
                             for (peer_ip, certificate) in peer_certificates {
                                 sender.send((peer_ip, Data::Object(certificate))).await.unwrap();
                             }
                         })
                     };
+                    let last_delay = signature_delay.max(certificate_delay);
+                    if !last_delay.is_zero() {
+                        // One millisecond before the last answer, every task waits.
+                        sleep(last_delay - Duration::from_millis(1)).await;
+                        let delays = [signature_delay, certificate_delay];
+                        let num_own_timers = delays.iter().filter(|delay| **delay == last_delay).count();
+                        let num_timers = num_timers_at(Instant::now() + Duration::from_millis(1));
+                        assert!(num_timers > num_own_timers, "no timer of the primary ends with the last answer");
+                    }
                     signatures_arrive.await.unwrap();
                     certificates_arrive.await.unwrap();
                     sleep(TIME_TO_REST).await;
@@ -5154,14 +5184,14 @@ mod tests {
                                 assert_eq!(certificate.batch_id(), batch_id);
                                 assert!(proposal.batch_header().previous_certificate_ids().contains(&certificate.id()));
                                 assert_eq!((is_stored, is_proposed, is_ready), (true, false, false));
-                                num_certified.fetch_add(1, Ordering::Relaxed);
+                                counts[0].fetch_add(1, Ordering::Relaxed);
                             }
                             // The batch of round 2 has the solution, unless the primary built it
                             // before the expired batch gave the solution back to the worker.
                             None => {
                                 assert!(!is_stored);
                                 assert_ne!(is_proposed, is_ready);
-                                num_expired.fetch_add(1, Ordering::Relaxed);
+                                counts[1].fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     }
@@ -5172,7 +5202,9 @@ mod tests {
                 }
             });
 
-            (num_certified.load(Ordering::Relaxed), num_expired.load(Ordering::Relaxed))
+            let [num_certified, num_expired, num_resent_first, num_certificates_first] =
+                [0, 1, 2, 3].map(|i| counts[i].load(Ordering::Relaxed));
+            Results { num_certified, num_expired, num_resent_first, num_certificates_first }
         }
 
         /// The signatures and the certificates of the peers arrive as soon as the primary
@@ -5180,38 +5212,50 @@ mod tests {
         /// reach the quorum.
         #[test]
         fn peers_answer_with_the_proposal() {
-            let (num_certified, num_expired) = peers_answer_the_proposal(Duration::ZERO, Duration::ZERO);
-            assert_occurred(num_certified, "the signatures never came first");
-            assert_occurred(num_expired, "the certificates never came first");
+            let results = peers_answer_the_proposal(Duration::ZERO, Duration::ZERO);
+            assert_occurred(results.num_certified, "the signatures never came first");
+            assert_occurred(results.num_expired, "the certificates never came first");
         }
 
         /// The signatures and the certificates of the peers arrive at the instant at which the
         /// timer of the round-increment task ends.
+        ///
+        /// The test shows that a timer of the primary ends at that instant, and that the two
+        /// answers come in both orders. It does not show the order of the timer and the answers:
+        /// the end of that timer changes nothing that a test can read.
         #[test]
         fn peers_answer_at_the_round_timer() {
             // The proposal task proposes `MIN_BATCH_DELAY` after the start of the round.
             let delay = MAX_BATCH_DELAY - MIN_BATCH_DELAY;
-            let (num_certified, num_expired) = peers_answer_the_proposal(delay, delay);
-            assert_occurred(num_certified, "the signatures never came first");
-            assert_occurred(num_expired, "the certificates never came first");
+            let results = peers_answer_the_proposal(delay, delay);
+            assert_occurred(results.num_certified, "the signatures never came first");
+            assert_occurred(results.num_expired, "the certificates never came first");
         }
 
         /// The signatures and the certificates of the peers arrive at the instant at which the
-        /// proposal task sends the batch again.
+        /// proposal task sends the batch again. The task sends it before the certificates arrive,
+        /// or the certificates arrive first.
         #[test]
         fn peers_answer_at_the_rebroadcast() {
-            let (num_certified, num_expired) = peers_answer_the_proposal(MAX_BATCH_DELAY, MAX_BATCH_DELAY);
-            assert_occurred(num_certified, "the signatures never came first");
-            assert_occurred(num_expired, "the certificates never came first");
+            let results = peers_answer_the_proposal(MAX_BATCH_DELAY, MAX_BATCH_DELAY);
+            assert_occurred(results.num_certified, "the signatures never came first");
+            assert_occurred(results.num_expired, "the certificates never came first");
+            // Both orders must occur, or the answers are not at the instant of the rebroadcast.
+            assert_occurred(results.num_resent_first, "the rebroadcast never came before the certificates");
+            assert_occurred(results.num_certificates_first, "the certificates never came before the rebroadcast");
         }
 
         /// The primary has certified its batch. The certificates of the peers arrive at the
         /// instant at which the proposal task tries to send the batch again.
+        ///
+        /// The test shows that a timer of the primary ends at that instant. It does not show the
+        /// order of the timer and the certificates: the proposal task has nothing to send, so
+        /// the end of its timer changes nothing that a test can read.
         #[test]
         fn certificates_arrive_at_the_rebroadcast() {
-            let (num_certified, num_expired) = peers_answer_the_proposal(Duration::ZERO, MAX_BATCH_DELAY);
-            assert!(num_certified > 0);
-            assert_eq!(num_expired, 0);
+            let results = peers_answer_the_proposal(Duration::ZERO, MAX_BATCH_DELAY);
+            assert!(results.num_certified > 0);
+            assert_eq!(results.num_expired, 0);
         }
 
         /// The certificates of the peers end round 1 at the instant at which the primary proposes
