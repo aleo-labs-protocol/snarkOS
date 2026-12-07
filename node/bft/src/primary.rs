@@ -2157,6 +2157,13 @@ impl<N: Network> Primary<N> {
             missing_previous_certificates_handle,
         ).with_context(|| format!("Failed to fetch missing transmissions and previous certificates for round {batch_round} from '{peer_ip}"))?;
 
+        // Hazard: the order of the set differs from one process to the next. Without this sort, the
+        // failure of a shuttle test that reaches the loop below has no replay.
+        let previous_certificate_ids = batch_header.previous_certificate_ids();
+        let mut missing_previous_certificates: Vec<_> = missing_previous_certificates.into_iter().collect();
+        missing_previous_certificates
+            .sort_unstable_by_key(|certificate| previous_certificate_ids.get_index_of(&certificate.id()));
+
         // Iterate through the missing previous certificates sequentially.
         // This is done sequentially to avoid requesting a large number of certificates from peers all at once.
         // TODO (raychu86): Optimize this by parallelizing requests, but avoiding duplicated requests since certificates are likely shared across batches.
