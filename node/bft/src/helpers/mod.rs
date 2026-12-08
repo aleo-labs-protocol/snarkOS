@@ -46,6 +46,9 @@ pub use storage::*;
 pub mod sync_skips;
 pub use sync_skips::*;
 
+pub(crate) mod tasks;
+pub(crate) use tasks::*;
+
 #[cfg(feature = "metrics")]
 pub mod telemetry;
 #[cfg(feature = "metrics")]
