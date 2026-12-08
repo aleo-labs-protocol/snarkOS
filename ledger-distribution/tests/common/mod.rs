@@ -179,6 +179,22 @@ pub struct S3Faults {
     pub fail_get_of: Mutex<Option<String>>,
     /// Refuses to delete a chunk's files.
     pub fail_chunk_deletes: AtomicBool,
+    /// The writes and deletes that the server admitted, in order, such as `PUT v0/latest.json`.
+    pub writes: Mutex<Vec<String>>,
+    /// Refuses every write and delete once `writes` holds this many.
+    pub max_writes: Mutex<Option<usize>>,
+}
+
+impl S3Faults {
+    /// Records a write or delete, or refuses it if `max_writes` is reached.
+    fn admit_write(&self, write: String) -> S3Result<()> {
+        let mut writes = self.writes.lock().unwrap();
+        if self.max_writes.lock().unwrap().is_some_and(|max_writes| writes.len() >= max_writes) {
+            return Err(s3_error!(AccessDenied, "Refused by the test"));
+        }
+        writes.push(write);
+        Ok(())
+    }
 }
 
 /// Admits signed requests, and unsigned requests that only read an object, as a bucket whose
@@ -197,6 +213,11 @@ impl S3Access for PublicRead {
         {
             return Err(s3_error!(AccessDenied, "Refused by the test"));
         }
+        if let S3Path::Object { key, .. } = cx.s3_path()
+            && op == "PutObject"
+        {
+            self.faults.admit_write(format!("PUT {key}"))?;
+        }
         if cx.credentials().is_some() || matches!(op, "GetObject" | "HeadObject") {
             Ok(())
         } else {
@@ -210,7 +231,7 @@ impl S3Access for PublicRead {
         if deletes_chunk_file && self.faults.fail_chunk_deletes.load(Ordering::Relaxed) {
             return Err(s3_error!(AccessDenied, "Refused by the test"));
         }
-        Ok(())
+        req.input.delete.objects.iter().try_for_each(|object| self.faults.admit_write(format!("DELETE {}", object.key)))
     }
 }
 
@@ -242,6 +263,16 @@ pub async fn object_paths(bucket: &Bucket) -> Vec<String> {
     let mut paths: Vec<_> = bucket.list_files().await.unwrap().into_iter().map(|file| file.file_path).collect();
     paths.sort();
     paths
+}
+
+/// Returns the paths and contents of the objects in the bucket, sorted by path.
+pub async fn objects(bucket: &Bucket) -> Vec<(String, Vec<u8>)> {
+    let mut objects = Vec::new();
+    for path in object_paths(bucket).await {
+        let contents = bucket.get(&path).await.unwrap();
+        objects.push((path, contents));
+    }
+    objects
 }
 
 /// Returns an S3 bucket named `name` on the server at `s3_url`, which stores its buckets under
