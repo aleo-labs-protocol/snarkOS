@@ -2443,7 +2443,7 @@ mod tests {
     const NODE_DATA_PREFIX: &str = "snarkos-primary-test-";
 
     /// The memory file system of the machine.
-    #[cfg(shuttle)]
+    #[cfg(all(shuttle, unix))]
     const MEMORY_DIR: &str = "/dev/shm";
 
     /// Returns a fresh, existing node data directory, so that proposal cache stores succeed.
@@ -2462,7 +2462,7 @@ mod tests {
         #[cfg(unix)]
         builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
 
-        #[cfg(shuttle)]
+        #[cfg(all(shuttle, unix))]
         {
             static REMOVE_OLD: std::sync::Once = std::sync::Once::new();
             REMOVE_OLD.call_once(remove_node_data_of_ended_processes);
@@ -2475,18 +2475,26 @@ mod tests {
         NodeDataDir::new(builder.tempdir().unwrap().keep())
     }
 
-    /// Removes the node data directories that test processes left in the memory file system.
+    /// Removes the node data directories that test processes of this user left in the memory file
+    /// system.
     ///
     /// Hazard: an execution that fails does not remove its directory, and neither does a process
     /// that is killed. Nothing else clears the memory file system before the machine restarts.
-    #[cfg(shuttle)]
+    ///
+    /// Hazard: each user of the machine can make a directory with such a name. A removal of the
+    /// directory of another user goes through files that this user did not make.
+    #[cfg(all(shuttle, unix))]
     fn remove_node_data_of_ended_processes() {
+        use std::os::unix::fs::MetadataExt;
+
         // Without the list of the processes, each process looks ended.
-        if !std::path::Path::new("/proc/self").exists() {
-            return;
-        }
+        let Ok(user_id) = std::fs::metadata("/proc/self").map(|metadata| metadata.uid()) else { return };
         let Ok(entries) = std::fs::read_dir(MEMORY_DIR) else { return };
         for entry in entries.flatten() {
+            // The metadata is that of a link, and not of the directory that the link gives.
+            if !entry.metadata().is_ok_and(|metadata| metadata.is_dir() && metadata.uid() == user_id) {
+                continue;
+            }
             let name = entry.file_name();
             let process_id = name.to_str().and_then(|name| name.strip_prefix(NODE_DATA_PREFIX)?.split('-').next());
             let Some(process_id) = process_id.filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
