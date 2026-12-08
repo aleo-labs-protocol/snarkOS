@@ -720,8 +720,8 @@ impl<N: Network> Worker<N> {
     }
 
     /// Spawns a short-lived task with the given future. It is not tracked in `handles`, which is never
-    /// pruned; instead it ends at its next await once the worker shuts down. As with a bare spawn, a
-    /// panic in it is not reported.
+    /// pruned; instead, once the worker shuts down, it stops at its first await that is not ready, or
+    /// never runs if it is spawned after that. As with a bare spawn, a panic in it is not reported.
     fn spawn_until_shutdown<T: Future<Output = ()> + Send + 'static>(&self, future: T) {
         spawn_until_cancelled(&self.shutdown, future);
     }

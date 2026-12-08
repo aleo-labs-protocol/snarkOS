@@ -203,8 +203,8 @@ pub struct Primary<N: Network> {
 
     /// The handles for all background tasks spawned by this primary.
     handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
-    /// Cancelled first on shutdown; every task of `spawn` ends at its next await once it is, including
-    /// one that a message handler spawns while `shut_down` runs.
+    /// Cancelled first on shutdown. Every task of `spawn` then stops at its first await that is not
+    /// ready, and a task that a message handler spawns after the cancel never runs.
     shutdown: CancellationToken,
 
     /// The node configuration directory.
@@ -2386,9 +2386,10 @@ impl<N: Network> Primary<N> {
             return;
         }
         info!("Shutting down the primary...");
-        // End the tasks at their next await, including those that message handlers spawn while this
-        // runs. A batch signature that `process_batch_propose_from_peer` records in the proposal cache
-        // from here on is not sent; the record still keeps this node from signing that round again.
+        // Stop the tasks: each stops at its first await that is not ready, and one that a message
+        // handler spawns from here on never runs. A batch signature that
+        // `process_batch_propose_from_peer` records in the proposal cache from here on is not sent; the
+        // record still keeps this node from signing that round again.
         self.shutdown.cancel();
         // Remove the callback.
         self.primary_callback.clear();

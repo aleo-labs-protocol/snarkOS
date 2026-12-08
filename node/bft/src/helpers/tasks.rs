@@ -18,6 +18,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 /// Spawns a task that runs the given future until it completes or `token` is cancelled.
+///
+/// Once `token` is cancelled, the task stops at its first await that is not ready. A task spawned
+/// after the cancel never runs.
 pub fn spawn_until_cancelled<T: Future<Output = ()> + Send + 'static>(
     token: &CancellationToken,
     future: T,
