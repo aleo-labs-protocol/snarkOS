@@ -21,7 +21,7 @@ use snarkos_node_sync::BftSyncMode;
 use snarkvm::{
     ledger::{
         puzzle::Solution,
-        store::{aleo_ledger_dir, min_authority_retention_blocks, oldest_retained_authority_height},
+        store::{min_authority_retention_blocks, oldest_retained_authority_height},
     },
     prelude::{
         Address,
@@ -49,7 +49,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_with::skip_serializing_none;
-use std::{collections::HashMap, fs, str::FromStr};
+use std::{collections::HashMap, str::FromStr};
 
 use rayon::prelude::*;
 use version::VersionInfo;
@@ -2023,28 +2023,14 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// POST /{network}/db_backup?path=new_fs_path
     pub(crate) async fn db_backup(
         State(rest): State<Self>,
-        backup_path: Query<BackupPath>,
+        Query(BackupPath { path }): Query<BackupPath>,
     ) -> Result<ErasedJson, RestError> {
         // Create a checkpoint at the given location.
-        let mut backup_path = backup_path.path.clone();
-        rest.ledger.backup_database(&backup_path)?;
+        tokio::task::spawn_blocking(move || checkpoint_ledger(&rest.ledger, &path))
+            .await
+            .map_err(|e| RestError::internal_server_error(anyhow!("tokio error: {e}")))??;
 
-        // Dump the block tree.
-        let ret = ErasedJson::new(());
-        if let Err(e) = rest.ledger.cache_block_tree() {
-            warn!("Couldn't cache the block tree for a ledger checkpoint: {e}");
-            return Ok(ret);
-        }
-
-        // Copy the block tree file to the new checkpoint.
-        let mut block_tree_path = aleo_ledger_dir(N::ID, rest.ledger.vm().block_store().storage_mode());
-        block_tree_path.push("block_tree");
-        backup_path.push("block_tree");
-        if let Err(e) = fs::copy(block_tree_path, backup_path) {
-            warn!("Couldn't copy the block tree file to a ledger checkpoint: {e}");
-        }
-
-        Ok(ret)
+        Ok(ErasedJson::new(()))
     }
 
     /// GET /<network>/solution/limits/{prover_address}
