@@ -2451,25 +2451,28 @@ mod tests {
     /// Hazard: a store of the proposal cache syncs its file and its directory. On a disk, the
     /// syncs take most of the time of an execution of a shuttle test. A `--cfg shuttle` build thus
     /// uses the memory file system, if the machine has one that the test can write to.
+    ///
+    /// Hazard: each user of the machine can write to the parent directory. With a name that another
+    /// user can know, that user can make the directory first, and put a link in the place of the
+    /// proposal cache file. The name thus has a random end, and only the owner can use the directory.
     fn test_node_data_dir() -> NodeDataDir {
-        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let name = format!("{NODE_DATA_PREFIX}{}-{id}", std::process::id());
+        let prefix = format!("{NODE_DATA_PREFIX}{}-", std::process::id());
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(&prefix);
+        #[cfg(unix)]
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
 
         #[cfg(shuttle)]
         {
             static REMOVE_OLD: std::sync::Once = std::sync::Once::new();
             REMOVE_OLD.call_once(remove_node_data_of_ended_processes);
 
-            let dir = std::path::Path::new(MEMORY_DIR).join(&name);
-            if std::fs::create_dir_all(&dir).is_ok() {
-                return NodeDataDir::new(dir);
+            if let Ok(dir) = builder.tempdir_in(MEMORY_DIR) {
+                return NodeDataDir::new(dir.keep());
             }
         }
 
-        let dir = std::env::temp_dir().join(name);
-        std::fs::create_dir_all(&dir).unwrap();
-        NodeDataDir::new(dir)
+        NodeDataDir::new(builder.tempdir().unwrap().keep())
     }
 
     /// Removes the node data directories that test processes left in the memory file system.
