@@ -281,6 +281,10 @@ impl Visitor<'_> for RawBytesVisitor {
     }
 }
 
+/// The deepest nesting a handshake map is read to, values under unknown keys included. The peer has
+/// not proven its identity when the map is read, so this is far below the default of `ciborium`.
+const CBOR_RECURSION_LIMIT: usize = 16;
+
 /// A CBOR map, preceded by the sender's event version as a raw little-endian `u32`.
 struct Versioned<T>(u32, T);
 
@@ -295,7 +299,8 @@ impl<T: DeserializeOwned> FromBytes for Versioned<T> {
     /// Reads the version and the map, and rejects any bytes after the map.
     fn read_le<R: Read>(mut reader: R) -> IoResult<Self> {
         let version = u32::read_le(&mut reader)?;
-        let map = ciborium::from_reader(&mut reader).map_err(io_error)?;
+        let map =
+            ciborium::de::from_reader_with_recursion_limit(&mut reader, CBOR_RECURSION_LIMIT).map_err(io_error)?;
         if reader.read(&mut [0u8])? != 0 {
             return Err(io_error("bytes left over after the CBOR map"));
         }
@@ -1055,7 +1060,7 @@ pub mod prop_tests {
                 Address::<CurrentNetwork>::from_str("aleo1qy4qufq03wcph05fdf5aj09ez67vcmmlrzqf0zza352qwaq43gyqt3wdf6")
                     .unwrap();
             let info = PeerInfo {
-                version: 14,
+                version: HandshakeTrailer::CBOR_VERSION,
                 listener_port: 4130,
                 address,
                 restrictions_id: Field::from_u64(7),
@@ -1070,7 +1075,7 @@ pub mod prop_tests {
             restrictions_id[0] = 7;
             let expected = [
                 // The version, ahead of the map.
-                &14u32.to_le_bytes()[..],
+                &HandshakeTrailer::CBOR_VERSION.to_le_bytes()[..],
                 // A map of 7 entries.
                 &[0xa7],
                 // "port": 4130, as a 2-byte unsigned integer.
@@ -1140,6 +1145,25 @@ pub mod prop_tests {
 
             let decoded = decode_initiator_info(CBOR_RECEIVER, peer_addr(), &join_cbor(version, map)).unwrap();
             assert_eq!((decoded.info, decoded.trailer), (info, HandshakeTrailer::new(schedule, genesis_hash)));
+        }
+
+        #[proptest]
+        fn a_value_nested_past_the_recursion_limit_fails_the_map(
+            #[strategy(any_cbor_peer_info())] info: PeerInfo<CurrentNetwork>,
+            #[strategy(any_schedule())] schedule: ConsensusSchedule,
+            genesis_hash: [u8; 32],
+            #[strategy(any_raw_signature())] signature: Data<Signature<CurrentNetwork>>,
+        ) {
+            let bytes = encode_initiator_info(CBOR_RECEIVER, info, schedule, genesis_hash, signature).unwrap();
+            let (version, map) = split_cbor(&bytes);
+            let with_nesting = |depth: usize| {
+                let nested = (0..depth).fold(Value::Null, |value, _| Value::Array(vec![value]));
+                let mut map = map.clone();
+                map.push((Value::Text("later".into()), nested));
+                decode_initiator_info::<CurrentNetwork>(CBOR_RECEIVER, peer_addr(), &join_cbor(version, map))
+            };
+            assert!(with_nesting(CBOR_RECURSION_LIMIT / 2).is_ok());
+            assert!(with_nesting(CBOR_RECURSION_LIMIT).is_err());
         }
 
         #[proptest]
