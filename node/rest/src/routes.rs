@@ -14,11 +14,15 @@
 // limitations under the License.
 
 use super::*;
+use snarkos_node_consensus::TransactionAdmission;
 use snarkos_node_network::PeerPoolHandling;
 use snarkos_node_router::messages::UnconfirmedSolution;
 use snarkos_node_sync::BftSyncMode;
 use snarkvm::{
-    ledger::puzzle::Solution,
+    ledger::{
+        puzzle::Solution,
+        store::{aleo_ledger_dir, min_authority_retention_blocks, oldest_retained_authority_height},
+    },
     prelude::{
         Address,
         ConsensusVersion,
@@ -32,14 +36,14 @@ use snarkvm::{
         block::Transaction,
     },
     synthesizer::{
+        process::aleo_protocol_controls::is_built_in_program,
         program::{FinalizeGlobalState, StackTrait},
         vm::{History, MappingName},
     },
 };
 
-use axum::{Json, extract::rejection::JsonRejection};
+use axum::{Json, extract::rejection::JsonRejection, response::IntoResponse};
 
-use aleo_std::aleo_ledger_dir;
 use anyhow::{Context, anyhow};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -47,11 +51,12 @@ use serde_json::json;
 use serde_with::skip_serializing_none;
 use std::{collections::HashMap, fs, str::FromStr};
 
-#[cfg(not(feature = "serial"))]
 use rayon::prelude::*;
 use version::VersionInfo;
 
 const MAX_KEYS_PER_REQUEST: usize = 1 << 7;
+/// The most keys that one page of a mapping's history visits.
+const MAX_HISTORY_PAGE_KEYS: usize = 1 << 10;
 type HistoricalMappingKey<N> = (ProgramID<N>, Identifier<N>, Plaintext<N>, u32);
 type HistoricalMappingRoute<N> = (ProgramID<N>, Identifier<N>, u32);
 type ViewFunctionRoute<N> = (ProgramID<N>, Identifier<N>, u32);
@@ -79,6 +84,23 @@ fn parse_historical_mapping_keys<N: Network>(keys: &[String]) -> Result<Vec<Plai
             })
         })
         .collect::<Result<Vec<_>, _>>()
+}
+
+/// Returns the number of keys that a mapping history page visits.
+fn history_page_limit(limits: &[String]) -> Result<usize, RestError> {
+    let limit = match limits {
+        [] => return Ok(MAX_HISTORY_PAGE_KEYS),
+        [limit] => limit,
+        _ => return Err(RestError::unprocessable_entity(anyhow!("More than one page limit provided"))),
+    };
+    // `usize::from_str` accepts a leading `+`.
+    let keys = if limit.bytes().all(|byte| byte.is_ascii_digit()) { limit.parse::<usize>().ok() } else { None };
+    match keys {
+        Some(keys) if (1..=MAX_HISTORY_PAGE_KEYS).contains(&keys) => Ok(keys),
+        _ => Err(RestError::unprocessable_entity(anyhow!(
+            "Invalid page limit (min: 1, max: {MAX_HISTORY_PAGE_KEYS}, got: {limit})"
+        ))),
+    }
 }
 
 /// Parses a list of strings into a `Vec<Value<N>>` for use as view function inputs.
@@ -109,6 +131,57 @@ fn map_missing_resource_error(err: anyhow::Error) -> RestError {
     });
 
     if is_missing_resource { RestError::not_found(err) } else { RestError::from(err) }
+}
+
+/// Whether the store has pruned a range of blocks, by its authority-pruning watermark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RangePruning {
+    /// The range reaches below the watermark `pruned_below`.
+    Pruned { pruned_below: u32 },
+    /// The range is retained.
+    Retained,
+    /// The watermark could not be read.
+    Unknown,
+}
+
+impl RangePruning {
+    /// Returns whether `start..end` is pruned, given the result of reading the watermark. A failure
+    /// to read it is logged.
+    fn of(start: u32, end: u32, pruned_below: Result<Option<u32>>) -> Self {
+        match pruned_below {
+            Ok(Some(pruned_below)) if range_reaches_below(start, end, pruned_below) => Self::Pruned { pruned_below },
+            Ok(_) => Self::Retained,
+            Err(error) => {
+                warn!("Failed to read the authority-pruning watermark - {error:#}");
+                Self::Unknown
+            }
+        }
+    }
+}
+
+/// Returns `true` if `start..end` reaches below `pruned_below`, the store's authority-pruning
+/// watermark. Genesis is never pruned.
+fn range_reaches_below(start: u32, end: u32, pruned_below: u32) -> bool {
+    let first_prunable = start.max(1);
+    end > first_prunable && first_prunable < pruned_below
+}
+
+/// Returns `true` if a store at `latest_height` may have pruned part of `start..end`. No store keeps
+/// fewer than snarkVM's `min_authority_retention_blocks`, so a range within that many recent blocks
+/// is retained without reading the watermark.
+fn range_may_be_pruned<N: Network>(start: u32, end: u32, latest_height: u32) -> bool {
+    let oldest_retained = oldest_retained_authority_height(latest_height, min_authority_retention_blocks::<N>());
+    range_reaches_below(start, end, oldest_retained)
+}
+
+/// Returns the `410 Gone` for a range from `start` that reaches below `pruned_below`, the store's
+/// authority-pruning watermark.
+fn pruned_error(start: u32, pruned_below: u32) -> RestError {
+    let height = start.max(1);
+    RestError::gone(anyhow!(
+        "the authority of block {height} has been pruned (earliest {pruned_below}); \
+        use /block/{height}/header, /block/{height}/transactions, or an archival node"
+    ))
 }
 
 /// Deserialize a CSV string into a vector of strings.
@@ -220,6 +293,62 @@ pub(crate) struct Metadata {
     all: Option<bool>,
 }
 
+/// The response header that says how a broadcast transaction was admitted.
+pub(crate) const ADMISSION: HeaderName = HeaderName::from_static("x-snarkos-admission");
+/// The transaction is now in this validator's memory pool.
+const ADMISSION_MEMPOOL: &str = "mempool";
+/// The transaction was already in this validator's memory pool, or on its way to a batch.
+const ADMISSION_ALREADY_QUEUED: &str = "already_queued";
+/// This client wrote the transaction to at least one peer.
+const ADMISSION_RELAYED: &str = "relayed";
+/// The transaction was already accepted in a block.
+const ADMISSION_IN_LEDGER: &str = "in_ledger";
+
+/// How long a submitter should wait after a full memory pool before retrying.
+const POOL_FULL_RETRY_AFTER: Duration = Duration::from_secs(5);
+
+/// How long `transaction_broadcast` waits for this node to learn a transaction's global state root
+/// before verifying it. A node one block behind typically receives the block within a few seconds.
+pub(crate) const STATE_ROOT_WAIT: Duration = Duration::from_secs(5);
+/// How often `transaction_broadcast` checks for the global state root while it waits.
+const STATE_ROOT_POLL: Duration = Duration::from_millis(250);
+
+/// How long a client waits for one peer's write of a submitted transaction to succeed.
+const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Returns `true` once one of the writes succeeds, or `false` if every write fails or `timeout` passes first.
+pub(crate) async fn any_write_succeeds(
+    writes: Vec<tokio::sync::oneshot::Receiver<std::io::Result<()>>>,
+    timeout: Duration,
+) -> bool {
+    let mut writes: tokio::task::JoinSet<_> = writes.into_iter().collect();
+    tokio::time::timeout(timeout, async move {
+        while let Some(result) = writes.join_next().await {
+            if matches!(result, Ok(Ok(Ok(())))) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// The success response of `transaction_broadcast`: the transaction ID as the body, and how it was
+/// admitted as the `x-snarkos-admission` header.
+pub(crate) struct BroadcastResponse<N: Network> {
+    status: StatusCode,
+    admission: &'static str,
+    transaction_id: N::TransactionID,
+}
+
+impl<N: Network> axum::response::IntoResponse for BroadcastResponse<N> {
+    fn into_response(self) -> axum::response::Response {
+        (self.status, [(ADMISSION, HeaderValue::from_static(self.admission))], ErasedJson::new(self.transaction_id))
+            .into_response()
+    }
+}
+
 /// The query object for `transaction_broadcast`.
 #[derive(Copy, Clone, Deserialize, Serialize)]
 pub(crate) struct CheckTransaction {
@@ -270,6 +399,28 @@ pub(crate) struct HistoricalKeys {
     keys: Vec<String>,
 }
 
+/// The query object for `get_program_history_batch`.
+#[derive(Deserialize)]
+pub(crate) struct ProgramHistoricalKeys {
+    #[serde(default)]
+    keys: Vec<String>,
+}
+
+/// The query object for `get_program_history_page`.
+///
+/// Each parameter is a list of strings, so that the handler sees a malformed or a repeated
+/// parameter and answers with `422`. A typed or a single-valued field would make the query
+/// extractor answer with `400` first.
+#[derive(Deserialize)]
+pub(crate) struct HistoricalPage {
+    /// The key to resume after, as the previous page returned it in `next`.
+    #[serde(default)]
+    after: Vec<String>,
+    /// The number of keys to visit.
+    #[serde(default)]
+    limit: Vec<String>,
+}
+
 /// The return value for a transaction metadata query.
 #[skip_serializing_none]
 #[derive(Serialize)]
@@ -277,6 +428,21 @@ pub(crate) struct TransactionWithMetadata<T: Serialize, N: Network> {
     transaction: T,
     block_hash: Option<N::BlockHash>,
     block_height: Option<u32>,
+}
+
+/// The return value for a `programs/summary` query.
+#[derive(Serialize)]
+struct ProgramsSummary {
+    height: u32,
+    programs: Vec<ProgramSummary>,
+}
+
+/// A deployed program, its latest edition, and that edition's amendment count.
+#[derive(Serialize)]
+struct ProgramSummary {
+    program_id: String,
+    edition: u16,
+    amendment_count: u64,
 }
 
 /// The return value for a `sync_status` query.
@@ -304,6 +470,12 @@ struct SyncStatus<'a> {
 }
 
 impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
+    /// Returns whether blocks `start..end` are pruned, by the store's authority-pruning watermark.
+    /// It reads storage.
+    fn range_pruning(&self, start: u32, end: u32) -> RangePruning {
+        RangePruning::of(start, end, self.ledger.vm().block_store().authority_pruned_below())
+    }
+
     /// GET /<network>/version
     pub(crate) async fn get_version() -> ErasedJson {
         ErasedJson::new(VersionInfo::get::<N>())
@@ -329,7 +501,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         let block = rest.ledger.latest_block();
         let hash = block.hash();
         // When present, this is 3x faster than serializing the block from the ledger.
-        rest.block_cache.lock().get_or_insert(hash, || ErasedJson::new(block)).clone()
+        rest.block_cache.lock().get_or_insert(hash, || (block.height(), ErasedJson::new(block))).1.clone()
     }
 
     /// GET /<network>/block/{height}
@@ -340,39 +512,60 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     ) -> Result<ErasedJson, RestError> {
         // Manually parse the height or the height of the hash, axum doesn't support different types
         // for the same path param.
-        let hash = if let Ok(height) = height_or_hash.parse::<u32>() {
-            rest.ledger
+        let (hash, height) = if let Ok(height) = height_or_hash.parse::<u32>() {
+            let hash = rest
+                .ledger
                 .get_hash(height)
                 .with_context(|| "Failed to get a block's hash")
-                .map_err(map_missing_resource_error)?
+                .map_err(map_missing_resource_error)?;
+            (hash, Some(height))
         } else if let Ok(hash) = height_or_hash.parse::<N::BlockHash>() {
-            hash
+            (hash, None)
         } else {
             return Err(RestError::bad_request(anyhow!("invalid input: neither a block height nor a block hash")));
         };
 
-        // Attempt to find a serialized block in the cache.
-        if let Some(json_block) = rest.block_cache.lock().get(&hash) {
-            return Ok(json_block.clone());
+        // Serve from the cache unless the block has been pruned since it was cached. A recent block
+        // is served without reading storage; for an older one, the watermark decides.
+        let cached = rest.block_cache.lock().get(&hash).cloned();
+        if let Some((height, json_block)) = cached {
+            let end = height.saturating_add(1);
+            if !range_may_be_pruned::<N>(height, end, rest.ledger.latest_height()) {
+                return Ok(json_block);
+            }
+            let rest = rest.clone();
+            let pruning = tokio::task::spawn_blocking(move || rest.range_pruning(height, end))
+                .await
+                .map_err(|e| RestError::internal_server_error(anyhow!("tokio error: {e}")))?;
+            match pruning {
+                RangePruning::Retained => return Ok(json_block),
+                RangePruning::Pruned { pruned_below } => return Err(pruned_error(height, pruned_below)),
+                // Read the block from storage instead.
+                RangePruning::Unknown => {}
+            }
         }
 
-        // Retrieve the block from the database.
-        let json_block = match tokio::task::spawn_blocking(move || match rest.ledger.try_get_block_by_hash(&hash) {
-            Ok(Some(block)) => Some(ErasedJson::new(block)),
-            Ok(None) => None,
-            Err(e) => {
-                error!("Couldn't find a block: {e}");
-                None
+        // Retrieve and serialize the block from the database. A block whose authority has been pruned
+        // fails to read and is reported as gone; a hash the node does not know is a 404.
+        tokio::task::spawn_blocking(move || {
+            let error = match rest.ledger.try_get_block_by_hash(&hash) {
+                Ok(Some(block)) => return Ok(ErasedJson::new(block)),
+                Ok(None) => return Err(RestError::not_found(anyhow!("Couldn't find block {height_or_hash}"))),
+                Err(error) => error,
+            };
+            if let Some(height) = height.or_else(|| rest.ledger.get_height(&hash).ok()) {
+                match rest.range_pruning(height, height.saturating_add(1)) {
+                    RangePruning::Pruned { pruned_below } => return Err(pruned_error(height, pruned_below)),
+                    // Without the watermark, a missing block cannot be told from a pruned one.
+                    RangePruning::Unknown => return Err(RestError::internal_server_error(error)),
+                    RangePruning::Retained => {}
+                }
             }
+            error!("Couldn't find a block: {error:#}");
+            Err(RestError::not_found(anyhow!("Couldn't find block {height_or_hash}")))
         })
         .await
-        {
-            Ok(Some(block)) => Ok(block),
-            Ok(None) => Err(RestError::not_found(anyhow!("Couldn't find block {height_or_hash}"))),
-            Err(e) => Err(RestError::internal_server_error(anyhow!("tokio error: {e}"))),
-        }?;
-
-        Ok(json_block)
+        .map_err(|e| RestError::internal_server_error(anyhow!("tokio error: {e}")))?
     }
 
     /// GET /<network>/blocks?start={start_height}&end={end_height}
@@ -380,19 +573,32 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     ///
     /// `start` is inclusive and `end` is exclusive. A height the node does not have is a 404. With
     /// `allow_partial=true`, a range that reaches past the tip is clamped to it instead, so the
-    /// array is shorter than the range, and empty when `start` is past the tip.
+    /// array is shorter than the range, and empty when `start` is past the tip. A range that reaches
+    /// below the store's authority-pruning watermark (genesis aside) is a 410 as a whole.
     pub(crate) async fn get_blocks(
         State(rest): State<Self>,
         Query(block_range): Query<BlockRange>,
     ) -> Result<ErasedJson, RestError> {
-        let (start_height, end_height) =
-            check_block_range(block_range, MAX_BLOCK_RANGE, "blocks", rest.ledger.latest_height())?;
+        let latest_height = rest.ledger.latest_height();
+        let (start_height, end_height) = check_block_range(block_range, MAX_BLOCK_RANGE, "blocks", latest_height)?;
 
         // Prepare a closure for the blocking work.
         let get_json_blocks = move || -> Result<ErasedJson, RestError> {
+            // A range that may reach below the watermark is checked before its blocks are assembled.
+            if range_may_be_pruned::<N>(start_height, end_height, latest_height)
+                && let RangePruning::Pruned { pruned_below } = rest.range_pruning(start_height, end_height)
+            {
+                return Err(pruned_error(start_height, pruned_below));
+            }
             let blocks = cfg_into_iter!(start_height..end_height)
-                .map(|height| rest.ledger.get_block(height).map_err(map_missing_resource_error))
-                .collect::<Result<Vec<_>, _>>()?;
+                .map(|height| rest.ledger.get_block(height))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| match rest.range_pruning(start_height, end_height) {
+                    RangePruning::Pruned { pruned_below } => pruned_error(start_height, pruned_below),
+                    RangePruning::Retained => map_missing_resource_error(err),
+                    // Without the watermark, a missing block cannot be told from a pruned one.
+                    RangePruning::Unknown => RestError::internal_server_error(err),
+                })?;
 
             Ok(ErasedJson::new(blocks))
         };
@@ -597,7 +803,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         }
     }
 
-    /// GET /<network>/sync/status
+    /// GET /<network>/sync/status (deprecated alias: /sync_status)
     pub(crate) async fn get_sync_status(State(rest): State<Self>) -> Result<ErasedJson, RestError> {
         // Get the CDN height (if we are syncing from a CDN)
         let (cdn_sync, cdn_height) = if let Some(cdn_sync) = &rest.cdn_sync {
@@ -811,16 +1017,20 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         Path(id): Path<ProgramID<N>>,
         metadata: Query<Metadata>,
     ) -> Result<ErasedJson, RestError> {
-        // Get the program from the ledger.
-        let program = rest
-            .ledger
-            .get_program(id)
-            .with_context(|| format!("Failed to find program `{id}`"))
-            .map_err(map_missing_resource_error)?;
+        // Get the program from the ledger, or the built-in program.
+        let program = match rest.ledger.get_program(id) {
+            Ok(program) => program,
+            Err(error) => match rest.built_in_program(&id) {
+                Some(program) => program,
+                None => {
+                    return Err(map_missing_resource_error(error.context(format!("Failed to find program `{id}`"))));
+                }
+            },
+        };
         // Check if metadata is requested and return the program with metadata if so.
         if metadata.metadata.unwrap_or(false) {
             // Get the edition of the program.
-            let edition = rest.ledger.get_latest_edition_for_program(&id)?;
+            let edition = rest.latest_edition_for_program(&id)?;
             return rest.return_program_with_metadata(program, edition);
         }
         // Return the program without metadata.
@@ -834,12 +1044,13 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         Path((id, edition)): Path<(ProgramID<N>, u16)>,
         metadata: Query<Metadata>,
     ) -> Result<ErasedJson, RestError> {
-        // Get the program from the ledger.
-        match rest
+        // Get the program from the ledger, or the built-in program, whose only edition is 0.
+        let program = rest
             .ledger
             .try_get_program_for_edition(&id, edition)
             .with_context(|| format!("Failed get program `{id}` for edition {edition}"))?
-        {
+            .or_else(|| if edition == 0 { rest.built_in_program(&id) } else { None });
+        match program {
             Some(program) => {
                 // Check if metadata is requested and return the program with metadata if so.
                 if metadata.metadata.unwrap_or(false) {
@@ -883,12 +1094,84 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         })))
     }
 
+    /// Returns a built-in program that the deployment store does not hold. `aleo_protocol_controls.aleo`
+    /// is loaded by every process but never deployed, so the ledger does not have it; `credits.aleo`
+    /// is in the store.
+    fn built_in_program(&self, id: &ProgramID<N>) -> Option<Program<N>> {
+        if !is_built_in_program(id) {
+            return None;
+        }
+        self.ledger.vm().process().get_stack(id).ok().map(|stack| stack.program().clone())
+    }
+
+    /// Returns the latest edition of a program: the ledger's, or 0 for a built-in program.
+    fn latest_edition_for_program(&self, id: &ProgramID<N>) -> Result<u16, RestError> {
+        match self.ledger.get_latest_edition_for_program(id) {
+            Ok(edition) => Ok(edition),
+            Err(_) if self.built_in_program(id).is_some() => Ok(0),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// GET /<network>/program/{programID}/latest_edition
     pub(crate) async fn get_latest_program_edition(
         State(rest): State<Self>,
         Path(id): Path<ProgramID<N>>,
     ) -> Result<ErasedJson, RestError> {
-        Ok(ErasedJson::new(rest.ledger.get_latest_edition_for_program(&id)?))
+        Ok(ErasedJson::new(rest.latest_edition_for_program(&id)?))
+    }
+
+    /// GET /<network>/programs/summary
+    ///
+    /// Returns the deployed programs with their latest edition and that edition's amendment count,
+    /// sorted by ID, and a `height`. The list may include programs deployed after `height`, and an
+    /// edition or amendment count may be newer than it was at `height`. A storage read error during
+    /// the scan can shorten the list, since snarkVM's map iterator stops silently on a decode error.
+    /// The response is built once per height and cached.
+    pub(crate) async fn get_programs_summary(State(rest): State<Self>) -> Result<Response, RestError> {
+        let body = rest.programs_summary_body().await?;
+        Ok(([(CONTENT_TYPE, "application/json")], body).into_response())
+    }
+
+    /// Returns a `programs/summary` JSON body at least as new as the height the request first saw.
+    pub(crate) async fn programs_summary_body(&self) -> Result<Bytes, RestError> {
+        let seen = self.ledger.latest_height();
+        if let Some(body) = self.programs_summary.get(seen) {
+            return Ok(body);
+        }
+
+        let permit = self.programs_summary.acquire_build().await?;
+        // A build that finished while this request waited is new enough.
+        if let Some(body) = self.programs_summary.get(seen) {
+            return Ok(body);
+        }
+
+        // The ledger advances the height only after the block is written, so a scan started after
+        // this read covers every block up to it.
+        let height = self.ledger.latest_height();
+        let (ledger, cache) = (self.ledger.clone(), self.programs_summary.clone());
+        // The blocking task owns the permit, so a dropped request cannot release it mid-build.
+        let build = move || -> Result<Bytes, RestError> {
+            let _permit = permit;
+            let store = ledger.vm().block_store().transaction_store();
+            let mut programs = store
+                .program_ids_and_latest_editions()
+                .map(|(id, edition)| {
+                    let amendment_count = store.get_amendment_count(&id, *edition)?.unwrap_or(0);
+                    Ok(ProgramSummary { program_id: id.to_string(), edition: *edition, amendment_count })
+                })
+                .collect::<Result<Vec<_>, RestError>>()?;
+            programs.sort_unstable_by(|a, b| a.program_id.cmp(&b.program_id));
+            let summary = ProgramsSummary { height, programs };
+            let body = Bytes::from(serde_json::to_vec(&summary).context("Failed to serialize the summary")?);
+            cache.set(height, body.clone());
+            Ok(body)
+        };
+
+        match tokio::task::spawn_blocking(build).await {
+            Ok(body) => body,
+            Err(err) => Err(RestError::internal_server_error(anyhow!(err).context("Tokio error"))),
+        }
     }
 
     /// GET /<network>/program/{programID}/mappings
@@ -964,7 +1247,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         Path(id): Path<ProgramID<N>>,
     ) -> Result<ErasedJson, RestError> {
         // Get the latest edition.
-        let edition = rest.ledger.get_latest_edition_for_program(&id)?;
+        let edition = rest.latest_edition_for_program(&id)?;
         // Get the amendment count for this program and edition.
         let amendment_count =
             rest.ledger.vm().block_store().transaction_store().get_amendment_count(&id, edition)?.unwrap_or(0);
@@ -1086,17 +1369,17 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         }
     }
 
-    /// GET /<network>/peers/count (alias: /connections/p2p/count)
+    /// GET /<network>/connections/p2p/count (deprecated alias: /peers/count)
     pub(crate) async fn get_peers_count(State(rest): State<Self>) -> ErasedJson {
         ErasedJson::new(rest.routing.router().number_of_connected_peers())
     }
 
-    /// GET /<network>/peers/all (alias: /connections/p2p/all)
+    /// GET /<network>/connections/p2p/all (deprecated alias: /peers/all)
     pub(crate) async fn get_peers_all(State(rest): State<Self>) -> ErasedJson {
         ErasedJson::new(rest.routing.router().connected_peers())
     }
 
-    /// GET /<network>/peers/all/metrics (alias: /connections/p2p/all/metrics)
+    /// GET /<network>/connections/p2p/all/metrics (deprecated alias: /peers/all/metrics)
     pub(crate) async fn get_peers_all_metrics(State(rest): State<Self>) -> ErasedJson {
         ErasedJson::new(rest.routing.router().connected_metrics())
     }
@@ -1149,6 +1432,142 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             .header(CONTENT_TYPE, "application/json")
             .body(Body::from(json))
             .map_err(|err| RestError::internal_server_error(anyhow!("Failed to build the history response: {err}")))
+    }
+
+    /// Loads one key from a selected program's indexed history.
+    async fn program_history_value(
+        &self,
+        program_id: ProgramID<N>,
+        mapping_name: Identifier<N>,
+        mapping_key: Plaintext<N>,
+        height: u32,
+    ) -> Result<Option<Value<N>>, RestError> {
+        let store = self.ledger.vm().finalize_store().clone();
+        tokio::task::spawn_blocking(move || {
+            let coverage =
+                store.get_program_history_range(&program_id, height).map_err(RestError::internal_server_error)?;
+            if !coverage.is_some_and(|(start, end)| (start..=end).contains(&height)) {
+                return Err(RestError::not_found(anyhow!("No program history for '{program_id}' at block {height}")));
+            }
+            if !store
+                .contains_mapping_at_height(program_id, mapping_name, height)
+                .map_err(RestError::internal_server_error)?
+            {
+                return Err(RestError::not_found(anyhow!(
+                    "No mapping '{program_id}/{mapping_name}' at block {height}"
+                )));
+            }
+            store
+                .get_value_at_height(program_id, mapping_name, &mapping_key, height)
+                .map_err(RestError::internal_server_error)
+        })
+        .await
+        .map_err(|err| RestError::internal_server_error(anyhow!("Tokio error: {err}")))?
+    }
+
+    /// GET /<network>/program/{id}/history/ranges
+    pub(crate) async fn get_program_history_ranges(
+        State(rest): State<Self>,
+        Path(program_id): Path<ProgramID<N>>,
+    ) -> Result<ErasedJson, RestError> {
+        let store = rest.ledger.vm().finalize_store().clone();
+        let ranges = tokio::task::spawn_blocking(move || store.get_program_history_ranges(&program_id))
+            .await
+            .map_err(|err| RestError::internal_server_error(anyhow!("Tokio error: {err}")))?
+            .map_err(RestError::internal_server_error)?;
+        Ok(ErasedJson::new(ranges))
+    }
+
+    /// GET /<network>/program/{id}/mapping/{name}/{key}/history/{height}
+    pub(crate) async fn get_program_history(
+        State(rest): State<Self>,
+        Path((program_id, mapping_name, mapping_key, height)): Path<HistoricalMappingKey<N>>,
+    ) -> Result<ErasedJson, RestError> {
+        let value = rest.program_history_value(program_id, mapping_name, mapping_key, height).await?;
+        Ok(ErasedJson::new(value))
+    }
+
+    /// GET /<network>/program/{id}/mapping/{name}/history/{height}?keys=key1&keys=key2
+    pub(crate) async fn get_program_history_batch(
+        State(rest): State<Self>,
+        Path((program_id, mapping_name, height)): Path<HistoricalMappingRoute<N>>,
+        axum_extra::extract::Query(historical_keys): axum_extra::extract::Query<ProgramHistoricalKeys>,
+    ) -> Result<ErasedJson, RestError> {
+        let keys = parse_historical_mapping_keys::<N>(&historical_keys.keys)?;
+        let raw_keys = historical_keys.keys;
+        let store = rest.ledger.vm().finalize_store().clone();
+        let values = tokio::task::spawn_blocking(move || {
+            let coverage =
+                store.get_program_history_range(&program_id, height).map_err(RestError::internal_server_error)?;
+            if !coverage.is_some_and(|(start, end)| (start..=end).contains(&height)) {
+                return Err(RestError::not_found(anyhow!("No program history for '{program_id}' at block {height}")));
+            }
+            if !store
+                .contains_mapping_at_height(program_id, mapping_name, height)
+                .map_err(RestError::internal_server_error)?
+            {
+                return Err(RestError::not_found(anyhow!(
+                    "No mapping '{program_id}/{mapping_name}' at block {height}"
+                )));
+            }
+            let mut values = Vec::with_capacity(keys.len());
+            for (raw, key) in raw_keys.into_iter().zip(keys) {
+                let value = store
+                    .get_value_at_height(program_id, mapping_name, &key, height)
+                    .map_err(RestError::internal_server_error)?;
+                values.push(json!({ "key": raw, "value": value }));
+            }
+            Ok(values)
+        })
+        .await
+        .map_err(|err| RestError::internal_server_error(anyhow!("Tokio error: {err}")))??;
+        Ok(ErasedJson::new(values))
+    }
+
+    /// GET /<network>/program/{id}/mapping/{name}/history/{height}/all?after={key}&limit={n}
+    ///
+    /// Returns one page of the mapping's entries at the height, as `{ "entries": [{ "key", "value" }], "next" }`.
+    /// A page visits `limit` keys in stored key order and omits the ones with no value at the height,
+    /// so it can hold fewer than `limit` entries. `next` is the key to pass as `after` for the next
+    /// page, or `null` after the last page.
+    pub(crate) async fn get_program_history_page(
+        State(rest): State<Self>,
+        Path((program_id, mapping_name, height)): Path<HistoricalMappingRoute<N>>,
+        axum_extra::extract::Query(page): axum_extra::extract::Query<HistoricalPage>,
+    ) -> Result<ErasedJson, RestError> {
+        let limit = history_page_limit(&page.limit)?;
+        let after = match page.after.as_slice() {
+            [] => None,
+            [key] => Some(key.parse::<Plaintext<N>>().map_err(|err| {
+                RestError::unprocessable_entity(err.context(format!("Invalid key to resume after: {key}")))
+            })?),
+            _ => return Err(RestError::unprocessable_entity(anyhow!("More than one key to resume after provided"))),
+        };
+        let store = rest.ledger.vm().finalize_store().clone();
+        let page = tokio::task::spawn_blocking(move || {
+            let coverage =
+                store.get_program_history_range(&program_id, height).map_err(RestError::internal_server_error)?;
+            if !coverage.is_some_and(|(start, end)| (start..=end).contains(&height)) {
+                return Err(RestError::not_found(anyhow!("No program history for '{program_id}' at block {height}")));
+            }
+            if !store
+                .contains_mapping_at_height(program_id, mapping_name, height)
+                .map_err(RestError::internal_server_error)?
+            {
+                return Err(RestError::not_found(anyhow!(
+                    "No mapping '{program_id}/{mapping_name}' at block {height}"
+                )));
+            }
+            let (entries, next) = store
+                .get_mapping_at_height(program_id, mapping_name, height, after.as_ref(), limit)
+                .map_err(RestError::internal_server_error)?;
+            let entries: Vec<_> =
+                entries.into_iter().map(|(key, value)| json!({ "key": key, "value": value })).collect();
+            Ok(json!({ "entries": entries, "next": next }))
+        })
+        .await
+        .map_err(|err| RestError::internal_server_error(anyhow!("Tokio error: {err}")))??;
+        Ok(ErasedJson::new(page))
     }
 
     /// GET /<network>/find/blockHeight/{stateRoot}
@@ -1214,29 +1633,36 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     }
 
     /// POST /<network>/transaction/broadcast
-    /// POST /<network>/transaction/broadcast?check_transaction={true}
     ///
-    /// Transaction Broadcast Flow
+    /// The route checks each transaction's fee, as gossip does; a validator's BFT worker checks the transaction
+    /// in full before it enters a batch. A transaction without a fee is checked in full. A transaction whose global
+    /// state root this node still does not know after the wait below is rejected. The `check_transaction` query
+    /// parameter only selects the 203 below.
     ///
-    /// /transaction/broadcast
-    ///         |
-    ///    +----+---------------------------+
-    ///    |                               |
-    ///    v                               v
-    /// Without Query Params        With Query Param
-    ///                                check_transaction=true
-    ///    |                               |
-    ///    +---------+                     +---------+
-    ///    |         |                     |         |
-    ///    v         v                     v         v
-    /// Synced   Not Synced            Synced   Not Synced
-    ///    |         |                     |         |
-    ///    v         v                     v         v
-    ///   200       200        check_transaction  check_transaction
-    ///                           +---------+        +---------+
-    ///                           |         |        |         |
-    ///                           v         v        v         v
-    ///                          200       422      203       503
+    /// A 2xx means the transaction passed that check against this node's state and this node took custody of
+    /// it. The `x-snarkos-admission` header says how:
+    ///
+    /// | header           | node      | meaning                                                  |
+    /// |------------------|-----------|----------------------------------------------------------|
+    /// | `mempool`        | validator | inserted in this node's memory pool; relayed once its BFT worker has checked it |
+    /// | `already_queued` | validator | already in this node's memory pool, or on its way to a batch |
+    /// | `relayed`        | client    | written to at least one peer, validators first                |
+    /// | `in_ledger`      | any       | already accepted in a block; nothing was done            |
+    ///
+    /// With `check_transaction=true`, a node outside sync leniency answers 203 instead of 200, because it
+    /// verified against an older state.
+    ///
+    /// | status | `code`                                  |
+    /// |--------|-----------------------------------------|
+    /// | 400    | `malformed_body`, `too_large`           |
+    /// | 409    | `already_rejected`, `already_aborted`   |
+    /// | 422    | `invalid_transaction`, `deployments_frozen` |
+    /// | 429    | `verification_busy`                     |
+    /// | 503    | `node_syncing`, `pool_full` (with `Retry-After`), `no_peers` |
+    ///
+    /// If this node does not know the transaction's global state root yet, the route waits up to
+    /// `STATE_ROOT_WAIT` for it before verifying, since the node may be a block behind the transaction's
+    /// author.
     pub(crate) async fn transaction_broadcast(
         State(rest): State<Self>,
         check_transaction: Query<CheckTransaction>,
@@ -1246,89 +1672,241 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             Ok(json) => json,
             Err(JsonRejection::JsonDataError(err)) => {
                 // For JsonDataError, return 422 to let transaction validation handle it
-                return Err(RestError::unprocessable_entity(anyhow!("Invalid transaction data: {err}")));
+                return Err(RestError::unprocessable_entity(anyhow!("Invalid transaction data: {err}"))
+                    .with_code(codes::INVALID_TRANSACTION));
             }
             Err(other_rejection) => return Err(other_rejection.into()),
         };
+
+        // Turn deployments away while they are frozen, before any other check. The refusal is a 422 with the
+        // code `deployments_frozen` (see `From<anyhow::Error> for RestError`).
+        if tx.is_deploy() {
+            check_deployment_not_frozen(rest.deployment_freeze.policy(&rest.ledger))?;
+        }
 
         // If the transaction exceeds the transaction size limit, return an error.
         // The buffer is initially roughly sized to hold a `transfer_public`,
         // most transactions will be smaller and this reduces unnecessary allocations.
         // TODO: Should this be a blocking task?
-        let buffer = Vec::with_capacity(3000);
-        if tx.write_le(LimitedWriter::new(buffer, N::LATEST_MAX_TRANSACTION_SIZE())).is_err() {
-            return Err(RestError::bad_request(anyhow!("Transaction size exceeds the byte limit")));
+        let mut bytes = Vec::with_capacity(3000);
+        if tx.write_le(LimitedWriter::new(&mut bytes, N::LATEST_MAX_TRANSACTION_SIZE())).is_err() {
+            return Err(
+                RestError::bad_request(anyhow!("Transaction size exceeds the byte limit")).with_code(codes::TOO_LARGE)
+            );
         }
 
-        // Prepare the unconfirmed transaction message.
         let tx_id = tx.id();
-        let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
-            transaction_id: tx_id,
-            transaction: Data::Object(tx.clone()),
-        });
 
-        // Check if the node is within sync leniency.
-        let is_within_sync_leniency = rest.routing.is_within_sync_leniency();
+        // A transaction in the ledger cannot be verified again, since its inputs are spent, so
+        // answer from the ledger first.
+        if let Some(admission) = rest.transaction_in_ledger(&tx_id)? {
+            return Ok(admission);
+        }
 
-        // Determine if we need to check the transaction.
-        let check_transaction = check_transaction.check_transaction.unwrap_or(false);
-
-        let tx = if check_transaction {
-            let verification_slot = if tx.is_execute() {
-                rest.verification_slots.executions.acquire().await?
-            } else {
-                rest.verification_slots.deploys.acquire().await?
-            };
-
-            // Perform the check in a blocking task, handing the transaction back on success.
-            let ledger = rest.ledger.clone();
-            match tokio::task::spawn_blocking(move || {
-                // Hold the slot until verification finishes, even if the client disconnects.
-                let _verification_slot = verification_slot;
-                #[cfg(feature = "metrics")]
-                let timer = metrics::TransactionCheckTimer::start("rest", &tx);
-                let result = ledger.check_transaction_basic(&tx, None, &mut rand::rng());
-                #[cfg(feature = "metrics")]
-                timer.finish(&result);
-                result.map(|()| tx)
-            })
-            .await
-            {
-                Ok(Ok(tx)) => tx,
-                Ok(Err(err)) => {
-                    return match is_within_sync_leniency {
-                        // The transaction failed to verify.
-                        true => Err(RestError::unprocessable_entity(err.context("Invalid transaction"))),
-                        // The node is out of sync and may not be able to properly validate the transaction.
-                        false => Err(RestError::service_unavailable(
-                            err.context("Unable to validate transaction (node is syncing)"),
-                        )),
-                    };
-                }
-                Err(err) => return Err(RestError::internal_server_error(anyhow!(err).context("Tokio error"))),
-            }
-        } else {
-            tx
+        // Take a place in the verification queue before anything waits, so the broadcasts waiting for a global
+        // state root or a verifier are bounded.
+        let queued = match tx.is_execute() {
+            true => rest.verification_slots.executions.reserve()?,
+            false => rest.verification_slots.deploys.reserve()?,
         };
 
-        // If the consensus module is enabled, add the unconfirmed transaction to the memory pool.
-        if let Some(consensus) = rest.consensus {
-            // Add the unconfirmed transaction to the memory pool.
-            consensus.add_unconfirmed_transaction(tx.clone()).await?;
+        // The rest runs in a task of its own, so a client that disconnects cannot cancel the relay of a
+        // transaction this node has checked.
+        let check_transaction = check_transaction.check_transaction.unwrap_or(false);
+        tokio::spawn(rest.admit_broadcast(tx, tx_id, bytes, check_transaction, queued))
+            .await
+            .map_err(|err| RestError::internal_server_error(anyhow!(err).context("Tokio error")))?
+    }
+
+    /// Waits for the transaction's global state roots, checks the transaction, admits it to the memory pool of a
+    /// validator, and relays it.
+    async fn admit_broadcast(
+        self,
+        tx: Transaction<N>,
+        tx_id: N::TransactionID,
+        bytes: Vec<u8>,
+        check_transaction: bool,
+        queued: QueuedVerification,
+    ) -> Result<BroadcastResponse<N>, RestError> {
+        // Wait a little for a global state root this node does not know yet; the check fails without it.
+        let state_roots = [
+            tx.execution().map(|execution| execution.global_state_root()),
+            tx.fee_transition().map(|fee| fee.global_state_root()),
+        ];
+        let knows_state_roots = || -> anyhow::Result<bool> {
+            for root in state_roots.iter().flatten() {
+                if !self.ledger.contains_state_root(root)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        // A failed lookup ends the wait; the lookup after the wait returns its error.
+        let deadline = tokio::time::Instant::now() + STATE_ROOT_WAIT;
+        while !knows_state_roots().unwrap_or(true) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(STATE_ROOT_POLL).await;
         }
 
-        // Broadcast the transaction.
-        rest.routing.propagate(message, &[]);
-        #[cfg(feature = "metrics")]
-        metrics::increment_counter_1(metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED, "site", "rest");
+        // Check if the node is within sync leniency.
+        let is_within_sync_leniency = self.routing.is_within_sync_leniency();
 
-        // Determine if the node is synced and if the transaction was checked.
-        match !is_within_sync_leniency && check_transaction {
-            // If the node is not synced and we validated the transaction, return a 203.
-            true => Ok((StatusCode::NON_AUTHORITATIVE_INFORMATION, ErasedJson::new(tx_id))),
-            // Otherwise, return a 200.
-            false => Ok((StatusCode::OK, ErasedJson::new(tx_id))),
+        let checked = match knows_state_roots()? {
+            false => Err(anyhow!("Transaction '{tx_id}' refers to a global state root that this node does not know")),
+            true => {
+                let verification_slot = queued.start().await?;
+                // Perform the check in a blocking task, handing the transaction back on success.
+                let ledger = self.ledger.clone();
+                let deployment_freeze = self.deployment_freeze.clone();
+                tokio::task::spawn_blocking(move || {
+                    // Hold the slot until the check finishes, even if the client disconnects.
+                    let _verification_slot = verification_slot;
+                    // A freeze can pass while the broadcast waits for a global state root, a verification slot or
+                    // a thread, so read it again just before the check.
+                    check_unless_frozen(
+                        tx.is_deploy(),
+                        || deployment_freeze.policy(&ledger),
+                        || {
+                            #[cfg(feature = "metrics")]
+                            let timer = metrics::TransactionCheckTimer::start("rest", &tx);
+                            let result = match tx.fee_transition() {
+                                Some(fee) => fee
+                                    .serial_numbers()
+                                    .try_for_each(|serial_number| {
+                                        match ledger.contains_serial_number(serial_number)? {
+                                            true => {
+                                                Err(anyhow!("Transaction '{tx_id}' pays its fee with a spent record"))
+                                            }
+                                            false => Ok(()),
+                                        }
+                                    })
+                                    .and_then(|()| ledger.vm().check_fee(&tx, None, false)),
+                                // The full check applies the VM's fee exemption.
+                                None => ledger.check_transaction_basic(&tx, None, &mut rand::rng()),
+                            };
+                            #[cfg(feature = "metrics")]
+                            timer.finish(&result);
+                            result
+                        },
+                    )
+                    .map(|()| tx)
+                })
+                .await
+                .map_err(|err| RestError::internal_server_error(anyhow!(err).context("Tokio error")))?
+            }
+        };
+        let tx = match checked {
+            Ok(tx) => tx,
+            // A deployment refused because a freeze passed is a 422 whatever the sync status.
+            Err(err) if DeploymentsFrozen::is_in(&err) => return Err(err.into()),
+            Err(err) => {
+                // A block may have taken the transaction while it waited; its inputs are then spent, and the check
+                // fails for that reason alone.
+                if let Some(response) = self.transaction_in_ledger(&tx_id)? {
+                    return Ok(response);
+                }
+                return match is_within_sync_leniency {
+                    // The transaction failed to verify.
+                    true => Err(RestError::unprocessable_entity(err.context("Invalid transaction"))
+                        .with_code(codes::INVALID_TRANSACTION)),
+                    // The node is out of sync and may not be able to properly validate the transaction.
+                    false => Err(RestError::service_unavailable(
+                        err.context("Unable to validate transaction (node is syncing)"),
+                    )
+                    .with_code(codes::NODE_SYNCING)),
+                };
+            }
+        };
+        // A freeze can also pass during the check. Read it again before a validator admits the deployment, which
+        // then answers a refusal with a 422 too, or a client relays it.
+        if tx.is_deploy() {
+            check_deployment_not_frozen(self.deployment_freeze.policy(&self.ledger))?;
         }
+
+        // Prepare the unconfirmed transaction message, reusing the serialized bytes.
+        let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
+            transaction_id: tx_id,
+            transaction: Data::Buffer(bytes.into()),
+        });
+
+        let admission = match &self.consensus {
+            // A validator admits the transaction to its memory pool, and relays it once its BFT worker has checked it
+            // in full. The callback holds only the router: the memory pool that keeps it belongs to this node.
+            Some(consensus) => {
+                let router = self.routing.router().clone();
+                let on_verified = move || {
+                    router.propagate(message, &[]);
+                    #[cfg(feature = "metrics")]
+                    metrics::increment_counter_1(metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED, "site", "rest");
+                };
+                match consensus.submit_unconfirmed_transaction(tx, on_verified).await? {
+                    TransactionAdmission::Inserted => ADMISSION_MEMPOOL,
+                    TransactionAdmission::AlreadyQueued => ADMISSION_ALREADY_QUEUED,
+                    TransactionAdmission::InLedger => {
+                        // The transaction reached the ledger after the check above.
+                        return self
+                            .transaction_in_ledger(&tx_id)?
+                            .ok_or_else(|| anyhow!("Transaction '{tx_id}' left the ledger").into());
+                    }
+                    TransactionAdmission::PoolFull => {
+                        return Err(RestError::service_unavailable(anyhow!(
+                            "The memory pool is full, and the priority fee of transaction '{tx_id}' is too low to evict another"
+                        ))
+                        .with_code(codes::POOL_FULL)
+                        .with_retry_after(POOL_FULL_RETRY_AFTER));
+                    }
+                }
+            }
+            // A client relays the transaction, and must write it to at least one peer.
+            None => {
+                drop(tx);
+                if !any_write_succeeds(self.routing.propagate_submission(message), RELAY_WRITE_TIMEOUT).await {
+                    return Err(RestError::service_unavailable(anyhow!(
+                        "Transaction '{tx_id}' is valid, but this node could not send it to any peer"
+                    ))
+                    .with_code(codes::NO_PEERS));
+                }
+                #[cfg(feature = "metrics")]
+                metrics::increment_counter_1(metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED, "site", "rest");
+                ADMISSION_RELAYED
+            }
+        };
+
+        // A syncing node verified against an older state; only a caller that asked for the check is told so.
+        let status = match !is_within_sync_leniency && check_transaction {
+            true => StatusCode::NON_AUTHORITATIVE_INFORMATION,
+            false => StatusCode::OK,
+        };
+        Ok(BroadcastResponse { status, admission, transaction_id: tx_id })
+    }
+
+    /// Returns the broadcast response for a transaction that is already in the ledger: a 200 if it
+    /// was accepted, or a 409 if it was rejected or aborted. Returns `None` if it is not in the ledger.
+    fn transaction_in_ledger(&self, tx_id: &N::TransactionID) -> Result<Option<BroadcastResponse<N>>, RestError> {
+        // Look the ID up first, then classify it: the ID index also holds rejected and aborted IDs, so a block that
+        // commits between the two lookups cannot turn a rejection into an acceptance.
+        if !self.ledger.contains_transaction_id(tx_id)? {
+            return Ok(None);
+        }
+        let block_store = self.ledger.vm().block_store();
+        if block_store.contains_rejected_or_aborted_transaction_id(tx_id)? {
+            let block_hash = block_store
+                .find_block_hash(tx_id)?
+                .ok_or_else(|| anyhow!("The block of transaction '{tx_id}' is missing"))?;
+            let height = self.ledger.get_height(&block_hash)?;
+            let aborted =
+                block_store.get_block_aborted_transaction_ids(&block_hash)?.unwrap_or_default().contains(tx_id);
+            return Err(match aborted {
+                true => {
+                    RestError::conflict(anyhow!("Transaction '{tx_id}' was aborted in block {height} ({block_hash})"))
+                        .with_code(codes::ALREADY_ABORTED)
+                }
+                false => RestError::conflict(anyhow!(
+                    "Transaction '{tx_id}' was rejected in block {height} ({block_hash}), and its fee was charged"
+                ))
+                .with_code(codes::ALREADY_REJECTED),
+            });
+        }
+        Ok(Some(BroadcastResponse { status: StatusCode::OK, admission: ADMISSION_IN_LEDGER, transaction_id: *tx_id }))
     }
 
     /// POST /<network>/solution/broadcast
@@ -1776,6 +2354,21 @@ mod tests {
     }
 
     #[test]
+    fn history_page_limit_accepts_only_the_allowed_range() {
+        let max = MAX_HISTORY_PAGE_KEYS.to_string();
+        let above_max = (MAX_HISTORY_PAGE_KEYS + 1).to_string();
+        let limits =
+            |limits: &[&str]| history_page_limit(&limits.iter().map(|limit| limit.to_string()).collect::<Vec<_>>());
+        assert_eq!(limits(&[]).unwrap(), MAX_HISTORY_PAGE_KEYS);
+        assert_eq!(limits(&["1"]).unwrap(), 1);
+        assert_eq!(limits(&[&max]).unwrap(), MAX_HISTORY_PAGE_KEYS);
+        for limit in ["0", &above_max, "", "abc", "-1", "+5", " 5", "1.5", "99999999999999999999999999"] {
+            assert_eq!(limits(&[limit]).unwrap_err(), StatusCode::UNPROCESSABLE_ENTITY, "{limit}");
+        }
+        assert_eq!(limits(&["1", "2"]).unwrap_err(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
     fn parse_historical_mapping_keys_rejects_too_many() {
         let keys = vec![String::from("1field"); MAX_KEYS_PER_REQUEST + 1];
         let err = parse_historical_mapping_keys::<MainnetV0>(&keys).unwrap_err();
@@ -1814,12 +2407,68 @@ mod route_error_tests {
         assert_eq!(err.to_string(), message);
     }
 
+    /// A deployment refused because deployments are frozen is answered with 422 when the error is
+    /// converted, from verification or from the memory pool's admission, wherever it sits in the error
+    /// chain. Other failures stay 500.
+    #[test]
+    fn frozen_deployment_refusals_map_to_unprocessable_entity() {
+        use snarkvm::synthesizer::process::aleo_protocol_controls::FreezeWindow;
+        let frozen = || check_deployment_not_frozen(Some(FreezeWindow { start: 20, end: 30 })).unwrap_err();
+
+        let err = RestError::from(frozen());
+        assert_eq!(err, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err.code(), Some(codes::DEPLOYMENTS_FROZEN));
+        assert!(err.to_string().contains("until block 30"), "{err}");
+        let err = RestError::from(frozen().context("Unable to admit the transaction"));
+        assert_eq!(err, StatusCode::UNPROCESSABLE_ENTITY);
+
+        assert_eq!(RestError::from(anyhow::anyhow!("disk I/O failed")), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
     #[test]
     fn non_missing_resource_errors_remain_internal_server_error() {
         let message = "disk I/O failed";
         let err = map_missing_resource_error(anyhow::anyhow!(message));
         assert_eq!(err, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(err.to_string(), message);
+    }
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    type CurrentNetwork = snarkvm::prelude::MainnetV0;
+
+    /// Tests that the 410 names the first pruned block, genesis aside, and the earliest one served.
+    #[test]
+    fn pruned_error_names_the_blocks() {
+        const W: u32 = 1_000;
+        let err = pruned_error(W - 1, W);
+        assert_eq!(err, StatusCode::GONE);
+        assert!(err.to_string().contains(&format!("(earliest {W})")), "{err}");
+        assert!(err.to_string().contains(&format!("/block/{}/header", W - 1)), "{err}");
+        assert!(pruned_error(0, W).to_string().contains("authority of block 1 "));
+    }
+
+    /// Tests which ranges reach below the watermark, and which may be pruned without reading it.
+    #[test]
+    fn range_pruning_boundaries() {
+        const W: u32 = 1_000;
+        assert_eq!(RangePruning::of(1, 2, Ok(None)), RangePruning::Retained);
+        assert_eq!(RangePruning::of(W, W + 1, Ok(Some(W))), RangePruning::Retained);
+        assert_eq!(RangePruning::of(0, 1, Ok(Some(W))), RangePruning::Retained);
+        assert_eq!(RangePruning::of(0, 10, Ok(Some(W))), RangePruning::Pruned { pruned_below: W });
+        assert_eq!(RangePruning::of(W - 1, W, Ok(Some(W))), RangePruning::Pruned { pruned_below: W });
+        assert_eq!(RangePruning::of(W - 1, W, Err(anyhow!("watermark error"))), RangePruning::Unknown);
+
+        // The last `min_authority_retention_blocks` blocks are never pruned; genesis never is.
+        let latest = 10_000;
+        let first_retained = latest - (min_authority_retention_blocks::<CurrentNetwork>() - 1);
+        assert!(!range_may_be_pruned::<CurrentNetwork>(first_retained, latest + 1, latest));
+        assert!(range_may_be_pruned::<CurrentNetwork>(first_retained - 1, first_retained, latest));
+        assert!(!range_may_be_pruned::<CurrentNetwork>(0, 1, latest));
     }
 }
 

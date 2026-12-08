@@ -1,10 +1,10 @@
 [package]
 name = "snarkos-node-metrics"
-version = "4.12.0"
+version = "5.1.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "A node for a decentralized operating system"
 homepage = "https://aleo.org"
-repository = "https://github.com/ProvableHQ/snarkOS"
+repository = "https://github.com/aleo-labs-protocol/snarkOS"
 keywords = [
   "aleo",
   "cryptography",
@@ -18,40 +18,31 @@ edition = "2024"
 
 [features]
 default = [ "metrics" ]
-locktick = [ 
-  "dep:locktick",
-  "snarkvm/locktick"
-]
 metrics = [ "snarkvm/metrics" ]
-serial = [ "snarkvm/serial" ]
-
-[dependencies.locktick]
-workspace = true
-features = [ "parking_lot" ]
-optional = true
-
-[dependencies.metrics]
-version = "0.22"
 
 [dependencies.metrics-exporter-prometheus]
-version = "0.13"
-
-[dependencies.parking_lot]
-workspace = true
+version = "0.19"
+default-features = false
+features = [ "http-listener" ]
 
 [dependencies.rayon]
+workspace = true
+
+[dependencies.snarkos-utilities]
 workspace = true
 
 [dependencies.snarkvm]
 workspace = true
 features = [ "console", "ledger", "metrics" ]
 
-[dependencies.time]
+[target.'cfg(not(shuttle))'.dependencies.tokio]
 workspace = true
+features = [ "rt", "sync" ]
 
-[dependencies.tokio]
-workspace = true
-features = [ "rt" ]
+[target.'cfg(shuttle)'.dependencies.tokio]
+package = "shuttle-tokio-impl"
+version = "0.1.2"
+features = [ "rt", "sync" ]
 
 [dependencies.tracing]
 workspace = true

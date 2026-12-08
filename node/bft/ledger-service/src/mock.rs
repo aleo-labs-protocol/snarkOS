@@ -21,19 +21,23 @@ use snarkvm::{
         PendingBlock,
         Transaction,
         committee::Committee,
-        narwhal::{BatchCertificate, Data, Transmission, TransmissionID},
+        narwhal::{BatchCertificate, Data, Subdag, Transmission, TransmissionID},
         puzzle::{Solution, SolutionID},
     },
     prelude::{Address, ConsensusVersion, Field, Network, Result, Zero, bail, consensus_config_value},
+    synthesizer::process::aleo_protocol_controls::FreezeWindow,
 };
 
-#[cfg(feature = "locktick")]
-use locktick::parking_lot::Mutex;
-#[cfg(not(feature = "locktick"))]
-use parking_lot::Mutex;
+use indexmap::IndexMap;
+use snarkos_utilities::locks::parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, HashSet},
     ops::Range,
+    sync::{
+        Arc,
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use tracing::*;
 
@@ -45,25 +49,52 @@ pub struct MockLedgerService<N: Network> {
     /// The transmission IDs the ledger knows without being able to produce a transmission for them,
     /// as is the case for the ones it recorded as aborted.
     known_transmission_ids: HashSet<TransmissionID<N>>,
+    /// The transmission IDs for which the containment check returns an error, as a failed ledger read would.
+    unreadable_transmission_ids: HashSet<TransmissionID<N>>,
+    /// The hashes of the blocks that `check_next_block` accepts.
+    valid_block_hashes: HashSet<N::BlockHash>,
+    /// The hashes of the blocks for which `advance_to_next_block` returns an error, as a failed ledger write
+    /// would.
+    unwritable_block_hashes: HashSet<N::BlockHash>,
+    /// The IDs of the transactions whose fee check fails.
+    invalid_fee_transaction_ids: HashSet<N::TransactionID>,
+    /// The serial numbers the ledger contains.
+    spent_serial_numbers: HashSet<Field<N>>,
+    /// The global state roots the ledger does not contain.
+    unknown_state_roots: Mutex<HashSet<N::StateRoot>>,
+    /// A global state root whose next lookup, once answered, waits twice on the barrier: once to signal the
+    /// caller, and once to resume.
+    paused_state_root: Mutex<Option<(N::StateRoot, Arc<Barrier>)>>,
+    /// The number of fee checks run.
+    num_fee_checks: AtomicUsize,
+    /// The deployment freeze the ledger reports for the next block.
+    deployment_freeze: Mutex<Option<FreezeWindow>>,
 }
 
 impl<N: Network> MockLedgerService<N> {
     /// Initializes a new mock ledger service.
     pub fn new(committee: Committee<N>) -> Self {
-        Self { committee, height_to_round_and_hash: Default::default(), known_transmission_ids: Default::default() }
+        Self {
+            committee,
+            height_to_round_and_hash: Default::default(),
+            known_transmission_ids: Default::default(),
+            unreadable_transmission_ids: Default::default(),
+            valid_block_hashes: Default::default(),
+            unwritable_block_hashes: Default::default(),
+            invalid_fee_transaction_ids: Default::default(),
+            spent_serial_numbers: Default::default(),
+            unknown_state_roots: Default::default(),
+            paused_state_root: Default::default(),
+            num_fee_checks: Default::default(),
+            deployment_freeze: Default::default(),
+        }
     }
 
     /// Initializes a new mock ledger service at the specified height.
     pub fn new_at_height(committee: Committee<N>, height: u32) -> Self {
-        let mut height_to_hash = BTreeMap::new();
-        for i in 0..=height {
-            height_to_hash.insert(i, (i as u64 * 2, Field::<N>::from_u32(i).into()));
-        }
-        Self {
-            committee,
-            height_to_round_and_hash: Mutex::new(height_to_hash),
-            known_transmission_ids: Default::default(),
-        }
+        let height_to_hash: BTreeMap<_, _> =
+            (0..=height).map(|i| (i, (i as u64 * 2, Field::<N>::from_u32(i).into()))).collect();
+        Self { height_to_round_and_hash: Mutex::new(height_to_hash), ..Self::new(committee) }
     }
 
     /// Initializes a new mock ledger service that knows the given transmission IDs.
@@ -74,7 +105,79 @@ impl<N: Network> MockLedgerService<N> {
         committee: Committee<N>,
         known_transmission_ids: HashSet<TransmissionID<N>>,
     ) -> Self {
-        Self { committee, height_to_round_and_hash: Default::default(), known_transmission_ids }
+        Self { known_transmission_ids, ..Self::new(committee) }
+    }
+
+    /// Makes `check_next_block` accept the blocks with the given hashes.
+    pub fn with_valid_block_hashes(mut self, hashes: impl IntoIterator<Item = N::BlockHash>) -> Self {
+        self.valid_block_hashes.extend(hashes);
+        self
+    }
+
+    /// Makes `advance_to_next_block` fail for the blocks with the given hashes, as a failed ledger write would.
+    pub fn with_unwritable_block_hashes(mut self, hashes: impl IntoIterator<Item = N::BlockHash>) -> Self {
+        self.unwritable_block_hashes.extend(hashes);
+        self
+    }
+
+    /// Makes the containment check fail for the given transmission IDs.
+    pub fn with_unreadable_transmission_ids(
+        mut self,
+        unreadable_transmission_ids: impl IntoIterator<Item = TransmissionID<N>>,
+    ) -> Self {
+        self.unreadable_transmission_ids.extend(unreadable_transmission_ids);
+        self
+    }
+
+    /// Makes the fee check fail for the transactions with the given IDs.
+    pub fn with_invalid_fees(mut self, transaction_ids: impl IntoIterator<Item = N::TransactionID>) -> Self {
+        self.invalid_fee_transaction_ids.extend(transaction_ids);
+        self
+    }
+
+    /// Makes the ledger contain the given serial numbers.
+    pub fn with_spent_serial_numbers(mut self, serial_numbers: impl IntoIterator<Item = Field<N>>) -> Self {
+        self.spent_serial_numbers.extend(serial_numbers);
+        self
+    }
+
+    /// Makes the ledger not contain the given global state roots, until [`Self::learn_state_root`].
+    pub fn with_unknown_state_roots(self, state_roots: impl IntoIterator<Item = N::StateRoot>) -> Self {
+        self.unknown_state_roots.lock().extend(state_roots);
+        self
+    }
+
+    /// Makes the ledger contain the given global state root.
+    pub fn learn_state_root(&self, state_root: &N::StateRoot) {
+        self.unknown_state_roots.lock().remove(state_root);
+    }
+
+    /// Pauses the next lookup of the given global state root after it is answered (see `paused_state_root`).
+    pub fn pause_next_lookup_of_state_root(&self, state_root: N::StateRoot, barrier: Arc<Barrier>) {
+        *self.paused_state_root.lock() = Some((state_root, barrier));
+    }
+
+    /// Advances the latest block height by one.
+    pub fn advance_height(&self) {
+        let mut heights = self.height_to_round_and_hash.lock();
+        let height = heights.last_key_value().map_or(1, |(height, _)| height + 1);
+        heights.insert(height, (height as u64 * 2, Field::<N>::from_u32(height).into()));
+    }
+
+    /// Returns the number of fee checks run.
+    pub fn num_fee_checks(&self) -> usize {
+        self.num_fee_checks.load(Ordering::Relaxed)
+    }
+
+    /// Reports the given deployment freeze for the next block.
+    pub fn with_deployment_freeze(self, freeze: FreezeWindow) -> Self {
+        self.set_deployment_freeze(Some(freeze));
+        self
+    }
+
+    /// Reports the given deployment freeze, or none, for the next block from now on.
+    pub fn set_deployment_freeze(&self, freeze: Option<FreezeWindow>) {
+        *self.deployment_freeze.lock() = freeze;
     }
 }
 
@@ -158,6 +261,11 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         unreachable!("MockLedgerService does not support get_blocks")
     }
 
+    /// Returns `None`: the mock ledger prunes nothing.
+    fn authority_pruned_below(&self) -> Result<Option<u32>> {
+        Ok(None)
+    }
+
     /// Returns the solution for the given solution ID.
     fn get_solution(&self, _solution_id: &SolutionID<N>) -> Result<Option<Solution<N>>> {
         unreachable!("MockLedgerService does not support get_solution")
@@ -197,14 +305,34 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         Ok(false)
     }
 
-    /// Returns `false`, unless the mock was configured to know the transmission ID.
+    /// Returns `false`, unless the mock was configured to know the transmission ID or to fail on it.
     fn contains_transmission(&self, transmission_id: &TransmissionID<N>) -> Result<bool> {
+        if self.unreadable_transmission_ids.contains(transmission_id) {
+            bail!("[MockLedgerService] Unable to read transmission ID {}", fmt_id(transmission_id));
+        }
         let contains = self.known_transmission_ids.contains(transmission_id);
         trace!(
             "[MockLedgerService] Contains transmission ID {}.{} - {contains}",
             fmt_id(transmission_id),
             fmt_id(transmission_id.checksum().unwrap_or_default())
         );
+        Ok(contains)
+    }
+
+    /// Returns `true`, unless the mock was configured not to know the global state root.
+    fn contains_state_root(&self, state_root: &N::StateRoot) -> Result<bool> {
+        let contains = !self.unknown_state_roots.lock().contains(state_root);
+        let barrier = {
+            let mut paused = self.paused_state_root.lock();
+            match paused.as_ref() {
+                Some((paused_root, _)) if paused_root == state_root => paused.take().map(|(_, barrier)| barrier),
+                _ => None,
+            }
+        };
+        if let Some(barrier) = barrier {
+            barrier.wait();
+            barrier.wait();
+        }
         Ok(contains)
     }
 
@@ -238,6 +366,25 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         Ok(())
     }
 
+    /// Returns the transaction, unless the mock was configured to fail its fee check.
+    async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
+        // As the core ledger does, refuse a deployment during a freeze before the check.
+        if transaction.is_deploy() {
+            crate::check_deployment_not_frozen(self.deployment_freeze_policy())?;
+        }
+        self.num_fee_checks.fetch_add(1, Ordering::Relaxed);
+        if self.invalid_fee_transaction_ids.contains(&transaction.id()) {
+            bail!("[MockLedgerService] Invalid fee in transaction {}", fmt_id(transaction.id()));
+        }
+        trace!("[MockLedgerService] Check fee {:?} - Ok", fmt_id(transaction.id()));
+        Ok(transaction)
+    }
+
+    /// Returns `false`, unless the mock was configured to contain the serial number.
+    fn contains_serial_number(&self, serial_number: &Field<N>) -> Result<bool> {
+        Ok(self.spent_serial_numbers.contains(serial_number))
+    }
+
     fn check_block_subdag(
         &self,
         _block: Block<N>,
@@ -248,7 +395,7 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
 
     /// Begins a ledger update.
     fn begin_ledger_update<'a>(&'a self) -> Result<Box<dyn LedgerUpdateService<N> + 'a>, BeginLedgerUpdateError> {
-        unimplemented!();
+        Ok(Box::new(MockLedgerUpdate { ledger: self }))
     }
 
     /// Returns the spent cost for a transaction in microcredits.
@@ -264,5 +411,58 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
     fn is_stopped(&self) -> bool {
         // No ledger to check against.
         false
+    }
+
+    /// Returns the configured deployment freeze.
+    fn deployment_freeze_policy(&self) -> Option<FreezeWindow> {
+        *self.deployment_freeze.lock()
+    }
+}
+
+/// A ledger update on a [`MockLedgerService`]. `check_next_block` accepts only the blocks marked
+/// valid. It fails the others with `InvalidRound` if the round is not above the latest round, and
+/// with `VerificationFailed` otherwise.
+struct MockLedgerUpdate<'a, N: Network> {
+    ledger: &'a MockLedgerService<N>,
+}
+
+impl<N: Network> LedgerUpdateService<N> for MockLedgerUpdate<'_, N> {
+    fn check_block_subdag(
+        &self,
+        _block: Block<N>,
+        _prefix: &[PendingBlock<N>],
+    ) -> Result<PendingBlock<N>, CheckBlockError<N>> {
+        unimplemented!();
+    }
+
+    fn check_block_content(&self, _block: PendingBlock<N>) -> Result<Block<N>, CheckBlockError<N>> {
+        unimplemented!();
+    }
+
+    fn check_next_block(&self, block: Block<N>) -> Result<Block<N>, CheckBlockError<N>> {
+        if self.ledger.valid_block_hashes.contains(&block.hash()) {
+            return Ok(block);
+        }
+        let latest_round = self.ledger.get_block_round(self.ledger.latest_block_height())?;
+        if block.round() <= latest_round {
+            return Err(CheckBlockError::InvalidRound { new: block.round(), previous: latest_round });
+        }
+        Err(CheckBlockError::VerificationFailed { inner: anyhow::anyhow!("invalid block") })
+    }
+
+    fn prepare_advance_to_next_quorum_block(
+        &self,
+        _subdag: Subdag<N>,
+        _transmissions: IndexMap<TransmissionID<N>, Transmission<N>>,
+    ) -> Result<Block<N>, CheckBlockError<N>> {
+        unimplemented!();
+    }
+
+    fn advance_to_next_block(&self, block: &Block<N>) -> Result<()> {
+        if self.ledger.unwritable_block_hashes.contains(&block.hash()) {
+            bail!("failed ledger write");
+        }
+        self.ledger.height_to_round_and_hash.lock().insert(block.height(), (block.round(), block.hash()));
+        Ok(())
     }
 }

@@ -17,9 +17,11 @@ use crate::helpers::args::parse_node_data_dir;
 
 use snarkos_utilities::NodeDataDir;
 
-use snarkvm::console::network::{CanaryV0, MainnetV0, Network, TestnetV0};
+use snarkvm::{
+    console::network::{MainnetV0, Network, TestnetV0},
+    ledger::store::{StorageMode, aleo_ledger_dir},
+};
 
-use aleo_std::StorageMode;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use colored::Colorize;
@@ -28,8 +30,8 @@ use std::path::PathBuf;
 /// Cleans the snarkOS node storage.
 #[derive(Debug, Parser)]
 pub struct Clean {
-    /// Specify the network to remove from storage (0 = mainnet, 1 = testnet, 2 = canary)
-    #[clap(default_value_t=MainnetV0::ID, long = "network", value_parser = clap::value_parser!(u16).range((MainnetV0::ID as i64)..=(CanaryV0::ID as i64)))]
+    /// Specify the network to remove from storage (0 = mainnet, 1 = testnet)
+    #[clap(default_value_t=MainnetV0::ID, long = "network", value_parser = clap::value_parser!(u16).range((MainnetV0::ID as i64)..=(TestnetV0::ID as i64)))]
     pub network: u16,
 
     /// Enables development mode, specify the unique ID of the local node to clean.
@@ -48,10 +50,10 @@ pub struct Clean {
     #[clap(long, alias = "node-data-path", conflicts_with = "keep_node_data")]
     pub node_data_storage: Option<PathBuf>,
 
-    /// Remove the legacy RocksDB mapping-history prefixes and leave the ledger in place.
+    /// Remove RocksDB mapping history and leave the ledger in place.
     ///
-    /// Deletes `MappingUpdate`, `MappingUpdateHeights`, and `StakingRewards`. Node data and the
-    /// rest of the ledger stay.
+    /// Deletes program history, legacy history, and recording metadata. Node data and the rest of
+    /// the ledger stay.
     #[clap(long)]
     pub history: bool,
 }
@@ -59,9 +61,8 @@ pub struct Clean {
 impl Clean {
     /// Cleans the snarkOS node storage.
     pub fn parse(self) -> Result<String> {
-        // Legacy mapping history is a prefix delete. The ledger and node data stay.
         if self.history {
-            return self.delete_legacy_mapping_history();
+            return self.delete_mapping_history();
         }
 
         // Remove the specified node configuration from storage.
@@ -100,7 +101,7 @@ impl Clean {
     /// Removes the specified ledger from storage.
     pub(crate) fn remove_ledger(network: u16, mode: &StorageMode) -> Result<String> {
         // Construct the path to the ledger in storage.
-        let path = aleo_std::aleo_ledger_dir(network, mode);
+        let path = aleo_ledger_dir(network, mode);
 
         // Prepare the path string.
         let path_string = format!("(in \"{}\")", path.display()).dimmed();
@@ -116,8 +117,8 @@ impl Clean {
         }
     }
 
-    /// Deletes the legacy mapping-history prefixes from an existing ledger.
-    fn delete_legacy_mapping_history(&self) -> Result<String> {
+    /// Deletes mapping-history prefixes from an existing ledger.
+    fn delete_mapping_history(&self) -> Result<String> {
         let storage_mode = match &self.ledger_storage {
             Some(path) => StorageMode::from(path.clone()),
             None => match self.dev {
@@ -125,7 +126,7 @@ impl Clean {
                 None => StorageMode::Production,
             },
         };
-        let path = aleo_std::aleo_ledger_dir(self.network, &storage_mode);
+        let path = aleo_ledger_dir(self.network, &storage_mode);
         let path_string = format!("(in \"{}\")", path.display()).dimmed();
         if !path.exists() {
             return Ok(format!("✅ No snarkOS ledger was found {path_string}"));
@@ -134,16 +135,15 @@ impl Clean {
         match self.network {
             MainnetV0::ID => Self::delete_network::<MainnetV0>(&storage_mode)?,
             TestnetV0::ID => Self::delete_network::<TestnetV0>(&storage_mode)?,
-            CanaryV0::ID => Self::delete_network::<CanaryV0>(&storage_mode)?,
             id => bail!("Unsupported network id {id}"),
         }
-        Ok(format!("✅ Removed legacy mapping history {path_string}"))
+        Ok(format!("✅ Removed mapping history {path_string}"))
     }
 
-    /// Opens the ledger and deletes the three legacy mapping-history prefixes.
+    /// Opens the ledger and deletes mapping history.
     fn delete_network<N: Network>(storage_mode: &StorageMode) -> Result<()> {
         use snarkvm::ledger::store::helpers::rocksdb::{Database, RocksDB};
-        RocksDB::open(N::ID, storage_mode.clone())?.delete_legacy_mapping_history()
+        RocksDB::open(N::ID, storage_mode.clone())?.delete_mapping_history()
     }
 }
 

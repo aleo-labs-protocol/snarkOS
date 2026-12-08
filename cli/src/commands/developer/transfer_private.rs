@@ -17,6 +17,7 @@ use super::{DEFAULT_ENDPOINT, Developer, ParsedQuery};
 use crate::{commands::StoreFormat, helpers::args::parse_private_key};
 use snarkvm::{
     console::network::Network,
+    ledger::store::StorageMode,
     prelude::{
         Address,
         Locator,
@@ -26,7 +27,6 @@ use snarkvm::{
     },
 };
 
-use aleo_std::StorageMode;
 use anyhow::Result;
 use clap::{Parser, builder::NonEmptyStringValueParser};
 use std::str::FromStr;
@@ -132,15 +132,17 @@ impl TransferPrivate {
             ];
 
             // Create a new transaction.
-            vm.execute(
-                &private_key,
-                ("credits.aleo", "transfer_private"),
-                inputs.iter(),
-                Some(fee_record),
-                priority_fee,
-                Some(&query),
-                rng,
-            )?
+            Developer::catch_halt(|| {
+                vm.execute(
+                    &private_key,
+                    ("credits.aleo", "transfer_private"),
+                    inputs.iter(),
+                    Some(fee_record),
+                    priority_fee,
+                    Some(&query),
+                    rng,
+                )
+            })?
         };
         let locator = Locator::<N>::from_str("credits.aleo/transfer_private")?;
         println!("✅ Created private transfer of {} microcredits to {}\n", &self.amount, recipient);

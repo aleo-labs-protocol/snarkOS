@@ -17,9 +17,14 @@
 
 #[allow(dead_code)]
 mod common;
-use common::{node::*, test_peer::TestPeer};
+use common::{
+    locators,
+    node::*,
+    test_peer::{TestPeer, connect_peer},
+};
 
-use snarkos_node_network::PeerPoolHandling;
+use snarkos_node_network::{NodeType, PeerPoolHandling};
+use snarkos_node_router::{Inbound, Outbound, messages::Ping};
 use snarkos_node_tcp::P2P;
 
 use deadline::deadline;
@@ -189,4 +194,21 @@ async fn duplicate_disconnect_attempts() {
     deadline!(Duration::from_secs(5), move || node1_clone.router().number_of_connected_peers() == 0);
     let node2_clone = node2.clone();
     deadline!(Duration::from_secs(5), move || node2_clone.router().number_of_connected_peers() == 0);
+}
+
+/// The tip that the peers of the block sync tests advertise.
+const TIP: u32 = 12;
+
+/// Tests that a client does not keep the block locators of a `Ping` it handles after the
+/// disconnect callback removed the peer from block sync.
+#[tokio::test]
+async fn client_ignores_locators_after_disconnect() {
+    let node = client().await;
+    let peer = TestPeer::client().await;
+    connect_peer(node.router(), &peer).await;
+    let peer_ip = peer.listening_addr().await;
+
+    assert!(node.router().disconnect(peer_ip).await.unwrap());
+    assert!(node.ping(peer_ip, Ping::new(NodeType::Client, Some(locators(TIP)), Some(0))));
+    assert_eq!(node.num_blocks_behind(), None);
 }

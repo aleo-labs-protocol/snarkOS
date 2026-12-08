@@ -21,8 +21,24 @@ pub use signals::*;
 pub mod node_data;
 pub use node_data::*;
 
+pub mod atomic;
+
+pub mod locks;
+
+/// The `shuttle` concurrency testing tool, for the tests of a `--cfg shuttle` build; see [`locks`].
+#[cfg(shuttle)]
+pub use ::shuttle;
+
+#[cfg(shuttle)]
+pub mod shuttle_test;
+
+pub mod time;
+
 mod callback_handle;
 pub use callback_handle::CallbackHandle;
+
+#[cfg(any(test, feature = "test-helpers"))]
+pub mod test_fixture;
 
 /// Seed used for deterministic RNG in development mode.
 pub const DEVELOPMENT_MODE_RNG_SEED: u64 = 1234567890u64;

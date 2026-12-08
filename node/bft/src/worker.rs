@@ -25,7 +25,16 @@ use crate::{
     helpers::{Pending, Ready, Storage, WorkerReceiver, fmt_id, max_redundant_requests},
     spawn_blocking,
 };
-use snarkos_node_bft_ledger_service::{LedgerService, deserialize_transaction_strict};
+use snarkos_node_bft_ledger_service::{
+    LedgerService,
+    check_deployment_not_frozen,
+    deserialize_transaction_strict,
+    is_deployment,
+};
+use snarkos_utilities::{
+    locks::parking_lot::{Mutex, RwLock},
+    time::timeout,
+};
 use snarkvm::{
     console::prelude::*,
     ledger::{
@@ -37,14 +46,20 @@ use snarkvm::{
 
 use anyhow::Context;
 use indexmap::{IndexMap, IndexSet};
-#[cfg(feature = "locktick")]
-use locktick::parking_lot::{Mutex, RwLock};
-#[cfg(not(feature = "locktick"))]
-use parking_lot::{Mutex, RwLock};
 use rand::seq::IteratorRandom;
 
 use std::{future::Future, net::SocketAddr, sync::Arc};
-use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
+use tokio::{sync::oneshot, task::JoinHandle};
+
+/// Where a transmission from a peer comes from. It decides which checks `Worker::insert_transmission_from_peer` applies.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum TransmissionSource {
+    /// Fetched in response to a worker ping. The ready-queue capacity limit applies, and deployments
+    /// are turned away while they are frozen.
+    Ping,
+    /// Fetched to materialize a peer's batch proposal before signing it. Every transmission is kept.
+    PeerProposal,
+}
 
 /// A worker's main role is maintaining a queue of verified ("ready") transmissions,
 /// which will eventually be fetched by the primary when the primary generates a new batch.
@@ -334,7 +349,7 @@ impl<N: Network> Worker<N> {
         transmission_id: TransmissionID<N>,
         transmission: Transmission<N>,
     ) {
-        self.insert_transmission_from_peer(peer_ip, transmission_id, transmission, true);
+        self.insert_transmission_from_peer(peer_ip, transmission_id, transmission, TransmissionSource::Ping);
     }
 
     /// Handles the incoming transmission from a peer.
@@ -350,22 +365,22 @@ impl<N: Network> Worker<N> {
         transmission_id: TransmissionID<N>,
         transmission: Transmission<N>,
     ) {
-        self.insert_transmission_from_peer(peer_ip, transmission_id, transmission, false);
+        self.insert_transmission_from_peer(peer_ip, transmission_id, transmission, TransmissionSource::PeerProposal);
     }
 
     /// Inserts a peer-provided transmission into the ready queue.
     ///
-    /// If `enforce_capacity_limit` is `true`, the transmission is dropped when the ready queue is
-    /// already full. This must only be set for the worker-ping fetch path; callers that must retain
-    /// the transmission (e.g. materializing a peer's batch proposal before signing it) must leave it
-    /// `false`. See [`Worker::process_transmission_from_ping`] and
+    /// If `source` is `TransmissionSource::Ping`, the transmission is dropped when the ready queue is
+    /// already full, or when it is a deployment and deployments are frozen. Callers that must retain
+    /// the transmission (e.g. materializing a peer's batch proposal before signing it) must pass
+    /// `TransmissionSource::PeerProposal`. See [`Worker::process_transmission_from_ping`] and
     /// [`Worker::process_transmission_from_peer`].
     fn insert_transmission_from_peer(
         &self,
         peer_ip: SocketAddr,
         transmission_id: TransmissionID<N>,
         transmission: Transmission<N>,
-        enforce_capacity_limit: bool,
+        source: TransmissionSource,
     ) {
         // If the transmission ID already exists, then do not store it.
         if self.contains_transmission(transmission_id) {
@@ -385,6 +400,20 @@ impl<N: Network> Worker<N> {
         if !is_well_formed {
             return;
         }
+        // On the worker-ping path, turn deployments away while they are frozen. A peer's batch proposal
+        // is not filtered here, so this node never refuses to sign over a frozen deployment.
+        if source == TransmissionSource::Ping
+            && let Transmission::Transaction(transaction) = &transmission
+            && is_deployment(transaction)
+            && let Err(error) = check_deployment_not_frozen(self.ledger.deployment_freeze_policy())
+        {
+            trace!(
+                "Worker {} - Skipping transmission '{}' - {error}",
+                self.id,
+                self.format_transmission_id(transmission_id)
+            );
+            return;
+        }
         // If the transmission is a deserialized execution, capture it so it can be verified
         // immediately below (only if it is actually inserted). This takes heavy transaction
         // verification out of the hot path during block generation.
@@ -400,7 +429,7 @@ impl<N: Network> Worker<N> {
         let inserted = {
             let mut ready = self.ready.write();
             // If the ready queue is full, then skip this transmission.
-            if enforce_capacity_limit && ready.num_transmissions() > Self::MAX_TRANSMISSIONS_PER_WORKER {
+            if source == TransmissionSource::Ping && ready.num_transmissions() > Self::MAX_TRANSMISSIONS_PER_WORKER {
                 return;
             }
             ready.insert(transmission_id, transmission)
@@ -410,7 +439,10 @@ impl<N: Network> Worker<N> {
             // Eagerly verify a newly-inserted execution to warm the verification cache.
             if let Some((tx_id, tx)) = execution_to_verify {
                 #[cfg(feature = "metrics")]
-                let site = if enforce_capacity_limit { "worker_ping" } else { "peer_proposal" };
+                let site = match source {
+                    TransmissionSource::Ping => "worker_ping",
+                    TransmissionSource::PeerProposal => "peer_proposal",
+                };
                 let self_ = self.clone();
                 tokio::spawn(async move {
                     #[cfg(feature = "metrics")]
@@ -491,16 +523,30 @@ impl<N: Network> Worker<N> {
         if self.contains_transmission(transmission_id) {
             return Ok(false);
         }
+        // Turn deployments away while they are frozen, before any check of the fee or proofs. Consensus
+        // drops queued deployments before sending them here, but not the transmissions it reinserts
+        // after it fails to advance to a block. One already held, from a peer's batch, is reported as
+        // held instead: the primary drops it at the next proposal.
+        let is_deploy = is_deployment(&transaction);
+        if is_deploy {
+            check_deployment_not_frozen(self.ledger.deployment_freeze_policy())?;
+        }
         // Deserialize the transaction. If the transaction exceeds the maximum size, then return an error.
         let transaction = spawn_blocking!(deserialize_transaction_strict(transaction))?;
 
         // Check that the transaction is well-formed and unique.
         #[cfg(feature = "metrics")]
         let timer = metrics::TransactionCheckTimer::start("worker", &transaction);
-        let result = self.ledger.check_transaction_basic(transaction_id, transaction).await;
+        // The ledger reads the deployment freeze again when the check is about to start, since a freeze
+        // can pass while the transaction waits to be deserialized or for a thread to check it.
+        let result = self.ledger.check_transaction_for_admission(transaction_id, transaction).await;
         #[cfg(feature = "metrics")]
         timer.finish(&result);
         result?;
+        // A freeze can also pass during the check. Read it again before the deployment can be proposed.
+        if is_deploy {
+            check_deployment_not_frozen(self.ledger.deployment_freeze_policy())?;
+        }
         // Adds the transaction to the ready queue.
         if self.ready.write().insert(transmission_id, transmission) {
             trace!(
@@ -523,7 +569,7 @@ impl<N: Network> Worker<N> {
         self.spawn(async move {
             loop {
                 // Sleep briefly.
-                tokio::time::sleep(MAX_FETCH_TIMEOUT).await;
+                snarkos_utilities::time::sleep(MAX_FETCH_TIMEOUT).await;
 
                 // Remove the expired pending certificate requests.
                 let self__ = self_.clone();
@@ -572,27 +618,26 @@ impl<N: Network> Worker<N> {
     ) -> Result<(TransmissionID<N>, Transmission<N>)> {
         // Initialize a oneshot channel.
         let (callback_sender, callback_receiver) = oneshot::channel();
-        // Determine how many sent requests are pending.
-        let num_sent_requests = self.pending.num_sent_requests(transmission_id);
-        // Determine if we've already sent a request to the peer.
-        let contains_peer_with_sent_request = self.pending.contains_peer_with_sent_request(transmission_id, peer_ip);
         // Determine the maximum number of redundant requests.
         let num_redundant_requests = max_redundant_requests(self.ledger.clone(), self.storage.current_round())?;
-        // Establish whether the peers who already got the request collectively hold sufficient stake.
-        #[cfg(test)]
-        let stake_redundancy_reached = || Ok::<_, anyhow::Error>(true);
-        #[cfg(not(test))]
-        let stake_redundancy_reached = || self.pending.request_stake_redundancy_reached(&self.gateway, transmission_id);
-        // Determine if we should send a transmission request to the peer.
-        // Each peer can only receive one request at a time.
-        // We send at most `num_redundant_requests` requests, unless the stake redundancy factor hasn't been reached.
-        let should_send_request = !contains_peer_with_sent_request
-            && (num_sent_requests < num_redundant_requests || !stake_redundancy_reached()?);
+        // Insert the transmission ID into the pending queue, and determine if we should send a
+        // transmission request to the peer.
+        let mut num_sent_requests = 0;
+        let should_send_request =
+            self.pending.insert_request(transmission_id, peer_ip, callback_sender, |num_sent, sent_peers| {
+                num_sent_requests = num_sent;
+                // Establish whether the peers who already got the request collectively hold sufficient stake.
+                #[cfg(test)]
+                let stake_redundancy_reached = || Ok::<_, anyhow::Error>(true);
+                #[cfg(not(test))]
+                let stake_redundancy_reached =
+                    || crate::helpers::request_stake_redundancy_reached(&self.gateway, sent_peers);
+                // Each peer can only receive one request at a time.
+                // We send at most `num_redundant_requests` requests, unless the stake redundancy factor hasn't been reached.
+                Ok(!sent_peers.contains(&peer_ip)
+                    && (num_sent < num_redundant_requests || !stake_redundancy_reached()?))
+            })?;
 
-        // Insert the transmission ID into the pending queue.
-        self.pending.insert(transmission_id, peer_ip, Some((callback_sender, should_send_request)));
-
-        // If the number of requests is less than or equal to the the redundancy factor, send the transmission request to the peer.
         if should_send_request {
             trace!("Requesting transmission {} from peer '{peer_ip}'", self.format_transmission_id(transmission_id));
             // Send the transmission request to the peer.
@@ -681,7 +726,7 @@ impl<N: Network> Worker<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::helpers::CALLBACK_EXPIRATION_IN_SECS;
+    use crate::{helpers::CALLBACK_EXPIRATION_IN_SECS, test_helpers::sample_transaction};
     use snarkos_node_bft_ledger_service::{BeginLedgerUpdateError, LedgerService, LedgerUpdateService};
     use snarkos_node_bft_storage_service::BFTMemoryService;
     use snarkvm::{
@@ -692,9 +737,10 @@ mod tests {
             PendingBlock,
             committee::Committee,
             narwhal::{BatchCertificate, Transmission, TransmissionID},
-            test_helpers::sample_execution_transaction_with_fee,
+            test_helpers::sample_deployment_transaction,
         },
-        prelude::Address,
+        prelude::{Address, ToBytes},
+        synthesizer::process::aleo_protocol_controls::FreezeWindow,
     };
 
     use bytes::Bytes;
@@ -733,6 +779,7 @@ mod tests {
             fn get_block_round(&self, height: u32) -> Result<u64>;
             fn get_block(&self, height: u32) -> Result<Block<N>>;
             fn get_blocks(&self, heights: Range<u32>) -> Result<Vec<Block<N>>>;
+            fn authority_pruned_below(&self) -> Result<Option<u32>>;
             fn get_solution(&self, solution_id: &SolutionID<N>) -> Result<Option<Solution<N>>>;
             fn get_unconfirmed_transaction(&self, transaction_id: N::TransactionID) -> Result<Option<Transaction<N>>>;
             fn get_batch_certificate(&self, certificate_id: &Field<N>) -> Result<BatchCertificate<N>>;
@@ -741,6 +788,7 @@ mod tests {
             fn get_committee_lookback_for_round(&self, round: u64) -> Result<Committee<N>>;
             fn contains_certificate(&self, certificate_id: &Field<N>) -> Result<bool>;
             fn contains_transmission(&self, transmission_id: &TransmissionID<N>) -> Result<bool>;
+            fn contains_state_root(&self, state_root: &N::StateRoot) -> Result<bool>;
             fn ensure_transmission_is_well_formed(
                 &self,
                 transmission_id: TransmissionID<N>,
@@ -756,14 +804,17 @@ mod tests {
                 transaction_id: N::TransactionID,
                 transaction: Transaction<N>,
             ) -> Result<()>;
+            async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>>;
+            fn contains_serial_number(&self, serial_number: &Field<N>) -> Result<bool>;
             fn check_block_subdag(&self, _block: Block<N>, _prefix: &[PendingBlock<N>]) -> Result<PendingBlock<N>, CheckBlockError<N>>;
             fn begin_ledger_update<'a>(&'a self) -> Result<Box<dyn LedgerUpdateService<N> + 'a>, BeginLedgerUpdateError>;
             fn transaction_spend_in_microcredits(&self, transaction: &Transaction<N>, consensus_version: ConsensusVersion) -> Result<u64>;
             fn is_stopped(&self) -> bool;
+            fn deployment_freeze_policy(&self) -> Option<FreezeWindow>;
         }
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_max_redundant_requests() {
         let num_nodes: u16 = CurrentNetwork::MAX_CERTIFICATES.first().unwrap().1;
 
@@ -784,7 +835,7 @@ mod tests {
         assert_eq!(max_redundant_requests(ledger, 0).unwrap(), 6, "Update me if the formula changes");
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_transmission() {
         let rng = &mut TestRng::default();
         // Sample a committee.
@@ -822,7 +873,7 @@ mod tests {
         assert!(!worker.ready.read().contains(transmission_id));
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_transmission_from_ping_respects_capacity() {
         let rng = &mut TestRng::default();
         // Sample a committee.
@@ -869,7 +920,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_transmission_from_peer_ignores_capacity() {
         let rng = &mut TestRng::default();
         // Sample a committee.
@@ -908,7 +959,7 @@ mod tests {
         assert_eq!(worker.num_transmissions(), num_to_insert);
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_send_transmission() {
         let rng = &mut TestRng::default();
         // Sample a committee.
@@ -948,7 +999,7 @@ mod tests {
         assert!(!worker.pending.contains(transmission_id));
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_solution_ok() {
         let rng = &mut TestRng::default();
         // Sample a committee.
@@ -985,7 +1036,7 @@ mod tests {
         assert!(worker.ready.read().contains(transmission_id));
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_solution_nok() {
         let rng = &mut TestRng::default();
         // Sample a committee.
@@ -1022,7 +1073,7 @@ mod tests {
         assert!(!worker.ready.read().contains(transmission_id));
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_transaction_ok() {
         let rng = &mut TestRng::default();
         // Sample a committee.
@@ -1045,7 +1096,7 @@ mod tests {
 
         // Create the Worker.
         let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
-        let transaction = sample_execution_transaction_with_fee(false, rng, 0);
+        let transaction = sample_transaction(rng);
         let transaction_id = transaction.id();
         let transaction_data = Data::Object(transaction);
         let checksum = transaction_data.to_checksum::<CurrentNetwork>().unwrap();
@@ -1060,7 +1111,7 @@ mod tests {
         assert!(worker.ready.read().contains(transmission_id));
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_transaction_nok() {
         let mut rng = &mut TestRng::default();
         // Sample a committee.
@@ -1077,6 +1128,8 @@ mod tests {
         mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
         mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
         mock_ledger.expect_check_transaction_basic().returning(|_, _| Err(anyhow!("")));
+        // The random transaction below reads as a deployment if its second byte is zero.
+        mock_ledger.expect_deployment_freeze_policy().returning(|| None);
         let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
         // Initialize the storage.
         let storage = Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
@@ -1097,7 +1150,103 @@ mod tests {
         assert!(!worker.ready.read().contains(transmission_id));
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
+    async fn test_deployments_frozen() {
+        let rng = &mut TestRng::default();
+        // Sample a committee.
+        let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+        let committee_clone = committee.clone();
+        // Setup the mock gateway and a ledger that reports a deployment freeze.
+        let gateway = MockGateway::default();
+        let mut mock_ledger = MockLedger::default();
+        mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
+        mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
+        mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
+        mock_ledger.expect_deployment_freeze_policy().returning(|| Some(FreezeWindow { start: 20, end: 30 }));
+        // A frozen deployment is turned away before its fee or proofs are checked.
+        mock_ledger.expect_check_transaction_basic().never();
+        let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
+        // Initialize the storage.
+        let storage = Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
+
+        // Create the Worker.
+        let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
+        let deployment = sample_deployment_transaction(2, 0, false, true, rng);
+        let transaction_id = deployment.id();
+        // Use the serialized form, as a deployment arrives from a peer.
+        let deployment = Data::Buffer(deployment.to_bytes_le().unwrap().into());
+        let checksum = deployment.to_checksum::<CurrentNetwork>().unwrap();
+        let transmission_id = TransmissionID::Transaction(transaction_id, checksum);
+        let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
+
+        // The node's own memory pool (fed by REST and by peers through `Consensus`) refuses it.
+        let error = worker.process_unconfirmed_transaction(transaction_id, deployment.clone()).await.unwrap_err();
+        assert!(error.to_string().contains("frozen") && error.to_string().contains("30"), "{error}");
+        assert!(!worker.ready.read().contains(transmission_id));
+
+        // A deployment fetched after a worker ping is dropped.
+        worker.process_transmission_from_ping(peer_ip, transmission_id, Transmission::Transaction(deployment.clone()));
+        assert!(!worker.ready.read().contains(transmission_id));
+
+        // A deployment in a peer's batch proposal is still stored, so this node never refuses to sign over it.
+        worker.process_transmission_from_peer(peer_ip, transmission_id, Transmission::Transaction(deployment.clone()));
+        assert!(worker.ready.read().contains(transmission_id));
+        // Submitted again through the memory pool, the deployment is reported as already held, not refused.
+        assert!(!worker.process_unconfirmed_transaction(transaction_id, deployment).await.unwrap());
+    }
+
+    /// Has a freeze pass after the first `unfrozen_reads` reads of the policy, sends a deployment to the
+    /// worker's local admission, and checks that it is turned away after `expected_checks` checks.
+    async fn check_freeze_passes_during_admission(unfrozen_reads: usize, expected_checks: usize) {
+        let rng = &mut TestRng::default();
+        // Sample a committee.
+        let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+        let committee_clone = committee.clone();
+        // Setup the mock gateway and a ledger whose policy changes to a freeze after some reads.
+        let gateway = MockGateway::default();
+        let mut mock_ledger = MockLedger::default();
+        mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
+        mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
+        mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        mock_ledger.expect_deployment_freeze_policy().returning(move || {
+            match reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < unfrozen_reads {
+                true => None,
+                false => Some(FreezeWindow { start: 20, end: 30 }),
+            }
+        });
+        mock_ledger.expect_check_transaction_basic().times(expected_checks).returning(|_, _| Ok(()));
+        let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
+        // Initialize the storage.
+        let storage = Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
+
+        // Create the Worker.
+        let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
+        let deployment = sample_deployment_transaction(2, 0, false, true, rng);
+        let transaction_id = deployment.id();
+        let deployment = Data::Buffer(deployment.to_bytes_le().unwrap().into());
+        let checksum = deployment.to_checksum::<CurrentNetwork>().unwrap();
+        let transmission_id = TransmissionID::Transaction(transaction_id, checksum);
+
+        let error = worker.process_unconfirmed_transaction(transaction_id, deployment).await.unwrap_err();
+        assert!(error.to_string().contains("frozen") && error.to_string().contains("30"), "{error}");
+        assert!(!worker.ready.read().contains(transmission_id));
+    }
+
+    /// A freeze that passes after the worker's first read, while the deployment waits to be deserialized
+    /// or for a thread, keeps the deployment from being checked.
+    #[cfg_attr(not(shuttle), tokio::test)]
+    async fn test_deployment_freeze_passes_before_check() {
+        check_freeze_passes_during_admission(1, 0).await;
+    }
+
+    /// A freeze that passes while the deployment is checked keeps it out of the ready queue.
+    #[cfg_attr(not(shuttle), tokio::test)]
+    async fn test_deployment_freeze_passes_during_check() {
+        check_freeze_passes_during_admission(2, 1).await;
+    }
+
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_flood_transmission_requests() {
         let rng = &mut TestRng::default();
         // Sample a committee.
@@ -1120,7 +1269,7 @@ mod tests {
 
         // Create the Worker.
         let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
-        let transaction = sample_execution_transaction_with_fee(false, rng, 0);
+        let transaction = sample_transaction(rng);
         let transaction_id = transaction.id();
         let transaction_data = Data::Object(transaction);
         let checksum = transaction_data.to_checksum::<CurrentNetwork>().unwrap();
@@ -1141,7 +1290,7 @@ mod tests {
             tokio::spawn(async move {
                 let _ = worker_.send_transmission_request(peer_ip, transmission_id).await;
             });
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            snarkos_utilities::time::sleep(Duration::from_millis(10)).await;
             // Check that the number of sent requests does not exceed the maximum number of redundant requests.
             assert!(worker.pending.num_sent_requests(transmission_id) <= num_redundant_requests);
             assert_eq!(worker.pending.num_callbacks(transmission_id), i);
@@ -1151,7 +1300,7 @@ mod tests {
         assert_eq!(worker.pending.num_callbacks(transmission_id), num_flood_requests);
 
         // Let all the requests expire.
-        tokio::time::sleep(Duration::from_secs(CALLBACK_EXPIRATION_IN_SECS as u64 + 1)).await;
+        snarkos_utilities::time::sleep(Duration::from_secs(CALLBACK_EXPIRATION_IN_SECS as u64 + 1)).await;
         assert_eq!(worker.pending.num_sent_requests(transmission_id), 0);
         assert_eq!(worker.pending.num_callbacks(transmission_id), 0);
 
@@ -1161,7 +1310,7 @@ mod tests {
             tokio::spawn(async move {
                 let _ = worker_.send_transmission_request(first_peer_ip, transmission_id).await;
             });
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            snarkos_utilities::time::sleep(Duration::from_millis(10)).await;
             assert!(worker.pending.num_sent_requests(transmission_id) <= num_redundant_requests);
             assert_eq!(worker.pending.num_callbacks(transmission_id), i);
         }
@@ -1178,7 +1327,7 @@ mod tests {
         assert!(worker.ready.read().contains(transmission_id));
     }
 
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_storage_gc_on_initialization() {
         let rng = &mut TestRng::default();
 
@@ -1204,6 +1353,238 @@ mod tests {
 
             // Ensure that the storage GC round is correct.
             assert_eq!(storage.gc_round(), expected_gc_round);
+        }
+    }
+
+    /// The async tests of this module under the `shuttle` scheduler; see `snarkos_utilities::locks`.
+    /// Run them with `cargo shuttle-test -p snarkos-node-bft --lib shuttle_tests`.
+    ///
+    /// Each one runs in many orders of the steps of its tasks; see
+    /// `snarkos_utilities::shuttle_test::check_async`.
+    #[cfg(shuttle)]
+    mod shuttle_tests {
+        use super::*;
+        use snarkos_utilities::{
+            shuttle_test::{assert_occurred, check_async},
+            time::sleep,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// The number of task orders that each test runs with each scheduler.
+        const ITERATIONS: usize = 200;
+
+        /// The response to a transmission request arrives at the instant at which the request
+        /// times out. The request fails or succeeds, depending on which of the two tasks runs
+        /// first. The response clears the pending request in both cases.
+        #[test]
+        fn response_arrives_at_the_fetch_timeout() {
+            static NUM_FETCHED: AtomicUsize = AtomicUsize::new(0);
+            static NUM_TIMED_OUT: AtomicUsize = AtomicUsize::new(0);
+
+            check_async(ITERATIONS, || async {
+                let rng = &mut TestRng::default();
+                let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+                let committee_clone = committee.clone();
+                let mut gateway = MockGateway::default();
+                gateway.expect_send().returning(|_, _| Some(oneshot::channel().1));
+                let mut mock_ledger = MockLedger::default();
+                mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
+                mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
+                mock_ledger.expect_ensure_transmission_is_well_formed().returning(|_, _| Ok(()));
+                let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
+                let storage =
+                    Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
+                let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
+
+                let transmission_id = TransmissionID::Solution(
+                    rng.random::<u64>().into(),
+                    rng.random::<<CurrentNetwork as Network>::TransmissionChecksum>(),
+                );
+                let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
+
+                let request = {
+                    let worker = worker.clone();
+                    tokio::spawn(async move { worker.send_transmission_request(peer_ip, transmission_id).await })
+                };
+                let response = {
+                    let worker = worker.clone();
+                    tokio::spawn(async move {
+                        sleep(MAX_FETCH_TIMEOUT).await;
+                        worker.finish_transmission_request(peer_ip, TransmissionResponse {
+                            transmission_id,
+                            transmission: Transmission::Solution(Data::Buffer(Bytes::from(vec![0; 512]))),
+                        });
+                    })
+                };
+
+                let fetched = request.await.unwrap();
+                response.await.unwrap();
+                match fetched {
+                    Ok((id, _)) => {
+                        assert_eq!(id, transmission_id);
+                        NUM_FETCHED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        assert!(format!("{error:#}").contains("timeout"), "{error:#}");
+                        NUM_TIMED_OUT.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                assert!(!worker.pending.contains(transmission_id));
+            });
+
+            // Both orders must occur, or the test does not cover the race.
+            assert_occurred(NUM_FETCHED.load(Ordering::Relaxed), "the response never came first");
+            assert_occurred(NUM_TIMED_OUT.load(Ordering::Relaxed), "the timeout never came first");
+        }
+
+        /// A second request for a transmission starts at the instant at which the response to the
+        /// first one arrives. The peer answers each request that it gets after one second, so no
+        /// request may time out: the second request gets the response of the first one, or it
+        /// sends a request of its own.
+        #[test]
+        fn request_starts_as_the_response_arrives() {
+            const RESPONSE_DELAY: Duration = Duration::from_secs(1);
+            static NUM_FETCHED: AtomicUsize = AtomicUsize::new(0);
+            static NUM_SENT: AtomicUsize = AtomicUsize::new(0);
+
+            check_async(ITERATIONS, || async {
+                let rng = &mut TestRng::default();
+                let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+                let committee_clone = committee.clone();
+                let (request_sender, mut request_receiver) = tokio::sync::mpsc::unbounded_channel();
+                let num_requests = Arc::new(AtomicUsize::new(0));
+                let num_requests_ = num_requests.clone();
+                let mut gateway = MockGateway::default();
+                gateway.expect_send().returning(move |_, _| {
+                    num_requests_.fetch_add(1, Ordering::Relaxed);
+                    request_sender.send(()).unwrap();
+                    Some(oneshot::channel().1)
+                });
+                let mut mock_ledger = MockLedger::default();
+                mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
+                mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
+                mock_ledger.expect_ensure_transmission_is_well_formed().returning(|_, _| Ok(()));
+                let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
+                let storage =
+                    Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
+                let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
+
+                let transmission_id = TransmissionID::Solution(
+                    rng.random::<u64>().into(),
+                    rng.random::<<CurrentNetwork as Network>::TransmissionChecksum>(),
+                );
+                let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
+
+                // The peer. It waits for requests for ever, so nothing joins it.
+                {
+                    let worker = worker.clone();
+                    drop(tokio::spawn(async move {
+                        while request_receiver.recv().await.is_some() {
+                            sleep(RESPONSE_DELAY).await;
+                            worker.finish_transmission_request(peer_ip, TransmissionResponse {
+                                transmission_id,
+                                transmission: Transmission::Solution(Data::Buffer(Bytes::from(vec![0; 512]))),
+                            });
+                        }
+                    }));
+                }
+
+                let first_request = {
+                    let worker = worker.clone();
+                    tokio::spawn(async move { worker.send_transmission_request(peer_ip, transmission_id).await })
+                };
+                let second_request = {
+                    let worker = worker.clone();
+                    tokio::spawn(async move {
+                        sleep(RESPONSE_DELAY).await;
+                        worker.send_transmission_request(peer_ip, transmission_id).await
+                    })
+                };
+
+                first_request.await.unwrap().unwrap();
+                if let Err(error) = second_request.await.unwrap() {
+                    panic!("the second request got no response: {error:#}");
+                }
+                match num_requests.load(Ordering::Relaxed) {
+                    1 => NUM_FETCHED.fetch_add(1, Ordering::Relaxed),
+                    2 => NUM_SENT.fetch_add(1, Ordering::Relaxed),
+                    num_requests => panic!("the worker sent {num_requests} requests"),
+                };
+            });
+
+            // Both orders must occur, or the test does not cover the race.
+            assert_occurred(NUM_FETCHED.load(Ordering::Relaxed), "the second request never came first");
+            assert_occurred(NUM_SENT.load(Ordering::Relaxed), "the response never came first");
+        }
+
+        #[test]
+        fn test_max_redundant_requests() {
+            check_async(ITERATIONS, super::test_max_redundant_requests);
+        }
+
+        #[test]
+        fn test_process_transmission() {
+            check_async(ITERATIONS, super::test_process_transmission);
+        }
+
+        #[test]
+        fn test_process_transmission_from_ping_respects_capacity() {
+            check_async(ITERATIONS, super::test_process_transmission_from_ping_respects_capacity);
+        }
+
+        #[test]
+        fn test_process_transmission_from_peer_ignores_capacity() {
+            check_async(ITERATIONS, super::test_process_transmission_from_peer_ignores_capacity);
+        }
+
+        #[test]
+        fn test_send_transmission() {
+            check_async(ITERATIONS, super::test_send_transmission);
+        }
+
+        #[test]
+        fn test_process_solution_ok() {
+            check_async(ITERATIONS, super::test_process_solution_ok);
+        }
+
+        #[test]
+        fn test_process_solution_nok() {
+            check_async(ITERATIONS, super::test_process_solution_nok);
+        }
+
+        #[test]
+        fn test_process_transaction_ok() {
+            check_async(ITERATIONS, super::test_process_transaction_ok);
+        }
+
+        #[test]
+        fn test_process_transaction_nok() {
+            check_async(ITERATIONS, super::test_process_transaction_nok);
+        }
+
+        #[test]
+        fn test_deployments_frozen() {
+            check_async(ITERATIONS, super::test_deployments_frozen);
+        }
+
+        #[test]
+        fn test_deployment_freeze_passes_before_check() {
+            check_async(ITERATIONS, super::test_deployment_freeze_passes_before_check);
+        }
+
+        #[test]
+        fn test_deployment_freeze_passes_during_check() {
+            check_async(ITERATIONS, super::test_deployment_freeze_passes_during_check);
+        }
+
+        #[test]
+        fn test_flood_transmission_requests() {
+            check_async(ITERATIONS, super::test_flood_transmission_requests);
+        }
+
+        #[test]
+        fn test_storage_gc_on_initialization() {
+            check_async(ITERATIONS, super::test_storage_gc_on_initialization);
         }
     }
 }

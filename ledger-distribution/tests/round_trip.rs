@@ -23,9 +23,8 @@ use common::*;
 use snarkos_ledger_distribution::{BlocksBucket, LedgerReader, sync_with_ledger};
 use snarkos_node_cdn::load_blocks;
 use snarkos_utilities::SimpleStoppable;
-use snarkvm::ledger::store::{BlockStorage, helpers::rocksdb::BlockDB};
+use snarkvm::ledger::store::{BlockStorage, StorageMode, helpers::rocksdb::BlockDB};
 
-use aleo_std::StorageMode;
 use object_store::{Attribute, ObjectStoreExt, path::Path as ObjectPath};
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 

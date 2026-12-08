@@ -1,10 +1,10 @@
 [package]
 name = "snarkos-node-cdn"
-version = "4.12.0"
+version = "5.1.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "A CDN client for a decentralized operating system"
 homepage = "https://aleo.org"
-repository = "https://github.com/ProvableHQ/snarkOS"
+repository = "https://github.com/aleo-labs-protocol/snarkOS"
 keywords = [
   "aleo",
   "cryptography",
@@ -18,16 +18,6 @@ edition = "2024"
 
 [features]
 default = [ ]
-serial = [ 
-  "snarkos-node-metrics/serial",
-  "snarkvm/serial",
-]
-locktick = [
-  "dep:locktick",
-  "snarkvm/locktick",
-  "snarkos-node-metrics/locktick",
-  "snarkos-utilities/locktick"
-]
 cuda = [ "snarkvm/cuda" ]
 metrics = [ "dep:snarkos-node-metrics" ]
 
@@ -35,14 +25,6 @@ metrics = [ "dep:snarkos-node-metrics" ]
 workspace = true
 
 [dependencies.bincode]
-workspace = true
-
-[dependencies.locktick]
-workspace = true
-features = [ "parking_lot" ]
-optional = true
-
-[dependencies.parking_lot]
 workspace = true
 
 [dependencies.snarkos-node-metrics]
@@ -58,7 +40,7 @@ workspace = true
 
 [dependencies.reqwest]
 workspace = true
-features = [ "rustls" ]
+features = [ "rustls", "zstd" ]
 
 [dependencies.serde]
 workspace = true
@@ -74,19 +56,32 @@ features = [ "console", "ledger", "utilities" ]
 [dependencies.http]
 workspace = true
 
-[dependencies.tokio]
+[target.'cfg(not(shuttle))'.dependencies.tokio]
 workspace = true
+features = [ "rt" ]
+
+[target.'cfg(shuttle)'.dependencies.tokio]
+package = "shuttle-tokio-impl"
+version = "0.1.2"
 features = [ "rt" ]
 
 [dependencies.tracing]
 workspace = true
 
-[dev-dependencies.tokio]
+[target.'cfg(not(shuttle))'.dev-dependencies.tokio]
 workspace = true
-features = [ "rt", "rt-multi-thread" ]
+features = [ "io-util", "macros", "net", "rt", "rt-multi-thread" ]
+
+[target.'cfg(shuttle)'.dev-dependencies.tokio]
+package = "shuttle-tokio-impl"
+version = "0.1.2"
+features = [ "io-util", "macros", "net", "rt", "rt-multi-thread" ]
 
 [dev-dependencies.tokio-test]
 version = "0.4"
+
+[dev-dependencies.zstd]
+version = "0.14"
 
 [package.metadata.cargo-machete]
 ignored = ["serde"]

@@ -45,7 +45,7 @@ pub mod built_info {
 /// Returns the list of bootstrap peers.
 #[allow(clippy::if_same_then_else)]
 pub fn bootstrap_peers<N: Network>(is_dev: bool) -> Vec<SocketAddr> {
-    if cfg!(feature = "test") || is_dev {
+    if cfg!(any(test, feature = "test-helpers")) || is_dev {
         // Development testing contains optional bootstrap peers loaded from the environment.
         match std::env::var("TEST_BOOTSTRAP_PEERS") {
             Ok(peers) => peers.split(',').map(|peer| SocketAddr::from_str(peer).unwrap()).collect(),
@@ -74,14 +74,6 @@ pub fn bootstrap_peers<N: Network>(is_dev: bool) -> Vec<SocketAddr> {
             SocketAddr::from_str("35.231.46.237:4130").unwrap(),
             SocketAddr::from_str("34.148.251.155:4130").unwrap(),
             SocketAddr::from_str("35.190.141.234:4130").unwrap(),
-        ]
-    } else if N::ID == snarkvm::console::network::CanaryV0::ID {
-        // CanaryV0 contains the following bootstrap peers.
-        vec![
-            SocketAddr::from_str("34.139.88.58:4130").unwrap(),
-            SocketAddr::from_str("34.139.252.207:4130").unwrap(),
-            SocketAddr::from_str("35.185.98.12:4130").unwrap(),
-            SocketAddr::from_str("35.231.106.26:4130").unwrap(),
         ]
     } else {
         // Unrecognized networks contain no bootstrap peers.

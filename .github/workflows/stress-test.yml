@@ -1,0 +1,212 @@
+# Copy to aleo-labs-protocol/snarkOS as .github/workflows/stress-test.yml.
+#
+# Runs snarkOS stress tests on the Gauntlet host. "Run workflow", load-test.yml or release-test.yml:
+# approval in the stress-test environment, then start the Gauntlet host, which
+# stops itself when idle, and queue the run through its gate. The host reports the run as the
+# "stress-test" check on the commit, through its App, so this job ends once the run is queued.
+# gauntlet-report.yml adds the report when it finishes.
+#
+# It needs an IAM role that only this file on staging can assume, an Instance
+# Connect Endpoint, and these settings. Actions logs are public, so anything
+# naming the cloud account is a secret, held in the stress-test environment so
+# that only this job on staging can read it:
+#   environment secret  GAUNTLET_ROLE_ARN           the role
+#   environment secret  GAUNTLET_HOST_INSTANCE_ID   the Gauntlet host
+#   variable            GAUNTLET_HOST_KEY           the Gauntlet host's ssh host key line
+name: "Gauntlet: Stress test"
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "snarkOS commit (full SHA). Empty: the commit this is run from."
+        required: false
+        default: ""
+      tests:
+        description: "Tests, sets (prerelease, network) or all, comma separated"
+        default: prerelease
+      validators:
+        description: "Network size, in validators"
+        type: choice
+        options: ["5", "10", "16", "21"]
+        default: "5"
+      network:
+        description: "snarkOS network"
+        type: choice
+        options: [testnet, mainnet]
+        default: testnet
+      params:
+        description: "Test parameter overrides, e.g. rate=50,duration=300"
+        default: ""
+      leg:
+        description: "Report as the check stress-test (LEG), beside the commit's other runs. Empty: stress-test."
+        default: ""
+  workflow_call:
+    inputs:
+      commit:
+        type: string
+      leg:
+        type: string
+      tests:
+        type: string
+      validators:
+        type: string
+      network:
+        type: string
+      params:
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  stress:
+    # A called workflow sees its caller's event: only a person starts a run.
+    if: github.repository == 'aleo-labs-protocol/snarkOS' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: stress-test
+    # Past start_host's longest wait, twice: the enqueue may start the host again. Billed only if it waits.
+    timeout-minutes: 90
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      AWS_REGION: us-west-2
+      HOST_ID: ${{ secrets.GAUNTLET_HOST_INSTANCE_ID }}
+      ROLE_ARN: ${{ secrets.GAUNTLET_ROLE_ARN }}
+      HOST_KEY: ${{ vars.GAUNTLET_HOST_KEY }}
+      GATE_USER: gha-gauntlet
+    steps:
+      - name: Resolve the request
+        id: req
+        env:
+          IN_COMMIT: ${{ inputs.commit }}
+          IN_TESTS: ${{ inputs.tests }}
+          IN_VALIDATORS: ${{ inputs.validators }}
+          IN_NETWORK: ${{ inputs.network }}
+          IN_PARAMS: ${{ inputs.params }}
+          IN_LEG: ${{ inputs.leg }}
+          ACTOR: ${{ github.triggering_actor }}
+        run: |
+          commit="${IN_COMMIT:-$GITHUB_SHA}"; params="$IN_PARAMS"
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit must be a full 40-character SHA"; exit 1; }
+          # A leg names the run's check, so one commit holds several runs' verdicts. It goes as a param, and in the run's id.
+          [[ "$IN_LEG" =~ ^([a-z0-9][a-z0-9-]{0,29})?$ ]] || { echo "::error::leg must be lowercase letters, digits and dashes"; exit 1; }
+          [[ ",$params" != *,leg=* ]] || { echo "::error::leg has its own field: drop leg= from params"; exit 1; }
+          [[ -z "$IN_LEG" ]] || params="leg=${IN_LEG}${params:+,$params}"
+          for value in "$commit" "$IN_TESTS" "$IN_VALIDATORS" "$IN_NETWORK" "$params" "$ACTOR"; do
+            [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || {
+              echo "::error::request values must be single-line"
+              exit 1
+            }
+          done
+          {
+            echo "commit=$commit"; echo "tests=$IN_TESTS"; echo "validators=$IN_VALIDATORS"; echo "network=$IN_NETWORK"
+            echo "params=$params"; echo "run_id=gh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}${IN_LEG:+-$IN_LEG}"; echo "actor=$ACTOR"; echo "check=stress-test${IN_LEG:+ ($IN_LEG)}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Connect to the Gauntlet host
+        run: |
+          : "${HOST_ID:?GAUNTLET_HOST_INSTANCE_ID must be configured}"
+          : "${ROLE_ARN:?GAUNTLET_ROLE_ARN must be configured}"
+          # AWS errors quote ARNs that differ from the secret, so mask the account too.
+          echo "::add-mask::$(cut -d: -f5 <<<"$ROLE_ARN")"
+          # The Gauntlet host's gate users can only run the gate, and gha-gauntlet-status can't
+          # start a run. Each connection pushes a key that lives 60 seconds, through the
+          # Instance Connect Endpoint.
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/gauntlet
+          : "${HOST_KEY:?GAUNTLET_HOST_KEY must be configured}"
+          printf '%s %s\n' "$HOST_ID" "$HOST_KEY" > ~/.ssh/known_hosts
+          cat > "$RUNNER_TEMP/gate.sh" <<'EOF'
+          # AWS credentials from GitHub's OIDC token, fresh for every call: starting the host
+          # can outlast the role's one-hour session.
+          aws_login() {
+            local token creds
+            token="$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)"
+            creds="$(aws sts assume-role-with-web-identity --role-arn "$ROLE_ARN" \
+              --role-session-name "stress-$GITHUB_RUN_ID" --web-identity-token "$token" \
+              --duration-seconds 3600 --query Credentials --output json)"
+            export AWS_ACCESS_KEY_ID="$(jq -r .AccessKeyId <<<"$creds")"
+            export AWS_SECRET_ACCESS_KEY="$(jq -r .SecretAccessKey <<<"$creds")"
+            export AWS_SESSION_TOKEN="$(jq -r .SessionToken <<<"$creds")"
+          }
+          gate() {
+            aws_login
+            aws ec2-instance-connect send-ssh-public-key --instance-id "$HOST_ID" \
+              --instance-os-user "$GATE_USER" --ssh-public-key "file://$HOME/.ssh/gauntlet.pub" >/dev/null
+            ssh -i ~/.ssh/gauntlet -o BatchMode=yes -o StrictHostKeyChecking=yes \
+              -o "ProxyCommand=aws ec2-instance-connect open-tunnel --instance-id $HOST_ID" \
+              "$GATE_USER@$HOST_ID" "$@"
+          }
+          # Starts the host, which stops itself when idle, until its gate answers. A host that is
+          # stopping is started once stopped, and holds the gate's lock until then. EC2 may have no
+          # capacity for it for a while.
+          start_host() {
+            local error="" rc
+            aws_login
+            for _ in {1..100}; do
+              if aws ec2 start-instances --instance-ids "$HOST_ID" >/dev/null 2> start.err; then
+                rc=0; gate status "$RUN_ID" >/dev/null 2> probe.err || rc=$?
+                (( rc == 255 )) || grep -q 'undergoing maintenance' probe.err || return 0
+              fi
+              # Only the error's code: its message names the instance type and zone.
+              error="$(sed -n 's/.*An error occurred (\([A-Za-z.]*\)).*/\1/p' start.err)"
+              case "$error" in
+                ''|IncorrectInstanceState|InsufficientInstanceCapacity|VcpuLimitExceeded) sleep 15 ;;
+                *) echo "::error::could not start the Gauntlet host: ${error}"; return 1 ;;
+              esac
+            done
+            case "$error" in
+              InsufficientInstanceCapacity|VcpuLimitExceeded)
+                echo "::error::EC2 had no capacity to start the Gauntlet host"; touch no-capacity ;;
+              *) echo "::error::the Gauntlet host did not answer: $(tail -n 1 probe.err)" ;;
+            esac
+            return 1
+          }
+          EOF
+
+      - name: Start the Gauntlet host
+        env:
+          RUN_ID: ${{ steps.req.outputs.run_id }}
+        run: |
+          source "$RUNNER_TEMP/gate.sh"
+          start_host
+
+      - name: Queue the run
+        env:
+          COMMIT: ${{ steps.req.outputs.commit }}
+          TESTS: ${{ steps.req.outputs.tests }}
+          VALIDATORS: ${{ steps.req.outputs.validators }}
+          NETWORK: ${{ steps.req.outputs.network }}
+          PARAMS: ${{ steps.req.outputs.params }}
+          RUN_ID: ${{ steps.req.outputs.run_id }}
+          ACTOR: ${{ steps.req.outputs.actor }}
+          CHECK: ${{ steps.req.outputs.check }}
+        run: |
+          source "$RUNNER_TEMP/gate.sh"
+          # Only a rejection's message reaches the summary.
+          trap 'cat enqueue.err >&2; sed -n "s/^rejected: //p" enqueue.err | head -c 2000 > rejected.txt' EXIT
+          request=(enqueue "$RUN_ID" "$COMMIT" "$TESTS" "$VALIDATORS" "$NETWORK" "$ACTOR" "$PARAMS")
+          rc=0; gate "${request[@]}" 2> enqueue.err || rc=$?
+          # The host may have begun stopping since it was started: start it again, once.
+          if (( rc )); then
+            grep -q 'undergoing maintenance' enqueue.err || exit "$rc"
+            start_host || { : > enqueue.err; exit 1; }
+            gate "${request[@]}" 2> enqueue.err
+          fi
+          echo "Queued \`$RUN_ID\`. The $CHECK check on \`${COMMIT:0:10}\` reports it." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report a rejection or an orchestration failure
+        if: failure() && steps.req.outcome == 'success'
+        env:
+          CHECK: ${{ steps.req.outputs.check }}
+        run: |
+          if [[ -f no-capacity ]]; then
+            echo "**No capacity for the Gauntlet host**: EC2 had none to start it, so no run started and nothing was tested. Run the workflow again later." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ -s rejected.txt ]]; then
+            echo "**Request rejected**: the Gauntlet host started no run: $(cat rejected.txt)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "**Orchestration interrupted**: GitHub could not queue this run. The Gauntlet host may still be running it: look for its $CHECK check before retrying." >> "$GITHUB_STEP_SUMMARY"
+          fi

@@ -19,7 +19,8 @@ pub mod test_peer;
 use std::str::FromStr;
 
 use snarkos_account::Account;
-use snarkvm::prelude::{FromBytes, MainnetV0 as CurrentNetwork, Network, PrivateKey, TestRng, block::Block};
+use snarkos_node_sync::locators::{BlockLocators, CHECKPOINT_INTERVAL};
+use snarkvm::prelude::{Field, FromBytes, MainnetV0 as CurrentNetwork, Network, PrivateKey, TestRng, block::Block};
 
 /// Returns a fixed account.
 pub fn sample_account(rng: &mut TestRng) -> Account<CurrentNetwork> {
@@ -30,6 +31,17 @@ pub fn sample_account(rng: &mut TestRng) -> Account<CurrentNetwork> {
 /// Loads the current network's genesis block.
 pub fn sample_genesis_block() -> Block<CurrentNetwork> {
     Block::<CurrentNetwork>::from_bytes_le(CurrentNetwork::genesis_bytes()).unwrap()
+}
+
+/// Returns block locators up to `tip` that agree with the node's genesis block.
+pub fn locators(tip: u32) -> BlockLocators<CurrentNetwork> {
+    assert!(tip < CHECKPOINT_INTERVAL);
+    let genesis_hash = sample_genesis_block().hash();
+    let hash = |height: u32| match height {
+        0 => (0, genesis_hash),
+        _ => (height, Field::<CurrentNetwork>::from_u32(height).into()),
+    };
+    BlockLocators::new((0..=tip).map(hash).collect(), [hash(0)].into_iter().collect()).unwrap()
 }
 
 /// Enables logging in tests.

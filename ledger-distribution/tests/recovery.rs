@@ -22,11 +22,13 @@ use common::*;
 
 use snarkos_ledger_distribution::{BlocksBucket, Bucket, LatestState, LedgerReader, sync_with_ledger};
 use snarkvm::{
-    ledger::{block::Block, store::helpers::memory::ConsensusMemory},
+    ledger::{
+        block::Block,
+        store::{StorageMode, helpers::memory::ConsensusMemory},
+    },
     prelude::*,
 };
 
-use aleo_std::StorageMode;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},

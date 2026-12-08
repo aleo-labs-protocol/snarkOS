@@ -30,6 +30,7 @@ use snarkvm::{
         store::ConsensusStorage,
     },
     prelude::{Address, ConsensusVersion, Field, Network, Result, narwhal::BatchCertificate},
+    synthesizer::process::aleo_protocol_controls::FreezeWindow,
 };
 
 use async_trait::async_trait;
@@ -63,6 +64,11 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for TranslucentLedgerS
     /// Returns the latest block height in the ledger.
     fn latest_block_height(&self) -> u32 {
         self.inner.latest_block_height()
+    }
+
+    /// Returns the authority-pruning watermark of the block store.
+    fn authority_pruned_below(&self) -> Result<Option<u32>> {
+        self.inner.authority_pruned_below()
     }
 
     /// Returns the latest block in the ledger.
@@ -156,6 +162,11 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for TranslucentLedgerS
         self.inner.contains_transmission(transmission_id)
     }
 
+    /// Returns `true` if the ledger contains the given global state root.
+    fn contains_state_root(&self, state_root: &N::StateRoot) -> Result<bool> {
+        self.inner.contains_state_root(state_root)
+    }
+
     /// Always succeeds.
     fn ensure_transmission_is_well_formed(
         &self,
@@ -170,6 +181,11 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for TranslucentLedgerS
         Ok(())
     }
 
+    /// Returns the deployment freeze policy of the inner ledger.
+    fn deployment_freeze_policy(&self) -> Option<FreezeWindow> {
+        self.inner.deployment_freeze_policy()
+    }
+
     /// Always succeeds.
     async fn check_transaction_basic(
         &self,
@@ -177,6 +193,16 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for TranslucentLedgerS
         _transaction: Transaction<N>,
     ) -> Result<()> {
         Ok(())
+    }
+
+    /// Always succeeds.
+    async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
+        Ok(transaction)
+    }
+
+    /// Returns `true` if the ledger contains the given serial number.
+    fn contains_serial_number(&self, serial_number: &Field<N>) -> Result<bool> {
+        self.inner.contains_serial_number(serial_number)
     }
 
     fn check_block_subdag(

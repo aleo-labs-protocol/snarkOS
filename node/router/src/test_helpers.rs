@@ -21,7 +21,7 @@
 
 use snarkos_account::Account;
 use snarkos_node_bft_ledger_service::MockLedgerService;
-use snarkos_utilities::NodeDataDir;
+use snarkos_utilities::{NodeDataDir, locks::parking_lot::RwLock};
 use snarkvm::{
     prelude::{FromBytes, MainnetV0 as CurrentNetwork, PrivateKey},
     utilities::TestRng,
@@ -36,6 +36,7 @@ use crate::{
     Routing,
     messages::{
         BlockRequest,
+        BlockResponseStatus,
         DisconnectReason,
         Message,
         MessageCodec,
@@ -65,10 +66,6 @@ use snarkvm::{
 };
 
 use async_trait::async_trait;
-#[cfg(feature = "locktick")]
-use locktick::parking_lot::RwLock;
-#[cfg(not(feature = "locktick"))]
-use parking_lot::RwLock;
 use std::{collections::HashMap, io, net::SocketAddr, str::FromStr, sync::Arc};
 use tracing::*;
 
@@ -110,7 +107,7 @@ impl<N: Network> PeerPoolHandling<N> for TestRouter<N> {
     }
 
     fn is_dev(&self) -> bool {
-        true
+        self.router().is_dev()
     }
 
     fn trusted_peers_only(&self) -> bool {
@@ -131,10 +128,7 @@ impl<N: Network> Handshake for TestRouter<N> {
         let conn_side = connection.side();
         let stream = self.borrow_stream(&mut connection);
         let genesis_header = *sample_genesis_block().header();
-        let restrictions_id =
-            Field::<N>::from_str("7562506206353711030068167991213732850758501012603348777370400520506564970105field")
-                .unwrap();
-        self.router().handshake(peer_addr, stream, conn_side, genesis_header, restrictions_id).await?;
+        self.router().handshake(peer_addr, stream, conn_side, genesis_header, sample_restrictions_id()).await?;
 
         Ok(connection)
     }
@@ -240,6 +234,11 @@ impl<N: Network> Inbound<N> for TestRouter<N> {
         true
     }
 
+    /// Handles a `BlockResponse` that says the peer cannot serve `request`.
+    fn block_unavailable(&self, _peer_ip: SocketAddr, _request: BlockRequest, _status: BlockResponseStatus) -> bool {
+        true
+    }
+
     /// Handles an `Ping` message.
     fn ping(&self, _peer_ip: SocketAddr, _message: Ping<N>) -> bool {
         true
@@ -292,7 +291,12 @@ pub fn sample_genesis_block<N: Network>() -> Block<N> {
     Block::<N>::from_bytes_le(N::genesis_bytes()).unwrap()
 }
 
-/// Initializes a router of the given node type.
+/// Returns the restrictions ID that a `TestRouter` expects of its peers in the handshake.
+pub fn sample_restrictions_id<N: Network>() -> Field<N> {
+    Field::<N>::from_str("7562506206353711030068167991213732850758501012603348777370400520506564970105field").unwrap()
+}
+
+/// Initializes a router of the given node type, in development mode.
 ///
 /// Setting `listening_port = 0` results in a random port being assigned. No listener is bound
 /// until `initialize_routing` is called, so a router built here does not touch the network.
@@ -302,6 +306,23 @@ pub async fn sample_router(
     max_peers: u16,
     trusted_peers: &[SocketAddr],
     trusted_peers_only: bool,
+    rng: &mut TestRng,
+) -> TestRouter<CurrentNetwork> {
+    new_router(node_type, listening_port, max_peers, trusted_peers, trusted_peers_only, true, rng).await
+}
+
+/// Initializes a client router outside development mode, so that `ip_ban_peer` bans.
+pub async fn non_dev_client(listening_port: u16, max_peers: u16, rng: &mut TestRng) -> TestRouter<CurrentNetwork> {
+    new_router(NodeType::Client, listening_port, max_peers, &[], false, false, rng).await
+}
+
+async fn new_router(
+    node_type: NodeType,
+    listening_port: u16,
+    max_peers: u16,
+    trusted_peers: &[SocketAddr],
+    trusted_peers_only: bool,
+    is_dev: bool,
     rng: &mut TestRng,
 ) -> TestRouter<CurrentNetwork> {
     let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
@@ -315,7 +336,7 @@ pub async fn sample_router(
         max_peers,
         trusted_peers_only,
         NodeDataDir::new_test(None),
-        true,
+        is_dev,
     )
     .await
     .expect("couldn't create router")

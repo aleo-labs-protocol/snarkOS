@@ -1,10 +1,10 @@
 [package]
 name = "snarkos-node-router-messages"
-version = "4.12.0"
+version = "5.1.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "Node messages for a decentralized operating system"
 homepage = "https://aleo.org"
-repository = "https://github.com/ProvableHQ/snarkOS"
+repository = "https://github.com/aleo-labs-protocol/snarkOS"
 keywords = [
   "aleo",
   "cryptography",
@@ -18,7 +18,17 @@ edition = "2024"
 
 [features]
 default = [ ]
-test = [ ]
+# Exposes the `prop_tests` generators, which seed a fuzzing corpus with
+# structurally valid messages. A production build must not enable this feature.
+test-helpers = [
+  "dep:proptest",
+  "dep:snarkos-utilities",
+  "dep:test-strategy",
+  "snarkos-node-bft-events/test-helpers",
+  "snarkos-node-sync-locators/test-helpers",
+  "snarkvm/test-helpers",
+  "snarkvm/algorithms",
+]
 
 [dependencies.bytes]
 workspace = true
@@ -48,13 +58,30 @@ workspace = true
 [dev-dependencies.indexmap]
 workspace = true
 
+[dependencies.snarkos-utilities]
+workspace = true
+features = [ "test-helpers" ]
+optional = true
+
 [dev-dependencies.snarkos-node-sync-locators]
 workspace = true
-features = [ "test" ]
+features = [ "test-helpers" ]
+
+[dev-dependencies.snarkos-utilities]
+workspace = true
+features = [ "test-helpers" ]
 
 [dev-dependencies.snarkvm]
 workspace = true
 features = [ "algorithms", "test-helpers" ]
+
+[dependencies.proptest]
+workspace = true
+optional = true
+
+[dependencies.test-strategy]
+workspace = true
+optional = true
 
 [dev-dependencies.proptest]
 workspace = true

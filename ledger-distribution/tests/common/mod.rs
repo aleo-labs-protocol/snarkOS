@@ -24,6 +24,7 @@ use snarkvm::{
         store::{
             ConsensusStorage,
             ConsensusStore,
+            StorageMode,
             helpers::{memory::ConsensusMemory, rocksdb::ConsensusDB},
         },
     },
@@ -32,7 +33,6 @@ use snarkvm::{
     utilities::TestRng,
 };
 
-use aleo_std::StorageMode;
 use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto::Builder as ConnBuilder,

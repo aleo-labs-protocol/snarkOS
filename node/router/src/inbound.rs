@@ -20,6 +20,7 @@ use crate::{
     messages::{
         BlockRequest,
         BlockResponse,
+        BlockResponseStatus,
         DataBlocks,
         Message,
         PeerResponse,
@@ -29,12 +30,18 @@ use crate::{
         UnconfirmedTransaction,
     },
 };
+use snarkos_node_bft_ledger_service::is_deployment;
 use snarkos_node_tcp::protocols::Reading;
-use snarkvm::prelude::{
-    ConsensusVersion,
-    Network,
-    block::{Block, Header, Transaction},
-    puzzle::Solution,
+use snarkvm::{
+    ledger::narwhal::Data,
+    prelude::{
+        ConsensusVersion,
+        FromBytes,
+        Network,
+        ToBytes,
+        block::{Block, Header, Transaction},
+        puzzle::Solution,
+    },
 };
 
 use anyhow::{Result, anyhow, bail};
@@ -43,13 +50,15 @@ use tokio::task::spawn_blocking;
 
 /// The max number of peers to send in a `PeerResponse` message.
 pub const MAX_PEERS_TO_SEND: usize = u8::MAX as usize;
+/// The maximum number of block requests accepted from a peer per `BLOCK_REQUEST_INTERVAL_IN_SECS`.
+pub const MAXIMUM_BLOCK_REQUESTS_PER_INTERVAL: usize = 256;
+/// The interval, in seconds, over which the block requests from a peer are counted.
+pub const BLOCK_REQUEST_INTERVAL_IN_SECS: i64 = 60;
 
 #[async_trait]
 pub trait Inbound<N: Network>: Reading + Outbound<N> {
     /// The maximum number of puzzle requests per interval.
     const MAXIMUM_PUZZLE_REQUESTS_PER_INTERVAL: usize = 5;
-    /// The maximum number of block requests per interval.
-    const MAXIMUM_BLOCK_REQUESTS_PER_INTERVAL: usize = 256;
     /// The maximum number of unconfirmed solutions per interval (~3800 per hour at 60s interval).
     const MAXIMUM_UNCONFIRMED_SOLUTIONS_PER_INTERVAL: usize = 64;
     /// The duration in seconds to sleep in between ping requests with a connected peer.
@@ -72,6 +81,12 @@ pub trait Inbound<N: Network>: Reading + Outbound<N> {
             // We have not received block locators yet.
             true
         }
+    }
+
+    /// Returns `true` if the node turns deployments away, during a deployment freeze. The router then
+    /// drops an unconfirmed deployment before deserializing it or recording it as seen.
+    fn turns_away_deployments(&self) -> bool {
+        false
     }
 
     /// Handles the inbound message from the peer. The returned value indicates whether
@@ -112,7 +127,7 @@ pub trait Inbound<N: Network>: Reading + Outbound<N> {
                 // Insert the block request for the peer, and fetch the recent frequency.
                 let frequency = self.router().cache.insert_inbound_block_request(peer_ip);
                 // Check if the number of block requests is within the limit.
-                if frequency > Self::MAXIMUM_BLOCK_REQUESTS_PER_INTERVAL {
+                if frequency > MAXIMUM_BLOCK_REQUESTS_PER_INTERVAL {
                     bail!("Peer '{peer_ip}' is not following the protocol (excessive block requests)")
                 }
                 // Ensure the block request is well-formed.
@@ -130,10 +145,18 @@ pub trait Inbound<N: Network>: Reading + Outbound<N> {
                     false => bail!("Peer '{peer_ip}' sent an invalid block request"),
                 }
             }
-            Message::BlockResponse(BlockResponse { request, latest_consensus_version, blocks, .. }) => {
+            Message::BlockResponse(BlockResponse { request, status, latest_consensus_version, blocks }) => {
                 // Remove the block request, checking if this node previously sent a block request to this peer.
                 if !self.router().cache.remove_outbound_block_request(peer_ip, &request) {
                     bail!("Peer '{peer_ip}' is not following the protocol (unexpected block response)")
+                }
+
+                if status != BlockResponseStatus::Blocks {
+                    status.ensure_consistent_with(peer_ip, &request)?;
+                    return match self.block_unavailable(peer_ip, request, status) {
+                        true => Ok(true),
+                        false => bail!("Peer '{peer_ip}' sent an invalid block response"),
+                    };
                 }
 
                 // Perform the deferred non-blocking deserialization of the blocks.
@@ -297,6 +320,18 @@ pub trait Inbound<N: Network>: Reading + Outbound<N> {
                     trace!("Skipped processing unconfirmed transaction '{}' (node is syncing)", message.transaction_id);
                     return Ok(true);
                 }
+                // During a deployment freeze, drop a deployment before deserializing it. It is not recorded
+                // as seen, so the same peer can send it again after the freeze.
+                if is_deployment(&message.transaction) && self.turns_away_deployments() {
+                    #[cfg(feature = "metrics")]
+                    metrics::increment_counter_1(
+                        metrics::router::UNCONFIRMED_TRANSACTIONS_INBOUND,
+                        "outcome",
+                        "frozen",
+                    );
+                    trace!("Skipping a deployment 'UnconfirmedTransaction' from '{peer_ip}' (deployments are frozen)");
+                    return Ok(true);
+                }
                 // Update the timestamp for the unconfirmed transaction.
                 let seen_before =
                     self.router().cache.insert_inbound_transaction(peer_ip, message.transaction_id).is_some();
@@ -307,15 +342,13 @@ pub trait Inbound<N: Network>: Reading + Outbound<N> {
                     trace!("Skipping 'UnconfirmedTransaction' from '{peer_ip}'");
                     return Ok(true);
                 }
-                // Clone the serialized message.
-                let serialized = message.clone();
                 // Perform the deferred non-blocking deserialization of the transaction.
-                let transaction = match message.transaction.deserialize().await {
-                    Ok(transaction) => transaction,
+                let (transaction, serialized) = match deserialize_unconfirmed_transaction(message).await {
+                    Ok(deserialized) => deserialized,
                     Err(error) => bail!("[UnconfirmedTransaction] {error}"),
                 };
                 // Check that the transaction parameters match.
-                if message.transaction_id != transaction.id() {
+                if serialized.transaction_id != transaction.id() {
                     bail!("Peer '{peer_ip}' is not following the 'UnconfirmedTransaction' protocol")
                 }
                 #[cfg(feature = "metrics")]
@@ -343,6 +376,9 @@ pub trait Inbound<N: Network>: Reading + Outbound<N> {
         blocks: Vec<Block<N>>,
         latest_consensus_version: Option<ConsensusVersion>,
     ) -> bool;
+
+    /// Handles a `BlockResponse` that says the peer cannot serve `request`.
+    fn block_unavailable(&self, peer_ip: SocketAddr, request: BlockRequest, status: BlockResponseStatus) -> bool;
 
     /// Handles a `PeerRequest` message.
     fn peer_request(&self, peer_ip: SocketAddr) -> bool {
@@ -374,7 +410,7 @@ pub trait Inbound<N: Network>: Reading + Outbound<N> {
     /// Handles a `Ping` message.
     fn ping(&self, peer_ip: SocketAddr, message: Ping<N>) -> bool;
 
-    /// Sleeps for a period and then sends a `Ping` message to the peer.
+    /// Handles a `Pong` message.
     fn pong(&self, peer_ip: SocketAddr, _message: Pong) -> bool;
 
     /// Handles a `PuzzleRequest` message.
@@ -398,4 +434,83 @@ pub trait Inbound<N: Network>: Reading + Outbound<N> {
         serialized: UnconfirmedTransaction<N>,
         _transaction: Transaction<N>,
     ) -> bool;
+}
+
+/// Deserializes the transaction in an `UnconfirmedTransaction` message. Returns it with a copy of the message that
+/// holds the transaction's own serialization, which is what the node keeps and relays later.
+async fn deserialize_unconfirmed_transaction<N: Network>(
+    message: UnconfirmedTransaction<N>,
+) -> Result<(Transaction<N>, UnconfirmedTransaction<N>)> {
+    let UnconfirmedTransaction { transaction_id, transaction } = message;
+    let bytes = match transaction {
+        Data::Object(transaction) => {
+            return Ok((transaction.clone(), UnconfirmedTransaction {
+                transaction_id,
+                transaction: Data::Object(transaction),
+            }));
+        }
+        Data::Buffer(bytes) => bytes,
+    };
+    spawn_blocking(move || {
+        let transaction = Transaction::read_le(&bytes[..])?;
+        // The message keeps the transaction's own serialization, not the bytes received. Those can be longer:
+        // the reader ignores bytes after the transaction, and a transaction that repeats a transition decodes to
+        // the same transaction with the repeats removed.
+        let bytes = transaction.to_bytes_le()?.into();
+        Ok((transaction, UnconfirmedTransaction { transaction_id, transaction: Data::Buffer(bytes) }))
+    })
+    .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use snarkvm::{ledger::test_helpers::sample_execution_transaction_with_fee, prelude::TestRng};
+
+    #[tokio::test]
+    async fn a_repeated_transition_is_not_relayed() {
+        let transaction = sample_execution_transaction_with_fee(false, &mut TestRng::default(), 0);
+        let bytes = transaction.to_bytes_le().unwrap();
+        // Encode the execution with its first transition twice.
+        let execution = transaction.execution().unwrap();
+        let execution_bytes = execution.to_bytes_le().unwrap();
+        let transition_bytes = execution.transitions().next().unwrap().to_bytes_le().unwrap();
+        assert_eq!(execution_bytes[2..2 + transition_bytes.len()], transition_bytes[..]);
+        let mut repeated = execution_bytes[..2].to_vec();
+        repeated[1] += 1;
+        repeated.extend(&transition_bytes);
+        repeated.extend(&execution_bytes[2..]);
+        let start = bytes.windows(execution_bytes.len()).position(|window| window == execution_bytes).unwrap();
+        let mut encoded = bytes[..start].to_vec();
+        encoded.extend(&repeated);
+        encoded.extend(&bytes[start + execution_bytes.len()..]);
+        assert!(encoded.len() > bytes.len());
+        let message =
+            UnconfirmedTransaction { transaction_id: transaction.id(), transaction: Data::Buffer(encoded.into()) };
+
+        let (deserialized, serialized) = deserialize_unconfirmed_transaction(message).await.unwrap();
+        assert_eq!(deserialized, transaction);
+        match serialized.transaction {
+            Data::Buffer(relayed) => assert_eq!(relayed, bytes),
+            Data::Object(_) => panic!("The message should hold the transaction's bytes"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bytes_after_an_unconfirmed_transaction_are_dropped() {
+        let transaction = sample_execution_transaction_with_fee(false, &mut TestRng::default(), 0);
+        let bytes = transaction.to_bytes_le().unwrap();
+        let mut padded = bytes.clone();
+        padded.extend([0u8; 1024]);
+        let message =
+            UnconfirmedTransaction { transaction_id: transaction.id(), transaction: Data::Buffer(padded.into()) };
+
+        let (deserialized, serialized) = deserialize_unconfirmed_transaction(message).await.unwrap();
+        assert_eq!(deserialized, transaction);
+        match serialized.transaction {
+            Data::Buffer(relayed) => assert_eq!(relayed, bytes),
+            Data::Object(_) => panic!("The message should hold the transaction's bytes"),
+        }
+    }
 }

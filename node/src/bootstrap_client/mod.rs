@@ -21,17 +21,16 @@ use crate::tcp::{self, Tcp};
 use snarkos_account::Account;
 use snarkos_node_network::{ConnectionMode, Peer, Resolver};
 use snarkos_node_tcp::{P2P, protocols::*};
-use snarkos_utilities::SignalHandler;
+use snarkos_utilities::{
+    SignalHandler,
+    locks::{parking_lot::RwLock, tokio::Mutex as TMutex},
+};
 use snarkvm::{
     ledger::committee::Committee,
     prelude::{Address, Field, Header, Network, PrivateKey, ViewKey},
     synthesizer::Restrictions,
 };
 
-#[cfg(feature = "locktick")]
-use locktick::{parking_lot::RwLock, tokio::Mutex as TMutex};
-#[cfg(not(feature = "locktick"))]
-use parking_lot::RwLock;
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
@@ -40,8 +39,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-#[cfg(not(feature = "locktick"))]
-use tokio::sync::Mutex as TMutex;
 
 #[derive(Clone)]
 pub struct BootstrapClient<N: Network>(Arc<InnerBootstrapClient<N>>);
@@ -64,6 +61,7 @@ pub struct InnerBootstrapClient<N: Network> {
     resolver: RwLock<Resolver<N>>,
     account: Account<N>,
     genesis_header: Header<N>,
+    genesis_hash: N::BlockHash,
     restrictions_id: Field<N>,
     http_client: reqwest::Client,
     latest_committee: TMutex<(HashSet<Address<N>>, Instant)>,
@@ -82,6 +80,7 @@ impl<N: Network> BootstrapClient<N> {
         listener_addr: SocketAddr,
         account: Account<N>,
         genesis_header: Header<N>,
+        genesis_hash: N::BlockHash,
         dev: Option<u16>,
     ) -> anyhow::Result<Self> {
         // Initialize the TCP stack.
@@ -107,6 +106,7 @@ impl<N: Network> BootstrapClient<N> {
             resolver,
             account,
             genesis_header,
+            genesis_hash,
             restrictions_id,
             http_client,
             latest_committee,
@@ -155,7 +155,7 @@ impl<N: Network> BootstrapClient<N> {
     /// we are capable of obtaining it from the network.
     pub async fn get_or_update_committee(&self) -> anyhow::Result<Option<HashSet<Address<N>>>> {
         // Development testing may include a list of committee Aleo addresses loaded from the environment.
-        if cfg!(feature = "test") || self.is_dev() {
+        if cfg!(feature = "test-helpers") || self.is_dev() {
             match std::env::var("TEST_COMMITTEE_ADDRS") {
                 Ok(aleo_addrs) => {
                     let dev_committee =

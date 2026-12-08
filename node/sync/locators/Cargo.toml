@@ -1,10 +1,10 @@
 [package]
 name = "snarkos-node-sync-locators"
-version = "4.12.0"
+version = "5.1.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "Locators to synchronize a decentralized operating system"
 homepage = "https://aleo.org"
-repository = "https://github.com/ProvableHQ/snarkOS"
+repository = "https://github.com/aleo-labs-protocol/snarkOS"
 keywords = [
   "aleo",
   "cryptography",
@@ -18,7 +18,7 @@ edition = "2024"
 
 [features]
 default = [ ]
-test = [ ]
+test-helpers = [ ]
 
 [dependencies.anyhow]
 workspace = true

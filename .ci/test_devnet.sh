@@ -25,7 +25,9 @@ MAX_CLIENT_LOG_SIZE_BYTES=$((1 * 1024 * 1024))
 : "${total_validators:=4}"
 : "${total_clients:=4}" # need at least 4 clients, so each validator has at least one client connected to it.
 : "${network_id:=0}"
-: "${min_height:=60}" # To likely go past the 100 round garbage collection limit.
+# Garbage collection removes certificates 100 rounds below the latest leader round, and block h
+# has a leader round of at least 2h, so every validator has garbage collected by height 51.
+: "${min_height:=55}"
 
 tx_file="${TMPDIR:-/tmp}/transfer_public_tx.txt"
 
@@ -130,7 +132,7 @@ if ! wait_for_stable_consensus_version 0 "$network_name"; then
 fi
 
 # Broadcast a transfer_public built from a static query.
-# The state root is the fixed dev genesis root (Field::one()), which a test_network
+# The state root is the fixed dev genesis root (Field::one()), which a dev-network
 # node stores at height 0. The height is the chain height after the consensus
 # version has stabilized, so proving uses that same consensus version.
 # Devnet consensus passes ConsensusVersion::V10 before the version stabilizes.
@@ -286,14 +288,13 @@ else
 fi
 
 # Use the old flags here `--query` and `--broadcast=URL` to test they still work.
-# Also, use the v1 API to test it still works.
-log "● Testing program execution with V1 API..."
-execute_result=$(cd program && snarkos developer execute --dev-key 0 --network "$network_id" "--query=http://$localhost:3030/v1" \
-    "--broadcast=http://$localhost:3030/v1/$network_name/transaction/broadcast" "$program_name" main 1u32 1u32 --wait --timeout 10)
+log "● Testing program execution with an explicit API version and broadcast URL..."
+execute_result=$(cd program && snarkos developer execute --dev-key 0 --network "$network_id" "--query=http://$localhost:3030/v2" \
+    "--broadcast=http://$localhost:3030/v2/$network_name/transaction/broadcast" "$program_name" main 1u32 1u32 --wait --timeout 10)
 
 # Fail if the execution transaction does not exist.
 tx=$(echo "$execute_result" | tail -n 1)
-found=$(curl -s -o /dev/null -w "%{http_code}" "http://$localhost:3030/v1/$network_name/transaction/$tx")
+found=$(curl -s -o /dev/null -w "%{http_code}" "http://$localhost:3030/v2/$network_name/transaction/$tx")
 # Fail if the HTTP response is not 2X.
 if (( found < 200 || found >= 300 )); then
   printf "❌ Test failed! Transaction does not exist or contains an error: \nexecute_result: %s\nfound: %s\n" \
@@ -301,6 +302,16 @@ if (( found < 200 || found >= 300 )); then
   exit 1
 else
   log "✅ Transaction executed successfully: $execute_result"
+fi
+
+# The deprecated v1 API is still served, and every response carries the deprecation notice.
+log "● Testing the deprecated v1 API..."
+v1_headers=$(curl -s -o /dev/null -D - "http://$localhost:3030/v1/$network_name/transaction/$tx")
+if ! grep -q '^HTTP/[0-9.]* 2[0-9][0-9] ' <<< "$v1_headers" || ! grep -qi '^deprecation:' <<< "$v1_headers"; then
+  printf "❌ Test failed! The v1 API did not return 2XX with a Deprecation header:\n%s\n" "$v1_headers"
+  exit 1
+else
+  log "✅ The v1 API returned 2XX with a Deprecation header"
 fi
 
 # Fail if status does not exist or is not set to "accepted".
@@ -323,10 +334,17 @@ if [ -z "$recipient" ] || [ "$recipient" = "null" ]; then
   exit 1
 fi
 
-rejected_execute_result=$(snarkos developer execute --dev-key 0 --network "$network_id" \
+# With `--wait`, the CLI fails on a rejected transaction, and its error names the transaction.
+if rejected_execute_result=$(snarkos developer execute --dev-key 0 --network "$network_id" \
   --broadcast --endpoint="http://$localhost:3030" --wait --timeout 60 \
-  credits.aleo transfer_public "$recipient" 18446744073709551615u64)
-rejected_tx=$(echo "$rejected_execute_result" | tail -n 1)
+  credits.aleo transfer_public "$recipient" 18446744073709551615u64 2>&1); then
+  log "❌ Test failed! Expected --wait to fail on a rejected transaction, but it succeeded: $rejected_execute_result"
+  exit 1
+fi
+if ! rejected_tx=$(grep -oE 'Execution at1[0-9a-z]+ was rejected' <<< "$rejected_execute_result" | awk '{print $2}'); then
+  log "❌ Test failed! Expected --wait to report the rejected transaction, but it printed: $rejected_execute_result"
+  exit 1
+fi
 
 rest_rejected=$(curl -s "http://$localhost:3030/v2/$network_name/transaction/confirmed/$rejected_tx")
 rest_status=$(jq --raw-output '.status' <<< "$rest_rejected")

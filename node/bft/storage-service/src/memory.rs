@@ -20,10 +20,7 @@ use snarkvm::{
 };
 
 use indexmap::{IndexMap, IndexSet, indexset, map::Entry};
-#[cfg(feature = "locktick")]
-use locktick::parking_lot::RwLock;
-#[cfg(not(feature = "locktick"))]
-use parking_lot::RwLock;
+use snarkos_utilities::locks::parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
 use tracing::error;
 
@@ -176,7 +173,6 @@ impl<N: Network> StorageService<N> for BFTMemoryService<N> {
     }
 
     /// Returns a HashMap over the `(transmission ID, (transmission, certificate IDs))` entries.
-    #[cfg(any(test, feature = "test"))]
     fn as_hashmap(&self) -> HashMap<TransmissionID<N>, (Transmission<N>, IndexSet<Field<N>>)> {
         self.transmissions.read().clone().into_iter().collect()
     }
@@ -207,9 +203,9 @@ mod tests {
     /// `insert_transmissions` must return when a declared transmission is neither provided nor
     /// aborted, rather than deadlock on a re-entrant lock acquisition.
     ///
-    /// That branch is reached through the gap between `find_missing_transmissions` and
-    /// `insert_transmissions`, which take separate locks: a concurrent `remove_transmissions` can
-    /// evict an entry the first call saw and therefore left out of `missing_transmissions`.
+    /// A caller reaches that branch if it relies on `find_missing_transmissions` for what to
+    /// provide. The two calls take separate locks: a concurrent `remove_transmissions` can evict
+    /// an entry the first call saw and therefore left out of `missing_transmissions`.
     ///
     /// The call runs on its own thread so a regression fails on the timeout rather than hanging
     /// the test binary.

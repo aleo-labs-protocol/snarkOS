@@ -1,10 +1,10 @@
 [package]
 name = "snarkos-node-tcp"
-version = "4.12.0"
+version = "5.1.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "A TCP stack for a decentralized operating system"
 homepage = "https://aleo.org"
-repository = "https://github.com/ProvableHQ/snarkOS"
+repository = "https://github.com/aleo-labs-protocol/snarkOS"
 keywords = [
   "aleo",
   "cryptography",
@@ -18,7 +18,6 @@ edition = "2024"
 
 [features]
 default = [ ]
-locktick = [ "dep:locktick", "snarkos-node-metrics/locktick" ]
 metrics = [ "dep:snarkos-node-metrics" ]
 
 [dependencies.async-trait]
@@ -27,17 +26,9 @@ workspace = true
 [dependencies.bytes]
 workspace = true
 
-[dependencies.parking_lot]
-workspace = true
-
 [dependencies.futures-util]
 workspace = true
 features = [ "sink" ]
-
-[dependencies.locktick]
-workspace = true
-features = [ "parking_lot" ]
-optional = true
 
 [dependencies.snarkos-node-metrics]
 workspace = true
@@ -47,8 +38,16 @@ optional = true
 workspace = true
 features = [ "parking_lot" ]
 
-[dependencies.tokio]
+[dependencies.snarkos-utilities]
 workspace = true
+
+[target.'cfg(not(shuttle))'.dependencies.tokio]
+workspace = true
+features = [ "io-util", "net", "parking_lot", "rt", "sync", "time" ]
+
+[target.'cfg(shuttle)'.dependencies.tokio]
+package = "shuttle-tokio-impl"
+version = "0.1.2"
 features = [ "io-util", "net", "parking_lot", "rt", "sync", "time" ]
 
 [dependencies.tokio-util]
@@ -64,6 +63,11 @@ workspace = true
 [dependencies.anyhow]
 workspace = true
 
-[dev-dependencies.tokio]
+[target.'cfg(not(shuttle))'.dev-dependencies.tokio]
 workspace = true
+features = [ "macros" ]
+
+[target.'cfg(shuttle)'.dev-dependencies.tokio]
+package = "shuttle-tokio-impl"
+version = "0.1.2"
 features = [ "macros" ]

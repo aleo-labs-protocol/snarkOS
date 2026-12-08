@@ -1,10 +1,10 @@
 [package]
 name = "snarkos-node-rest"
-version = "4.12.0"
+version = "5.1.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "A REST API server for a decentralized virtual machine"
 homepage = "https://aleo.org"
-repository = "https://github.com/ProvableHQ/snarkOS"
+repository = "https://github.com/aleo-labs-protocol/snarkOS"
 keywords = [
   "aleo",
   "cryptography",
@@ -18,27 +18,10 @@ edition = "2024"
 
 [features]
 default = [ ]
-# The compile-time history features no longer select snarkVM code.
-# The names stay so existing build commands keep resolving.
-history = []
-history-staking-rewards = []
 metrics = [ "dep:snarkos-node-metrics", "snarkos-node-consensus/metrics" ]
 cuda = [ "snarkvm/cuda", "snarkos-node-consensus/cuda", "snarkos-node-router/cuda" ]
-locktick = [
-  "dep:locktick",
-  "snarkos-node-consensus/locktick",
-  "snarkos-node-router/locktick",
-  "snarkvm/locktick"
-]
 # Lets benches advance a test ledger to the latest consensus version.
-test_consensus_heights = [ "snarkvm/test_consensus_heights" ]
-serial = [
-  "snarkos-node-router/serial",
-  "snarkos-node-consensus/serial"
-] 
-
-[dependencies.aleo-std]
-workspace = true
+dev-network = [ "snarkvm/dev-network" ]
 
 [dependencies.anyhow]
 workspace = true
@@ -48,7 +31,7 @@ workspace = true
 
 [dependencies.axum-extra]
 workspace = true
-features = [ "erased-json", "typed-header" ]
+features = [ "erased-json", "query", "typed-header" ]
 
 [dependencies.http]
 workspace = true
@@ -58,22 +41,14 @@ workspace = true
 features = [ "serde", "rayon" ]
 
 [dependencies.jsonwebtoken]
-version = "11.1"
+version = "12.0"
 default-features = false
 features = [ "aws_lc_rs" ]
-
-[dependencies.locktick]
-workspace = true
-features = [ "parking_lot" ]
-optional = true
 
 [dependencies.lru]
 workspace = true
 
 [dependencies.once_cell]
-workspace = true
-
-[dependencies.parking_lot]
 workspace = true
 
 [dependencies.serde]
@@ -100,10 +75,16 @@ workspace = true
 [dependencies.snarkos-node-network]
 workspace = true
 
+[dependencies.snarkos-node-bft-ledger-service]
+workspace = true
+
 [dependencies.snarkos-node-router]
 workspace = true
 
 [dependencies.snarkos-node-sync]
+workspace = true
+
+[dependencies.snarkos-utilities]
 workspace = true
 
 [dependencies.snarkvm]
@@ -122,8 +103,12 @@ workspace = true
 [dependencies.time]
 workspace = true
 
-[dependencies.tokio]
+[target.'cfg(not(shuttle))'.dependencies.tokio]
 workspace = true
+
+[target.'cfg(shuttle)'.dependencies.tokio]
+package = "shuttle-tokio-impl"
+version = "0.1.2"
 
 [dependencies.tower_governor]
 version = "0.8"
@@ -161,6 +146,9 @@ name = "handlers"
 harness = false
 
 [dev-dependencies.criterion]
+workspace = true
+
+[dev-dependencies.tempfile]
 workspace = true
 
 [build-dependencies.built]

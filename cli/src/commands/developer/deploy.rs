@@ -17,11 +17,12 @@ use super::{DEFAULT_ENDPOINT, Developer, ParsedQuery};
 use crate::{commands::StoreFormat, helpers::args::parse_private_key};
 
 use snarkvm::{
-    circuit::{Aleo, AleoCanaryV0, AleoTestnetV0, AleoV0},
+    circuit::{Aleo, AleoTestnetV0, AleoV0},
     console::{
-        network::{CanaryV0, MainnetV0, Network, TestnetV0},
+        network::{MainnetV0, Network, TestnetV0},
         program::ProgramOwner,
     },
+    ledger::store::StorageMode,
     prelude::{
         ProgramID,
         VM,
@@ -32,7 +33,6 @@ use snarkvm::{
     },
 };
 
-use aleo_std::StorageMode;
 use anyhow::Result;
 use clap::{Parser, builder::NonEmptyStringValueParser};
 use colored::Colorize;
@@ -67,8 +67,8 @@ pub struct Deploy {
     /// The endpoint to query node state from and broadcast to (if set to broadcast).
     ///
     /// The given value is expected to be the base URL, e.g., "https://mynode.com", and will be extended automatically
-    /// to fit the network type and query.
-    /// For example, the base URL may extend to "http://mynode.com/testnet/transaction/unconfirmed/ID" to retrieve
+    /// to fit the API version, network type and query. A base URL that does not end in "/v1" or "/v2" gets "/v2".
+    /// For example, the base URL may extend to "https://mynode.com/v2/testnet/transaction/unconfirmed/ID" to retrieve
     /// an unconfirmed transaction on the test network.
     ///
     /// The given value may also be a JSON serialized `StaticQuery` struct.
@@ -82,7 +82,7 @@ pub struct Deploy {
     record: Option<String>,
     /// Set the URL used to broadcast the transaction (if no value is given, the query endpoint is used).
     ///
-    /// The given value is expected the full URL of the endpoint, not just the base URL, e.g., "http://mynode.com/testnet/transaction/broadcast".
+    /// The given value is expected the full URL of the endpoint, not just the base URL, e.g., "https://mynode.com/v2/testnet/transaction/broadcast".
     #[clap(short, long, group = "mode", verbatim_doc_comment)]
     broadcast: Option<Option<Uri>>,
     /// Performs a dry-run of transaction generation.
@@ -117,7 +117,6 @@ impl Deploy {
         match N::ID {
             MainnetV0::ID => self.construct_deployment::<MainnetV0, AleoV0>(),
             TestnetV0::ID => self.construct_deployment::<TestnetV0, AleoTestnetV0>(),
-            CanaryV0::ID => self.construct_deployment::<CanaryV0, AleoCanaryV0>(),
             _ => unreachable!(),
         }
         .with_context(|| "Deployment failed")
@@ -143,8 +142,8 @@ impl Deploy {
         let process = package.get_process()?;
 
         // Generate the deployment
-        let mut deployment =
-            package.deploy::<A>(&process, None).with_context(|| "Failed to generate the deployment")?;
+        let mut deployment = Developer::catch_halt(|| package.deploy::<A>(&process, None))
+            .with_context(|| "Failed to generate the deployment")?;
 
         // Get the consensus version.
         let consensus_version =
@@ -180,7 +179,7 @@ impl Deploy {
             let vm = VM::from(store).with_context(|| "Failed to initialize the virtual machine")?;
 
             // Prepare the fees.
-            let fee = match &self.record {
+            let fee = Developer::catch_halt(|| match &self.record {
                 Some(record) => {
                     let fee_record =
                         Developer::parse_record(&private_key, record).with_context(|| "Failed to parse record")?;
@@ -193,7 +192,7 @@ impl Deploy {
                         rng,
                     )?;
                     vm.execute_fee_authorization(fee_authorization, Some(&query), rng)
-                        .with_context(|| "Failed to execute fee authorization")?
+                        .with_context(|| "Failed to execute fee authorization")
                 }
                 None => {
                     let fee_authorization = vm.authorize_fee_public(
@@ -204,9 +203,9 @@ impl Deploy {
                         rng,
                     )?;
                     vm.execute_fee_authorization(fee_authorization, Some(&query), rng)
-                        .with_context(|| "Failed to execute fee authorization")?
+                        .with_context(|| "Failed to execute fee authorization")
                 }
-            };
+            })?;
             // Construct the owner.
             let owner = ProgramOwner::new(&private_key, deployment_id, rng)
                 .with_context(|| "Failed to construct program owner")?;

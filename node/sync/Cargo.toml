@@ -1,10 +1,10 @@
 [package]
 name = "snarkos-node-sync"
-version = "4.12.0"
+version = "5.1.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "A synchronization module for a decentralized operating system"
 homepage = "https://aleo.org"
-repository = "https://github.com/ProvableHQ/snarkOS"
+repository = "https://github.com/aleo-labs-protocol/snarkOS"
 keywords = [
   "aleo",
   "cryptography",
@@ -18,15 +18,9 @@ edition = "2024"
 
 [features]
 default = [ ]
-locktick = [
-  "dep:locktick",
-  "snarkos-node-bft-ledger-service/locktick",
-  "snarkos-node-router/locktick",
-]
-serial = ["snarkos-node-bft-ledger-service/serial"]
 metrics = [ "dep:snarkos-node-metrics", "snarkos-node-network/metrics" ]
 cuda = [ "snarkvm/cuda", "snarkos-node-bft-ledger-service/cuda", "snarkos-node-router/cuda" ]
-test = [ "snarkos-node-sync-locators/test" ]
+test-helpers = [ "snarkos-node-sync-locators/test-helpers" ]
 
 [dependencies.anyhow]
 workspace = true
@@ -41,19 +35,16 @@ workspace = true
 [dependencies.futures]
 workspace = true
 
-[dependencies.locktick]
-workspace = true
-features = [ "parking_lot" ]
-optional = true
-
-[dependencies.parking_lot]
-workspace = true
-
 [dependencies.serde]
 workspace = true
 
-[dependencies.tokio]
+[target.'cfg(not(shuttle))'.dependencies.tokio]
 workspace = true
+features = [ "sync" ]
+
+[target.'cfg(shuttle)'.dependencies.tokio]
+package = "shuttle-tokio-impl"
+version = "0.1.2"
 features = [ "sync" ]
 
 [dependencies.thiserror]
@@ -64,7 +55,6 @@ workspace = true
 
 [dependencies.snarkos-node-bft-ledger-service]
 workspace = true
-features = [ "ledger-write" ]
 
 [dependencies.snarkos-node-metrics]
 workspace = true
@@ -82,19 +72,29 @@ workspace = true
 [dependencies.snarkos-node-sync-locators]
 workspace = true
 
+[dependencies.snarkos-utilities]
+workspace = true
+
 [dependencies.snarkvm]
 workspace = true
 
 [dependencies.tracing]
 workspace = true
 
+[dev-dependencies.async-trait]
+workspace = true
+
 [dev-dependencies.snarkos-node-bft-ledger-service]
 workspace = true
-features = [ "test" ]
+features = [ "test-helpers" ]
+
+[dev-dependencies.snarkos-node-router]
+workspace = true
+features = [ "test-helpers" ]
 
 [dev-dependencies.snarkos-node-sync-locators]
 workspace = true
-features = [ "test" ]
+features = [ "test-helpers" ]
 
 [dev-dependencies.snarkos-node-tcp]
 workspace = true
@@ -103,6 +103,18 @@ workspace = true
 workspace = true
 features = [ "test-helpers" ]
 
+[target.'cfg(not(shuttle))'.dev-dependencies.tokio]
+workspace = true
+features = [ "macros", "rt", "time" ]
+
+[target.'cfg(shuttle)'.dev-dependencies.tokio]
+package = "shuttle-tokio-impl"
+version = "0.1.2"
+features = [ "macros", "rt", "time" ]
+
 [dev-dependencies.tracing-subscriber]
 workspace = true
 features = [ "env-filter", "fmt" ]
+
+[dev-dependencies.tracing-test]
+workspace = true

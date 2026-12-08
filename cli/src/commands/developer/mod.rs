@@ -19,6 +19,9 @@ pub use decrypt::*;
 mod deploy;
 pub use deploy::*;
 
+mod deployment_freeze;
+pub use deployment_freeze::*;
+
 mod execute;
 pub use execute::*;
 
@@ -29,19 +32,19 @@ mod transfer_private;
 pub use transfer_private::*;
 
 use crate::helpers::{
-    args::{network_id_parser, prepare_endpoint},
+    args::{api_version_of, network_id_parser, prepare_endpoint},
     logger::initialize_terminal_logger,
 };
 
-use snarkos_node_rest::{API_VERSION_V1, API_VERSION_V2};
 use snarkvm::{
-    ledger::store::helpers::memory::BlockMemory,
+    ledger::{block::ConfirmedTransaction, store::helpers::memory::BlockMemory},
     package::Package,
     prelude::{query::Query, *},
+    utilities::{VmHalt, try_vm_runtime},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use clap::{Parser, ValueEnum};
+use clap::{Args, Parser, ValueEnum, builder::NonEmptyStringValueParser};
 use colored::Colorize;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -51,7 +54,11 @@ use std::{
     time::{Duration, Instant},
 };
 use tracing::debug;
-use ureq::http::{self, Uri};
+use ureq::{
+    ResponseExt,
+    http::{self, Uri},
+};
+use zeroize::Zeroize;
 
 /// The format to store a generated transaction as.
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -80,6 +87,8 @@ pub enum DeveloperCommand {
     Decrypt(Decrypt),
     /// Deploy a program.
     Deploy(Deploy),
+    /// Vote on, or show, the deployment freeze (`aleo_protocol_controls.aleo`).
+    DeploymentFreeze(DeploymentFreeze),
     /// Execute a program function.
     Execute(Execute),
     /// Scan the node for records.
@@ -98,12 +107,77 @@ pub struct Developer {
     #[clap(subcommand)]
     command: DeveloperCommand,
     /// Specify the network to create an execution for.
-    /// [options: 0 = mainnet, 1 = testnet, 2 = canary]
+    /// [options: 0 = mainnet, 1 = testnet]
     #[clap(long, default_value_t=MainnetV0::ID, long, global=true, value_parser = network_id_parser())]
     network: u16,
     /// Sets verbosity of log output. By default, no logs are shown.
     #[clap(long, global = true)]
     verbosity: Option<u8>,
+}
+
+/// The key, fee and broadcast options of `snarkos developer execute`, shared with the commands that
+/// build an execution.
+#[derive(Debug, Args)]
+#[command(
+    group(clap::ArgGroup::new("mode").required(true).multiple(false)),
+    group(clap::ArgGroup::new("key").required(true).multiple(false))
+)]
+struct ExecuteOptions {
+    /// The private key used to generate the execution.
+    #[clap(short = 'p', long, group = "key", value_parser=NonEmptyStringValueParser::default())]
+    private_key: Option<String>,
+    /// Specify the path to a file containing the account private key of the node
+    #[clap(long, group = "key", value_parser=NonEmptyStringValueParser::default())]
+    private_key_file: Option<String>,
+    /// Use a developer validator key to generate the execution
+    #[clap(long, group = "key")]
+    dev_key: Option<u16>,
+    /// The endpoint to query node state from and broadcast to (if set to broadcast).
+    ///
+    /// The given value is expected to be the base URL, e.g., "https://mynode.com", and will be extended automatically
+    /// to fit the API version, network type and query. A base URL that does not end in "/v1" or "/v2" gets "/v2".
+    /// For example, the base URL may extend to "https://mynode.com/v2/testnet/transaction/unconfirmed/ID" to retrieve
+    /// an unconfirmed transaction on the test network.
+    ///
+    /// The given value may also be a JSON serialized `StaticQuery` struct.
+    #[clap(short, long, alias="query", default_value=DEFAULT_ENDPOINT, verbatim_doc_comment)]
+    endpoint: String,
+    /// The priority fee in microcredits.
+    #[clap(long, default_value_t = 0)]
+    priority_fee: u64,
+    /// The record to spend the fee from.
+    #[clap(short, long)]
+    record: Option<String>,
+    /// Set the URL used to broadcast the transaction (if no value is given, the query endpoint is used).
+    ///
+    /// The given value is expected the full URL of the endpoint, not just the base URL, e.g., "https://mynode.com/v2/testnet/transaction/broadcast".
+    #[clap(short, long, group = "mode", verbatim_doc_comment)]
+    broadcast: Option<Option<Uri>>,
+    /// Performs a dry-run of transaction generation.
+    #[clap(short, long, group = "mode")]
+    dry_run: bool,
+    /// Store generated deployment transaction to a local file.
+    #[clap(long, group = "mode")]
+    store: Option<String>,
+    /// If --store is specified, the format in which the transaction should be stored : string or
+    /// bytes, by default : bytes.
+    #[clap(long, value_enum, default_value_t = StoreFormat::Bytes, requires="store")]
+    store_format: StoreFormat,
+    /// Wait for the transaction to be accepted by the network. Requires --broadcast.
+    #[clap(long, requires = "broadcast")]
+    wait: bool,
+    /// Timeout in seconds when waiting for transaction confirmation. Default is 60 seconds.
+    #[clap(long, default_value_t = 60, requires = "wait")]
+    timeout: u64,
+}
+
+impl Drop for ExecuteOptions {
+    /// Zeroize the private key when the options go out of scope.
+    fn drop(&mut self) {
+        if let Some(mut pk) = self.private_key.take() {
+            pk.zeroize()
+        }
+    }
 }
 
 /// The serialized REST error sent over the network.
@@ -146,7 +220,6 @@ impl Developer {
         match self.network {
             MainnetV0::ID => self.parse_inner::<MainnetV0>(),
             TestnetV0::ID => self.parse_inner::<TestnetV0>(),
-            CanaryV0::ID => self.parse_inner::<CanaryV0>(),
             unknown_id => bail!("Unknown network ID ({unknown_id})"),
         }
     }
@@ -158,6 +231,7 @@ impl Developer {
         match self.command {
             Decrypt(decrypt) => decrypt.parse::<N>(),
             Deploy(deploy) => deploy.parse::<N>(),
+            DeploymentFreeze(deployment_freeze) => deployment_freeze.parse::<N>(),
             Execute(execute) => execute.parse::<N>(),
             Scan(scan) => scan.parse::<N>(),
             TransferPrivate(transfer_private) => transfer_private.parse::<N>(),
@@ -199,6 +273,17 @@ impl Developer {
         }
     }
 
+    /// Runs `operation`, which can halt the VM, and returns a halt as an error. Any other panic keeps unwinding.
+    fn catch_halt<T, E: Into<anyhow::Error>>(operation: impl FnOnce() -> std::result::Result<T, E>) -> Result<T> {
+        match try_vm_runtime(operation) {
+            Ok(result) => result.map_err(Into::into),
+            Err(payload) => match payload.downcast::<VmHalt>() {
+                Ok(halt) => bail!("The program halted: {halt}"),
+                Err(payload) => std::panic::resume_unwind(payload),
+            },
+        }
+    }
+
     /// Parses an endpoint URL or a JSON static query.
     ///
     /// Endpoint URLs are normalized before `Query::from_str`.
@@ -229,35 +314,23 @@ impl Developer {
         // This function is only called internally but check for additional sanity.
         ensure!(!route.starts_with('/'), "path cannot start with a slash");
 
-        // Determine the API version we are interacting with.
-        let api_version = {
-            let r = base_url.path().trim_end_matches('/');
-
-            if r.ends_with(API_VERSION_V1) {
-                ApiVersion::V1
-            } else if r.ends_with(API_VERSION_V2) {
-                ApiVersion::V2
-            } else {
-                // Default to v1.
-                // Note: If the snarkos-node-rest switches default to v2, this needs to be updated.
-                ApiVersion::V1
-            }
-        };
+        let api_version = api_version_of(base_url.path())
+            .context("The endpoint URL must end in an API version (v1 or v2). Use `prepare_endpoint` first")?;
 
         // Work around a bug in the `http` crate where empty paths will be set to '/'
         // but other paths are not appended with a slash.
         // See https://github.com/hyperium/http/issues/507
         let sep = if base_url.path().ends_with('/') { "" } else { "/" };
 
-        // Build "{base}/{maybe_version}/{network}/{route}"
-        let full_uri = format!("{base_url}{sep}{network}/{route}", network = N::SHORT_NAME);
-        Ok((full_uri, api_version))
+        // Build "{base}/{network}/{route}"
+        Ok((format!("{base_url}{sep}{network}/{route}", network = N::SHORT_NAME), api_version))
     }
 
     /// Converts the returned JSON error (if any) into an anyhow Error chain.
     /// If the error was 404, this simply returns `Ok(None)`.
     fn handle_ureq_result(result: Result<http::Response<ureq::Body>>) -> Result<Option<ureq::Body>> {
         let response = result?;
+        Self::warn_if_deprecated(&response);
 
         if response.status().is_success() {
             Ok(Some(response.into_body()))
@@ -285,16 +358,35 @@ impl Developer {
         }
     }
 
-    /// Extracts the API version from a custom endpoint.
-    fn parse_custom_endpoint<N: Network>(url: &Uri) -> (String, ApiVersion) {
-        // Determine API version for custom endpoint.
-        if let Some(pq) = url.path_and_query()
-            && pq.path().ends_with(&format!("{API_VERSION_V2}/{}/transaction/broadcast", N::SHORT_NAME))
-        {
-            (url.to_string(), ApiVersion::V2)
-        } else {
-            (url.to_string(), ApiVersion::V1)
+    /// Warns when a response reports that its endpoint is deprecated.
+    ///
+    /// A deprecated endpoint sends a `Deprecation` header (RFC 9745), and may link a migration guide
+    /// in a `Link` header with relation type `deprecation`.
+    fn warn_if_deprecated(response: &http::Response<ureq::Body>) {
+        if !response.headers().contains_key("deprecation") {
+            return;
         }
+        let path = response.get_uri().path();
+        match Self::deprecation_link(response.headers()) {
+            Some(url) => eprintln!("⚠️  {path} is deprecated and will be removed. See how to migrate: {url}"),
+            None => eprintln!("⚠️  {path} is deprecated and will be removed."),
+        }
+    }
+
+    /// Returns the target of the first `Link` with relation type `deprecation`, if any.
+    fn deprecation_link(headers: &http::HeaderMap) -> Option<String> {
+        headers
+            .get_all(http::header::LINK)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .find(|link| {
+                link.split(';').skip(1).any(|param| {
+                    let param = param.trim();
+                    param == "rel=\"deprecation\"" || param == "rel=deprecation"
+                })
+            })
+            .and_then(|link| link.split_once('<')?.1.split_once('>').map(|(url, _)| url.trim().to_owned()))
     }
 
     /// Helper function to send a POST request with a JSON body to an endpoint and await a JSON response.
@@ -330,34 +422,31 @@ impl Developer {
         }
     }
 
-    /// Helper function to send a GET request to an endpoint and await the response.
-    fn http_get<N: Network>(base_url: &http::Uri, route: &str) -> Result<Option<ureq::Body>> {
-        let (endpoint, _api_version) = Self::build_endpoint::<N>(base_url, route)?;
-        debug!("Issuing GET request to \"{endpoint}\"");
-
-        let result = ureq::get(&endpoint).config().http_status_as_error(false).build().call().map_err(|err| err.into());
-
-        Self::handle_ureq_result(result).with_context(|| format!("HTTP GET request to {endpoint} failed"))
-    }
-
-    /// Wait for a transaction to be confirmed by the network.
+    /// Waits for a transaction to be confirmed in a block, and returns the confirmed transaction.
+    ///
+    /// For a rejected transaction, `transaction/confirmed/{id}` with the original ID returns the
+    /// confirmed transaction with a rejected type.
     fn wait_for_transaction_confirmation<N: Network>(
         endpoint: &Uri,
         transaction_id: &N::TransactionID,
         timeout_seconds: u64,
-        api_version: ApiVersion,
-    ) -> Result<()> {
+    ) -> Result<ConfirmedTransaction<N>> {
+        // The polled URL, not the broadcast URL, decides how a response is read.
+        let api_version = api_version_of(endpoint.path()).context("The endpoint URL must end in an API version")?;
         let start_time = Instant::now();
         let timeout_duration = Duration::from_secs(timeout_seconds);
         let poll_interval = Duration::from_secs(1); // Poll every second
 
         while start_time.elapsed() < timeout_duration {
             // Check if transaction exists in a confirmed block
-            let result = Self::http_get::<N>(endpoint, &format!("transaction/{transaction_id}"));
+            let result = Self::http_get_json::<N, ConfirmedTransaction<N>>(
+                endpoint,
+                &format!("transaction/confirmed/{transaction_id}"),
+            );
 
             match api_version {
                 ApiVersion::V1 => match result {
-                    Ok(Some(_)) => return Ok(()),
+                    Ok(Some(confirmed)) => return Ok(confirmed),
                     Ok(None) => {
                         // Transaction not found yet, continue polling.
                     }
@@ -369,7 +458,7 @@ impl Developer {
                 ApiVersion::V2 => {
                     // With the V2 API, we can differentiate between benign errors and fatal errors.
                     match result.with_context(|| "Failed to check transaction status")? {
-                        Some(_) => return Ok(()),
+                        Some(confirmed) => return Ok(confirmed),
                         None => {
                             // Transaction not found yet, continue polling.
                         }
@@ -384,6 +473,24 @@ impl Developer {
         bail!("❌ Transaction {transaction_id} was not confirmed within {timeout_seconds} seconds");
     }
 
+    /// Fails if the confirmed transaction was rejected.
+    ///
+    /// A rejected deployment or execution is still included in a block, but only its fee is applied.
+    fn ensure_accepted<N: Network>(
+        confirmed: &ConfirmedTransaction<N>,
+        transaction_id: &N::TransactionID,
+    ) -> Result<()> {
+        match confirmed {
+            ConfirmedTransaction::AcceptedDeploy(..) | ConfirmedTransaction::AcceptedExecute(..) => Ok(()),
+            ConfirmedTransaction::RejectedDeploy(..) => {
+                bail!("❌ Deployment {transaction_id} was rejected, and only its fee was paid")
+            }
+            ConfirmedTransaction::RejectedExecute(..) => {
+                bail!("❌ Execution {transaction_id} was rejected, and only its fee was paid")
+            }
+        }
+    }
+
     /// Gets the latest eidtion of an Aleo program.
     fn get_latest_edition<N: Network>(endpoint: &Uri, program_id: &ProgramID<N>) -> Result<u16> {
         match Self::http_get_json::<N, _>(endpoint, &format!("program/{program_id}/latest_edition"))? {
@@ -392,18 +499,23 @@ impl Developer {
         }
     }
 
+    /// Gets the value of `program_id/mapping[key]`, or `None` if the mapping has no such key.
+    fn get_mapping_value<N: Network>(
+        endpoint: &Uri,
+        program_id: &str,
+        mapping: &str,
+        key: impl std::fmt::Display,
+    ) -> Result<Option<Value<N>>> {
+        // If no such key exists, the node returns status code 200 with `null` as the response body.
+        // Nodes should never return 404 for this endpoint.
+        Self::http_get_json::<N, Option<Value<N>>>(endpoint, &format!("program/{program_id}/mapping/{mapping}/{key}"))?
+            .ok_or_else(|| anyhow!("Got unexpected 404 error when fetching {program_id}/{mapping}"))
+    }
+
     /// Gets the public account balance of an Aleo Address (in microcredits).
     fn get_public_balance<N: Network>(endpoint: &Uri, address: &Address<N>) -> Result<Option<u64>> {
-        // Initialize the program id and account identifier.
-        let account_mapping = Identifier::<N>::from_str("account")?;
-        let credits = ProgramID::<N>::from_str("credits.aleo")?;
-
         // Request the balance from the endpoint.
-        // If no such balance/account exists, the node returns status code 200 with `null` as the response body.
-        // Nodes should never return 404 for this endpoint.
-        let result: Option<Value<N>> =
-            Self::http_get_json::<N, _>(endpoint, &format!("program/{credits}/mapping/{account_mapping}/{address}"))?
-                .ok_or_else(|| anyhow!("Got unexpected 404 error when fetching public balance"))?;
+        let result = Self::get_mapping_value::<N>(endpoint, "credits.aleo", "account", address)?;
 
         // Return the balance in microcredits.
         match result {
@@ -467,13 +579,13 @@ impl Developer {
 
         // Determine if the transaction should be broadcast to the network.
         if let Some(broadcast_value) = broadcast {
-            let (broadcast_endpoint, api_version) = if let Some(url) = broadcast_value {
+            let broadcast_endpoint = if let Some(url) = broadcast_value {
                 debug!("Using custom endpoint for broadcasting: {url}");
-                Self::parse_custom_endpoint::<N>(url)
+                url.to_string()
             } else {
                 let endpoint = endpoint
                     .context("Cannot broadcast a transaction built from a static query without a broadcast URL")?;
-                Self::build_endpoint::<N>(endpoint, "transaction/broadcast")?
+                Self::build_endpoint::<N>(endpoint, "transaction/broadcast")?.0
             };
 
             let result: Result<String> = match Self::http_post_json(&broadcast_endpoint, &transaction) {
@@ -512,7 +624,9 @@ impl Developer {
                         let endpoint = endpoint
                             .context("Cannot wait for confirmation of a transaction built from a static query")?;
                         println!("⏳ Waiting for transaction confirmation (timeout: {timeout}s)...");
-                        Self::wait_for_transaction_confirmation::<N>(endpoint, &transaction_id, timeout, api_version)?;
+                        let confirmed =
+                            Self::wait_for_transaction_confirmation::<N>(endpoint, &transaction_id, timeout)?;
+                        Self::ensure_accepted(&confirmed, &transaction_id)?;
 
                         match transaction {
                             Transaction::Deploy(..) => {
@@ -557,7 +671,17 @@ impl Developer {
 mod tests {
     use super::*;
 
-    use snarkvm::{console::network::TestnetV0, ledger::test_helpers::CurrentNetwork, prelude::query::QueryTrait};
+    use snarkvm::{
+        console::network::TestnetV0,
+        ledger::test_helpers::{
+            CurrentNetwork,
+            sample_execution_transaction_with_fee,
+            sample_fee_public_transaction,
+            sample_rejected_deployment,
+            sample_rejected_execution,
+        },
+        prelude::query::QueryTrait,
+    };
 
     const STATIC_QUERY: &str =
         r#"{"state_root": "sr1dz06ur5spdgzkguh4pr42mvft6u3nwsg5drh9rdja9v8jpcz3czsls9geg", "height": 14}"#;
@@ -577,10 +701,11 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_query_rest_defaults_scheme() {
+    fn test_parse_query_rest_defaults_scheme_and_version() {
+        // The unversioned routes serve the deprecated v1 API, so v2 is requested explicitly.
         let ParsedQuery { query, endpoint } = Developer::parse_query::<TestnetV0>("localhost:3030").unwrap();
         assert!(matches!(query, Query::REST(_)));
-        assert_eq!(endpoint.unwrap(), "http://localhost:3030/");
+        assert_eq!(endpoint.unwrap(), "http://localhost:3030/v2/");
     }
 
     #[test]
@@ -590,18 +715,30 @@ mod tests {
         assert_eq!(endpoint.unwrap(), DEFAULT_ENDPOINT);
     }
 
-    /// Test that the default endpoints (V1) work as expected.
-    ///
-    /// Note, if the default endpoint ever changes, this test needs to be updated.
+    /// Ensure that an endpoint must name an API version. `prepare_endpoint` adds one.
     #[test]
-    fn test_build_endpoint_default_v1() {
-        let base_uri_str = "http://localhost:3030";
-        let base_uri = Uri::try_from(base_uri_str).unwrap();
-        let (endpoint, api_version) =
-            Developer::build_endpoint::<CurrentNetwork>(&base_uri, "transaction/broadcast").unwrap();
+    fn test_build_endpoint_requires_version() {
+        for base_uri_str in ["http://localhost:3030", "http://localhost:3030/", "http://localhost:3030/dev2"] {
+            let base_uri = Uri::try_from(base_uri_str).unwrap();
+            assert!(Developer::build_endpoint::<CurrentNetwork>(&base_uri, "transaction/broadcast").is_err());
+        }
+    }
 
-        assert_eq!(endpoint, format!("{base_uri_str}/{}/transaction/broadcast", CurrentNetwork::SHORT_NAME));
-        assert_eq!(api_version, ApiVersion::V1);
+    #[test]
+    fn test_deprecation_link() {
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(Developer::deprecation_link(&headers), None);
+
+        headers.append(http::header::LINK, "<https://example.com/next>; rel=\"next\"".parse().unwrap());
+        assert_eq!(Developer::deprecation_link(&headers), None);
+
+        headers.append(
+            http::header::LINK,
+            "<https://example.com/a>; rel=\"alternate\", <https://example.com/migrate>; rel=\"deprecation\""
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(Developer::deprecation_link(&headers).as_deref(), Some("https://example.com/migrate"));
     }
 
     /// Ensure that the V1 endpoints work as expected.
@@ -629,24 +766,64 @@ mod tests {
     }
 
     #[test]
-    fn test_custom_endpoint_v1() {
-        let endpoint_str = "http://localhost:3030/v1/mainnet/transaction/broadcast";
-        let endpoint = Uri::try_from(endpoint_str).unwrap();
-
-        let (parsed, api_version) = Developer::parse_custom_endpoint::<CurrentNetwork>(&endpoint);
-
-        assert_eq!(parsed, endpoint_str);
-        assert_eq!(api_version, ApiVersion::V1);
+    fn test_catch_halt_returns_the_result() {
+        assert_eq!(Developer::catch_halt(|| Ok::<_, anyhow::Error>(7)).expect("The operation succeeds"), 7);
+        assert_eq!(Developer::catch_halt(|| -> Result<()> { bail!("an error") }).unwrap_err().to_string(), "an error");
     }
 
     #[test]
-    fn test_custom_endpoint_v2() {
-        let endpoint_str = "http://localhost:3030/v2/mainnet/transaction/broadcast";
-        let endpoint = Uri::try_from(endpoint_str).unwrap();
+    fn test_catch_halt_returns_a_halt_as_an_error() {
+        let error = Developer::catch_halt(|| Ok::<_, anyhow::Error>(Field::<CurrentNetwork>::one() / Field::zero()))
+            .expect_err("A division by zero halts");
+        assert!(error.to_string().starts_with("The program halted: Field division by zero"), "{error}");
+    }
 
-        let (parsed, api_version) = Developer::parse_custom_endpoint::<CurrentNetwork>(&endpoint);
+    #[test]
+    fn test_catch_halt_resumes_other_panics() {
+        let payload = std::panic::catch_unwind(|| Developer::catch_halt(|| -> Result<()> { panic!("a bug") }))
+            .expect_err("A panic that is not a halt keeps unwinding");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"a bug"));
+    }
 
-        assert_eq!(parsed, endpoint_str);
-        assert_eq!(api_version, ApiVersion::V2);
+    /// Reads a confirmed transaction from its JSON, as `wait_for_transaction_confirmation` does.
+    fn from_response(confirmed: &ConfirmedTransaction<CurrentNetwork>) -> ConfirmedTransaction<CurrentNetwork> {
+        serde_json::from_str(&serde_json::to_string(confirmed).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn test_ensure_accepted_accepts_an_accepted_execution() {
+        let rng = &mut TestRng::default();
+        let transaction = sample_execution_transaction_with_fee(false, rng, 0);
+        let transaction_id = transaction.id();
+        let confirmed = ConfirmedTransaction::accepted_execute(0, transaction, vec![]).unwrap();
+
+        Developer::ensure_accepted(&from_response(&confirmed), &transaction_id).unwrap();
+    }
+
+    #[test]
+    fn test_ensure_accepted_fails_on_a_rejected_execution() {
+        let rng = &mut TestRng::default();
+        let fee = sample_fee_public_transaction(rng);
+        let rejected = sample_rejected_execution(rng);
+        let transaction_id = rejected.to_unconfirmed_id(&fee.fee_transition()).unwrap().into();
+        let confirmed = ConfirmedTransaction::rejected_execute(0, fee, rejected, vec![]).unwrap();
+
+        let error = Developer::ensure_accepted(&from_response(&confirmed), &transaction_id).unwrap_err();
+        assert_eq!(error.to_string(), format!("❌ Execution {transaction_id} was rejected, and only its fee was paid"));
+    }
+
+    #[test]
+    fn test_ensure_accepted_fails_on_a_rejected_deployment() {
+        let rng = &mut TestRng::default();
+        let fee = sample_fee_public_transaction(rng);
+        let rejected = sample_rejected_deployment(1, 0, false, rng);
+        let transaction_id = rejected.to_unconfirmed_id(&fee.fee_transition()).unwrap().into();
+        let confirmed = ConfirmedTransaction::rejected_deploy(0, fee, rejected, vec![]).unwrap();
+
+        let error = Developer::ensure_accepted(&from_response(&confirmed), &transaction_id).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("❌ Deployment {transaction_id} was rejected, and only its fee was paid")
+        );
     }
 }

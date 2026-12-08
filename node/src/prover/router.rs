@@ -18,6 +18,7 @@ use super::*;
 use snarkos_node_network::harden_socket;
 use snarkos_node_router::messages::{
     BlockRequest,
+    BlockResponseStatus,
     DisconnectReason,
     Message,
     MessageCodec,
@@ -195,14 +196,26 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Prover<N, C> {
         false
     }
 
+    /// Handles a `BlockResponse` that says the peer cannot serve `request`.
+    fn block_unavailable(&self, peer_ip: SocketAddr, _request: BlockRequest, _status: BlockResponseStatus) -> bool {
+        debug!("Disconnecting '{peer_ip}' for the following reason - {}", DisconnectReason::ProtocolViolation);
+        false
+    }
+
     /// Processes the block locators and sends back a `Pong` message.
     fn ping(&self, peer_ip: SocketAddr, message: Ping<N>) -> bool {
         // If block locators were provided, then update the peer in the sync pool.
         if let Some(block_locators) = message.block_locators {
             // Check the block locators are valid, and update the peer in the sync pool.
-            if let Err(error) = self.sync.update_peer_locators(peer_ip, &block_locators) {
+            if let Err(error) = self.sync.update_peer_locators(peer_ip, &block_locators, message.oldest_retained) {
                 warn!("Peer '{peer_ip}' sent invalid block locators: {error}");
                 return false;
+            }
+            // The peer can disconnect while its `Ping` is handled, after the disconnect callback
+            // removed it from block sync.
+            if !self.router().is_connected(peer_ip) {
+                self.sync.remove_peer(&peer_ip);
+                return true;
             }
         }
 
@@ -211,7 +224,7 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Prover<N, C> {
         true
     }
 
-    /// Sleeps for a period and then sends a `Ping` message to the peer.
+    /// Reports the `Pong` of the peer to the ping logic.
     fn pong(&self, peer_ip: SocketAddr, _message: Pong) -> bool {
         self.ping.on_pong_received(peer_ip);
         true
@@ -292,5 +305,44 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Prover<N, C> {
         _transaction: Transaction<N>,
     ) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snarkos_node_sync::locators::BlockLocators;
+    use snarkos_utilities::{NodeDataDir, SignalHandler};
+    use snarkvm::prelude::{FromBytes, MainnetV0, TestRng, block::Block, store::helpers::memory::ConsensusMemory};
+
+    type CurrentNetwork = MainnetV0;
+
+    #[tokio::test]
+    async fn test_ping_from_disconnected_peer_leaves_no_locators() {
+        let genesis = Block::<CurrentNetwork>::from_bytes_le(CurrentNetwork::genesis_bytes()).unwrap();
+        let account = Account::<CurrentNetwork>::new(&mut TestRng::default()).unwrap();
+        let prover = Prover::<CurrentNetwork, ConsensusMemory<CurrentNetwork>>::new(
+            "127.0.0.1:0".parse().unwrap(),
+            account,
+            &[],
+            genesis.clone(),
+            NodeDataDir::new_test(None),
+            false,
+            None,
+            SignalHandler::new(None),
+        )
+        .await
+        .unwrap();
+
+        let tip = 12;
+        let hash = |height: u32| match height {
+            0 => (0, genesis.hash()),
+            _ => (height, Field::<CurrentNetwork>::from_u32(height).into()),
+        };
+        let locators = BlockLocators::new((0..=tip).map(hash).collect(), [hash(0)].into_iter().collect()).unwrap();
+
+        let peer_ip = "127.0.0.1:4130".parse().unwrap();
+        assert!(prover.ping(peer_ip, Ping::new(NodeType::Client, Some(locators), Some(0))));
+        assert_eq!(prover.sync.greatest_peer_block_height(), None);
     }
 }

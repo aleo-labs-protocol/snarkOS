@@ -105,6 +105,11 @@ impl<N: Network> LedgerService<N> for ProverLedgerService<N> {
         bail!("Blocks {heights:?} do not exist in prover")
     }
 
+    /// Returns `None`: a prover has no ledger to prune.
+    fn authority_pruned_below(&self) -> Result<Option<u32>> {
+        Ok(None)
+    }
+
     /// Returns the solution for the given solution ID.
     fn get_solution(&self, solution_id: &SolutionID<N>) -> Result<Option<Solution<N>>> {
         bail!("Solution '{solution_id}' does not exist in prover")
@@ -145,6 +150,11 @@ impl<N: Network> LedgerService<N> for ProverLedgerService<N> {
         bail!("Transmission '{transmission_id}' does not exist in prover")
     }
 
+    /// Fails: the prover has no ledger.
+    fn contains_state_root(&self, state_root: &N::StateRoot) -> Result<bool> {
+        bail!("State root '{state_root}' does not exist in prover")
+    }
+
     /// Ensures that the given transmission is not a fee and matches the given transmission ID.
     fn ensure_transmission_is_well_formed(
         &self,
@@ -168,6 +178,16 @@ impl<N: Network> LedgerService<N> for ProverLedgerService<N> {
         Ok(())
     }
 
+    /// Always succeeds.
+    async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
+        Ok(transaction)
+    }
+
+    /// Fails: the prover has no ledger.
+    fn contains_serial_number(&self, serial_number: &Field<N>) -> Result<bool> {
+        bail!("Serial number '{serial_number}' does not exist in prover")
+    }
+
     fn check_block_subdag(
         &self,
         _block: Block<N>,
@@ -177,7 +197,6 @@ impl<N: Network> LedgerService<N> for ProverLedgerService<N> {
     }
 
     /// Adds the given block as the next block in the ledger.
-    #[cfg(feature = "ledger-write")]
     fn begin_ledger_update<'a>(&'a self) -> Result<Box<dyn LedgerUpdateService<N> + 'a>, BeginLedgerUpdateError> {
         Err(BeginLedgerUpdateError::NotSupportedForProver)
     }

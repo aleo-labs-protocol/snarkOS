@@ -24,11 +24,36 @@ use tokio::sync::oneshot;
 impl<N: Network> Router<N> {
     /// Sends a "Ping" message to the given peer.
     ///
+    /// `oldest_retained` (see [`Self::oldest_retained_height`]) is sent only to peers that support it.
     /// Returns false if the peer does not exist or disconnected.
     #[must_use]
-    pub fn send_ping(&self, peer_ip: SocketAddr, block_locators: Option<BlockLocators<N>>) -> bool {
-        let result = self.send(peer_ip, Message::Ping(messages::Ping::new(self.node_type(), block_locators)));
-        result.is_some()
+    pub fn send_ping(
+        &self,
+        peer_ip: SocketAddr,
+        block_locators: Option<BlockLocators<N>>,
+        oldest_retained: Option<u32>,
+    ) -> bool {
+        let oldest_retained = oldest_retained.filter(|_| self.supports_status_replies(peer_ip));
+        let ping = messages::Ping::new(self.node_type(), block_locators, oldest_retained);
+        self.send(peer_ip, Message::Ping(ping)).is_some()
+    }
+
+    /// Returns the oldest block height this node serves: its authority-pruning watermark, or 0 if
+    /// nothing is pruned. Returns `None`, and logs it, if the watermark cannot be read.
+    pub fn oldest_retained_height(&self) -> Option<u32> {
+        match self.ledger().authority_pruned_below() {
+            Ok(pruned_below) => Some(pruned_below.unwrap_or(0)),
+            Err(error) => {
+                warn!("Failed to read the authority-pruning watermark - {error:#}");
+                None
+            }
+        }
+    }
+
+    /// Returns `true` if the peer is connected at a message version that receives `BlockResponse`
+    /// status replies and `Ping` floors.
+    pub fn supports_status_replies(&self, peer_ip: SocketAddr) -> bool {
+        self.get_connected_peer(peer_ip).is_some_and(|peer| peer.version >= Message::<N>::STATUS_MESSAGE_VERSION)
     }
 
     /// Sends the given message to specified peer.
@@ -39,8 +64,25 @@ impl<N: Network> Router<N> {
     ///
     /// This returns None, if the peer does not exist or disconnected.
     pub fn send(&self, peer_ip: SocketAddr, message: Message<N>) -> Option<oneshot::Receiver<io::Result<()>>> {
-        // Determine whether to send the message.
-        if !self.can_send(peer_ip, &message) {
+        self.send_inner(peer_ip, message, true)
+    }
+
+    /// Sends the given message to the specified peer like `send`, even if this node sent the
+    /// same unconfirmed transaction or solution to that peer before. The send is still recorded,
+    /// so later gossip of the same item is deduplicated.
+    pub fn send_again(&self, peer_ip: SocketAddr, message: Message<N>) -> Option<oneshot::Receiver<io::Result<()>>> {
+        self.send_inner(peer_ip, message, false)
+    }
+
+    fn send_inner(
+        &self,
+        peer_ip: SocketAddr,
+        message: Message<N>,
+        skip_if_sent_before: bool,
+    ) -> Option<oneshot::Receiver<io::Result<()>>> {
+        // Determine whether to send the message. `can_send` also records an unconfirmed item as
+        // sent, and is false either for a disconnected peer or for an item sent to it before.
+        if !self.can_send(peer_ip, &message) && (skip_if_sent_before || !self.is_connected(peer_ip)) {
             return None;
         }
         // Resolve the listener IP to the (ambiguous) peer address.

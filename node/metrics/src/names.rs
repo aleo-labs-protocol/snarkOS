@@ -169,7 +169,9 @@ pub mod consensus {
     pub const VALIDATOR_PARTICIPATION_DROPPED: &str = "snarkos_consensus_validator_participation_dropped_total";
     /// The transactions offered to the memory pool, labeled by `kind` (`execute`, `deploy` or `fee`)
     /// and `outcome`: `accepted`, `recently_seen` (returns `Ok` without queuing), `in_ledger`,
-    /// `already_queued`, `rejected_pool_full` or `rejected_fee_transaction`.
+    /// `already_queued`, `rejected_pool_full`, `rejected_fee_checks_busy`, `rejected_fee_transaction`,
+    /// `rejected_invalid_fee`, or `awaiting_state_root` (held back until the node knows the transaction's
+    /// global state root).
     pub const MEMPOOL_TRANSACTIONS: &str = "snarkos_consensus_mempool_transactions_total";
     /// The memory-pool entries evicted to make room for a transaction with a higher priority fee,
     /// labeled by `kind` (`execute` or `deploy`).
@@ -184,12 +186,12 @@ pub mod router {
     pub const EVENTS: &str = "snarkos_router_events_total";
     /// Inbound `UnconfirmedTransaction` messages that passed the router's limit on all inbound messages
     /// per peer (`MESSAGE_LIMIT`; there is no transaction-specific limit), labeled by
-    /// `outcome`: `syncing` (dropped while the node is behind), `seen` (dropped by the per-peer
-    /// inbound cache) or `dispatched` (handed to the node-type handler).
+    /// `outcome`: `syncing` (dropped while the node is behind), `frozen` (a deployment dropped
+    /// during a deployment freeze), `seen` (dropped by the per-peer inbound cache) or `dispatched`
+    /// (handed to the node-type handler).
     pub const UNCONFIRMED_TRANSACTIONS_INBOUND: &str = "snarkos_router_unconfirmed_transactions_inbound_total";
-    /// Calls that propagate an `UnconfirmedTransaction`, labeled by `site`: `rest`, `client_unverified`
-    /// (the client relays without verification because a state root is unknown), `client_verified`,
-    /// or `validator` (to the connected validators, after the memory pool returns `Ok`).
+    /// Calls that propagate an `UnconfirmedTransaction`, labeled by `site`: `rest`, `client_verified`,
+    /// or `validator` (to the connected validators, once the BFT worker has verified it).
     /// One per call, not per peer; per-peer sends are in [`EVENTS`].
     pub const UNCONFIRMED_TRANSACTIONS_PROPAGATED: &str = "snarkos_router_unconfirmed_transactions_propagated_total";
     /// Inbound `UnconfirmedSolution` messages that passed the router's limit on all inbound messages per

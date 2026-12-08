@@ -19,8 +19,7 @@ use snarkos_node_router::{
     Routing,
     messages::{
         BlockRequest,
-        BlockResponse,
-        DataBlocks,
+        BlockResponseStatus,
         DisconnectReason,
         MessageCodec,
         PeerRequest,
@@ -191,35 +190,14 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Client<N, C> {
         self.router().is_valid_message_version(message_version)
     }
 
+    /// Returns `true` during a deployment freeze.
+    fn turns_away_deployments(&self) -> bool {
+        self.deployment_freeze.policy(&self.ledger).is_some()
+    }
+
     /// Handles a `BlockRequest` message.
     fn block_request(&self, peer_ip: SocketAddr, message: BlockRequest) -> bool {
-        let BlockRequest { start_height, end_height } = &message;
-
-        // Get the latest consensus version, i.e., the one for the last block's height.
-        let latest_consensus_version = match N::CONSENSUS_VERSION(end_height.saturating_sub(1)) {
-            Ok(version) => version,
-            Err(err) => {
-                let err = err.context("Failed to retrieve consensus version");
-                error!("{}", flatten_error(&err));
-                return false;
-            }
-        };
-
-        // Retrieve the blocks within the requested range.
-        let blocks = match self.ledger.get_blocks(*start_height..*end_height) {
-            Ok(blocks) => DataBlocks(blocks),
-            Err(error) => {
-                let err =
-                    error.context(format!("Failed to retrieve blocks {start_height} to {end_height} from the ledger"));
-                error!("{}", flatten_error(&err));
-                return false;
-            }
-        };
-
-        // Send the `BlockResponse` message to the peer.
-        self.router()
-            .send(peer_ip, Message::BlockResponse(BlockResponse::new(message, blocks, latest_consensus_version)));
-        true
+        crate::send_block_response(self.router(), &self.ledger, peer_ip, message)
     }
 
     /// Handles a `BlockResponse` message.
@@ -265,18 +243,29 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Client<N, C> {
         }
     }
 
+    /// Handles a `BlockResponse` that says the peer cannot serve `request`.
+    fn block_unavailable(&self, peer_ip: SocketAddr, request: BlockRequest, status: BlockResponseStatus) -> bool {
+        self.sync.insert_block_unavailable(peer_ip, request, status);
+        true
+    }
+
     /// Processes the block locators and sends back a `Pong` message.
     fn ping(&self, peer_ip: SocketAddr, message: Ping<N>) -> bool {
         // If block locators were provided, then update the peer in the sync pool.
         if let Some(block_locators) = message.block_locators {
             // Check the block locators are valid, and update the peer in the sync pool.
-            if let Err(err) = self.sync.update_peer_locators(peer_ip, &block_locators) {
+            if let Err(err) = self.sync.update_peer_locators(peer_ip, &block_locators, message.oldest_retained) {
                 warn!("{}", flatten_error(err.context(format!("Peer '{peer_ip}' sent invalid block locators"))));
                 return false;
             }
 
+            // The peer can disconnect while its `Ping` is handled, after the disconnect callback
+            // removed it from block sync.
             let last_peer_height = Some(block_locators.latest_locator_height());
-            self.router().update_connected_peer(&peer_ip, |peer| peer.last_height_seen = last_peer_height);
+            if !self.router().update_connected_peer(&peer_ip, |peer| peer.last_height_seen = last_peer_height) {
+                self.sync.remove_peer(&peer_ip);
+                return true;
+            }
         }
 
         // Send a `Pong` message to the peer.
@@ -284,7 +273,7 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Client<N, C> {
         true
     }
 
-    /// Sleeps for a period and then sends a `Ping` message to the peer.
+    /// Reports the `Pong` of the peer to the ping logic.
     fn pong(&self, peer_ip: SocketAddr, _message: Pong) -> bool {
         self.ping.on_pong_received(peer_ip);
         true
@@ -341,19 +330,93 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Client<N, C> {
         match &transaction {
             Transaction::<N>::Fee(..) => (), // Fee Transactions are not valid.
             Transaction::<N>::Deploy(..) => {
+                // Turn deployments away while they are frozen: they are neither queued nor propagated.
+                if let Err(error) = check_deployment_not_frozen(self.deployment_freeze.policy(&self.ledger)) {
+                    trace!("[UnconfirmedTransaction] Ignoring a deployment from '{peer_ip}' - {error}");
+                    return true; // Maintain the connection.
+                }
                 let mut deploy_queue = self.deploy_queue.lock();
                 if !deploy_queue.contains(&transaction.id()) {
-                    deploy_queue.put(transaction.id(), (peer_ip, serialized, transaction));
+                    deploy_queue.put(transaction.id(), (peer_ip, serialized, transaction, 0));
                 }
             }
             Transaction::<N>::Execute(..) => {
                 let mut execute_queue = self.execute_queue.lock();
                 if !execute_queue.contains(&transaction.id()) {
-                    execute_queue.put(transaction.id(), (peer_ip, serialized, transaction));
+                    execute_queue.put(transaction.id(), (peer_ip, serialized, transaction, 0));
                 }
             }
         }
 
         true // Maintain the connection
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NodeInterface, rest::RestVerificationLimits};
+    use snarkos_account::Account;
+    use snarkos_node_router::Inbound;
+    use snarkos_utilities::{NodeDataDir, SignalHandler};
+    use snarkvm::{
+        ledger::{
+            block::Block,
+            store::{StorageMode, helpers::memory::ConsensusMemory},
+        },
+        prelude::{FromBytes, MainnetV0, TestRng},
+        synthesizer::process::aleo_protocol_controls::FreezeWindow,
+    };
+
+    use std::str::FromStr;
+
+    type CurrentNetwork = MainnetV0;
+
+    async fn sample_client() -> Client<CurrentNetwork, ConsensusMemory<CurrentNetwork>> {
+        Client::new(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            10,
+            RestVerificationLimits::max::<CurrentNetwork, ConsensusMemory<CurrentNetwork>>(),
+            None,   // No history compatibility mode.
+            false,  // Do not write JSON history.
+            vec![], // Do not record program finalize history.
+            false,  // Do not record all program history.
+            false,  // Do not accept reduced history coverage.
+            AuthorityRetention::default(),
+            Account::<CurrentNetwork>::from_str("APrivateKey1zkp2oVPTci9kKcUprnbzMwq95Di1MQERpYBhEeqvkrDirK1").unwrap(),
+            &[],
+            Block::<CurrentNetwork>::from_bytes_le(CurrentNetwork::genesis_bytes()).unwrap(),
+            None,
+            StorageMode::new_test(None),
+            NodeDataDir::new_test(None),
+            false,
+            None,
+            SignalHandler::new(None),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A client neither queues nor propagates a deployment from a peer during a freeze.
+    #[tokio::test]
+    async fn test_client_ignores_frozen_deployments_from_peers() {
+        let client = sample_client().await;
+        let rng = &mut TestRng::default();
+        let deployment = snarkvm::ledger::test_helpers::sample_deployment_transaction(2, 0, false, true, rng);
+        let serialized = UnconfirmedTransaction::from(deployment.clone());
+        let peer_ip = SocketAddr::from(([127, 0, 0, 1], 4130));
+
+        // During a freeze, the deployment is not queued for verification and propagation.
+        client.deployment_freeze.set_policy_at(client.ledger.latest_hash(), Some(FreezeWindow { start: 20, end: 30 }));
+        assert!(client.unconfirmed_transaction(peer_ip, serialized.clone(), deployment.clone()).await);
+        assert!(client.deploy_queue.lock().is_empty());
+
+        // After a thaw or expiry, it is queued again.
+        client.deployment_freeze.set_policy_at(client.ledger.latest_hash(), None);
+        assert!(client.unconfirmed_transaction(peer_ip, serialized, deployment).await);
+        assert_eq!(client.deploy_queue.lock().len(), 1);
+
+        client.shut_down().await;
     }
 }

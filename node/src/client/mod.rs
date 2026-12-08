@@ -16,13 +16,15 @@
 mod router;
 
 use crate::{
-    bft::{helpers::fmt_id, ledger_service::CoreLedgerService, spawn_blocking},
+    AuthorityRetention,
+    bft::{MAX_BATCH_DELAY, helpers::fmt_id, ledger_service::CoreLedgerService, spawn_blocking},
     cdn::CdnBlockSync,
     traits::NodeInterface,
 };
 
 use snarkos_account::Account;
-use snarkos_node_network::{ConnectionMode, NodeType};
+use snarkos_node_bft_ledger_service::{DeploymentFreezeCache, check_deployment_not_frozen};
+use snarkos_node_network::{ConnectionMode, NodeType, PeerPoolHandling};
 use snarkos_node_rest::{Rest, RestVerificationLimits};
 use snarkos_node_router::{
     Heartbeat,
@@ -32,32 +34,28 @@ use snarkos_node_router::{
     Routing,
     messages::{Message, UnconfirmedSolution, UnconfirmedTransaction},
 };
-use snarkos_node_sync::{BlockSync, Ping};
+use snarkos_node_sync::{AdvanceBlockSyncError, BlockSync, Ping};
 use snarkos_node_tcp::{
     P2P,
     protocols::{Disconnect, Handshake, OnConnect, Reading},
 };
-use snarkos_utilities::{NodeDataDir, SignalHandler, Stoppable};
+use snarkos_utilities::{NodeDataDir, SignalHandler, Stoppable, locks::parking_lot::Mutex};
 
 use snarkvm::{
     console::network::Network,
     ledger::{
         Ledger,
         block::{Block, Header},
+        narwhal::Data,
         puzzle::{Puzzle, Solution, SolutionID},
-        store::ConsensusStorage,
+        store::{ConsensusStorage, StorageMode},
     },
-    prelude::{VM, block::Transaction},
+    prelude::{ProgramID, ToBytes, VM, block::Transaction},
 };
 
-use aleo_std::StorageMode;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use core::future::Future;
-#[cfg(feature = "locktick")]
-use locktick::parking_lot::Mutex;
 use lru::LruCache;
-#[cfg(not(feature = "locktick"))]
-use parking_lot::Mutex;
 use std::{
     net::SocketAddr,
     num::NonZeroUsize,
@@ -68,7 +66,7 @@ use std::{
             Ordering::{Acquire, Relaxed},
         },
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     task::JoinHandle,
@@ -87,10 +85,23 @@ const CAPACITY_FOR_EXECUTIONS: usize = 1 << 10;
 /// The capacity for storing unconfirmed solutions.
 /// Note: This is an inbound queue capacity, not a Narwhal-enforced capacity.
 const CAPACITY_FOR_SOLUTIONS: usize = 1 << 10;
+/// The number of times a client re-checks an unconfirmed transaction whose global state root is not yet
+/// known, before dropping it.
+const STATE_ROOT_RETRIES: u32 = 3;
+/// The delay before a client re-checks an unconfirmed transaction whose global state root is not yet known.
+/// A block spans at least one batch round, and a client that is one block behind has typically already
+/// requested the block from its peers, so one `MAX_BATCH_DELAY` is enough to receive it.
+const STATE_ROOT_RETRY_DELAY: Duration = MAX_BATCH_DELAY;
+/// The maximum number of unconfirmed transactions waiting for a re-check of their global state root.
+const MAX_STATE_ROOT_RETRIES_WAITING: usize = 1 << 10;
+/// The maximum total serialized size, in bytes, of the unconfirmed transactions waiting for a re-check of
+/// their global state root.
+const MAX_STATE_ROOT_RETRY_BYTES_WAITING: usize = 64 << 20;
 
-/// Transaction details needed for propagation.
+/// Transaction details needed for propagation, and the number of times the transaction was re-checked
+/// because its global state root was not yet known.
 /// We preserve the serialized transaction for faster propagation.
-type TransactionContents<N> = (SocketAddr, UnconfirmedTransaction<N>, Transaction<N>);
+type TransactionContents<N> = (SocketAddr, UnconfirmedTransaction<N>, Transaction<N>, u32);
 /// Solution details needed for propagation.
 /// We preserve the serialized solution for faster propagation.
 type SolutionContents<N> = (SocketAddr, UnconfirmedSolution<N>, Solution<N>);
@@ -122,12 +133,18 @@ pub struct Client<N: Network, C: ConsensusStorage<N>> {
     num_verifying_deploys: Arc<AtomicUsize>,
     /// The amount of executions currently being verified.
     num_verifying_executions: Arc<AtomicUsize>,
+    /// The number of unconfirmed transactions waiting for a re-check of their global state root.
+    num_state_root_retries_waiting: Arc<AtomicUsize>,
+    /// The total serialized size of the unconfirmed transactions waiting for a re-check of their global state root.
+    num_state_root_retry_bytes_waiting: Arc<AtomicUsize>,
     /// The spawned handles.
     pub(crate) handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
     /// Keeps track of sending pings.
     ping: Arc<Ping<N>>,
     /// The signal handling logic.
     signal_handler: Arc<SignalHandler>,
+    /// The deployment freeze policy, read at most once per block.
+    deployment_freeze: Arc<DeploymentFreezeCache<N>>,
 }
 
 impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
@@ -139,6 +156,10 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
         rest_verification_limits: RestVerificationLimits,
         history_api_url: Option<String>,
         history_json: bool,
+        history_programs: Vec<ProgramID<N>>,
+        archival: bool,
+        allow_history_change: bool,
+        authority_retention: AuthorityRetention,
         account: Account<N>,
         trusted_peers: &[SocketAddr],
         genesis: Block<N>,
@@ -154,7 +175,11 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
             let storage_mode = storage_mode.clone();
             let genesis = genesis.clone();
 
-            spawn_blocking!(Ledger::<N, C>::load(genesis, storage_mode))
+            spawn_blocking!(Ledger::<N, C>::load_with_options(
+                genesis,
+                storage_mode,
+                authority_retention.load_options()
+            ))
         }
         .with_context(|| "Failed to initialize the ledger")?;
 
@@ -162,6 +187,36 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
         if history_json {
             ledger.vm().finalize_store().set_record_history_json(true);
         }
+        let (warning, coverage_dropped) = ledger
+            .vm()
+            .finalize_store()
+            .configure_history(history_programs.clone(), archival)
+            .with_context(|| "Failed to configure program history")?;
+        ensure!(
+            !coverage_dropped || allow_history_change,
+            "{} Restart with `--allow-history-change` to accept reduced coverage.",
+            warning.as_deref().unwrap_or("Program history coverage would shrink.")
+        );
+        if let Some(warning) = warning {
+            warn!("{warning}");
+        }
+        let history_coverage = if archival {
+            "all programs".to_string()
+        } else if history_programs.is_empty() {
+            "off".to_string()
+        } else {
+            history_programs.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+        };
+        let height = ledger.latest_height();
+        info!("Preparing program history at block {height} (coverage: {history_coverage})...");
+        let started = Instant::now();
+        // The baseline copies every mapping value of each newly covered program.
+        {
+            let ledger = ledger.clone();
+            spawn_blocking!(ledger.vm().finalize_store().prepare_history_baseline(ledger.latest_height()))
+        }
+        .with_context(|| "Failed to prepare program history")?;
+        info!("Program history prepared at block {height} in {:.2?}", started.elapsed());
 
         // Initialize the ledger service.
         let ledger_service = Arc::new(CoreLedgerService::<N, C>::new(ledger.clone(), signal_handler.clone()));
@@ -180,7 +235,9 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
         .await?;
 
         // Initialize the sync module.
-        let sync = Arc::new(BlockSync::new(ledger_service.clone(), ConnectionMode::Router));
+        let sync = Arc::new(
+            BlockSync::new(ledger_service.clone(), ConnectionMode::Router).with_trusted_peers_only(trusted_peers_only),
+        );
 
         // Set up the ping logic.
         let locators = sync.get_block_locators()?;
@@ -201,8 +258,11 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
             num_verifying_solutions: Default::default(),
             num_verifying_deploys: Default::default(),
             num_verifying_executions: Default::default(),
+            num_state_root_retries_waiting: Default::default(),
+            num_state_root_retry_bytes_waiting: Default::default(),
             handles: Default::default(),
             signal_handler: signal_handler.clone(),
+            deployment_freeze: ledger_service.deployment_freeze().clone(),
         };
 
         // Perform sync with CDN (if enabled).
@@ -224,24 +284,27 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                     cdn_sync.clone(),
                     sync,
                     rest_verification_limits,
+                    node.deployment_freeze.clone(),
                 )
                 .await?,
             );
         }
 
         // Set up everything else after CDN sync is done.
-        if let Some(cdn_sync) = cdn_sync
-            && let Err(error) = cdn_sync.wait().await.with_context(|| "Failed to synchronize from the CDN")
-        {
-            crate::log_clean_error(&storage_mode);
-            node.shut_down().await;
-            return Err(error);
-        }
+        let cdn_fallback = match crate::finish_cdn_sync(cdn_sync, &ledger, &node.sync, &node.ping).await {
+            Ok(cdn_fallback) => cdn_fallback,
+            Err(error) => {
+                crate::log_clean_error(&storage_mode);
+                node.shut_down().await;
+                return Err(error);
+            }
+        };
 
         // Initialize the routing.
         node.initialize_routing().await;
         // Initialize the sync module.
         node.initialize_sync();
+        node.spawn(crate::monitor_stuck_sync(node.sync.clone(), node.signal_handler.clone(), cdn_fallback));
         // Initialize solution verification.
         node.initialize_solution_verification();
         // Initialize deployment verification.
@@ -281,12 +344,15 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
         // Start the block request generation loop (outgoing).
         let self_ = self.clone();
         self.spawn(async move {
+            let mut next_request_slot = None;
             while !self_.signal_handler.is_stopped() {
-                // Wait for peer updates or timeout
-                let _ = timeout(Self::MAX_SYNC_INTERVAL, self_.sync.wait_for_peer_update()).await;
+                // Wait for peer updates, a peer's block request limit to allow a request, or timeout.
+                let deadline = Instant::now() + Self::MAX_SYNC_INTERVAL;
+                let deadline = next_request_slot.map_or(deadline, |slot: Instant| slot.min(deadline));
+                let _ = tokio::time::timeout_at(deadline.into(), self_.sync.wait_for_peer_update()).await;
 
                 // Perform the sync routine.
-                self_.try_issuing_block_requests().await;
+                next_request_slot = self_.try_issuing_block_requests().await;
             }
 
             info!("Stopped block request generation");
@@ -312,11 +378,16 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
 
     /// Client-side version of [`snarkvm_node_bft::Sync::try_advancing_block_synchronization`].
     async fn try_advancing_block_synchronization(&self) {
+        let height = self.ledger.latest_height();
         let has_new_blocks = match self.sync.try_advancing_block_synchronization().await {
             Ok(val) => val,
             Err(err) => {
                 error!("Block synchronization failed - {err}");
-                return;
+                if let AdvanceBlockSyncError::InvalidBlock { peer_ip, .. } = err {
+                    self.router().ip_ban_peer(peer_ip, Some(&err.to_string()));
+                }
+                // The pass can advance the ledger before it fails.
+                self.ledger.latest_height() > height
             }
         };
 
@@ -330,8 +401,8 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
     }
 
     /// Client-side version of `snarkvm_node_bft::Sync::try_block_sync()`.
-    async fn try_issuing_block_requests(&self) {
-        self.sync.try_issuing_block_requests(self.router()).await;
+    async fn try_issuing_block_requests(&self) -> Option<Instant> {
+        self.sync.try_issuing_block_requests(self.router()).await
     }
 
     /// Initializes solution verification.
@@ -439,32 +510,39 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                 }
 
                 // Try to verify deployments.
-                while let Some((_, (peer_ip, serialized, transaction))) = node.deploy_queue.lock().pop_lru() {
+                while let Some((_, (peer_ip, serialized, transaction, attempts))) = node.deploy_queue.lock().pop_lru()
+                {
                     // Increment the verification counter.
                     let previous_counter = node.num_verifying_deploys.fetch_add(1, Relaxed);
                     let _node = node.clone();
                     // For each deployment, spawn a task to verify it.
                     tokio::task::spawn_blocking(move || {
+                        // Drop a deployment queued before a freeze passed: it is neither verified nor
+                        // propagated. Peers turn away a deployment relayed as a freeze passes.
+                        if let Err(error) = check_deployment_not_frozen(_node.deployment_freeze.policy(&_node.ledger)) {
+                            debug!("Dropping a deployment from peer_ip {peer_ip} - {error}");
+                            _node.num_verifying_deploys.fetch_sub(1, Relaxed);
+                            return;
+                        }
                         // First collect the state root.
                         let Some(state_root) = transaction.fee_transition().map(|t| t.global_state_root()) else {
                             debug!("Failed to access global state root for deployment from peer_ip {peer_ip}");
                             _node.num_verifying_deploys.fetch_sub(1, Relaxed);
                             return;
                         };
-                        // Check if the state root is in the ledger.
+                        // Check if the state root is in the ledger; if not, re-check later, or drop.
                         if !_node.ledger().contains_state_root(&state_root).unwrap_or(false) {
-                            debug!("Failed to find global state root for deployment from peer_ip {peer_ip}, propagating anyway");
-                            // Propagate the `UnconfirmedTransaction`.
-                            _node.propagate(Message::UnconfirmedTransaction(serialized), &[peer_ip]);
-                            #[cfg(feature = "metrics")]
-                            snarkos_node_metrics::increment_counter_1(
-                                snarkos_node_metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED,
-                                "site",
-                                "client_unverified",
-                            );
                             _node.num_verifying_deploys.fetch_sub(1, Relaxed);
+                            let retried = _node.retry_unknown_state_root(
+                                &_node.deploy_queue,
+                                (peer_ip, serialized, transaction, attempts),
+                            );
+                            if !retried {
+                                debug!(
+                                    "Dropping deployment from peer_ip {peer_ip}: global state root unknown after {attempts} re-checks, or too many waiting"
+                                );
+                            }
                             return;
-                            // Also skip the `check_transaction_basic` call if it is already propagated.
                         }
                         // Check the deployment.
                         #[cfg(feature = "metrics")]
@@ -524,7 +602,9 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                 }
 
                 // Try to verify executions.
-                while let Some((_, (peer_ip, serialized, transaction))) = node.execute_queue.lock().pop_lru() {
+                while let Some((_, (peer_ip, serialized, transaction, attempts))) =
+                    node.execute_queue.lock().pop_lru()
+                {
                     // Increment the verification counter.
                     let previous_counter = node.num_verifying_executions.fetch_add(1, Relaxed);
                     let _node = node.clone();
@@ -538,20 +618,20 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                         .into_iter()
                         .flatten();
 
+                        // Check if the state roots are in the ledger; if not, re-check later, or drop.
                         for state_root in state_roots {
                             if !_node.ledger().contains_state_root(&state_root).unwrap_or(false) {
-                                debug!("Failed to find global state root for execution from peer_ip {peer_ip}, propagating anyway");
-                                // Propagate the `UnconfirmedTransaction`.
-                                _node.propagate(Message::UnconfirmedTransaction(serialized), &[peer_ip]);
-                                #[cfg(feature = "metrics")]
-                                snarkos_node_metrics::increment_counter_1(
-                                    snarkos_node_metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED,
-                                    "site",
-                                    "client_unverified",
-                                );
                                 _node.num_verifying_executions.fetch_sub(1, Relaxed);
+                                let retried = _node.retry_unknown_state_root(
+                                    &_node.execute_queue,
+                                    (peer_ip, serialized, transaction, attempts),
+                                );
+                                if !retried {
+                                    debug!(
+                                        "Dropping execution from peer_ip {peer_ip}: global state root unknown after {attempts} re-checks, or too many waiting"
+                                    );
+                                }
                                 return;
-                                // Also skip the `check_transaction_basic` call if it is already propagated.
                             }
                         }
                         // Check the execution.
@@ -585,6 +665,65 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                 }
             }
         });
+    }
+
+    /// Puts a transaction whose global state root is not yet known back into its queue after
+    /// `STATE_ROOT_RETRY_DELAY`, with its attempt count incremented, so the verification loop checks it
+    /// again. Returns `false`, and leaves the transaction dropped, once it has been re-checked
+    /// `STATE_ROOT_RETRIES` times, or if `MAX_STATE_ROOT_RETRIES_WAITING` transactions or
+    /// `MAX_STATE_ROOT_RETRY_BYTES_WAITING` bytes are waiting already.
+    /// A transaction that is due when its queue is full is dropped too, rather than evict a newer one.
+    ///
+    /// The caller has released its verification slot; the wait holds none.
+    fn retry_unknown_state_root(
+        &self,
+        queue: &Arc<Mutex<LruCache<N::TransactionID, TransactionContents<N>>>>,
+        (peer_ip, serialized, transaction, attempts): TransactionContents<N>,
+    ) -> bool {
+        if attempts >= STATE_ROOT_RETRIES {
+            return false;
+        }
+        // A transaction that cannot be serialized counts as too large to wait.
+        let size = match &serialized.transaction {
+            Data::Buffer(bytes) => bytes.len(),
+            Data::Object(transaction) => transaction.to_bytes_le().map_or(usize::MAX, |bytes| bytes.len()),
+        };
+        let waiting = self.num_state_root_retries_waiting.clone();
+        let waiting_bytes = self.num_state_root_retry_bytes_waiting.clone();
+        let fits = waiting_bytes
+            .fetch_update(Relaxed, Relaxed, |num_bytes| {
+                num_bytes.checked_add(size).filter(|total| *total <= MAX_STATE_ROOT_RETRY_BYTES_WAITING)
+            })
+            .is_ok();
+        if !fits {
+            return false;
+        }
+        if waiting.fetch_add(1, Relaxed) >= MAX_STATE_ROOT_RETRIES_WAITING {
+            waiting.fetch_sub(1, Relaxed);
+            waiting_bytes.fetch_sub(size, Relaxed);
+            return false;
+        }
+        let transaction_id = transaction.id();
+        debug!(
+            "Global state root for transaction '{}' from peer_ip {peer_ip} is not yet known, re-checking in {:?} ({}/{})",
+            fmt_id(transaction_id),
+            STATE_ROOT_RETRY_DELAY,
+            attempts + 1,
+            STATE_ROOT_RETRIES
+        );
+        let queue = queue.clone();
+        tokio::spawn(async move {
+            sleep(STATE_ROOT_RETRY_DELAY).await;
+            waiting.fetch_sub(1, Relaxed);
+            waiting_bytes.fetch_sub(size, Relaxed);
+            let mut queue = queue.lock();
+            // The transaction may have arrived again from another peer meanwhile; that entry is kept,
+            // as it has fewer attempts behind it.
+            if !queue.contains(&transaction_id) && queue.len() < queue.cap().get() {
+                queue.put(transaction_id, (peer_ip, serialized, transaction, attempts + 1));
+            }
+        });
+        true
     }
 
     /// Spawns a task with the given future; it should only be used for long-running tasks.

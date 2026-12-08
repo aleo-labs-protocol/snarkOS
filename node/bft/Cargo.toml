@@ -1,10 +1,10 @@
 [package]
 name = "snarkos-node-bft"
-version = "4.12.0"
+version = "5.1.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "A memory pool for a decentralized operating system"
 homepage = "https://aleo.org"
-repository = "https://github.com/ProvableHQ/snarkOS"
+repository = "https://github.com/aleo-labs-protocol/snarkOS"
 keywords = [
   "aleo",
   "cryptography",
@@ -18,16 +18,6 @@ edition = "2024"
 
 [features]
 default = [ ]
-locktick = [
-  "dep:locktick",
-  "snarkos-node-bft-ledger-service/locktick",
-  "snarkos-node-bft-storage-service/locktick",
-  "snarkos-node-sync/locktick",
-  "snarkos-node-tcp/locktick",
-  "snarkos-node-metrics/locktick",
-  "snarkos-utilities/locktick",
-  "snarkvm/locktick"
-]
 metrics = [
   "dep:snarkos-node-metrics",
   "snarkos-node-bft-events/metrics",
@@ -40,22 +30,16 @@ cuda = [
   "snarkos-node-bft-ledger-service/cuda",
   "snarkos-node-sync/cuda"
 ]
-test = [
-  # "snarkvm/test" this breaks some of the tests
+test-helpers = [
   "snarkvm/test-helpers",
-  "snarkos-node-bft-ledger-service/test",
-  "snarkos-node-bft-storage-service/test"
+  "snarkos-node-bft-ledger-service/test-helpers",
+  "snarkos-node-bft-storage-service/test-helpers"
 ]
-test_network = [
-  "snarkos-node-bft-ledger-service/test_network",
+dev-network = [
+  "snarkos-node-bft-ledger-service/dev-network",
 ]
-serial = [
-  "snarkos-node-metrics/serial",
-  "snarkos-node-bft-ledger-service/serial"
-]
-
-[dependencies.aleo-std]
-workspace = true
+# See `cli/Cargo.toml`.
+dev-committee-override = [ "snarkos-node-bft-ledger-service/dev-committee-override" ]
 
 [dependencies.anyhow]
 workspace = true
@@ -77,20 +61,12 @@ features = [ "thread-pool" ]
 workspace = true
 features = [ "serde", "rayon" ]
 
-[dependencies.locktick]
-workspace = true
-features = [ "parking_lot", "tokio" ]
-optional = true
-
 [dependencies.lru]
 workspace = true
 
 [dependencies.snarkos-node-metrics]
 workspace = true
 optional = true
-
-[dependencies.parking_lot]
-workspace = true
 
 [dependencies.rand]
 workspace = true
@@ -116,11 +92,9 @@ workspace = true
 
 [dependencies.snarkos-node-bft-ledger-service]
 workspace = true
-features = [ "ledger", "prover" ]
 
 [dependencies.snarkos-node-bft-storage-service]
 workspace = true
-features = [ "memory" ]
 
 [dependencies.snarkos-node-network]
 workspace = true
@@ -141,8 +115,13 @@ features = [ "utilities" ]
 [dependencies.time]
 workspace = true
 
-[dependencies.tokio]
+[target.'cfg(not(shuttle))'.dependencies.tokio]
 workspace = true
+features = [ "macros", "rt-multi-thread", "signal" ]
+
+[target.'cfg(shuttle)'.dependencies.tokio]
+package = "shuttle-tokio-impl"
+version = "0.1.2"
 features = [ "macros", "rt-multi-thread", "signal" ]
 
 [dependencies.tokio-util]
@@ -199,15 +178,26 @@ workspace = true
 
 [dev-dependencies.snarkos-node-bft]
 path = "."
-features = [ "test" ]
+features = [ "test-helpers" ]
+
+[dev-dependencies.snarkos-node-bft-storage-service]
+workspace = true
+features = [ "test-helpers" ]
 
 [dev-dependencies.snarkos-node-sync]
 workspace = true
-features = [ "test" ]
+features = [ "test-helpers" ]
+
+[dev-dependencies.snarkos-utilities]
+workspace = true
+features = [ "test-helpers" ]
 
 [dev-dependencies.snarkvm]
 workspace = true
-features = [ "prop-tests" ]
+features = [ "test-helpers" ]
+
+[dev-dependencies.tempfile]
+workspace = true
 
 [dev-dependencies.test-strategy]
 workspace = true
@@ -228,3 +218,6 @@ workspace = true
 
 [dev-dependencies.mockall]
 version = "0.15"
+
+[lints]
+workspace = true

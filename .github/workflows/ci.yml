@@ -2,107 +2,200 @@ name: CI
 
 on:
   pull_request:
+    # A pull request that changes only Markdown starts no run.
+    paths-ignore:
+      - '**.md'
+  # A push to staging starts no run; the schedule below checks staging's head.
   push:
-    branches: [staging, canary, testnet, mainnet]
+    branches: ['release/**']
+  # Staging's head, every six hours. GitHub runs `schedule` only on the
+  # default branch, staging, and takes no `branches` filter for it.
+  # `schedule-due` and `notify` check the repository, so the schedule does
+  # nothing in snarkOS-internal. `schedule-due` skips a head that a scheduled
+  # run already gave a verdict.
+  schedule:
+    - cron: '47 */6 * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 # A superseded PR run holds a one-slot box the new head is queued behind, so a
-# new push cancels it. Pushes are grouped by branch and commit instead: a group
-# keeps one pending run and drops the rest, and every push to every branch
-# needs its own verdict.
+# new push cancels it. Other runs are grouped by event, branch and commit
+# instead: a group keeps one pending run and drops the rest, and every push to
+# a release branch needs its own verdict. Scheduled runs have groups of their
+# own, so a push or pull request run never cancels one. Two scheduled runs of
+# one commit run one after the other, so the second's `schedule-due` sees the
+# first's verdict.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.ref, github.sha) }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}-{2}', github.event_name, github.ref, github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
 
-# Every self-hosted job carries the same guard: a fork's code never runs on
-# the fleet, whose target dirs, sccache and home directories persist between
-# jobs.
+# GitHub holds an outside contributor's pull request run until a maintainer
+# approves it. The org's fleet starter boots the boxes when GitHub queues a
+# fleet job, from any run, a fork's included, so no job here starts them. The
+# fleet jobs run only in this repository, which alone may use the fleet.
 jobs:
-  start-cpu-runners:
-    uses: aleo-labs-protocol/gh-actions/.github/workflows/start-runner.yml@v2
-    permissions: { id-token: write, contents: read, actions: read }
-    secrets:
-      runner_app_key: ${{ secrets.RUNNER_APP_KEY }}
-    with:
-      role-to-assume: ${{ vars.RUNNER_ROLE_ARN }}
-      label: cpu
-      # Below the default of 3: snarkOS's jobs run ten minutes or more, so a
-      # box absorbs fewer of them within the critical path.
-      jobs-per-box: 2
-      runner-app-id: ${{ vars.RUNNER_APP_ID }}
-    if: >-
-      github.event.pull_request == null ||
-      github.event.pull_request.head.repo.full_name == github.repository
+  # On a schedule, decides whether staging's head is due a check. It is not
+  # due if an earlier scheduled run of this workflow on the same commit gave
+  # a verdict: it passed or failed, and its `fmt` job ran. A cancelled run,
+  # a run this job skipped and a run where this job failed give none, and a
+  # failed head is not checked again until a human re-runs it. A re-run is
+  # always due. snarkOS-internal mirrors staging with this file, and there
+  # this job and so the whole run are skipped.
+  schedule-due:
+    if: github.event_name == 'schedule' && github.repository == 'aleo-labs-protocol/snarkOS'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: { actions: read }
+    outputs:
+      due: ${{ steps.check.outputs.due }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MARKER: fmt
+        run: |
+          workflow=${GITHUB_WORKFLOW_REF%%@*}
+          workflow=${workflow##*/}
+          due() {
+            echo "$2" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "due=$1" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          [ "$GITHUB_RUN_ATTEMPT" -eq 1 ] || due true "A re-run: checking $GITHUB_SHA."
+          # An API error checks the head rather than leave it unchecked.
+          if ! runs=$(gh run list -R "$GITHUB_REPOSITORY" --workflow "$workflow" \
+              --event schedule --branch "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" \
+              --limit 100 --json databaseId,status,conclusion,url); then
+            echo "::warning::could not list earlier scheduled runs; checking $GITHUB_SHA"
+            due true "Checking $GITHUB_SHA."
+          fi
+          # Newest first.
+          while read -r id conclusion url; do
+            if ! marker=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
+                --jq "[.jobs[] | select(.name == \"$MARKER\") | .conclusion][0] // \"\""); then
+              echo "::warning::could not list the jobs of run $id; checking $GITHUB_SHA"
+              due true "Checking $GITHUB_SHA."
+            fi
+            if [ "$marker" = success ] || [ "$marker" = failure ]; then
+              due false "Skipped: $url gave $GITHUB_SHA a verdict ($conclusion)."
+            fi
+          done < <(jq -r --argjson id "$GITHUB_RUN_ID" '.[]
+            | select(.databaseId < $id and .status == "completed" and (.conclusion | IN("success", "failure")))
+            | "\(.databaseId) \(.conclusion) \(.url)"' <<< "$runs")
+          due true "Checking $GITHUB_SHA."
 
+  # `needs: schedule-due` makes each job wait for that job, directly or
+  # through `build-snarkos`, and every event but `schedule` skips it.
+  # `!cancelled()` replaces the implicit `success()`, which would skip a job
+  # whenever `schedule-due` is skipped. On a schedule, a job runs only if the
+  # head is due. Most hosted jobs reuse this condition as `*hosted-if`;
+  # `&fleet-if` on `lint` adds the repository check.
   check-shared-refs:
+    needs: schedule-due
+    if: &hosted-if >-
+      !cancelled() &&
+      (github.event_name != 'schedule' || needs.schedule-due.outputs.due == 'true')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      # gh-actions is ours; check-shared-refs requires a @vN tag here, not a SHA.
       - uses: aleo-labs-protocol/gh-actions/.github/actions/check-shared-refs@v2
+      # An `include` name missing from its `name` axis adds a leg instead of failing.
+      - name: Check that each matrix name axis matches its include names
+        run: |
+          bad=$(yq '.jobs[].strategy.matrix | select(.name != null) | (.name - [.include[].name]) + ([.include[].name] - .name) | .[]' .github/workflows/ci.yml)
+          echo "$bad"
+          [ -z "$bad" ]
 
+  # `schedule-due` reads this job's name: a scheduled run in which it ran gave
+  # its commit a verdict.
   fmt:
+    needs: schedule-due
+    if: *hosted-if
     runs-on: ubuntu-latest
     env:
       # `.rustfmt.toml` uses nightly-only options, which stable drops without
       # an error. Bumping this pin may reformat the tree.
       FMT_TOOLCHAIN: nightly-2026-04-02
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - run: rustup toolchain install "$FMT_TOOLCHAIN" --profile minimal --component rustfmt
       - run: cargo "+$FMT_TOOLCHAIN" fmt --all -- --check
 
   deny:
+    needs: schedule-due
+    if: *hosted-if
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with: { tool: cargo-deny@0.20.2 }
       - run: cargo deny --workspace check bans licenses sources
-      # staging's advisories are bumped nightly by bump-advisories.yml, which
-      # does not cover the release line.
-      - if: github.base_ref != 'staging' && github.ref_name != 'staging'
+      # Only scheduled runs, and runs on or into a release branch, check
+      # advisories. bump-advisories.yml updates staging's Cargo.lock past them
+      # nightly.
+      - if: >-
+          github.event_name == 'schedule' ||
+          startsWith(github.ref, 'refs/heads/release/') ||
+          startsWith(github.base_ref, 'release/')
         run: cargo deny --workspace check advisories
 
   shellcheck:
+    needs: schedule-due
+    if: *hosted-if
     runs-on: ubuntu-latest
     env:
       SHELLCHECK_VERSION: v0.11.0
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - run: |
           curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" \
             | tar -xJ -C "$RUNNER_TEMP"
           "$RUNNER_TEMP/shellcheck-${SHELLCHECK_VERSION}/shellcheck" -x .ci/*.sh scripts/*.sh .github/*.sh
 
+  source-checks:
+    needs: schedule-due
+    if: *hosted-if
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: scripts/check_sources.py
+
   # The shallow checkout lacks the history the replays of real merges need, so
   # those are skipped here and run locally.
   merge-fixup:
+    needs: schedule-due
+    if: *hosted-if
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - run: .github/merge-fixup.test.sh
 
   lint:
-    needs: start-cpu-runners
+    needs: schedule-due
     runs-on: [self-hosted, linux, x64, cpu]
     timeout-minutes: 90
-    if: >-
-      github.event.pull_request == null ||
-      github.event.pull_request.head.repo.full_name == github.repository
+    # `*hosted-if` plus the repository check, which keeps every event's fleet
+    # jobs out of snarkOS-internal. lint-locktick, test-shuttle, test and
+    # build-snarkos reuse it as `*fleet-if`.
+    if: &fleet-if >-
+      !cancelled() && github.repository == 'aleo-labs-protocol/snarkOS' &&
+      (github.event_name != 'schedule' || needs.schedule-due.outputs.due == 'true')
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      # gh-actions is ours; check-shared-refs requires a @vN tag here, not a SHA.
       - uses: aleo-labs-protocol/gh-actions/.github/actions/runner-job-setup@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -110,17 +203,65 @@ jobs:
       # features, so it misses a feature one of them fails to declare.
       - run: cargo check -p snarkos-node-metrics --all-features
       - run: cargo check -p snarkos-display --all-features
+      # The fuzzing harness builds these two alone with `test-helpers`, which
+      # the workspace pass above only sees unified with everything else.
+      - run: cargo check -p snarkos-node-router-messages --features test-helpers
+      - run: cargo check -p snarkos-node-bft-events --features test-helpers
 
-  # Each entry is one build. `cargo test -p a -p b` unifies the features of
-  # a and b, and several crates enable features on their dependencies that
-  # change what those dependencies do: `snarkos-node-router/test`,
-  # `snarkos-node-network/test` and `snarkvm-ledger-block/test` skip checks,
-  # and `rocks` and `metrics` select other code paths. Crates share an entry
-  # only where that unification enables none of these on any crate. Helper
-  # features such as `test-helpers` and `mock` can still be unified.
+  lint-locktick:
+    needs: schedule-due
+    runs-on: [self-hosted, linux, x64, cpu]
+    timeout-minutes: 90
+    if: *fleet-if
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      # gh-actions is ours; check-shared-refs requires a @vN tag here, not a SHA.
+      - uses: aleo-labs-protocol/gh-actions/.github/actions/runner-job-setup@v2
+      # An env RUSTFLAGS replaces `--cfg locktick` without an error, and the
+      # build then has no locktick dependency.
+      - name: Check that the build sets cfg(locktick)
+        run: cargo locktick-clippy -q -p snarkos-utilities --message-format=json | grep '"name":"locktick"' > /dev/null
+      - run: cargo locktick-clippy --workspace --all-targets --all-features -- -D warnings
+
+  # The tests that are made for the shuttle scheduler, which the name filter
+  # selects. In a `--cfg shuttle` build, any other test panics at its first
+  # lock, or runs under shuttle's scheduler, which it is not written for.
+  test-shuttle:
+    needs: schedule-due
+    runs-on: [self-hosted, linux, x64, cpu]
+    # A test that waits on a lock that shuttle does not see never returns.
+    timeout-minutes: 30
+    if: *fleet-if
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      # gh-actions is ours; check-shared-refs requires a @vN tag here, not a SHA.
+      - uses: aleo-labs-protocol/gh-actions/.github/actions/runner-job-setup@v2
+      - uses: ./.github/actions/job-home
+      # An env RUSTFLAGS replaces `--cfg shuttle` without an error. The build
+      # then has no shuttle tests, and the filter passes with none.
+      - name: Check that the build has the shuttle tests
+        run: cargo shuttle-test -p snarkos-node-bft --lib shuttle_tests -- --list | grep 'shuttle_tests::.* test$' > /dev/null
+      - run: cargo shuttle-test -p snarkos-node-bft --lib shuttle_tests
+      - run: cargo shuttle-test -p snarkos-utilities --lib shuttle_tests
+      # No other job compiles the code that is behind the cfg.
+      - run: cargo shuttle-clippy --workspace --exclude snarkos-cli --exclude snarkos --all-targets --all-features -- -D warnings
+
+  # Each line of `runs` is one cargo command. Lines with the same `-p` set and
+  # cargo flags share one build; nextest's `-E` and `--no-tests` are not cargo
+  # flags. `cargo test -p a -p b` unifies the features of a and b, and several
+  # crates enable features on their dependencies that change what those
+  # dependencies do: `snarkos-node-router/test-helpers` and
+  # `snarkos-node-network/test-helpers` skip checks, and `rocks` and `metrics`
+  # select other code paths. Crates share a line only where that unification
+  # enables none of these on any crate. Other helper features, such as `mock`
+  # and the other crates' `test-helpers`, can still be unified.
   #
   # Cheap entries run on free hosted runners and do not wait for the fleet.
   test-hosted:
+    needs: schedule-due
+    if: *hosted-if
     permissions: { contents: read, actions: write }
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -140,11 +281,17 @@ jobs:
               -p snarkos-node-bft-ledger-service
     name: test (${{ matrix.name }})
     steps: &test-steps
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      # gh-actions is ours; check-shared-refs requires a @vN tag here, not a SHA.
       - uses: aleo-labs-protocol/gh-actions/.github/actions/runner-job-setup@v2
       - uses: ./.github/actions/job-home
-      - uses: Swatinem/rust-cache@v2
+      # rust-cache hashes every installed toolchain into its key, and the
+      # image's `stable` differs between the runner images GitHub rolls out.
+      # Hosted only: on a box, other jobs use these toolchains.
+      - if: runner.environment == 'github-hosted'
+        run: rustup toolchain uninstall stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: runner.environment == 'github-hosted'
         with:
           key: ${{ matrix.name }}
@@ -156,14 +303,15 @@ jobs:
       # Downloaded parameters. A box keeps its own; a hosted runner starts
       # without, and parallel tests downloading the same file can read it
       # half-written.
-      - uses: actions/cache/restore@v6
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: runner.environment == 'github-hosted'
         with: &aleo-resources
           path: ~/.aleo/resources
           key: aleo-resources-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with: { tool: cargo-nextest@0.9.114 }
-      # Each line of `runs` is one cargo command.
+      # Each line of `runs` is one cargo command, split on whitespace with no
+      # shell parsing, so its arguments can hold neither quotes nor spaces.
       - name: Test
         env:
           RUNS: ${{ matrix.runs }}
@@ -186,64 +334,78 @@ jobs:
           done <<< "$RUNS"
           exit "$rc"
       # Per-test timings, for deciding what to shard or drop.
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: junit-${{ matrix.name }}
           path: ${{ runner.temp }}/junit
-      - uses: actions/cache/save@v6
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: runner.environment == 'github-hosted' && github.ref == 'refs/heads/staging'
         with: *aleo-resources
 
   test:
-    needs: start-cpu-runners
+    needs: schedule-due
     permissions: { contents: read, actions: write }
     runs-on: [self-hosted, linux, x64, cpu]
     timeout-minutes: 90
-    if: >-
-      github.event.pull_request == null ||
-      github.event.pull_request.head.repo.full_name == github.repository
+    if: *fleet-if
+    env:
+      NEXTEST_TEST_THREADS: 16
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: services
-            runs: nextest run -p snarkos-node-consensus -p snarkos-node-rest -p snarkos-cli
-          - name: node
-            runs: nextest run -p snarkos-node -p snarkos-node-bft-storage-service --features snarkos-node-bft-storage-service/memory,snarkos-node-bft-storage-service/persistent
+            runs: nextest run -p snarkos-node-consensus -p snarkos-cli
+          # Both lines name the same packages, so they share one build, and the
+          # filters split the run in two. A package named in `-p` but in neither
+          # filter is built and never tested. `--no-tests=fail` makes a filter
+          # that stops matching fail. Builds RocksDB, whose bindings need
+          # libclang, which hosted runners lack.
+          - name: node-rest-distribution
+            runs: |
+              nextest run -p snarkos-node -p snarkos-node-bft-storage-service -p snarkos-node-rest -p snarkos-ledger-distribution -E package(=snarkos-node)|package(=snarkos-node-bft-storage-service) --no-tests=fail
+              nextest run -p snarkos-node -p snarkos-node-bft-storage-service -p snarkos-node-rest -p snarkos-ledger-distribution -E package(=snarkos-node-rest)|package(=snarkos-ledger-distribution) --no-tests=fail
+          # Both lines use `metrics`, which the `snarkos` binary enables by
+          # default. `helpers::telemetry` compiles only under it, and a line
+          # without it rebuilds the snarkvm and bft crates. nextest skips the
+          # tests in examples unless a command names one. `--no-tests=fail`
+          # overrides NEXTEST_NO_TESTS, so a command that stops matching any
+          # test fails.
           - name: bft
-            runs: nextest run -p snarkos-node-bft
-          - name: router
-            runs: nextest run -p snarkos-node-router
-          - name: sync
-            runs: nextest run -p snarkos-node-sync
-          # Builds RocksDB, whose bindings need libclang, which hosted runners lack.
-          - name: ledger-distribution
-            runs: nextest run -p snarkos-ledger-distribution
+            runs: |
+              nextest run -p snarkos-node-bft --features metrics
+              nextest run -p snarkos-node-bft --features metrics --example simple_node --no-tests=fail
+          # One line for both would turn on `test-helpers` in
+          # `snarkos-node-sync` for its own tests. The two lines build the same
+          # snarkvm crates.
+          - name: router-sync
+            runs: |
+              nextest run -p snarkos-node-router
+              nextest run -p snarkos-node-sync
     name: test (${{ matrix.name }})
     steps: *test-steps
 
   # The node binary the devnet jobs run, built once per workflow run.
   build-snarkos:
-    needs: start-cpu-runners
+    needs: schedule-due
     runs-on: [self-hosted, linux, x64, cpu]
     timeout-minutes: 60
-    if: >-
-      github.event.pull_request == null ||
-      github.event.pull_request.head.repo.full_name == github.repository
+    if: *fleet-if
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      # gh-actions is ours; check-shared-refs requires a @vN tag here, not a SHA.
       - uses: aleo-labs-protocol/gh-actions/.github/actions/runner-job-setup@v2
       # The same profile as `ci_cargo_install_snarkos` in .ci/utils.sh, which
       # the upgrade tests build the latest release with.
-      - run: cargo build --release --locked --features test_network
+      - run: cargo build --release --locked --features dev-network
         env:
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
           CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
           CARGO_PROFILE_RELEASE_DEBUG: "0"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: snarkos
           path: ${{ env.CARGO_TARGET_DIR }}/release/snarkos
@@ -255,12 +417,12 @@ jobs:
   # loopback qdiscs outlive a job that is cancelled or whose box dies, so each
   # entry clears them before it starts as well as after.
   devnet:
-    needs: [start-cpu-runners, build-snarkos]
+    needs: build-snarkos
     runs-on: [self-hosted, linux, x64, cpu]
     timeout-minutes: ${{ matrix.timeout }}
     if: >-
-      github.event.pull_request == null ||
-      github.event.pull_request.head.repo.full_name == github.repository
+      !cancelled() && needs.build-snarkos.result == 'success' &&
+      github.repository == 'aleo-labs-protocol/snarkOS'
     strategy:
       fail-fast: false
       matrix:
@@ -271,18 +433,25 @@ jobs:
             runs: |
               ./.ci/test_db_backup.sh
               ./.ci/test_devnet.sh
+          # Clippy and `cargo check` only compile the examples, so this is the one
+          # job that runs one. It builds the example itself.
+          - name: simple-node
+            timeout: 60
+            delay: false
+            runs: ./.ci/test_simple_node.sh
     name: devnet (${{ matrix.name }})
     steps: &devnet-steps
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      # gh-actions is ours; check-shared-refs requires a @vN tag here, not a SHA.
       - uses: aleo-labs-protocol/gh-actions/.github/actions/runner-job-setup@v2
       - name: Stop leftover nodes
         run: &stop-nodes |
-          pkill -x snarkos || true
-          for _ in $(seq 20); do pgrep -x snarkos > /dev/null || break; sleep 1; done
-          pkill -9 -x snarkos || true
+          pkill -x 'snarkos|simple_node' || true
+          for _ in $(seq 20); do pgrep -x 'snarkos|simple_node' > /dev/null || break; sleep 1; done
+          pkill -9 -x 'snarkos|simple_node' || true
           sudo -n /usr/local/sbin/runner-netem clear
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: snarkos
           path: ${{ runner.temp }}/bin
@@ -305,19 +474,31 @@ jobs:
         if: always()
         run: *stop-nodes
 
-  # Slower devnets. On every push to a release branch, and on demand.
+  # Slower devnets. On every push to a release branch, on pull requests into
+  # one, on the schedule and on demand.
   devnet-merge:
-    needs: [start-cpu-runners, build-snarkos]
+    needs: build-snarkos
     runs-on: [self-hosted, linux, x64, cpu]
     timeout-minutes: ${{ matrix.timeout }}
-    if: github.event_name != 'pull_request'
+    if: >-
+      !cancelled() && needs.build-snarkos.result == 'success' &&
+      github.repository == 'aleo-labs-protocol/snarkOS' &&
+      (github.event_name != 'pull_request' || startsWith(github.base_ref, 'release/'))
     strategy:
       fail-fast: false
       matrix:
+        name: [dev-on-prod-restart, chaotic-minority-reset, chaotic-majority-restart, upgrade, deployment-freeze]
         include:
+          # `--dev-on-prod` needs production network parameters, so it runs
+          # a binary of its own, built without `dev-network`.
           - name: dev-on-prod-restart
-            timeout: 45
-            runs: ./.ci/test_dev_on_prod_restart.sh
+            timeout: 90
+            runs: |
+              CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+              CARGO_PROFILE_RELEASE_OPT_LEVEL=2 CARGO_PROFILE_RELEASE_DEBUG=0 \
+                cargo build --release --locked --features dev-committee-override
+              export PATH="${CARGO_TARGET_DIR:-target}/release:$PATH"
+              ./.ci/test_dev_on_prod_restart.sh
           - name: chaotic-minority-reset
             timeout: 45
             delay: true
@@ -333,24 +514,84 @@ jobs:
             timeout: 90
             runs: |
               export CARGO_TARGET_DIR="$SNARKOS_RELEASE_DIR/target"
-              ./.ci/test_full_upgrade.sh
-              ./.ci/test_partial_upgrade.sh
-    name: devnet (${{ matrix.name }})
+              # Testnet (network 1), where the latest release and this build share a dev genesis.
+              ./.ci/test_full_upgrade.sh 4 2 1
+              ./.ci/test_partial_upgrade.sh 4 1
+          # Each `submit` synthesizes and proves `submit_votes` (693K constraints).
+          - name: deployment-freeze
+            timeout: 45
+            runs: ./.ci/test_deployment_freeze.sh
+    # No expression: GitHub shows a skipped job's `name` unevaluated.
+    name: devnet-merge
     steps: *devnet-steps
 
-  machete:
+  # Devnets for releases only. On every push to a release branch, on pull
+  # requests into one, and on demand.
+  devnet-release:
+    needs: build-snarkos
+    runs-on: [self-hosted, linux, x64, cpu]
+    timeout-minutes: ${{ matrix.timeout }}
+    if: >-
+      !cancelled() && needs.build-snarkos.result == 'success' &&
+      github.repository == 'aleo-labs-protocol/snarkOS' &&
+      (github.event_name == 'workflow_dispatch' ||
+      startsWith(github.ref, 'refs/heads/release/') ||
+      startsWith(github.base_ref, 'release/'))
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [upgrade-required, chaotic-restart-all]
+        include:
+          - name: upgrade-required
+            timeout: 30
+            runs: ./.ci/test_upgrade_required.sh
+          - name: chaotic-restart-all
+            timeout: 45
+            delay: true
+            runs: ./.ci/test_restart_all.sh
+    name: devnet-release
+    steps: *devnet-steps
+
+  # The release binary must compile in no test-only code. `test-helpers` in the
+  # event and message crates turns on proptest and snarkVM's `test-helpers`, and
+  # feature unification would carry them into the binary if any crate on its
+  # path ever enabled it.
+  release-graph:
+    needs: schedule-due
+    if: *hosted-if
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with: { persist-credentials: false }
-      - uses: taiki-e/install-action@v2
+      - run: |
+          cargo tree -p snarkos -e normal,build,features --prefix none --locked > graph.txt
+          hits=$(grep -E '^[a-z0-9_-]+ feature "(test-helpers|test)"$|^proptest ' graph.txt | sort -u || true)
+          if [ -n "$hits" ]; then
+            printf '%s\n' "$hits"
+            echo "::error::the snarkos release build enables test-only code (above)"
+            exit 1
+          fi
+
+  machete:
+    needs: schedule-due
+    if: *hosted-if
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with: { tool: cargo-machete@0.7.0 }
       - run: cargo machete
 
+  # Builds cold: the four caches would take about half of the repository's
+  # 10 GB and evict the entries the hosted test jobs restore from.
   windows:
+    needs: schedule-due
     runs-on: windows-latest
-    permissions: { contents: read, actions: write }
-    if: github.event_name != 'pull_request'
+    if: >-
+      !cancelled() &&
+      (github.event_name != 'schedule' || needs.schedule-due.outputs.due == 'true') &&
+      (github.event_name != 'pull_request' || startsWith(github.base_ref, 'release/'))
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     strategy:
@@ -358,27 +599,49 @@ jobs:
       matrix:
         dir: [account, cli, display, node]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.dir }}
-          save-if: ${{ github.ref == 'refs/heads/staging' }}
-      - uses: ./.github/actions/rust-cache-prune
-        if: github.ref == 'refs/heads/staging'
-        with: { key: '${{ matrix.dir }}' }
       - run: cargo check --examples --benches --tests
         working-directory: ${{ matrix.dir }}
 
-  # The one job to require on protected branches. A skipped job counts as passed
-  # for a required check, so each job a pull request runs must succeed here.
-  ci-ok:
-    if: always()
-    needs: [check-shared-refs, fmt, deny, shellcheck, merge-fixup, machete, lint, test-hosted, test, build-snarkos, devnet]
-    runs-on: ubuntu-latest
+  # Each crate alone, with no features and with each feature on its own. The
+  # builds above unify features across crates, so they miss a feature that is
+  # not forwarded to a dependency, and code gated on the wrong feature. `cuda`
+  # needs nvcc. Each feature set checks snarkVM again. On every push to a
+  # release branch, on the schedule and on demand.
+  each-feature:
+    needs: schedule-due
+    runs-on: [self-hosted, linux, x64, cpu]
+    timeout-minutes: 120
+    if: >-
+      !cancelled() && github.repository == 'aleo-labs-protocol/snarkOS' &&
+      (github.event_name != 'schedule' || needs.schedule-due.outputs.due == 'true') &&
+      github.event_name != 'pull_request'
     steps:
-      - env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
-        run: |
-          echo "$RESULTS"
-          for r in $RESULTS; do [ "$r" = success ] || exit 1; done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      # gh-actions is ours; check-shared-refs requires a @vN tag here, not a SHA.
+      - uses: aleo-labs-protocol/gh-actions/.github/actions/runner-job-setup@v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with: { tool: cargo-hack@0.6.46 }
+      - run: cargo hack clippy --workspace --each-feature --exclude-features cuda --locked -- -D warnings
+
+  # Posts to Slack when staging's scheduled run turns red, and once when it is
+  # green again. `checked` is false for a run that was not due.
+  notify:
+    if: always() && github.event_name == 'schedule' && github.repository == 'aleo-labs-protocol/snarkOS'
+    needs: [schedule-due, check-shared-refs, fmt, deny, shellcheck, source-checks, merge-fixup, machete, release-graph, lint, lint-locktick, test-hosted, test, test-shuttle, build-snarkos, devnet, devnet-merge, devnet-release, windows, each-feature]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: { actions: read }
+    # Lives in the ci-notify environment, which admits only staging. The job
+    # receives CI_SLACK_TOKEN from it.
+    environment: ci-notify
+    steps:
+      # gh-actions is ours; check-shared-refs requires a @vN tag here, not a SHA.
+      - uses: aleo-labs-protocol/gh-actions/.github/actions/notify-ci-state@v2
+        with:
+          slack-token: ${{ secrets.CI_SLACK_TOKEN }}
+          channel: ${{ vars.CI_SLACK_CHANNEL || '#ci' }}
+          result: ${{ contains(needs.*.result, 'failure') && 'failure' || contains(needs.*.result, 'cancelled') && 'cancelled' || 'success' }}
+          checked: ${{ needs.schedule-due.outputs.due == 'true' && 'true' || 'false' }}
