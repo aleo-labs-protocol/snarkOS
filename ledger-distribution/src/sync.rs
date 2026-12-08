@@ -50,6 +50,16 @@ async fn write_latest_state<N: Network>(blocks_bucket: &BlocksBucket<N>, end_blo
     }
 }
 
+/// Checks the blocks read from the bucket's first chunk, for a pass in which no chunk above it
+/// matches the ledger: the chunk must have been read, and must start with `genesis`.
+fn ensure_first_chunk_starts_with<N: Network>(blocks: Option<&[Block<N>]>, genesis: &Block<N>) -> Result<()> {
+    let Some(blocks) = blocks else {
+        bail!("The first chunk cannot be read, and no chunk above it matches the ledger");
+    };
+    ensure!(blocks[0].hash() == genesis.hash(), "The bucket's first block is not the genesis block");
+    Ok(())
+}
+
 /// Repairs what an interrupted pass or a rollback of the ledger leaves in the bucket.
 ///
 /// It looks down from the bucket's highest chunk file for the highest chunk that can be read and
@@ -58,7 +68,7 @@ async fn write_latest_state<N: Network>(blocks_bucket: &BlocksBucket<N>, end_blo
 /// or missing either of its files, is written from the ledger. No chunk is removed.
 ///
 /// A bucket that goes past the ledger is left as it is until the ledger catches up. If no chunk
-/// above the first one matches, a complete first chunk that starts with another block than
+/// above the first one matches, a first chunk whose `.blocks` file starts with another block than
 /// `genesis`, or cannot be read, is an error, and the bucket is left as it is. With `dry_run`, the
 /// first repair needed is reported instead of made.
 ///
@@ -93,24 +103,26 @@ async fn reconcile_bucket<N: Network>(
         let start_height = end_height - NUM_BLOCKS_PER_CHUNK;
         let files = chunks.get(&start_height).copied().unwrap_or_default();
         if files.is_complete() {
-            let Some(blocks) = blocks_bucket.get_blocks_if_valid(start_height).await? else {
-                ensure!(start_height > 0, "The first chunk cannot be read, and no chunk above it matches the ledger");
-                end_height = start_height;
-                continue;
-            };
+            let blocks = blocks_bucket.get_blocks_if_valid(start_height).await?;
             if start_height == 0 {
-                ensure!(blocks[0].hash() == genesis.hash(), "The bucket's first block is not the genesis block");
+                ensure_first_chunk_starts_with(blocks.as_deref(), genesis)?;
             }
-            let bucket_block = blocks.into_iter().last().unwrap();
-            let ledger_block = ledger.get_block(bucket_block.height()).await?;
-            if bucket_block.hash() == ledger_block.hash() {
-                info!("Found fork point at height {}", bucket_block.height());
-                end_block = Some(bucket_block);
-                break;
+            if let Some(blocks) = blocks {
+                let bucket_block = blocks.into_iter().last().unwrap();
+                let ledger_block = ledger.get_block(bucket_block.height()).await?;
+                if bucket_block.hash() == ledger_block.hash() {
+                    info!("Found fork point at height {}", bucket_block.height());
+                    end_block = Some(bucket_block);
+                    break;
+                }
+                warn!("Hash mismatch at height {}.", bucket_block.height());
             }
-            warn!("Hash mismatch at height {}.", bucket_block.height());
         } else {
             warn!("The chunk at height {start_height} is incomplete ({files:?})");
+            if start_height == 0 && files.blocks {
+                let blocks = blocks_bucket.get_blocks_without_checksum(start_height).await?;
+                ensure_first_chunk_starts_with(blocks.as_deref(), genesis)?;
+            }
         }
         end_height = start_height;
     }

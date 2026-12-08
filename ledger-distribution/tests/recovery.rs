@@ -175,6 +175,14 @@ async fn sync_repairs_interrupted_and_stale_buckets() {
     blocks_bucket.update_latest_state(&fork[99]).await.unwrap();
     fixture.assert_sync_repairs(case, &bucket, &blocks_bucket).await;
 
+    // The same, after an upload of the first chunk that stopped before its checksum.
+    let case = "rollback to genesis without the first checksum";
+    let (bucket, blocks_bucket) = fixture.bucket("rollback-to-genesis-without-checksum");
+    insert_chunks(&blocks_bucket, &fork[..100]).await;
+    blocks_bucket.update_latest_state(&fork[99]).await.unwrap();
+    bucket.remove("v0/0.50.blocks.sum").await.unwrap();
+    fixture.assert_sync_repairs(case, &bucket, &blocks_bucket).await;
+
     // A stale chunk above a hole, and no chunk that matches the ledger.
     let case = "stale chunk above a hole";
     let (bucket, blocks_bucket) = fixture.bucket("stale-above-hole");
@@ -238,6 +246,18 @@ async fn sync_repairs_interrupted_and_stale_buckets() {
     assert_eq!(blocks_bucket.get_blocks(50).await.unwrap(), other_chain[50..100]);
     assert_eq!(blocks_bucket.get_latest_state().await.unwrap(), LatestState::from_block(&other_chain[99]));
 
+    // The same, when the first chunk is missing its checksum.
+    let (bucket, blocks_bucket) = fixture.bucket("other-bucket-without-checksum");
+    insert_chunks(&blocks_bucket, &other_chain[..100]).await;
+    blocks_bucket.update_latest_state(&other_chain[99]).await.unwrap();
+    bucket.remove("v0/0.50.blocks.sum").await.unwrap();
+    let paths = object_paths(&bucket).await;
+    assert!(fixture.sync(&blocks_bucket).await.is_err());
+    assert_eq!(object_paths(&bucket).await, paths);
+    assert_eq!(blocks_bucket.get_blocks_without_checksum(0).await.unwrap().unwrap(), other_chain[0..50]);
+    assert_eq!(blocks_bucket.get_blocks(50).await.unwrap(), other_chain[50..100]);
+    assert_eq!(blocks_bucket.get_latest_state().await.unwrap(), LatestState::from_block(&other_chain[99]));
+
     // A first chunk that cannot be read, under chunks that do not match, could be of another chain.
     let (bucket, blocks_bucket) = fixture.bucket("first-chunk-unreadable");
     insert_chunks(&blocks_bucket, &fork[..100]).await;
@@ -245,6 +265,14 @@ async fn sync_repairs_interrupted_and_stale_buckets() {
     bucket.insert_or_update("v0/0.50.blocks", b"not a chunk").await.unwrap();
     assert!(fixture.sync(&blocks_bucket).await.is_err());
     assert_eq!(object_paths(&bucket).await, SYNCED_PATHS);
+    assert_eq!(blocks_bucket.get_blocks(50).await.unwrap(), fork[50..100]);
+    assert_eq!(blocks_bucket.get_latest_state().await.unwrap(), LatestState::from_block(&fork[99]));
+
+    // The same, when the first chunk is also missing its checksum.
+    bucket.remove("v0/0.50.blocks.sum").await.unwrap();
+    let paths = object_paths(&bucket).await;
+    assert!(fixture.sync(&blocks_bucket).await.is_err());
+    assert_eq!(object_paths(&bucket).await, paths);
     assert_eq!(blocks_bucket.get_blocks(50).await.unwrap(), fork[50..100]);
     assert_eq!(blocks_bucket.get_latest_state().await.unwrap(), LatestState::from_block(&fork[99]));
 

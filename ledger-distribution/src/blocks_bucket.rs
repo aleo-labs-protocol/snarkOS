@@ -215,6 +215,14 @@ impl<N: Network> BlocksBucket<N> {
         Ok(blocks.inspect_err(|error| warn!("The chunk at height {start_height} cannot be read: {error}")).ok())
     }
 
+    /// Fetches the block chunk with the given starting block height from its `.blocks` file alone,
+    /// without its checksum, or returns `None` if the file does not decode. Failing to fetch the
+    /// file is an error.
+    pub async fn get_blocks_without_checksum(&self, start_height: u32) -> Result<Option<Vec<Block<N>>>> {
+        let blocks = Self::decode_blocks(&self.bucket.get(&chunk_path(start_height)).await?);
+        Ok(blocks.inspect_err(|error| warn!("The chunk at height {start_height} cannot be read: {error}")).ok())
+    }
+
     fn decode_blocks(block_bytes: &[u8]) -> Result<Vec<Block<N>>> {
         let blocks: Vec<Block<N>> = bincode::deserialize(block_bytes)?;
 
