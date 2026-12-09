@@ -177,7 +177,7 @@ impl<N: Network> Event<N> {
     /// The oldest event version that receives `BlockResponse` status replies.
     pub const STATUS_EVENT_VERSION: u32 = 13;
     /// The version of the event protocol this node speaks. Minor releases can change this value.
-    pub const VERSION: u32 = 13;
+    pub const VERSION: u32 = 14;
 
     /// Serializes the event's [`Data`] payload, if it holds one that is not already serialized.
     ///
