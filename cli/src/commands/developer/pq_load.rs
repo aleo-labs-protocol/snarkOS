@@ -38,7 +38,7 @@ use rand::SeedableRng;
 use rand_chacha::ChaChaRng;
 use rayon::prelude::*;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs::File,
     io::{BufRead, BufReader, BufWriter, Write},
     path::PathBuf,
@@ -347,6 +347,9 @@ impl Prove {
     }
 }
 
+/// The largest REST response `measure` reads: a block's JSON.
+const MAX_RESPONSE_BYTES: u64 = 1 << 30;
+
 /// Returns the endpoint of `route` under a node's REST base URL, for the network `N`.
 fn endpoint<N: Network>(base: &str, route: &str) -> String {
     format!("{}/v2/{}/{route}", base.trim_end_matches('/'), N::SHORT_NAME)
@@ -606,6 +609,9 @@ impl Measure {
                 .call()
                 .map_err(|e| anyhow!("{url}: {e}"))?
                 .body_mut()
+                .with_config()
+                // A padded block's JSON exceeds ureq's default limit of 10 MiB.
+                .limit(MAX_RESPONSE_BYTES)
                 .read_to_string()
                 .map_err(|e| anyhow!("{url}: {e}"))
         };
@@ -618,9 +624,10 @@ impl Measure {
         let mut writer = BufWriter::new(File::create(&self.output)?);
         writeln!(
             writer,
-            "height,round,timestamp,block_bytes,authority_bytes,transactions_bytes,transactions,aborted,proof_bytes,padding_bytes,certificates"
+            "height,round,timestamp,block_bytes,authority_bytes,transactions_bytes,transactions,rejected,aborted,proof_bytes,padding_bytes,certificates"
         )?;
-        let mut confirmed = HashSet::new();
+        // Maps each confirmed transaction's original ID to whether it was accepted.
+        let mut confirmed = HashMap::new();
         let (mut sizes, mut timestamps, mut total_transactions, mut total_proof_bytes) =
             (vec![], vec![], 0usize, 0usize);
         for height in self.from..=to {
@@ -632,7 +639,7 @@ impl Measure {
             let transactions_bytes = block.transactions().to_bytes_le()?.len();
             let (mut proof_bytes, mut padding_bytes) = (0usize, 0usize);
             for transaction in block.transactions().iter() {
-                confirmed.insert(transaction.to_unconfirmed_transaction_id()?.to_string());
+                confirmed.insert(transaction.to_unconfirmed_transaction_id()?.to_string(), transaction.is_accepted());
                 let proofs = transaction
                     .execution()
                     .and_then(|execution| execution.proof())
@@ -651,10 +658,11 @@ impl Measure {
             };
             writeln!(
                 writer,
-                "{height},{},{},{block_bytes},{authority_bytes},{transactions_bytes},{},{},{proof_bytes},{padding_bytes},{certificates}",
+                "{height},{},{},{block_bytes},{authority_bytes},{transactions_bytes},{},{},{},{proof_bytes},{padding_bytes},{certificates}",
                 block.round(),
                 block.timestamp(),
                 block.transactions().len(),
+                block.transactions().iter().filter(|transaction| transaction.is_rejected()).count(),
                 block.aborted_transaction_ids().len(),
             )?;
             sizes.push(block_bytes);
@@ -684,8 +692,12 @@ impl Measure {
                 .skip(1)
                 .filter_map(|line| line.ok()?.split(',').nth(1).map(str::to_string))
                 .collect::<Vec<_>>();
-            let found = ids.iter().filter(|id| confirmed.contains(*id)).count();
-            summary.push_str(&format!("; {found} of {} submitted transactions confirmed in the range", ids.len()));
+            let accepted = ids.iter().filter(|id| confirmed.get(*id) == Some(&true)).count();
+            let rejected = ids.iter().filter(|id| confirmed.get(*id) == Some(&false)).count();
+            summary.push_str(&format!(
+                "; of {} submitted transactions, {accepted} were accepted and {rejected} rejected in the range",
+                ids.len()
+            ));
         }
         Ok(summary)
     }
@@ -695,6 +707,7 @@ impl Measure {
 mod tests {
     use super::*;
     use snarkvm::prelude::MainnetV0;
+    use std::collections::HashSet;
 
     type CurrentNetwork = MainnetV0;
 
