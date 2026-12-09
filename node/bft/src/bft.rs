@@ -495,6 +495,8 @@ impl<N: Network> BFT<N> {
         // If the timer has expired, and we can achieve quorum threshold (N - f) without the leader, return 'true'.
         if self.is_timer_expired() {
             debug!("BFT (timer expired) - Advancing from round {current_round} to the next round (without the leader)");
+            #[cfg(feature = "metrics")]
+            metrics::record_leader_timeout(current_round);
             return true;
         }
         // Otherwise, return 'false'.

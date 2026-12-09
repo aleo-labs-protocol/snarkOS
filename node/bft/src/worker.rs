@@ -661,6 +661,10 @@ impl<N: Network> Worker<N> {
         // Wait for the transmission to be fetched.
         let transmission = timeout(MAX_FETCH_TIMEOUT, callback_receiver)
             .await
+            .inspect_err(|_| {
+                #[cfg(feature = "metrics")]
+                metrics::increment_counter(metrics::bft::TRANSMISSION_FETCH_TIMEOUTS);
+            })
             .with_context(|| {
                 format!("Unable to fetch transmission {} (timeout)", self.format_transmission_id(transmission_id))
             })?
@@ -675,6 +679,10 @@ impl<N: Network> Worker<N> {
     /// This method ensures the transmission response is well-formed and matches the transmission ID.
     fn finish_transmission_request(&self, peer_ip: SocketAddr, response: TransmissionResponse<N>) {
         let TransmissionResponse { transmission_id, mut transmission } = response;
+        #[cfg(feature = "metrics")]
+        if let TransmissionID::Transaction(transaction_id, _) = transmission_id {
+            metrics::record_transaction_receipt("gateway", &transaction_id);
+        }
         // Check if the peer IP exists in the pending queue for the given transmission ID.
         let exists = self.pending.get_peers(transmission_id).unwrap_or_default().contains(&peer_ip);
         // If the peer IP exists, finish the pending request.

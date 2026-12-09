@@ -1072,6 +1072,10 @@ impl<N: Network> Sync<N> {
         // TODO (raychu86): Consider making the timeout dynamic based on network traffic and/or the number of validators.
         snarkos_utilities::time::timeout(MAX_FETCH_TIMEOUT, callback_receiver)
             .await
+            .inspect_err(|_| {
+                #[cfg(feature = "metrics")]
+                metrics::increment_counter(metrics::bft::CERTIFICATE_FETCH_TIMEOUTS);
+            })
             .with_context(|| format!("Unable to fetch batch certificate {} (timeout)", fmt_id(certificate_id)))?
             .with_context(|| format!("Unable to fetch batch certificate {}", fmt_id(certificate_id)))
     }

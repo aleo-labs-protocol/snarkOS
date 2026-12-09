@@ -293,7 +293,11 @@ impl<N: Network> Storage<N> {
         );
 
         #[cfg(feature = "metrics")]
-        metrics::gauge(metrics::bft::LAST_STORED_ROUND, storage_round as f64);
+        {
+            metrics::gauge(metrics::bft::LAST_STORED_ROUND, storage_round as f64);
+            let commit_lag = storage_round.saturating_sub(self.ledger.latest_round());
+            metrics::gauge(metrics::bft::COMMIT_LAG_ROUNDS, commit_lag as f64);
+        }
 
         // Storage may already be ahead of `next_round` if a concurrent sync-applied round update
         // landed in between; return the true storage round rather than the stale `next_round`.
@@ -315,6 +319,8 @@ impl<N: Network> Storage<N> {
     fn update_current_round(&self, next_round: u64) -> u64 {
         let previous_value = self.current_round.fetch_max(next_round, Ordering::SeqCst);
         let current_round = cmp::max(previous_value, next_round);
+        #[cfg(feature = "metrics")]
+        metrics::increment_counter_by(metrics::bft::ROUND_ADVANCES, current_round - previous_value);
         // Cancel the token of any round that is now over.
         self.round_cancellation_token(current_round);
         current_round
