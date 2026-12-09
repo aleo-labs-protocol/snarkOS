@@ -70,7 +70,9 @@ Code: `snarkVM/synthesizer/snark/src/proof/{mod,bytes}.rs`, `snarkVM/synthesizer
 ## Verification time
 
 - The spin runs inside `Trace::verify_execution_proof` and `Trace::verify_fee_proof`, right after the real batch verification, whether it passed or failed.
-- Every verification goes through these two functions: REST submission, router gossip, worker transmission checks, the proposer's checks, the commit path and block sync. All of them reach `VM::check_transaction`, then `check_execution_internal` or `check_fee_internal`, then `Process::verify_execution` or `verify_fee`.
+- Every verification goes through these two functions: all paths reach `VM::check_transaction`, then `check_execution_internal` or `check_fee_internal`, then `Process::verify_execution` or `verify_fee` *(from code)*.
+  - **Measured on the devnet** (by the nodes' existing `snarkos_verification_transaction_checks_total{site}` series and the spin counters): REST submission, worker transmission checks, the proposer's checks, router relay on clients, and block sync on late clients.
+  - **The commit path** goes through `check_transaction` too *(from code)*, but finds its transactions in the cache, so in practice it does not spin: validators verified about one execution proof per distinct transaction *(measured)*.
 - **The spin runs only on a cache miss**, as a real verifier would: a cache hit in `check_transaction` skips proof verification.
 - **CDN sync does not verify proofs today, so it does not spin.** Builds with `dev_skip_checks` skip verification too.
 - It is a busy-wait (`std::hint::spin_loop`), so it shows as CPU, on the thread that verifies.
@@ -198,12 +200,16 @@ Either way, the zip holds `transfer_public` transactions from `pq-load prove` in
 | Control, 5 TPS | 76 | 2.01 / 3 s | 600 / 600 | 0.05 MB | 0.20 MiB | 0.80 | 0 | 1.11 | synced |
 | Padded, 5 TPS | 53 | 2.88 / 4 s | 600 / 600 | 19.0 MB | 86.9 MiB | 3.31 | 18.5 s | 1.76 | synced |
 | Control, 10 TPS | 75 | 2.04 / 3 s | 1,200 / 1,200 | 0.09 MB | 0.35 MiB | 1.11 | 0 | 1.09 | synced |
-| Padded, 10 TPS, run 1 | 6 | 7.0 / 24 s | 258 / 1,200 ¹ | 169 MB | 246 MiB | 5.87 | 28.0 s | 1.58 | synced |
+| Padded, 10 TPS, run 1 | 6 | 7.0 / 24 s | 258 / 1,200 ¹ | 169 MB | 246 MiB | 5.87 | 28.0 s | 1.58 | synced ² |
 | Padded, 10 TPS, run 2 (profiled) | 16 | 8.4 / 21 s | 1,152 / 1,200 | 192 MB | 689 MiB | 6.16 | 36.6 s | 1.61 | synced |
 | Padded, 10 TPS, **128 MiB frame** | 16 | 10.1 / 43 s | 1,182 / 1,200 | 431 MB | 857 MiB | 5.73 | 35.8 s | 1.46 | **stuck at 35 of 48** |
 | Padded, 10 TPS, **decode `none`, no spin** (profiled) | 11 | 9.8 / 21 s | 925 / 1,200 | 184 MB | 730 MiB | 5.99 | 0 | 1.25 | synced |
+| Padded, 10 TPS, **512 MiB frame, client joins after the load** | 17 | 8.6 / ? | 1,200 / 1,200 | 195 MB | 720 MiB | not kept ³ | not kept ³ | not kept ³ | **stuck at 40 of 48** |
+| **Spin only**, 10 TPS (no padding) | 74 | 2.07 / 3 s | 1,200 / 1,200 | 0.11 MB | 0.38 MiB | 2.94 | 37.4 s | 1.40 | synced |
 
 ¹ At the end of the drain, 314 transactions (314 MB) were still in validator 0's mempool.
+² Trivially: the chain had only reached height 37.
+³ Not summarized for this cell; the raw files are kept with the run.
 
 "Blocks in window" counts from the height at load start to the height at the end of the drain. "Copies received" is (router + gateway receipts) / distinct transactions. No submission was refused and none was rejected (`measure` counts rejections).
 
@@ -214,20 +220,23 @@ Either way, the zip holds `transfer_public` transactions from `pq-load prove` in
 3. **At 10 MB/s it falls behind, and the commit path is where** *(measured)*.
    - Rounds slow and blocks bunch: 170 to 430 MB blocks, 7 to 10 s apart.
    - In run 1, the commit of a 169-transaction block took 80 s and the next, 321 transactions, 66 s, while proposals waited ("not ready yet"). Every validator ran at about 6 cores.
-   - Fetch and leader timeouts stayed rare (0 to 7 and 0 to 3 per cell): the BFT slowed rather than failing. The network recovered after the load.
+   - On validator 0, fetch and leader timeouts stayed rare (0 to 7 and 0 to 3 per cell): the BFT slowed rather than failing. The network recovered after the load.
    - The runs differ a lot from one another (6 to 16 blocks in the window); treat the 10 TPS rows as one regime, not as precise points.
 4. **The cost is per byte, not per proof** *(measured)*.
    - The decode-`none`, no-spin cell used as much CPU (6.0 cores) and was as slow as the field, spin cells. So neither the field check nor the spin drives it.
    - The spin itself is exactly as configured: validator 0's counter equals 20 ms × execution proofs + 5 ms × fee proofs.
+   - **The spin shows in CPU, at several times its own length** *(measured)*. With spin and no padding at 10 TPS, validators used 2.94 cores against 1.11 for the control: 1.83 cores more, of which the spin counter accounts for 0.25. The rest is presumably other threads waiting on the spinning verifier *(inferred; not profiled)*. So the spin overstates a verifier's CPU, and the model should take verification CPU from the counter, not from process CPU. Slower verification also raised copies received from 1.09 to 1.40: more transactions arrived by fetch before gossip.
    - At 2 TPS the padded cell used 100 more CPU-seconds per validator than the control, of which 7.8 s was spin.
 5. **The transmission checksum dominates that per-byte cost** *(measured profile, inferred cause)*.
    - A 60 s `perf` profile of validator 0 in both profiled cells puts 37 to 38% of samples in `hash_sha3_256`, `to_bits_le`, `write_bits_le` and Keccak, all reached from `Data::to_checksum`. Another 7 to 9% is `memmove`, about 15% is kernel, and RocksDB's XXH3 about 1.5%. The spin and proof verification are under 2%.
-   - `to_checksum` expands the transaction into a `Vec<bool>` (8 bytes per input byte) and hashes it. A validator computes it for a transaction at about 8 to 10 production call sites: consensus inbound, the worker, the primary's proposal and certificate checks, the ledger service, the VM's cache key, and the ledger's block checks.
+   - `to_checksum` expands the transaction into a `Vec<bool>` (8 bytes per input byte) and hashes it. The code has 8 to 10 production call sites for a transaction's checksum: consensus inbound, the worker, the primary's proposal and certificate checks, the ledger service, the VM's cache key, and the ledger's block checks *(counted in code; calls per transaction were not measured)*.
    - `hash_sha3_256` turns the bits back into bytes before hashing, so a byte-level implementation gives the same checksum *(inferred from code)*. That makes the fix a local change, not a consensus one, and it should come before any per-byte limit is read off a devnet.
 6. **The router's frame cap stalls sync, as predicted** *(measured)*.
-   - With the default 128 MiB frame, the late client asked for blocks 36 to 40 (196 MB together). Each response broke the connection on read, the client moved to the next validator, and it stayed at height 35 for the rest of the run, 4 minutes.
+   - With the default 128 MiB frame, the late client asked for blocks 36 to 40 (196 MB together). Each response broke the connection on read, the client moved to the next validator, and it stayed at height 35 for the rest of the run, 4 minutes *(measured)*. That the cause is the frame-length check on read is inferred: 196 MB exceeds 134 MB (128 MiB), and the disconnects are on read.
    - Validator 0 sent 2.75 GB of `BlockResponse` serving those failed attempts.
-   - With 256 MiB, the late clients synced, but only because they kept close to the tip and asked for a few blocks at a time. The largest 5-block windows (689 to 857 MiB) exceed 256 and 512 MiB, so a client further behind would stall there too *(inferred)*. Byte-aware chunking, not a bigger frame, removes this.
+   - With 256 MiB, the late clients synced, but only because they kept close to the tip and asked for a few blocks at a time.
+   - **With 512 MiB, a client that joined after the load stalled too** *(measured)*. It stopped at height 40; blocks 41 to 45 are 563 MB (537 MiB) together.
+   - Caveat: blocks this large come from the commit path falling behind and bunching transactions, which is mostly the checksum cost (finding 5). A healthy network at 10 MB/s and 2 s blocks would make 20 MB blocks, 100 MB per 5. But any frame is exceeded once blocks bunch, so byte-aware chunking, not a bigger frame, removes the limit.
 7. **Fee proofs are verified about twice per transaction per validator** *(measured)*: for example, 1,228 fee against 616 execution verifications on validator 0 at 5 TPS. See [Verification time](#verification-time).
 8. **Gossip amplification rises with size** *(measured)*.
    - Validators received each transaction 1.1 times in the control cells and 1.5 to 1.8 times in the padded ones. With large transactions, more arrive by transmission fetch before gossip delivers them, so validators get both copies.
@@ -246,6 +255,7 @@ Either way, the zip holds `transfer_public` transactions from `pq-load prove` in
 - Distinct receipts are counted over a window of the last 100,000 IDs, not forever.
 - Metrics were scraped once at the end of each cell, not as time series; gauges such as commit lag and mempool size are end-of-run snapshots.
 - Not run locally: a validator restart (cold cache), CDN sync (which does not verify proofs), 40 validators, link limits, and 25 or 50 TPS.
+- The 256 MiB frame was used but not stressed: in its cells the late client stayed near the tip. 128 and 512 MiB were stressed, and both stalled.
 
 ## Limitations and open problems
 
