@@ -47,6 +47,9 @@ version = "1"
 [dependencies.anyhow]
 workspace = true
 
+[dependencies.async-trait]
+workspace = true
+
 [dependencies.base64]
 workspace = true
 

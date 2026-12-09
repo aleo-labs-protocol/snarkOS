@@ -25,6 +25,9 @@ pub use deployment_freeze::*;
 mod execute;
 pub use execute::*;
 
+mod pq_load;
+pub use pq_load::*;
+
 mod scan;
 pub use scan::*;
 
@@ -91,6 +94,8 @@ pub enum DeveloperCommand {
     DeploymentFreeze(DeploymentFreeze),
     /// Execute a program function.
     Execute(Execute),
+    /// Load-test tools for proofs of post-quantum size: pad, prove a pool, submit, measure.
+    PqLoad(PqLoad),
     /// Scan the node for records.
     Scan(Scan),
     /// Execute the `credits.aleo/transfer_private` function.
@@ -233,6 +238,7 @@ impl Developer {
             Deploy(deploy) => deploy.parse::<N>(),
             DeploymentFreeze(deployment_freeze) => deployment_freeze.parse::<N>(),
             Execute(execute) => execute.parse::<N>(),
+            PqLoad(pq_load) => pq_load.parse::<N>(),
             Scan(scan) => scan.parse::<N>(),
             TransferPrivate(transfer_private) => transfer_private.parse::<N>(),
         }
