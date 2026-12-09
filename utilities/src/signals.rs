@@ -20,7 +20,10 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use tokio::{runtime::Handle, sync::oneshot};
+use tokio::{
+    runtime::Handle,
+    sync::{Notify, oneshot},
+};
 
 use tracing::{debug, error, trace};
 
@@ -72,18 +75,22 @@ pub struct SignalHandler {
     /// The reason the node was stopped with, if the process should exit with an error.
     error: Mutex<Option<String>>,
 
+    /// Ends the signal listener task when the node is stopped without a signal.
+    stop_listener: Notify,
+
     /// An optional tokio runtime handle.
     pub handle: Option<Handle>,
 }
 
 impl SignalHandler {
-    /// Spawns a background tasks that listens for Ctrl+C and returns `Self`.
+    /// Spawns a background task that waits for a signal or a call to `stop`, and returns `Self`.
     pub fn new(handle: Option<Handle>) -> Arc<Self> {
         let (stopped_sender, stopped_receiver) = oneshot::channel();
         let obj = Arc::new(Self {
             stopped_sender: RwLock::new(Some(stopped_sender)),
             stopped_receiver: Mutex::new(Some(stopped_receiver)),
             error: Default::default(),
+            stop_listener: Notify::new(),
             handle,
         });
 
@@ -125,13 +132,18 @@ impl SignalHandler {
             std::io::Result::<()>::Ok(())
         };
 
-        // Block until we receive a signal.
-        match signal_listener.await {
-            Ok(()) => debug!("Received signal, shutting down..."),
-            Err(error) => error!("tokio::signal encountered an error: {error}"),
-        }
+        tokio::select! {
+            // Block until we receive a signal.
+            result = signal_listener => {
+                match result {
+                    Ok(()) => debug!("Received signal, shutting down..."),
+                    Err(error) => error!("tokio::signal encountered an error: {error}"),
+                }
 
-        self.stop();
+                self.stop();
+            }
+            _ = self.stop_listener.notified() => {}
+        }
     }
 
     /// Stops the node, and records `error` as the reason for the process to exit with an error.
@@ -165,6 +177,7 @@ impl Stoppable for SignalHandler {
     fn stop(&self) {
         if let Some(stopped_sender) = self.stopped_sender.write().take() {
             let _ = stopped_sender.send(());
+            self.stop_listener.notify_one();
         }
     }
 
@@ -220,6 +233,27 @@ mod tests {
         handler.stop();
 
         assert!(handler.is_stopped());
+    }
+
+    #[tokio::test]
+    async fn stopping_a_signal_handler_without_a_signal_ends_its_listener_task() {
+        let metrics = Handle::current().metrics();
+        let handler = SignalHandler::new(None);
+
+        // Lets the listener start waiting for a signal, as it does in a running node.
+        tokio::task::yield_now().await;
+        assert_eq!(metrics.num_alive_tasks(), 1);
+
+        handler.stop_with_error("fatal".to_string());
+
+        // The node reports every task that is still alive after it shuts down.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while metrics.num_alive_tasks() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the signal listener task is still alive after stop_with_error");
     }
 
     #[tokio::test]
