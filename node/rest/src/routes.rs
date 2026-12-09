@@ -1696,6 +1696,8 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         }
 
         let tx_id = tx.id();
+        #[cfg(feature = "metrics")]
+        metrics::record_transaction_receipt("rest", &tx_id);
 
         // A transaction in the ledger cannot be verified again, since its inputs are spent, so
         // answer from the ledger first.

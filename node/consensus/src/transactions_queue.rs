@@ -94,13 +94,23 @@ impl<N: Network> TransactionsQueue<N> {
                 let kind = if is_execute { "execute" } else { "deploy" };
                 metrics::increment_counter_1(metrics::consensus::MEMPOOL_EVICTED, "kind", kind);
             }
-            metrics::gauge(metrics::consensus::DEPLOYMENTS_PRIORITY_QUEUE_SIZE, self.deployments.priority_len() as f64);
-            metrics::gauge(metrics::consensus::DEPLOYMENTS_ZERO_FEE_QUEUE_SIZE, self.deployments.zero_fee_len() as f64);
-            metrics::gauge(metrics::consensus::EXECUTIONS_PRIORITY_QUEUE_SIZE, self.executions.priority_len() as f64);
-            metrics::gauge(metrics::consensus::EXECUTIONS_ZERO_FEE_QUEUE_SIZE, self.executions.zero_fee_len() as f64);
+            self.update_metrics();
         }
 
         result
+    }
+
+    /// Sets the memory-pool size gauges: the length of each queue, and the transactions and bytes in all.
+    #[cfg(feature = "metrics")]
+    pub fn update_metrics(&self) {
+        metrics::gauge(metrics::consensus::DEPLOYMENTS_PRIORITY_QUEUE_SIZE, self.deployments.priority_len() as f64);
+        metrics::gauge(metrics::consensus::DEPLOYMENTS_ZERO_FEE_QUEUE_SIZE, self.deployments.zero_fee_len() as f64);
+        metrics::gauge(metrics::consensus::EXECUTIONS_PRIORITY_QUEUE_SIZE, self.executions.priority_len() as f64);
+        metrics::gauge(metrics::consensus::EXECUTIONS_ZERO_FEE_QUEUE_SIZE, self.executions.zero_fee_len() as f64);
+        let size = self.deployments.len() + self.executions.len();
+        metrics::gauge(metrics::consensus::MEMPOOL_SIZE, size as f64);
+        let bytes = self.deployments.bytes() + self.executions.bytes();
+        metrics::gauge(metrics::consensus::MEMPOOL_BYTES, bytes as f64);
     }
 
     pub fn transactions(&self) -> impl Iterator<Item = (N::TransactionID, Transaction<N>)> + use<N> {
@@ -112,6 +122,10 @@ pub struct TransactionsQueueInner<N: Network> {
     capacity: usize,
     fifo_queue: LruCache<N::TransactionID, Queued<N>>,
     priority_queue: PriorityQueue<N>,
+    /// The serialized size of each queued transaction.
+    sizes: HashMap<N::TransactionID, usize>,
+    /// The sum of `sizes`.
+    bytes: usize,
 }
 
 impl<N: Network> TransactionsQueueInner<N> {
@@ -120,6 +134,28 @@ impl<N: Network> TransactionsQueueInner<N> {
             capacity,
             fifo_queue: LruCache::new(NonZeroUsize::new(capacity).unwrap()),
             priority_queue: Default::default(),
+            sizes: Default::default(),
+            bytes: 0,
+        }
+    }
+
+    /// The serialized bytes of the queued transactions.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Records the size of a transaction that entered the queue.
+    fn add_size(&mut self, transaction_id: N::TransactionID, size: usize) {
+        if let Some(previous) = self.sizes.insert(transaction_id, size) {
+            self.bytes = self.bytes.saturating_sub(previous);
+        }
+        self.bytes = self.bytes.saturating_add(size);
+    }
+
+    /// Forgets the size of a transaction that left the queue.
+    fn remove_size(&mut self, transaction_id: &N::TransactionID) {
+        if let Some(size) = self.sizes.remove(transaction_id) {
+            self.bytes = self.bytes.saturating_sub(size);
         }
     }
 
@@ -165,6 +201,26 @@ impl<N: Network> TransactionsQueueInner<N> {
     }
 
     fn insert(
+        &mut self,
+        transaction_id: N::TransactionID,
+        transaction: Transaction<N>,
+        priority_fee: U64<N>,
+        on_verified: OnVerified,
+    ) -> Result<QueueInsertion<N::TransactionID>> {
+        let size = serialized_size(&transaction);
+        let insertion = self.insert_queued(transaction_id, transaction, priority_fee, on_verified);
+        match insertion {
+            Ok(QueueInsertion::Inserted) => self.add_size(transaction_id, size),
+            Ok(QueueInsertion::InsertedWithEviction(evicted_id)) => {
+                self.remove_size(&evicted_id);
+                self.add_size(transaction_id, size);
+            }
+            Ok(QueueInsertion::Duplicate) | Err(_) => (),
+        }
+        insertion
+    }
+
+    fn insert_queued(
         &mut self,
         transaction_id: N::TransactionID,
         transaction: Transaction<N>,
@@ -235,7 +291,11 @@ impl<N: Network> TransactionsQueueInner<N> {
     }
 
     pub fn pop(&mut self) -> Option<(N::TransactionID, Queued<N>)> {
-        self.priority_queue.pop().or_else(|| self.fifo_queue.pop_lru())
+        let popped = self.priority_queue.pop().or_else(|| self.fifo_queue.pop_lru());
+        if let Some((transaction_id, _)) = &popped {
+            self.remove_size(transaction_id);
+        }
+        popped
     }
 
     /// Pops the next transaction, without its callback.
@@ -250,8 +310,29 @@ impl<N: Network> TransactionsQueueInner<N> {
         transaction_ids.extend(self.priority_queue.transactions.keys().copied());
         self.fifo_queue.clear();
         self.priority_queue = Default::default();
+        self.sizes.clear();
+        self.bytes = 0;
         transaction_ids
     }
+}
+
+/// Returns the serialized size of `transaction`, without keeping its bytes.
+fn serialized_size<N: Network>(transaction: &Transaction<N>) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    // Serializing a well-formed transaction cannot fail; a failure counts what was written.
+    let _ = transaction.write_le(&mut counter);
+    counter.0
 }
 
 struct PriorityQueue<N: Network> {
@@ -423,6 +504,28 @@ pub(crate) mod tests {
 
     fn noop() -> OnVerified {
         Box::new(|| {})
+    }
+
+    #[test]
+    fn queue_tracks_transaction_bytes() {
+        let mut rng = TestRng::default();
+        let execution = sample_execution_transaction(&mut rng);
+        let deployment = sample_deployment_transaction(&mut rng);
+        let execution_size = execution.to_bytes_le().unwrap().len();
+        let deployment_size = deployment.to_bytes_le().unwrap().len();
+
+        let mut queue = TransactionsQueue::<CurrentNetwork>::default();
+        queue.insert(execution.id(), execution.clone(), U64::new(0), noop()).unwrap();
+        queue.insert(deployment.id(), deployment.clone(), U64::new(0), noop()).unwrap();
+        // A duplicate adds nothing.
+        queue.insert(execution.id(), execution.clone(), U64::new(0), noop()).unwrap();
+        assert_eq!(queue.executions.bytes(), execution_size);
+        assert_eq!(queue.deployments.bytes(), deployment_size);
+
+        queue.executions.pop().unwrap();
+        assert_eq!(queue.executions.bytes(), 0);
+        queue.deployments.clear();
+        assert_eq!(queue.deployments.bytes(), 0);
     }
 
     #[test]

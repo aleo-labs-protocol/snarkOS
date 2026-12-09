@@ -309,6 +309,8 @@ pub trait Inbound<N: Network>: Reading + Outbound<N> {
                 }
             }
             Message::UnconfirmedTransaction(message) => {
+                #[cfg(feature = "metrics")]
+                metrics::record_transaction_receipt("router", &message.transaction_id);
                 // Do not process unconfirmed solutions if the node is too far behind.
                 if !self.is_within_sync_leniency() {
                     #[cfg(feature = "metrics")]

@@ -803,24 +803,7 @@ impl<N: Network> Consensus<N> {
                 .map(|(_, queued)| queued)
                 .collect_vec();
             #[cfg(feature = "metrics")]
-            {
-                metrics::gauge(
-                    metrics::consensus::DEPLOYMENTS_PRIORITY_QUEUE_SIZE,
-                    tx_queue.deployments.priority_len() as f64,
-                );
-                metrics::gauge(
-                    metrics::consensus::DEPLOYMENTS_ZERO_FEE_QUEUE_SIZE,
-                    tx_queue.deployments.zero_fee_len() as f64,
-                );
-                metrics::gauge(
-                    metrics::consensus::EXECUTIONS_PRIORITY_QUEUE_SIZE,
-                    tx_queue.executions.priority_len() as f64,
-                );
-                metrics::gauge(
-                    metrics::consensus::EXECUTIONS_ZERO_FEE_QUEUE_SIZE,
-                    tx_queue.executions.zero_fee_len() as f64,
-                );
-            }
+            tx_queue.update_metrics();
             queued
         });
         // Iterate over the transactions.
@@ -906,7 +889,13 @@ impl<N: Network> Consensus<N> {
     fn drop_frozen_deployments(&self) {
         if let Some(freeze) = self.ledger.deployment_freeze_policy() {
             // Drop the deployments. Each lock is released before the next is taken.
-            let mut dropped = self.transactions_queue.write().deployments.clear();
+            let mut dropped = {
+                let mut tx_queue = self.transactions_queue.write();
+                let dropped = tx_queue.deployments.clear();
+                #[cfg(feature = "metrics")]
+                tx_queue.update_metrics();
+                dropped
+            };
             dropped.extend(self.awaiting_state_root.lock().drop_deployments());
             // Forget the deployments seen so far (once per freeze), including those dropped from the
             // BFT's ready queue, and the ones just dropped, which may have been recorded after the
