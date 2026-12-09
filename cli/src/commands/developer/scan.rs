@@ -13,10 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::DEFAULT_ENDPOINT;
+use super::{DEFAULT_ENDPOINT, RegistrySource, VALIDATOR_PQ_KEYS_ENV, load_validator_key_registry};
 use crate::{
     commands::Developer,
-    helpers::{args::prepare_endpoint, dev::get_development_key},
+    helpers::{
+        args::prepare_endpoint,
+        dev::{DEVELOPMENT_MODE_NUM_GENESIS_COMMITTEE_MEMBERS, get_development_key},
+    },
 };
 
 use snarkos_node_cdn::CDN_BASE_URL;
@@ -34,6 +37,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Parser, builder::NonEmptyStringValueParser};
 use std::{
     io::{Write, stdout},
+    path::PathBuf,
     str::FromStr,
     sync::Arc,
 };
@@ -85,6 +89,17 @@ pub struct Scan {
     /// Sets verbosity of log output. By default, no logs are shown.
     #[clap(long)]
     verbosity: Option<u8>,
+
+    /// The path to the validator key registry, which verifies the batch signatures in the scanned blocks.
+    /// If it is not set, the path is read from `SNARKOS_VALIDATOR_PQ_KEYS`. Without either, `--dev-key`
+    /// uses the keys of the development validators.
+    #[clap(long)]
+    validator_pq_keys: Option<PathBuf>,
+
+    /// The number of development validators whose keys verify the scanned blocks, with `--dev-key` and
+    /// no registry file.
+    #[clap(long, default_value_t = DEVELOPMENT_MODE_NUM_GENESIS_COMMITTEE_MEMBERS)]
+    dev_num_validators: u16,
 }
 
 impl Drop for Scan {
@@ -100,6 +115,14 @@ impl Scan {
     /// Scan the network for records.
     pub fn parse<N: Network>(self) -> Result<String> {
         let endpoint = prepare_endpoint(self.endpoint.clone())?;
+
+        // Load the verifying keys of the validators, which every block read checks.
+        let dev_num_validators = self.dev_key.is_some().then_some(self.dev_num_validators);
+        if load_validator_key_registry::<N>(self.validator_pq_keys.as_deref(), dev_num_validators)?
+            == RegistrySource::None
+        {
+            bail!("Scanning needs the validator key registry: set '--validator-pq-keys' or '{VALIDATOR_PQ_KEYS_ENV}'");
+        }
 
         // Derive the view key and optional private key.
         let (private_key, view_key) = self.parse_account::<N>()?;

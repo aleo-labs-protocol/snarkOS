@@ -13,9 +13,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::helpers::{
-    args::{network_id_parser, parse_node_data_dir},
-    dev::*,
+use crate::{
+    commands::{RegistrySource, VALIDATOR_PQ_KEYS_ENV, load_validator_key_registry},
+    helpers::{
+        args::{network_id_parser, parse_node_data_dir},
+        dev::*,
+    },
 };
 
 use snarkos_account::Account;
@@ -40,7 +43,6 @@ use snarkvm::{
     ledger::{
         block::Block,
         committee::{Committee, MIN_DELEGATOR_STAKE, MIN_VALIDATOR_STAKE},
-        narwhal::{ValidatorKeyRegistry, ValidatorSigningKey},
         store::{
             AUTHORITY_RETENTION_BLOCKS,
             ConsensusStore,
@@ -441,9 +443,6 @@ pub struct Start {
     pub validator_pq_keys: Option<PathBuf>,
 }
 
-/// The environment variable that holds the path to the validator key registry, if `--validator-pq-keys` is not set.
-const VALIDATOR_PQ_KEYS_ENV: &str = "SNARKOS_VALIDATOR_PQ_KEYS";
-
 impl Start {
     /// Parses and deduplicates the programs selected for finalize history recording.
     fn parse_history_programs<N: Network>(&self, node_type: NodeType) -> Result<Vec<ProgramID<N>>> {
@@ -777,29 +776,19 @@ impl Start {
     /// Registers the verifying keys of the validators, from the registry file or, in development mode
     /// without one, from the development validators' private keys.
     fn load_validator_key_registry<N: Network>(&self, node_type: NodeType) -> Result<()> {
-        let registry = ValidatorKeyRegistry::<N>::global();
-        let path =
-            self.validator_pq_keys.clone().or_else(|| std::env::var_os(VALIDATOR_PQ_KEYS_ENV).map(PathBuf::from));
-        match path {
-            Some(path) => {
-                let count = registry.load_file(&path)?;
-                info!("Loaded the verifying keys of {count} validators from '{}'", path.display());
+        let dev_num_validators = (self.dev.is_some() && !self.dev_on_prod).then_some(self.dev_num_validators);
+        match load_validator_key_registry::<N>(self.validator_pq_keys.as_deref(), dev_num_validators)? {
+            RegistrySource::File(path, count) => {
+                info!("Loaded the verifying keys of {count} validators from '{}'", path.display())
             }
-            None if self.dev.is_some() && !self.dev_on_prod => {
-                for index in 0..self.dev_num_validators {
-                    let private_key = get_development_key::<N>(index)?;
-                    let signing_key = ValidatorSigningKey::from_private_key(&private_key)?;
-                    registry.insert(Address::try_from(&private_key)?, signing_key.verifying_key().clone())?;
-                }
-                info!("Derived the verifying keys of the {} development validators", self.dev_num_validators);
+            RegistrySource::Development(count) => {
+                info!("Derived the verifying keys of the {count} development validators")
             }
-            None => {
-                ensure!(
-                    !matches!(node_type, NodeType::Validator | NodeType::Client),
-                    "The validator key registry is required for {}: set '--validator-pq-keys' or '{VALIDATOR_PQ_KEYS_ENV}'",
-                    node_type.description()
-                );
-            }
+            RegistrySource::None => ensure!(
+                !matches!(node_type, NodeType::Validator | NodeType::Client),
+                "The validator key registry is required for {}: set '--validator-pq-keys' or '{VALIDATOR_PQ_KEYS_ENV}'",
+                node_type.description()
+            ),
         }
         Ok(())
     }
