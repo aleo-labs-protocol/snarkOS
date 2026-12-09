@@ -1575,6 +1575,22 @@ mod tests {
     type CurrentNetwork = MainnetV0;
 
     #[test]
+    fn test_validator_key_registry_is_required_outside_dev_mode() {
+        // The environment may name a registry file, which would satisfy the requirement.
+        if std::env::var_os(VALIDATOR_PQ_KEYS_ENV).is_some() {
+            return;
+        }
+        let config = Start::try_parse_from(["snarkos"].iter()).unwrap();
+        assert!(config.load_validator_key_registry::<CurrentNetwork>(NodeType::Validator).is_err());
+        assert!(config.load_validator_key_registry::<CurrentNetwork>(NodeType::Client).is_err());
+        assert!(config.load_validator_key_registry::<CurrentNetwork>(NodeType::Prover).is_ok());
+
+        // In development mode, the development validators' keys are derived instead.
+        let config = Start::try_parse_from(["snarkos", "--dev", "0", "--dev-num-validators", "4"].iter()).unwrap();
+        assert!(config.load_validator_key_registry::<CurrentNetwork>(NodeType::Validator).is_ok());
+    }
+
+    #[test]
     fn test_parse_trusted_addrs() {
         let config = Start::try_parse_from(["snarkos", "--peers", ""].iter()).unwrap();
         assert!(config.parse_trusted_addrs(&config.peers).is_ok());

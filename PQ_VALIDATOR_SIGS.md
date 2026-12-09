@@ -320,7 +320,8 @@ CPUs), Rust 1.96, Linux 6.17, and builds with `-C target-cpu=skylake` (set in bo
 Two local devnets ran the same way, for 16 minutes each:
 
 - **Before:** `staging` at `5a7717a91`.
-- **After:** this branch.
+- **After:** this branch at `78478007c`. The later commits change only the CLI's `scan`, a
+  refactor of registry loading, tests and this document.
 
 Each devnet had 4 validators (`--dev=0..3`). One client started from genesis at the halfway mark
 and synced to the tip in both runs; its block hashes match the validators'. Each run used a
