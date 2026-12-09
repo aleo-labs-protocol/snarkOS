@@ -146,6 +146,17 @@ impl Sub for Instant {
     }
 }
 
+/// Returns the number of timers that wait for `deadline`.
+///
+/// A test that puts an event at the instant of a timer of the code under test uses it to show
+/// that the timer is there: before `deadline`, at a time at which every task waits, the number
+/// must be above the number of timers of the test itself.
+pub fn num_timers_at(deadline: Instant) -> usize {
+    let clock = CLOCK.lock().unwrap();
+    let timers = clock.timers.range((deadline.0, u64::MIN)..=(deadline.0, u64::MAX));
+    timers.filter(|(_, timer)| !timer.is_dropped.load(Ordering::Relaxed)).count()
+}
+
 /// A future that ends at its deadline; see `tokio::time::Sleep`.
 #[derive(Debug)]
 pub struct Sleep {

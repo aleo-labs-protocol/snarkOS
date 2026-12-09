@@ -30,7 +30,10 @@ use super::{
 use crate::test_helpers::test_rng;
 use snarkos_node_bft_ledger_service::MockLedgerService;
 use snarkos_node_bft_storage_service::BFTMemoryService;
-use snarkos_utilities::{shuttle::thread, shuttle_test::check};
+use snarkos_utilities::{
+    shuttle::thread,
+    shuttle_test::{assert_occurred, check},
+};
 use snarkvm::{
     ledger::{
         committee::{Committee, test_helpers::sample_committee_and_keys_for_round},
@@ -38,6 +41,8 @@ use snarkvm::{
     },
     prelude::{PrivateKey, TestRng},
 };
+
+use std::sync::atomic::AtomicUsize;
 
 type CurrentNetwork = snarkvm::prelude::MainnetV0;
 type Certificate = BatchCertificate<CurrentNetwork>;
@@ -177,6 +182,8 @@ fn assert_at_rest(storage: &Storage<CurrentNetwork>) {
 /// One of them stores it, and the other one learns that it is stored.
 #[test]
 fn same_certificate_inserted_twice() {
+    static NUM_STORED_BY: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
     let mut fixture = Fixture::new();
     let certificate = fixture.certificate(0, 1, Default::default());
     let committee = fixture.committee;
@@ -192,13 +199,20 @@ fn same_certificate_inserted_twice() {
         assert_one_inserted(&results, |error| matches!(error, CheckCertificateError::SameCertificate { .. }));
         assert!(storage.contains_certificate(certificate.0.id()));
         assert_at_rest(&storage);
+        NUM_STORED_BY[usize::from(results[1].is_ok())].fetch_add(1, Ordering::Relaxed);
     });
+
+    // Each task must store the certificate in some execution, or the test does not cover the race.
+    assert_occurred(NUM_STORED_BY[0].load(Ordering::Relaxed), "the first task never stored the certificate");
+    assert_occurred(NUM_STORED_BY[1].load(Ordering::Relaxed), "the second task never stored the certificate");
 }
 
 /// Two tasks insert different certificates of one author for one round.
 /// The storage keeps one of them, and nothing of the other one.
 #[test]
 fn two_certificates_of_one_author_and_round() {
+    static NUM_STORED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
     let mut fixture = Fixture::new();
     let certificates = [fixture.certificate(0, 1, Default::default()), fixture.certificate(0, 1, Default::default())];
     assert_ne!(certificates[0].0.id(), certificates[1].0.id());
@@ -217,13 +231,21 @@ fn two_certificates_of_one_author_and_round() {
             assert_eq!(storage.contains_certificate(certificate.id()), result.is_ok());
         }
         assert_at_rest(&storage);
+        NUM_STORED[usize::from(results[1].is_ok())].fetch_add(1, Ordering::Relaxed);
     });
+
+    // Each certificate must win in some execution, or the test does not cover the race.
+    assert_occurred(NUM_STORED[0].load(Ordering::Relaxed), "the first certificate was never stored");
+    assert_occurred(NUM_STORED[1].load(Ordering::Relaxed), "the second certificate was never stored");
 }
 
 /// A task inserts a certificate while garbage collection passes its round.
 /// The storage does not keep the certificate, whichever of the two comes first.
 #[test]
 fn insertion_during_garbage_collection_of_its_round() {
+    static NUM_INSERTED: AtomicUsize = AtomicUsize::new(0);
+    static NUM_REFUSED: AtomicUsize = AtomicUsize::new(0);
+
     let mut fixture = Fixture::new();
     let certificate = fixture.certificate(0, 1, Default::default());
     let committee = fixture.committee;
@@ -238,18 +260,30 @@ fn insertion_during_garbage_collection_of_its_round() {
         garbage_collection.join().unwrap();
         reader.join().unwrap();
 
-        assert!(matches!(result, Ok(()) | Err(CheckCertificateError::RoundTooLow { .. })), "{result:?}");
+        match result {
+            Ok(()) => NUM_INSERTED.fetch_add(1, Ordering::Relaxed),
+            Err(CheckCertificateError::RoundTooLow { .. }) => NUM_REFUSED.fetch_add(1, Ordering::Relaxed),
+            Err(error) => panic!("{error:?}"),
+        };
         assert_eq!(storage.gc_round(), 1);
         assert!(!storage.contains_certificate(certificate.0.id()));
         assert_eq!(storage.transmissions_iter().count(), 0);
         assert_at_rest(&storage);
     });
+
+    // Both orders must occur, or the test does not cover the race.
+    assert_occurred(NUM_INSERTED.load(Ordering::Relaxed), "the insertion never came first");
+    assert_occurred(NUM_REFUSED.load(Ordering::Relaxed), "the garbage collection never came first");
 }
 
 /// A task inserts a certificate while garbage collection removes the round before it, which holds
 /// the certificates that it refers to. The certificate is above the GC round, so it is stored.
 #[test]
 fn insertion_during_garbage_collection_of_the_previous_round() {
+    static NUM_BEFORE_GC: AtomicUsize = AtomicUsize::new(0);
+    static NUM_DURING_GC: AtomicUsize = AtomicUsize::new(0);
+    static NUM_AFTER_GC: AtomicUsize = AtomicUsize::new(0);
+
     let mut fixture = Fixture::new();
     let previous_certificates: Vec<_> =
         (0..NUM_MEMBERS).map(|author| fixture.certificate(author, 1, Default::default())).collect();
@@ -265,7 +299,19 @@ fn insertion_during_garbage_collection_of_the_previous_round() {
                 .unwrap();
         }
 
-        let insert = spawn_insert(&storage, &certificate);
+        let insert = {
+            let (storage, certificate, transmissions) = (storage.clone(), certificate.0.clone(), certificate.1.clone());
+            thread::spawn(move || {
+                let gc_round_at_start = storage.gc_round();
+                let result = storage.insert_certificate(certificate, transmissions, Default::default());
+                match (gc_round_at_start, storage.gc_round()) {
+                    (0, 0) => NUM_BEFORE_GC.fetch_add(1, Ordering::Relaxed),
+                    (0, _) => NUM_DURING_GC.fetch_add(1, Ordering::Relaxed),
+                    _ => NUM_AFTER_GC.fetch_add(1, Ordering::Relaxed),
+                };
+                result
+            })
+        };
         let garbage_collection = spawn_garbage_collection(&storage, 2);
         let reader = spawn_reader(&storage);
         let result = insert.join().unwrap();
@@ -277,6 +323,12 @@ fn insertion_during_garbage_collection_of_the_previous_round() {
         assert_eq!(storage.rounds_iter().map(|(round, _)| round).collect::<Vec<_>>(), [2]);
         assert_at_rest(&storage);
     });
+
+    // The insertion must be on each side of the new GC round, and across it, or the test does not
+    // cover the race.
+    assert_occurred(NUM_BEFORE_GC.load(Ordering::Relaxed), "the insertion never ended before the new GC round");
+    assert_occurred(NUM_DURING_GC.load(Ordering::Relaxed), "the GC round never changed during the insertion");
+    assert_occurred(NUM_AFTER_GC.load(Ordering::Relaxed), "the insertion never started after the new GC round");
 }
 
 /// A task inserts a certificate while garbage collection removes the only other certificate that
@@ -284,6 +336,9 @@ fn insertion_during_garbage_collection_of_the_previous_round() {
 /// The storage keeps the certificate with its transmissions, or it does not keep the certificate.
 #[test]
 fn insertion_during_garbage_collection_of_its_transmissions() {
+    static NUM_INSERTED: AtomicUsize = AtomicUsize::new(0);
+    static NUM_REFUSED: AtomicUsize = AtomicUsize::new(0);
+
     let mut fixture = Fixture::new();
     let previous_certificates: Vec<_> =
         (0..NUM_MEMBERS).map(|author| fixture.certificate(author, 1, Default::default())).collect();
@@ -308,9 +363,17 @@ fn insertion_during_garbage_collection_of_its_transmissions() {
         garbage_collection.join().unwrap();
         reader.join().unwrap();
 
-        assert!(matches!(result, Ok(()) | Err(CheckCertificateError::MissingTransmission { .. })), "{result:?}");
         assert_eq!(storage.contains_certificate(certificate.0.id()), result.is_ok());
+        match result {
+            Ok(()) => NUM_INSERTED.fetch_add(1, Ordering::Relaxed),
+            Err(CheckCertificateError::MissingTransmission { .. }) => NUM_REFUSED.fetch_add(1, Ordering::Relaxed),
+            Err(error) => panic!("{error:?}"),
+        };
         assert_eq!(storage.gc_round(), 1);
         assert_at_rest(&storage);
     });
+
+    // Both orders must occur, or the test does not cover the race.
+    assert_occurred(NUM_INSERTED.load(Ordering::Relaxed), "the insertion never came first");
+    assert_occurred(NUM_REFUSED.load(Ordering::Relaxed), "the garbage collection never came first");
 }

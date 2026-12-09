@@ -386,6 +386,8 @@ mod tests {
 
         let proposer = DummyProposer { propose_count: propose_count.clone(), proposed_notify: proposed_notify.clone() };
 
+        #[cfg(shuttle)]
+        let start = Instant::now();
         let task_for_spawn = task.clone();
         tokio::spawn(task_for_spawn.run(proposer));
 
@@ -401,6 +403,11 @@ mod tests {
             .expect("propose_batch was not called within 5 seconds after signal");
 
         assert!(propose_count.load(Ordering::SeqCst) >= 1, "propose_batch was not called");
+
+        // The clock of a shuttle test is exact. The signal makes the task propose as soon as
+        // `MIN_BATCH_DELAY` has elapsed. Without it, the task proposes at `MAX_BATCH_DELAY`.
+        #[cfg(shuttle)]
+        assert_eq!(start.elapsed(), MIN_BATCH_DELAY);
     }
 
     /// When the round advances between iterations, `propose_batch` is not called for the old round.
@@ -426,6 +433,15 @@ mod tests {
         tokio::task::yield_now().await;
 
         assert_eq!(propose_count.load(Ordering::SeqCst), 0, "propose_batch called despite round advancement");
+
+        // The clock of a shuttle test is exact. The task waits for round 2 from its start, so it
+        // proposes for that round `MAX_BATCH_DELAY` later. A task that waits for round 1 first
+        // proposes later than that.
+        #[cfg(shuttle)]
+        {
+            sleep(MAX_BATCH_DELAY + Duration::from_millis(1)).await;
+            assert_eq!(propose_count.load(Ordering::SeqCst), 1);
+        }
     }
 
     /// Tests the following scenario
@@ -468,6 +484,8 @@ mod tests {
             NoSignalProposer { propose_count: propose_count.clone(), proposed_notify: proposed_notify.clone() };
 
         // signal() is intentionally never called — the task must retry on its own.
+        #[cfg(shuttle)]
+        let start = Instant::now();
         tokio::spawn(task.run(proposer));
 
         // Allow enough time for MAX_BATCH_DELAY (2.5 s) to elapse plus the CREATE_BATCH_INTERVAL
@@ -477,6 +495,10 @@ mod tests {
             .expect("propose_batch was not called");
 
         assert!(propose_count.load(Ordering::SeqCst) >= 1, "propose_batch should have been called at least once");
+
+        // The clock of a shuttle test is exact.
+        #[cfg(shuttle)]
+        assert_eq!(start.elapsed(), MAX_BATCH_DELAY);
     }
 
     /// After the leader-certificate timer fires (MAX_BATCH_DELAY elapses without an explicit
@@ -503,6 +525,8 @@ mod tests {
         };
 
         // signal() is intentionally never called — the leader timeout arm must trigger.
+        #[cfg(shuttle)]
+        let start = Instant::now();
         tokio::spawn(task.run(proposer));
 
         // Allow enough time for MAX_BATCH_DELAY (2.5 s) plus RETRIES × CREATE_BATCH_INTERVAL (250 ms each).
@@ -513,6 +537,11 @@ mod tests {
 
         // Stage 3 may make additional rebroadcast calls after success, so use >.
         assert!(propose_count.load(Ordering::SeqCst) > RETRIES, "expected at least {} total attempts", RETRIES + 1);
+
+        // The clock of a shuttle test is exact. The task tries at the deadline of the round, and
+        // again after one and after two times `CREATE_BATCH_INTERVAL`.
+        #[cfg(shuttle)]
+        assert_eq!(start.elapsed(), MAX_BATCH_DELAY + 3 * CREATE_BATCH_INTERVAL);
     }
 
     /// When `propose_batch` returns `Ok(None)`, the task retries within the same round until
@@ -532,6 +561,8 @@ mod tests {
             proposed_notify: proposed_notify.clone(),
         };
 
+        #[cfg(shuttle)]
+        let start = Instant::now();
         tokio::spawn(task.run(proposer));
 
         // The task internally waits MIN_BATCH_DELAY before the first attempt; allow up to 10s.
@@ -541,6 +572,11 @@ mod tests {
 
         // Stage 3 may make additional rebroadcast calls after success, so use >.
         assert!(propose_count.load(Ordering::SeqCst) > RETRIES, "expected at least {} total attempts", RETRIES + 1);
+
+        // The clock of a shuttle test is exact. The task tries after `MIN_BATCH_DELAY`, and again
+        // after one and after two times `CREATE_BATCH_INTERVAL`.
+        #[cfg(shuttle)]
+        assert_eq!(start.elapsed(), MIN_BATCH_DELAY + 3 * CREATE_BATCH_INTERVAL);
     }
 
     /// A round that ends while `propose_batch` runs signals the task during that call. The task
@@ -635,6 +671,9 @@ mod tests {
         let rebroadcast = call_times_receiver.recv().await.unwrap();
         let delay = rebroadcast - proposal;
         assert!(delay >= MAX_BATCH_DELAY, "the task called `propose_batch` again after {delay:?}");
+        // The clock of a shuttle test is exact.
+        #[cfg(shuttle)]
+        assert_eq!(delay, MAX_BATCH_DELAY);
     }
 
     /// The async tests of this module under the `shuttle` scheduler; see `snarkos_utilities::locks`.
