@@ -40,6 +40,7 @@ use snarkvm::{
     ledger::{
         block::Block,
         committee::{Committee, MIN_DELEGATOR_STAKE, MIN_VALIDATOR_STAKE},
+        narwhal::{ValidatorKeyRegistry, ValidatorSigningKey},
         store::{
             AUTHORITY_RETENTION_BLOCKS,
             ConsensusStore,
@@ -430,7 +431,18 @@ pub struct Start {
     /// If the flag is set, the node will attempt to automatically migrate the node data to the new format.
     #[clap(long)]
     pub auto_migrate_node_data: bool,
+
+    /// Specify the path to the validator key registry: a JSON file that maps each validator's address to the
+    /// post-quantum key that verifies its batch signatures. `snarkos developer validator-keys` writes it.
+    /// Validators and clients need it to verify batch certificates. If it is not set, the node reads the path
+    /// from the `SNARKOS_VALIDATOR_PQ_KEYS` environment variable. In development mode without either, the node
+    /// derives the keys of the development validators.
+    #[clap(long)]
+    pub validator_pq_keys: Option<PathBuf>,
 }
+
+/// The environment variable that holds the path to the validator key registry, if `--validator-pq-keys` is not set.
+const VALIDATOR_PQ_KEYS_ENV: &str = "SNARKOS_VALIDATOR_PQ_KEYS";
 
 impl Start {
     /// Parses and deduplicates the programs selected for finalize history recording.
@@ -762,6 +774,36 @@ impl Start {
         Ok(())
     }
 
+    /// Registers the verifying keys of the validators, from the registry file or, in development mode
+    /// without one, from the development validators' private keys.
+    fn load_validator_key_registry<N: Network>(&self, node_type: NodeType) -> Result<()> {
+        let registry = ValidatorKeyRegistry::<N>::global();
+        let path =
+            self.validator_pq_keys.clone().or_else(|| std::env::var_os(VALIDATOR_PQ_KEYS_ENV).map(PathBuf::from));
+        match path {
+            Some(path) => {
+                let count = registry.load_file(&path)?;
+                info!("Loaded the verifying keys of {count} validators from '{}'", path.display());
+            }
+            None if self.dev.is_some() && !self.dev_on_prod => {
+                for index in 0..self.dev_num_validators {
+                    let private_key = get_development_key::<N>(index)?;
+                    let signing_key = ValidatorSigningKey::from_private_key(&private_key)?;
+                    registry.insert(Address::try_from(&private_key)?, signing_key.verifying_key().clone())?;
+                }
+                info!("Derived the verifying keys of the {} development validators", self.dev_num_validators);
+            }
+            None => {
+                ensure!(
+                    !matches!(node_type, NodeType::Validator | NodeType::Client),
+                    "The validator key registry is required for {}: set '--validator-pq-keys' or '{VALIDATOR_PQ_KEYS_ENV}'",
+                    node_type.description()
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the path to where the JWT secret for the node is stored.
     fn jwt_secret_path<N: Network>(node_data_dir: &NodeDataDir, address: &Address<N>) -> PathBuf {
         node_data_dir.path().join(jwt_secret_file(address))
@@ -956,6 +998,8 @@ impl Start {
         let genesis = task::spawn_blocking(move || start.parse_genesis::<N>()).await??;
         // Parse the private key of the node.
         let account = self.parse_private_key::<N>()?;
+        // Load the verifying keys of the validators.
+        self.load_validator_key_registry::<N>(node_type)?;
 
         // Parse the node IP or use the default IP/port.
         let node_ip = self.node.unwrap_or(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DEFAULT_NODE_PORT)));

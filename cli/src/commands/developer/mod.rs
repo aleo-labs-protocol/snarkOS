@@ -31,6 +31,9 @@ pub use scan::*;
 mod transfer_private;
 pub use transfer_private::*;
 
+mod validator_keys;
+pub use validator_keys::*;
+
 use crate::helpers::{
     args::{api_version_of, network_id_parser, prepare_endpoint},
     logger::initialize_terminal_logger,
@@ -95,6 +98,8 @@ pub enum DeveloperCommand {
     Scan(Scan),
     /// Execute the `credits.aleo/transfer_private` function.
     TransferPrivate(TransferPrivate),
+    /// Print the post-quantum verifying keys of validators, as a validator key registry file.
+    ValidatorKeys(ValidatorKeys),
 }
 
 /// Use the Provable explorer's API by default.
@@ -235,6 +240,7 @@ impl Developer {
             Execute(execute) => execute.parse::<N>(),
             Scan(scan) => scan.parse::<N>(),
             TransferPrivate(transfer_private) => transfer_private.parse::<N>(),
+            ValidatorKeys(validator_keys) => validator_keys.parse::<N>(),
         }
     }
 
