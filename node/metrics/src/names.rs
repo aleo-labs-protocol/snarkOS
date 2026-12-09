@@ -13,8 +13,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub(super) const COUNTER_NAMES: [&str; 7] = [
+pub(super) const COUNTER_NAMES: [&str; 15] = [
     bft::LEADERS_ELECTED,
+    bft::ROUND_ADVANCES,
+    bft::LEADER_TIMEOUTS,
+    bft::TRANSMISSION_FETCH_TIMEOUTS,
+    bft::CERTIFICATE_FETCH_TIMEOUTS,
+    consensus::TRANSACTION_RECEIPTS_DISTINCT,
+    verification::VERIFIED_EXECUTION_PROOFS,
+    verification::VERIFIED_FEE_PROOFS,
+    verification::VERIFY_SPIN_MICROS,
     bft::PEER_PROPOSALS_MALFORMED,
     consensus::STALE_UNCONFIRMED_TRANSACTIONS,
     consensus::STALE_UNCONFIRMED_SOLUTIONS,
@@ -23,7 +31,10 @@ pub(super) const COUNTER_NAMES: [&str; 7] = [
     consensus::UNCONFIRMED_TRANSACTIONS,
 ];
 
-pub(super) const GAUGE_NAMES: [&str; 34] = [
+pub(super) const GAUGE_NAMES: [&str; 37] = [
+    bft::COMMIT_LAG_ROUNDS,
+    consensus::MEMPOOL_SIZE,
+    consensus::MEMPOOL_BYTES,
     bft::CONNECTED,
     bft::CONNECTED_STAKE,
     bft::CONNECTED_STAKE_WITH_MATCHING_SHA,
@@ -109,6 +120,17 @@ pub mod bft {
     /// The transmission responses for a pending request, labeled by `outcome`
     /// (`well_formed` or `malformed`).
     pub const TRANSMISSION_RESPONSES: &str = "snarkos_bft_transmission_responses_total";
+    /// The rounds this node's storage advanced, one per increment of the storage round.
+    pub const ROUND_ADVANCES: &str = "snarkos_bft_round_advances_total";
+    /// The even rounds this node advanced without the leader's certificate, after
+    /// `MAX_LEADER_CERTIFICATE_DELAY`. Counted once per round.
+    pub const LEADER_TIMEOUTS: &str = "snarkos_bft_leader_timeouts_total";
+    /// The transmission fetches from a peer that got no response within `MAX_FETCH_TIMEOUT`.
+    pub const TRANSMISSION_FETCH_TIMEOUTS: &str = "snarkos_bft_transmission_fetch_timeouts_total";
+    /// The batch certificate fetches from a peer that got no response within `MAX_FETCH_TIMEOUT`.
+    pub const CERTIFICATE_FETCH_TIMEOUTS: &str = "snarkos_bft_certificate_fetch_timeouts_total";
+    /// The storage round minus the round of the latest block, set when the storage round advances.
+    pub const COMMIT_LAG_ROUNDS: &str = "snarkos_bft_commit_lag_rounds";
 }
 
 pub mod blocks {
@@ -176,6 +198,18 @@ pub mod consensus {
     /// The memory-pool entries evicted to make room for a transaction with a higher priority fee,
     /// labeled by `kind` (`execute` or `deploy`).
     pub const MEMPOOL_EVICTED: &str = "snarkos_consensus_mempool_evicted_total";
+    /// The transactions in the memory pool, deployments and executions together.
+    pub const MEMPOOL_SIZE: &str = "snarkos_consensus_mempool_transactions";
+    /// The serialized bytes of the transactions in the memory pool.
+    pub const MEMPOOL_BYTES: &str = "snarkos_consensus_mempool_bytes";
+    /// Every copy of an unconfirmed transaction this node receives, before any deduplication, labeled
+    /// by `path`: `router` (an `UnconfirmedTransaction` message), `gateway` (a `TransmissionResponse`)
+    /// or `rest` (a broadcast request). Divided by [`TRANSACTION_RECEIPTS_DISTINCT`], it is the
+    /// gossip amplification: how many copies of each transaction the node receives.
+    pub const TRANSACTION_RECEIPTS: &str = "snarkos_consensus_transaction_receipts_total";
+    /// The distinct transaction IDs among [`TRANSACTION_RECEIPTS`]. A transaction counts again if it
+    /// is received after about [`crate::DISTINCT_RECEIPTS_WINDOW`] other distinct transactions.
+    pub const TRANSACTION_RECEIPTS_DISTINCT: &str = "snarkos_consensus_transaction_receipts_distinct_total";
 }
 
 pub mod router {
@@ -201,6 +235,9 @@ pub mod router {
     /// Calls that propagate an `UnconfirmedSolution`, labeled by `site` (`rest`, `client_verified` or
     /// `validator`). One per call, not per peer; per-peer sends are in [`EVENTS`].
     pub const UNCONFIRMED_SOLUTIONS_PROPAGATED: &str = "snarkos_router_unconfirmed_solutions_propagated_total";
+    /// The bytes of router frames, length prefix included, labeled by `direction` (`inbound` or
+    /// `outbound`) and `type`.
+    pub const BYTES: &str = "snarkos_router_bytes_total";
 }
 
 pub mod verification {
@@ -217,11 +254,21 @@ pub mod verification {
     /// Solution checks, labeled by `site` (`rest`, `client_relay`, `worker` or `propose_batch`) and
     /// `outcome` (`ok` or `err`).
     pub const SOLUTION_CHECKS: &str = "snarkos_verification_solution_checks_total";
+    /// The execution proofs snarkVM verified, cache hits excluded. Polled from snarkVM.
+    pub const VERIFIED_EXECUTION_PROOFS: &str = "snarkos_verification_execution_proofs_total";
+    /// The fee proofs snarkVM verified, cache hits excluded. Polled from snarkVM.
+    pub const VERIFIED_FEE_PROOFS: &str = "snarkos_verification_fee_proofs_total";
+    /// The microseconds snarkVM spun after proof verifications, set by `PQ_VERIFY_EXTRA_US_EXECUTION`
+    /// and `PQ_VERIFY_EXTRA_US_FEE`. Polled from snarkVM.
+    pub const VERIFY_SPIN_MICROS: &str = "snarkos_verification_extra_spin_micros_total";
 }
 
 pub mod gateway {
     /// Gateway events, labeled by `direction` (`inbound` or `outbound`) and `type`.
     pub const EVENTS: &str = "snarkos_gateway_events_total";
+    /// The bytes of gateway frames, length prefix included, labeled by `direction` (`inbound` or
+    /// `outbound`) and `type`.
+    pub const BYTES: &str = "snarkos_gateway_bytes_total";
 }
 
 pub mod rest {

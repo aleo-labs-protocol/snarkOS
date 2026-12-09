@@ -347,6 +347,12 @@ pub fn increment_counter_1(name: &'static str, key: &'static str, value: impl In
     metrics::counter!(name, key => value).increment(1);
 }
 
+/// Increments a counter with the given name by `amount`. Unlike [`counter`], which sets the
+/// counter's value, this adds to it.
+pub fn increment_counter_by(name: &'static str, amount: u64) {
+    metrics::counter!(name).increment(amount);
+}
+
 pub fn counter_1(name: &'static str, key: &'static str, value: impl Into<metrics::SharedString>, amount: u64) {
     metrics::counter!(name, key => value).increment(amount);
 }
@@ -359,6 +365,17 @@ pub fn increment_counter_2(
     value_b: impl Into<metrics::SharedString>,
 ) {
     metrics::counter!(name, key_a => value_a, key_b => value_b).increment(1);
+}
+
+pub fn counter_2(
+    name: &'static str,
+    key_a: &'static str,
+    value_a: impl Into<metrics::SharedString>,
+    key_b: &'static str,
+    value_b: impl Into<metrics::SharedString>,
+    amount: u64,
+) {
+    metrics::counter!(name, key_a => value_a, key_b => value_b).increment(amount);
 }
 
 pub fn increment_counter_3(
@@ -509,5 +526,83 @@ mod transmission_tracker {
         // Only the two transactions that were still tracked age out as stale.
         assert_eq!(stale, [0, 2]);
         assert!(tracker.entries.is_empty() && tracker.expiry.is_empty());
+    }
+}
+
+/// The number of distinct transaction IDs [`record_transaction_receipt`] remembers, at least.
+/// It remembers between this many and twice this many of the most recent ones.
+pub const DISTINCT_RECEIPTS_WINDOW: usize = 100_000;
+
+/// The transaction IDs [`record_transaction_receipt`] has seen, as hashes, in two generations: once the
+/// current generation is full, it becomes the previous one, and the old previous one is dropped.
+#[derive(Default)]
+struct SeenTransactions {
+    current: std::collections::HashSet<u64>,
+    previous: std::collections::HashSet<u64>,
+}
+
+static SEEN_TRANSACTIONS: OnceLock<Mutex<SeenTransactions>> = OnceLock::new();
+
+/// Counts a copy of an unconfirmed transaction that this node received on `path`, and counts its ID
+/// as distinct if it is not among the recently seen ones. See [`consensus::TRANSACTION_RECEIPTS`].
+pub fn record_transaction_receipt<T: std::hash::Hash>(path: &'static str, transaction_id: &T) {
+    use std::hash::{BuildHasher, RandomState};
+
+    static HASHER: OnceLock<RandomState> = OnceLock::new();
+    let key = HASHER.get_or_init(RandomState::new).hash_one(transaction_id);
+    increment_counter_1(consensus::TRANSACTION_RECEIPTS, "path", path);
+
+    let is_new = {
+        let mut seen = SEEN_TRANSACTIONS.get_or_init(Default::default).lock();
+        let is_new = !seen.previous.contains(&key) && seen.current.insert(key);
+        if seen.current.len() >= DISTINCT_RECEIPTS_WINDOW {
+            seen.previous = std::mem::take(&mut seen.current);
+        }
+        is_new
+    };
+    if is_new {
+        increment_counter(consensus::TRANSACTION_RECEIPTS_DISTINCT);
+    }
+}
+
+/// The round of the last leader timeout [`record_leader_timeout`] counted.
+static LAST_LEADER_TIMEOUT_ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts a leader timeout in `round`, once per round.
+pub fn record_leader_timeout(round: u64) {
+    if LAST_LEADER_TIMEOUT_ROUND.fetch_max(round, Ordering::Relaxed) < round {
+        increment_counter(bft::LEADER_TIMEOUTS);
+    }
+}
+
+/// Sets the verification counters to the given totals, as read from snarkVM.
+pub fn set_verification_counters(execution_proofs: u64, fee_proofs: u64, spin_micros: u64) {
+    metrics::counter!(verification::VERIFIED_EXECUTION_PROOFS).absolute(execution_proofs);
+    metrics::counter!(verification::VERIFIED_FEE_PROOFS).absolute(fee_proofs);
+    metrics::counter!(verification::VERIFY_SPIN_MICROS).absolute(spin_micros);
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+
+    #[test]
+    fn leader_timeouts_count_once_per_round() {
+        // The counter itself goes to the no-op recorder; this checks the round bookkeeping.
+        record_leader_timeout(10);
+        assert_eq!(LAST_LEADER_TIMEOUT_ROUND.load(Ordering::Relaxed), 10);
+        record_leader_timeout(10);
+        record_leader_timeout(8);
+        assert_eq!(LAST_LEADER_TIMEOUT_ROUND.load(Ordering::Relaxed), 10);
+    }
+
+    #[test]
+    fn receipts_remember_recent_ids() {
+        for id in 0..(DISTINCT_RECEIPTS_WINDOW as u64 + 10) {
+            record_transaction_receipt("router", &id);
+        }
+        let seen = SEEN_TRANSACTIONS.get().unwrap().lock();
+        assert_eq!(seen.previous.len(), DISTINCT_RECEIPTS_WINDOW);
+        assert_eq!(seen.current.len(), 10);
     }
 }
