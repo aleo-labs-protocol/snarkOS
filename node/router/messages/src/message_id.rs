@@ -16,6 +16,8 @@
 use crate::{MAX_PING_MESSAGE_SIZE, UnconfirmedTransaction};
 use snarkvm::prelude::Network;
 
+use std::sync::OnceLock;
+
 /// The wire ID of a [`crate::Message`] variant: the `u16` that leads every message payload.
 ///
 /// This exists to let a size cap be looked up for a message from its ID alone - before, or
@@ -58,9 +60,31 @@ pub enum MessageId {
 /// against this value, rather than trusting the "handful of fields" claim alone.
 pub const MAX_SMALL_MESSAGE_SIZE: usize = 8 * 1024; // 8 KiB
 
-/// The general frame ceiling: the maximum size of a message that can be transmitted in the
+/// The default of [`maximum_message_size`].
+pub(crate) const DEFAULT_MAXIMUM_MESSAGE_SIZE: usize = 128 * 1024 * 1024; // 128 MiB
+
+/// The environment variable that overrides [`maximum_message_size`], in MiB.
+pub const ENV_MAXIMUM_MESSAGE_SIZE_MIB: &str = "PQ_ROUTER_BLOCK_RESPONSE_MAX_MIB";
+
+/// Returns the general frame ceiling: the maximum size of a message that can be transmitted in the
 /// network. Only `BlockResponse` is left at this ceiling - see [`MessageId::max_size`].
-pub(crate) const MAXIMUM_MESSAGE_SIZE: usize = 128 * 1024 * 1024; // 128 MiB
+///
+/// It is 128 MiB, unless `PQ_ROUTER_BLOCK_RESPONSE_MAX_MIB` sets it, in MiB. It is read once.
+/// Hazard: a peer with a smaller ceiling drops this node's larger `BlockResponse`s, so every node of
+/// a network should use the same value.
+///
+/// # Panics
+/// Panics if the variable is set and is not a whole number of MiB of at least 1.
+pub fn maximum_message_size() -> usize {
+    static SIZE: OnceLock<usize> = OnceLock::new();
+    *SIZE.get_or_init(|| match std::env::var(ENV_MAXIMUM_MESSAGE_SIZE_MIB) {
+        Ok(value) => match value.trim().parse::<usize>() {
+            Ok(mib) if (1..=4095).contains(&mib) => mib * 1024 * 1024,
+            _ => panic!("Invalid '{ENV_MAXIMUM_MESSAGE_SIZE_MIB}' value '{value}' (expected 1 to 4095 MiB)"),
+        },
+        Err(_) => DEFAULT_MAXIMUM_MESSAGE_SIZE,
+    })
+}
 
 // `MAX_SMALL_MESSAGE_SIZE` is only useful if it is actually above what an honest node sends.
 // `PeerResponse` is the one "small" message whose worst case isn't obviously tiny: a full peer
@@ -144,7 +168,7 @@ impl MessageId {
             // The one message that is legitimately large - up to a handful of full blocks,
             // bounded by block count rather than by byte size - so it is left at the general
             // frame ceiling rather than a type-specific one.
-            Self::BlockResponse => MAXIMUM_MESSAGE_SIZE,
+            Self::BlockResponse => maximum_message_size(),
             Self::Ping => MAX_PING_MESSAGE_SIZE,
             // The one message with a network-defined, consensus-version-dependent cap. The
             // envelope has to be added to it: a transaction of exactly `LATEST_MAX_TRANSACTION_SIZE`
@@ -203,7 +227,7 @@ mod tests {
         for id in MessageId::all() {
             let max_size = id.max_size::<CurrentNetwork>();
             assert!(max_size >= MessageId::SIZE, "{id:?} cannot hold its own message ID");
-            assert!(max_size <= MAXIMUM_MESSAGE_SIZE, "{id:?} is allowed to exceed the general frame ceiling");
+            assert!(max_size <= maximum_message_size(), "{id:?} is allowed to exceed the general frame ceiling");
         }
     }
 }

@@ -94,6 +94,8 @@ impl<N: Network> Encoder<Message<N>> for MessageCodec<N> {
     type Error = std::io::Error;
 
     fn encode(&mut self, message: Message<N>, dst: &mut BytesMut) -> Result<(), Self::Error> {
+        #[cfg(feature = "metrics")]
+        let variant_name = message.variant_name();
         // Serialize the payload directly into dst.
         message
             .write_le(&mut dst.writer())
@@ -102,6 +104,15 @@ impl<N: Network> Encoder<Message<N>> for MessageCodec<N> {
 
         let serialized_message = dst.split_to(dst.len()).freeze();
 
+        #[cfg(feature = "metrics")]
+        snarkos_node_metrics::counter_2(
+            snarkos_node_metrics::router::BYTES,
+            "direction",
+            "outbound",
+            "type",
+            variant_name,
+            (FRAME_LENGTH_PREFIX_SIZE + serialized_message.len()) as u64,
+        );
         self.codec.encode(serialized_message, dst)
     }
 }
@@ -129,9 +140,22 @@ impl<N: Network> Decoder for MessageCodec<N> {
         Self::Item::check_size(&bytes)?;
 
         // Convert the bytes to a message, or fail if it is not valid.
+        #[cfg(feature = "metrics")]
+        let frame_size = (FRAME_LENGTH_PREFIX_SIZE + bytes.len()) as u64;
         let reader = bytes.reader();
         match Message::read_le(reader) {
-            Ok(message) => Ok(Some(message)),
+            Ok(message) => {
+                #[cfg(feature = "metrics")]
+                snarkos_node_metrics::counter_2(
+                    snarkos_node_metrics::router::BYTES,
+                    "direction",
+                    "inbound",
+                    "type",
+                    message.variant_name(),
+                    frame_size,
+                );
+                Ok(Some(message))
+            }
             Err(error) => {
                 warn!("Failed to deserialize a message - {}", error);
                 Err(std::io::ErrorKind::InvalidData.into())

@@ -21,8 +21,30 @@ use core::marker::PhantomData;
 use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 use tracing::*;
 
-/// The maximum size of an event that can be transmitted in the network.
-const MAX_EVENT_SIZE: usize = 256 * 1024 * 1024; // 256 MiB
+/// The default of [`max_event_size`].
+const DEFAULT_MAX_EVENT_SIZE: usize = 256 * 1024 * 1024; // 256 MiB
+
+/// The environment variable that overrides [`max_event_size`], in MiB.
+pub const ENV_MAX_EVENT_SIZE_MIB: &str = "PQ_GATEWAY_MAX_FRAME_MIB";
+
+/// Returns the maximum size of an event that can be transmitted in the network.
+///
+/// It is 256 MiB, unless `PQ_GATEWAY_MAX_FRAME_MIB` sets it, in MiB. It is read once.
+/// Hazard: a peer with a smaller maximum drops this node's larger events, so every validator should
+/// use the same value.
+///
+/// # Panics
+/// Panics if the variable is set and is not a whole number of MiB from 1 to 4095.
+pub fn max_event_size() -> usize {
+    static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| match std::env::var(ENV_MAX_EVENT_SIZE_MIB) {
+        Ok(value) => match value.trim().parse::<usize>() {
+            Ok(mib) if (1..=4095).contains(&mib) => mib * 1024 * 1024,
+            _ => panic!("Invalid '{ENV_MAX_EVENT_SIZE_MIB}' value '{value}' (expected 1 to 4095 MiB)"),
+        },
+        Err(_) => DEFAULT_MAX_EVENT_SIZE,
+    })
+}
 /// The integer type of a frame's length prefix.
 ///
 /// The decoder is configured with this via `length_field_type`, and the encoder writes the prefix
@@ -41,7 +63,7 @@ impl<N: Network> Default for EventCodec<N> {
     fn default() -> Self {
         Self {
             codec: LengthDelimitedCodec::builder()
-                .max_frame_length(MAX_EVENT_SIZE)
+                .max_frame_length(max_event_size())
                 .length_field_type::<FrameLength>()
                 .little_endian()
                 .new_codec(),
@@ -64,6 +86,8 @@ impl<N: Network> Encoder<Event<N>> for EventCodec<N> {
         // holds any frames that have not been flushed yet. Everything below is therefore relative
         // to where this frame starts, not to the start of the buffer.
         let frame_offset = dst.len();
+        #[cfg(feature = "metrics")]
+        let variant_name = event.variant_name();
         dst.extend_from_slice(&[0u8; LENGTH_FIELD_LEN]);
 
         // Serialize the event directly into the destination buffer.
@@ -88,6 +112,15 @@ impl<N: Network> Encoder<Event<N>> for EventCodec<N> {
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame size too big"))?;
         dst[frame_offset..frame_offset + LENGTH_FIELD_LEN].copy_from_slice(&frame_len.to_le_bytes());
 
+        #[cfg(feature = "metrics")]
+        snarkos_node_metrics::counter_2(
+            snarkos_node_metrics::gateway::BYTES,
+            "direction",
+            "outbound",
+            "type",
+            variant_name,
+            (LENGTH_FIELD_LEN + frame_len as usize) as u64,
+        );
         Ok(())
     }
 }
@@ -104,9 +137,22 @@ impl<N: Network> Decoder for EventCodec<N> {
         };
 
         // Convert the bytes to an event, or fail if it is not valid.
+        #[cfg(feature = "metrics")]
+        let frame_size = (LENGTH_FIELD_LEN + bytes.len()) as u64;
         let reader = bytes.reader();
         match Event::read_le(reader) {
-            Ok(event) => Ok(Some(event)),
+            Ok(event) => {
+                #[cfg(feature = "metrics")]
+                snarkos_node_metrics::counter_2(
+                    snarkos_node_metrics::gateway::BYTES,
+                    "direction",
+                    "inbound",
+                    "type",
+                    event.variant_name(),
+                    frame_size,
+                );
+                Ok(Some(event))
+            }
             Err(error) => {
                 error!("Failed to deserialize an event: {}", error);
                 Err(std::io::ErrorKind::InvalidData.into())

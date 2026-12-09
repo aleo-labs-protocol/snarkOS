@@ -37,7 +37,7 @@ mod disconnect;
 pub use disconnect::Disconnect;
 
 mod message_id;
-pub use message_id::{MAX_SMALL_MESSAGE_SIZE, MessageId};
+pub use message_id::{ENV_MAXIMUM_MESSAGE_SIZE_MIB, MAX_SMALL_MESSAGE_SIZE, MessageId, maximum_message_size};
 
 mod peer_request;
 pub use peer_request::PeerRequest;

@@ -21,7 +21,7 @@ test-helpers = [
   "snarkos-node-bft-ledger-service/mock",
   "snarkvm/test-helpers"
 ]
-metrics = [ "dep:snarkos-node-metrics", "snarkos-node-network/metrics" ]
+metrics = [ "dep:snarkos-node-metrics", "snarkos-node-network/metrics", "snarkos-node-router-messages/metrics" ]
 cuda = [ "snarkvm/cuda", "snarkos-account/cuda" ]
 
 [dependencies.anyhow]

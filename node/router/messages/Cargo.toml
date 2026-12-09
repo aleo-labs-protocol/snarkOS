@@ -18,6 +18,7 @@ edition = "2024"
 
 [features]
 default = [ ]
+metrics = [ "dep:snarkos-node-metrics" ]
 # Exposes the `prop_tests` generators, which seed a fuzzing corpus with
 # structurally valid messages. A production build must not enable this feature.
 test-helpers = [
@@ -32,6 +33,10 @@ test-helpers = [
 
 [dependencies.bytes]
 workspace = true
+
+[dependencies.snarkos-node-metrics]
+workspace = true
+optional = true
 
 [dependencies.snarkos-node-network]
 workspace = true
