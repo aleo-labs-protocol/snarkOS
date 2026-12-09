@@ -73,7 +73,7 @@ behind, and checks that one pass repairs each.
     - Looks down from the bucket's highest chunk file for the highest chunk that can be read and matches the ledger.
     - If there are chunks above that one (stale after a rollback of the ledger, or broken), lowers `latest.json` to it. The upload steps below then replace those chunks in place.
     - Uploads again any chunk below it that is missing, or missing either of its files.
-    - Fails, and changes nothing, if the ledger's first block is not the genesis block. The same goes when no chunk above the bucket's first chunk matches, if that chunk's `.blocks` file either starts with another block or cannot be read, with or without its checksum. A bucket without that file has nothing to check, so its chunks are replaced from the ledger. An error fetching from the bucket also fails the pass, which the next pass retries.
+    - Fails, and changes nothing, if the ledger's first block is not the genesis block. The same goes when no chunk above the bucket's first chunk matches, if that chunk's `.blocks` file either starts with another block or does not decode, whatever its checksum. A bucket without that file has nothing to check, so its chunks are replaced from the ledger. An error fetching from the bucket also fails the pass, which the next pass retries.
 3. If the ledger is ahead of the chunks that match it by more than 50 blocks, reads 50 blocks at a time from the ledger.
 4. Uploads the 50 blocks and their checksum to the bucket.
     - e.g. 0.50.blocks and 0.50.blocks.sum

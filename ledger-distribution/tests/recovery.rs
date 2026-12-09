@@ -83,6 +83,86 @@ impl Fixture {
         sync_with_ledger(blocks_bucket, &self.ledger, genesis, Arc::new(AtomicBool::new(false)), false).await
     }
 
+    /// Runs a pass, and returns its result and the writes and deletes it made, in order. The
+    /// server refuses those after the first `max_writes`, if given, as an interruption of the
+    /// pass at that point would.
+    async fn sync_recording_writes(
+        &self,
+        blocks_bucket: &BlocksBucket<CurrentNetwork>,
+        dry_run: bool,
+        max_writes: Option<usize>,
+    ) -> (anyhow::Result<()>, Vec<String>) {
+        self.s3_faults.writes.lock().unwrap().clear();
+        *self.s3_faults.max_writes.lock().unwrap() = max_writes;
+        let no_shutdown = Arc::new(AtomicBool::new(false));
+        let result = sync_with_ledger(blocks_bucket, &self.ledger, &self.blocks[0], no_shutdown, dry_run).await;
+        *self.s3_faults.max_writes.lock().unwrap() = None;
+        (result, std::mem::take(&mut *self.s3_faults.writes.lock().unwrap()))
+    }
+
+    /// Returns a bucket of its own for the case named `name`, as a rollback of the ledger leaves
+    /// it: the ledger's blocks below height `fork_height`, then those of `fork` up to height 99.
+    async fn rolled_back_bucket(
+        &self,
+        name: &str,
+        fork: &[Block<CurrentNetwork>],
+        fork_height: usize,
+    ) -> (Bucket, BlocksBucket<CurrentNetwork>) {
+        let (bucket, blocks_bucket) = self.bucket(name);
+        insert_chunks(&blocks_bucket, &self.blocks[..fork_height]).await;
+        insert_chunks(&blocks_bucket, &fork[fork_height..100]).await;
+        blocks_bucket.update_latest_state(&fork[99]).await.unwrap();
+        (bucket, blocks_bucket)
+    }
+
+    /// Checks that a dry run succeeds, and writes nothing to a bucket that needs a repair.
+    async fn assert_dry_run_changes_nothing(
+        &self,
+        case: &str,
+        bucket: &Bucket,
+        blocks_bucket: &BlocksBucket<CurrentNetwork>,
+    ) {
+        let before = objects(bucket).await;
+        let (result, writes) = self.sync_recording_writes(blocks_bucket, true, None).await;
+        if let Err(error) = result {
+            panic!("{case}: the dry run failed: {error}");
+        }
+        assert_eq!(writes, Vec::<String>::new(), "{case}");
+        assert_eq!(objects(bucket).await, before, "{case}");
+    }
+
+    /// Checks that a pass fails, and writes nothing, when the object with the given key cannot be
+    /// fetched.
+    async fn assert_fetch_failure_changes_nothing(
+        &self,
+        key: &str,
+        bucket: &Bucket,
+        blocks_bucket: &BlocksBucket<CurrentNetwork>,
+    ) {
+        let before = objects(bucket).await;
+        *self.s3_faults.fail_get_of.lock().unwrap() = Some(key.to_string());
+        let (result, writes) = self.sync_recording_writes(blocks_bucket, false, None).await;
+        *self.s3_faults.fail_get_of.lock().unwrap() = None;
+        assert!(result.is_err(), "{key}");
+        assert_eq!(writes, Vec::<String>::new(), "{key}");
+        assert_eq!(objects(bucket).await, before, "{key}");
+    }
+
+    /// Checks that `latest.json`, if the bucket has one, describes chunks that all read back as
+    /// the ledger's blocks.
+    async fn assert_latest_state_is_loadable(&self, case: &str, blocks_bucket: &BlocksBucket<CurrentNetwork>) {
+        if blocks_bucket.latest_state_is(None).await.unwrap() {
+            return;
+        }
+        let latest_state = blocks_bucket.get_latest_state().await.unwrap();
+        let end_height = latest_state.exclusive_height as usize;
+        assert_eq!(latest_state, LatestState::from_block(&self.blocks[end_height - 1]), "{case}");
+        for start_height in (0..end_height).step_by(50) {
+            let blocks = blocks_bucket.get_blocks(start_height as u32).await.unwrap();
+            assert_eq!(blocks, self.blocks[start_height..start_height + 50], "{case}");
+        }
+    }
+
     /// Runs a pass that may not delete any chunk's files, and checks that the bucket then holds the
     /// ledger's first two chunks and a `latest.json` that describes them.
     async fn assert_sync_repairs(&self, case: &str, bucket: &Bucket, blocks_bucket: &BlocksBucket<CurrentNetwork>) {
@@ -162,17 +242,12 @@ async fn sync_repairs_interrupted_and_stale_buckets() {
 
     // Chunks of a chain the ledger has left, all the way back to the genesis block.
     let case = "rollback to genesis";
-    let (bucket, blocks_bucket) = fixture.bucket("rollback-to-genesis");
-    insert_chunks(&blocks_bucket, &fork[..100]).await;
-    blocks_bucket.update_latest_state(&fork[99]).await.unwrap();
+    let (bucket, blocks_bucket) = fixture.rolled_back_bucket("rollback-to-genesis", &fork, 0).await;
     fixture.assert_sync_repairs(case, &bucket, &blocks_bucket).await;
 
     // Chunks of a chain the ledger has left above its first chunk.
     let case = "rollback above the first chunk";
-    let (bucket, blocks_bucket) = fixture.bucket("rollback-above-first");
-    insert_chunks(&blocks_bucket, &fixture.blocks[..50]).await;
-    insert_chunks(&blocks_bucket, &fork[50..100]).await;
-    blocks_bucket.update_latest_state(&fork[99]).await.unwrap();
+    let (bucket, blocks_bucket) = fixture.rolled_back_bucket("rollback-above-first", &fork, 50).await;
     fixture.assert_sync_repairs(case, &bucket, &blocks_bucket).await;
 
     // The same, after an upload of the first chunk that stopped before its checksum.
@@ -218,15 +293,70 @@ async fn sync_repairs_interrupted_and_stale_buckets() {
     assert_eq!(blocks_bucket.get_blocks(100).await.unwrap(), fork[100..150]);
     assert_eq!(blocks_bucket.get_latest_state().await.unwrap(), LatestState::from_block(&fork[149]));
 
-    // Failing to fetch the highest chunk fails the pass, and does not touch the bucket.
+    // Failing to fetch the highest chunk, or `latest.json` at the end of the pass, fails the pass,
+    // and does not touch the bucket.
     let (bucket, blocks_bucket) = fixture.synced_bucket("fetch-fails").await;
-    for key in ["v0/50.100.blocks", "v0/50.100.blocks.sum"] {
-        *fixture.s3_faults.fail_get_of.lock().unwrap() = Some(key.to_string());
-        assert!(fixture.sync(&blocks_bucket).await.is_err(), "{key}");
-        *fixture.s3_faults.fail_get_of.lock().unwrap() = None;
-        assert_eq!(object_paths(&bucket).await, SYNCED_PATHS, "{key}");
-        assert_eq!(blocks_bucket.get_latest_state().await.unwrap(), LatestState::from_block(&fixture.blocks[99]));
-        assert_eq!(blocks_bucket.get_blocks(50).await.unwrap(), fixture.blocks[50..100]);
+    for key in ["v0/50.100.blocks", "v0/50.100.blocks.sum", "v0/latest.json"] {
+        fixture.assert_fetch_failure_changes_nothing(key, &bucket, &blocks_bucket).await;
+    }
+
+    // The same goes for a chunk below a stale one, which the pass reads to find the fork point.
+    let (bucket, blocks_bucket) = fixture.rolled_back_bucket("fetch-fails-below", &fork, 50).await;
+    for key in ["v0/0.50.blocks", "v0/0.50.blocks.sum"] {
+        fixture.assert_fetch_failure_changes_nothing(key, &bucket, &blocks_bucket).await;
+    }
+
+    // With `dry_run`, a pass that would repair the bucket writes nothing.
+    let case = "dry run with a stale chunk";
+    let (bucket, blocks_bucket) = fixture.rolled_back_bucket("dry-run-stale", &fork, 50).await;
+    fixture.assert_dry_run_changes_nothing(case, &bucket, &blocks_bucket).await;
+
+    let case = "dry run with a chunk missing below";
+    let (bucket, blocks_bucket) = fixture.synced_bucket("dry-run-chunk-missing").await;
+    bucket.remove("v0/0.50.blocks").await.unwrap();
+    bucket.remove("v0/0.50.blocks.sum").await.unwrap();
+    fixture.assert_dry_run_changes_nothing(case, &bucket, &blocks_bucket).await;
+
+    let case = "dry run with latest.json behind";
+    let (bucket, blocks_bucket) = fixture.synced_bucket("dry-run-latest-behind").await;
+    blocks_bucket.update_latest_state(&fixture.blocks[49]).await.unwrap();
+    fixture.assert_dry_run_changes_nothing(case, &bucket, &blocks_bucket).await;
+
+    // A repair lowers `latest.json` before it replaces a stale chunk, and raises it again after
+    // the chunk and its checksum. Wherever the repair is interrupted, `latest.json` describes only
+    // chunks that match the ledger, and the next pass completes the repair.
+    let above_first: &[&str] =
+        &["PUT v0/latest.json", "PUT v0/50.100.blocks", "PUT v0/50.100.blocks.sum", "PUT v0/latest.json"];
+    let to_genesis: &[&str] = &[
+        "DELETE v0/latest.json",
+        "PUT v0/0.50.blocks",
+        "PUT v0/0.50.blocks.sum",
+        "PUT v0/latest.json",
+        "PUT v0/50.100.blocks",
+        "PUT v0/50.100.blocks.sum",
+        "PUT v0/latest.json",
+    ];
+    for (name, fork_height, expected_writes) in [("above-first", 50, above_first), ("to-genesis", 0, to_genesis)] {
+        let (_, blocks_bucket) = fixture.rolled_back_bucket(&format!("writes-{name}"), &fork, fork_height).await;
+        let (result, writes) = fixture.sync_recording_writes(&blocks_bucket, false, None).await;
+        result.unwrap();
+        assert_eq!(writes, expected_writes, "{name}");
+
+        for max_writes in 0..expected_writes.len() {
+            let case = format!("rollback {name} interrupted after {max_writes} writes");
+            let bucket_name = format!("interrupted-{name}-{max_writes}");
+            let (bucket, blocks_bucket) = fixture.rolled_back_bucket(&bucket_name, &fork, fork_height).await;
+            let before = objects(&bucket).await;
+            let (result, writes) = fixture.sync_recording_writes(&blocks_bucket, false, Some(max_writes)).await;
+            assert!(result.is_err(), "{case}");
+            assert_eq!(writes, expected_writes[..max_writes], "{case}");
+            if max_writes == 0 {
+                assert_eq!(objects(&bucket).await, before, "{case}");
+            } else {
+                fixture.assert_latest_state_is_loadable(&case, &blocks_bucket).await;
+            }
+            fixture.assert_sync_repairs(&case, &bucket, &blocks_bucket).await;
+        }
     }
 
     // A ledger of another chain than the genesis block's fails the pass, and does not touch the bucket.
