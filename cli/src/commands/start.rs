@@ -1064,10 +1064,14 @@ impl Start {
         // Check if the machine meets the minimum requirements for a validator.
         crate::helpers::check_validator_machine(node_type);
 
+        // Read the load-test settings now, so an invalid one stops the node before it starts.
+        log_load_test_settings();
+
         // Initialize the metrics.
         #[cfg(feature = "metrics")]
         if self.metrics {
             metrics::initialize_metrics(self.metrics_ip);
+            spawn_verification_counter_poller();
         }
 
         // Determine whether to generate background transactions in dev mode.
@@ -1529,6 +1533,40 @@ fn spawn_trusted_hostname_resolver<N: Network>(
             }
         }
     });
+}
+
+/// Reads, and logs, the load-test settings taken from the environment: proof padding, extra
+/// verification time, and frame sizes. Panics on an invalid setting.
+fn log_load_test_settings() {
+    use snarkos_node::{bft::events::max_event_size, router::messages::maximum_message_size};
+    use snarkvm::synthesizer::snark::pq_padding;
+
+    let config = pq_padding::config();
+    tracing::info!(
+        "Load-test settings: proof padding decode {:?}, extra verification {} µs per execution proof and {} µs per fee proof, router frame {} MiB, gateway frame {} MiB",
+        config.decode,
+        config.extra_verify_execution.as_micros(),
+        config.extra_verify_fee.as_micros(),
+        maximum_message_size() / (1024 * 1024),
+        max_event_size() / (1024 * 1024),
+    );
+}
+
+/// Copies snarkVM's proof verification counters into the metrics, once a second.
+#[cfg(feature = "metrics")]
+fn spawn_verification_counter_poller() {
+    use snarkvm::synthesizer::snark::pq_padding;
+
+    let spawned = std::thread::Builder::new().name("verification-counters".to_string()).spawn(|| {
+        loop {
+            let counters = pq_padding::verification_counters();
+            metrics::set_verification_counters(counters.execution_proofs, counters.fee_proofs, counters.spin_micros);
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    });
+    if let Err(error) = spawned {
+        tracing::warn!("Failed to start the verification counter poller: {error}");
+    }
 }
 
 #[cfg(test)]
