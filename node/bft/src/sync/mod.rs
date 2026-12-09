@@ -1327,10 +1327,10 @@ mod tests {
                     .unwrap();
 
                     // Sign the batch header.
-                    let mut signatures = IndexSet::with_capacity(4);
+                    let mut signatures = indexmap::IndexMap::with_capacity(4);
                     for (j, private_key_2) in private_keys.iter().enumerate() {
                         if i != j {
-                            signatures.insert(private_key_2.sign(&[batch_header.batch_id()], rng).unwrap());
+                            signatures.extend([crate::helpers::endorse(private_key_2, batch_header.batch_id(), rng)]);
                         }
                     }
                     current_certificates.insert(BatchCertificate::from(batch_header, signatures).unwrap());
@@ -2131,10 +2131,10 @@ mod tests {
                 )
                 .unwrap();
 
-                let mut signatures = IndexSet::with_capacity(private_keys.len() - 1);
+                let mut signatures = indexmap::IndexMap::with_capacity(private_keys.len() - 1);
                 for (j, signer) in private_keys.iter().enumerate() {
                     if i != j {
-                        signatures.insert(signer.sign(&[batch_header.batch_id()], rng).unwrap());
+                        signatures.extend([crate::helpers::endorse(signer, batch_header.batch_id(), rng)]);
                     }
                 }
                 certificates.push(BatchCertificate::from(batch_header, signatures).unwrap());
@@ -2331,10 +2331,10 @@ mod tests {
                     )
                     .unwrap();
                     // Sign the batch header.
-                    let mut signatures = IndexSet::with_capacity(4);
+                    let mut signatures = indexmap::IndexMap::with_capacity(4);
                     for (j, private_key_2) in private_keys.iter().enumerate() {
                         if i != j {
-                            signatures.insert(private_key_2.sign(&[batch_header.batch_id()], rng).unwrap());
+                            signatures.extend([crate::helpers::endorse(private_key_2, batch_header.batch_id(), rng)]);
                         }
                     }
                     current_certificates.insert(BatchCertificate::from(batch_header, signatures).unwrap());
@@ -2525,17 +2525,21 @@ mod tests {
         let certificate_id = batch_header.batch_id();
 
         // The genuine certificate, endorsed by the rest of the committee.
-        let mut valid_signatures = IndexSet::new();
+        let mut valid_signatures = indexmap::IndexMap::new();
         for private_key in private_keys.iter().skip(1) {
-            valid_signatures.insert(private_key.sign(&[certificate_id], rng)?);
+            valid_signatures.extend([crate::helpers::endorse(private_key, certificate_id, rng)]);
         }
         let valid_certificate = BatchCertificate::from(batch_header.clone(), valid_signatures)?;
 
         // The forged certificate: the same header, so the same ID, but endorsed by keys outside the
         // committee. The signatures are cryptographically valid, so this survives deserialization.
-        let mut invalid_signatures = IndexSet::new();
+        let mut invalid_signatures = indexmap::IndexMap::new();
         for _ in 0..4 {
-            invalid_signatures.insert(PrivateKey::<CurrentNetwork>::new(rng)?.sign(&[certificate_id], rng)?);
+            invalid_signatures.extend([crate::helpers::endorse(
+                &PrivateKey::<CurrentNetwork>::new(rng)?,
+                certificate_id,
+                rng,
+            )]);
         }
         let invalid_certificate = BatchCertificate::from(batch_header, invalid_signatures)?;
         assert_eq!(invalid_certificate.id(), valid_certificate.id(), "the attack requires a matching ID");
@@ -2597,8 +2601,11 @@ mod tests {
             let batch_header =
                 BatchHeader::new(&private_keys[0], 1, now(), committee.id(), Default::default(), IndexSet::new(), rng)
                     .unwrap();
-            let signatures =
-                private_keys.iter().skip(1).map(|key| key.sign(&[batch_header.batch_id()], rng).unwrap()).collect();
+            let signatures = private_keys
+                .iter()
+                .skip(1)
+                .map(|key| crate::helpers::endorse(key, batch_header.batch_id(), rng))
+                .collect();
             (committee, BatchCertificate::from(batch_header, signatures).unwrap())
         }
 

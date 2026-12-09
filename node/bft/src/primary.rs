@@ -78,10 +78,18 @@ use snarkvm::{
     },
     ledger::{
         block::Transaction,
-        narwhal::{BatchCertificate, BatchHeader, Data, Transmission, TransmissionID},
+        narwhal::{
+            BatchCertificate,
+            BatchHeader,
+            Data,
+            Transmission,
+            TransmissionID,
+            ValidatorKeyRegistry,
+            ValidatorSignature,
+            ValidatorSigningKey,
+        },
         puzzle::{Solution, SolutionID},
     },
-    prelude::Signature,
     utilities::flatten_error,
 };
 
@@ -170,6 +178,8 @@ pub struct Primary<N: Network> {
     storage: Storage<N>,
     /// The ledger service.
     ledger: Arc<dyn LedgerService<N>>,
+    /// The key that signs this validator's batch headers and endorsements.
+    signing_key: Arc<ValidatorSigningKey>,
     /// The workers.
     workers: Arc<OnceLock<Vec<Worker<N>>>>,
 
@@ -248,6 +258,13 @@ impl<N: Network> Primary<N> {
         dev: Option<u16>,
         proposal_spent_limit_multiplier: u64,
     ) -> Result<Self> {
+        // Derive the validator signing key, and register its verifying key, so that this validator
+        // verifies its own signatures as its peers do. This fails if the registry already holds a
+        // different key for this address.
+        let signing_key = ValidatorSigningKey::from_private_key(account.private_key())?;
+        ValidatorKeyRegistry::<N>::global()
+            .insert(account.address(), signing_key.verifying_key().clone())
+            .context("The validator key registry disagrees with the key this validator derives")?;
         // Initialize the gateway.
         let gateway = Gateway::new(
             account,
@@ -268,6 +285,7 @@ impl<N: Network> Primary<N> {
             gateway,
             storage,
             ledger,
+            signing_key: Arc::new(signing_key),
             node_data_dir,
             proposal_cache_lock: Default::default(),
             proposal_cache_generation: Default::default(),
@@ -915,8 +933,9 @@ impl<N: Network> Primary<N> {
 
         // Update the latest proposed round and timestamp.
         *lock_guard = Some((round, current_timestamp));
-        // Retrieve the private key.
-        let private_key = *self.gateway.account().private_key();
+        // Retrieve the author and the signing key.
+        let author = self.gateway.account().address();
+        let signing_key = self.signing_key.clone();
         // Retrieve the committee ID.
         let committee_id = committee_lookback.id();
         // Prepare the transmission IDs.
@@ -924,8 +943,9 @@ impl<N: Network> Primary<N> {
         // Prepare the previous batch certificate IDs.
         let previous_certificate_ids = previous_certificates.into_iter().map(|c| c.id()).collect();
         // Sign the batch header and construct the proposal.
-        let (batch_header, proposal) = spawn_blocking!(BatchHeader::new(
-            &private_key,
+        let (batch_header, proposal) = spawn_blocking!(BatchHeader::new_with_signing_key(
+            author,
+            &signing_key,
             round,
             current_timestamp,
             committee_id,
@@ -1043,7 +1063,7 @@ impl<N: Network> Primary<N> {
 
         // Retrieve the cached round and batch ID for this validator.
         // Note: the read guard is dropped here, as the resend path below awaits.
-        let cached_signed_proposal = self.signed_proposals.read().get(&batch_author).copied();
+        let cached_signed_proposal = self.signed_proposals.read().get(&batch_author).cloned();
         // Read after the entry, so this covers the change that cached it.
         let generation = self.proposal_cache_generation.load(Ordering::SeqCst);
         if let Some((signed_round, signed_batch_id, signature)) = cached_signed_proposal {
@@ -1071,7 +1091,8 @@ impl<N: Network> Primary<N> {
                 let gateway = self.gateway.clone();
                 self.spawn(async move {
                     debug!("Resending a signature for a batch in round {batch_round} from '{peer_ip}'");
-                    let event = Event::BatchSignature(BatchSignature::new(batch_header.batch_id(), signature));
+                    let signer = gateway.account().address();
+                    let event = Event::BatchSignature(BatchSignature::new(batch_header.batch_id(), signer, signature));
                     // Resend the batch signature to the peer.
                     if gateway.send(peer_ip, event).await.is_none() {
                         warn!("Failed to resend a signature for a batch in round {batch_round} to '{peer_ip}'");
@@ -1168,15 +1189,15 @@ impl<N: Network> Primary<N> {
         // Retrieve the batch ID.
         let batch_id = batch_header.batch_id();
         // Sign the batch ID.
-        let account = self.gateway.account().clone();
-        let signature = spawn_blocking!(account.sign(&[batch_id], &mut rand::rng()))?;
+        let signing_key = self.signing_key.clone();
+        let signature = spawn_blocking!(signing_key.sign_batch_id(batch_id, &mut rand::rng()))?;
 
         // Ensure the proposal has not already been signed.
         //
         // Note: Due to the need to sync the batch header with the peer, it is possible
         // for the primary to receive the same 'BatchPropose' event again, whereby only
         // one instance of this handler should sign the batch. This check guarantees this.
-        if !self.cache_signed_proposal(batch_author, batch_round, batch_id, signature) {
+        if !self.cache_signed_proposal(batch_author, batch_round, batch_id, signature.clone()) {
             return Ok(());
         }
         // Read after caching, so this covers the change that cached the signature.
@@ -1187,7 +1208,8 @@ impl<N: Network> Primary<N> {
         // Broadcast the signature back to the validator.
         let self_ = self.clone();
         self.spawn(async move {
-            let event = Event::BatchSignature(BatchSignature::new(batch_id, signature));
+            let signer = self_.gateway.account().address();
+            let event = Event::BatchSignature(BatchSignature::new(batch_id, signer, signature));
             // Send the batch signature to the peer.
             if self_.gateway.send(peer_ip, event).await.is_some() {
                 debug!("Signed a batch for round {batch_round} from '{peer_ip}'");
@@ -1219,7 +1241,7 @@ impl<N: Network> Primary<N> {
         batch_author: Address<N>,
         batch_round: u64,
         batch_id: Field<N>,
-        signature: Signature<N>,
+        signature: ValidatorSignature,
     ) -> bool {
         match self.signed_proposals.write().0.entry(batch_author) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -1257,7 +1279,7 @@ impl<N: Network> Primary<N> {
         state: ProposedBatchState<N>,
         peer_ip: SocketAddr,
         batch_id: Field<N>,
-        signature: Signature<N>,
+        signature: ValidatorSignature,
     ) -> (Result<Option<Proposal<N>>>, ProposedBatchState<N>) {
         match state {
             ProposedBatchState::Certifying(mut proposal) if proposal.batch_id() == batch_id => {
@@ -1357,11 +1379,8 @@ impl<N: Network> Primary<N> {
         // Ensure the proposed batch has not expired, and clear the proposed batch if it has expired.
         self.check_proposed_batch_for_expiration()?;
 
-        // Retrieve the signature and timestamp.
-        let BatchSignature { batch_id, signature } = batch_signature;
-
-        // Retrieve the signer.
-        let signer = signature.to_address();
+        // Retrieve the batch ID, the signer, and the signature.
+        let BatchSignature { batch_id, signer, signature } = batch_signature;
 
         // Ensure the batch signature is signed by the validator.
         match self.gateway.resolve_to_aleo_addr(peer_ip) {
@@ -2429,12 +2448,12 @@ mod tests {
             store::{StorageMode, helpers::memory::ConsensusMemory},
             test_helpers::sample_deployment_transaction,
         },
-        prelude::{Address, Signature, ToBytes},
+        prelude::{Address, ToBytes},
         synthesizer::process::aleo_protocol_controls::FreezeWindow,
     };
 
     use bytes::Bytes;
-    use indexmap::IndexSet;
+    use indexmap::{IndexMap, IndexSet};
     use rand::RngExt;
 
     type CurrentNetwork = snarkvm::prelude::MainnetV0;
@@ -2613,8 +2632,8 @@ mod tests {
                 continue;
             }
             let batch_id = primary.proposed_batch.read().as_proposal().unwrap().batch_id();
-            let signature = account.sign(&[batch_id], rng).unwrap();
-            signatures.push((*socket_addr, BatchSignature::new(batch_id, signature)));
+            let signature = crate::helpers::endorse(account.private_key(), batch_id, rng).1;
+            signatures.push((*socket_addr, BatchSignature::new(batch_id, account.address(), signature)));
         }
 
         signatures
@@ -2626,14 +2645,14 @@ mod tests {
         accounts: &[(SocketAddr, Account<CurrentNetwork>)],
         batch_id: Field<CurrentNetwork>,
         rng: &mut TestRng,
-    ) -> IndexSet<Signature<CurrentNetwork>> {
-        let mut signatures = IndexSet::new();
+    ) -> IndexMap<Address<CurrentNetwork>, ValidatorSignature> {
+        let mut signatures = IndexMap::new();
         for (_, account) in accounts {
             if account.address() == primary_address {
                 continue;
             }
-            let signature = account.sign(&[batch_id], rng).unwrap();
-            signatures.insert(signature);
+            let signature = crate::helpers::endorse(account.private_key(), batch_id, rng).1;
+            signatures.insert(account.address(), signature);
         }
         signatures
     }
@@ -3234,7 +3253,7 @@ mod tests {
 
         let peer_address = accounts[1].1.address();
         let batch_id = Field::rand(&mut rng);
-        let signature = primary.gateway.account().sign(&[batch_id], &mut rng).unwrap();
+        let signature = crate::helpers::endorse(primary.gateway.account().private_key(), batch_id, &mut rng).1;
         let signed_proposals = SignedProposals([(peer_address, (1, batch_id, signature))].into_iter().collect());
         ProposalCache::<CurrentNetwork>::new(1, None, signed_proposals, Default::default())
             .store(&primary.node_data_dir)
@@ -3304,7 +3323,7 @@ mod tests {
         // The signing task records its signature, then releases the lock.
         let peer_address = accounts[1].1.address();
         let batch_id = Field::rand(&mut rng);
-        let signature = primary.gateway.account().sign(&[batch_id], &mut rng).unwrap();
+        let signature = crate::helpers::endorse(primary.gateway.account().private_key(), batch_id, &mut rng).1;
         assert!(primary.cache_signed_proposal(peer_address, 1, batch_id, signature));
         drop(cache_guard);
         shut_down.await.unwrap();
@@ -3348,7 +3367,7 @@ mod tests {
 
         // Cache a signature in memory only, as a concurrent handler does before it persists.
         let batch_id = proposal.batch_id();
-        let signature = primary.gateway.account().sign(&[batch_id], &mut rng).unwrap();
+        let signature = crate::helpers::endorse(primary.gateway.account().private_key(), batch_id, &mut rng).1;
         assert!(primary.cache_signed_proposal(peer_account.1.address(), 1, batch_id, signature));
         assert!(!primary.node_data_dir.current_proposal_cache_path().exists());
 
@@ -3816,28 +3835,28 @@ mod tests {
 
         // The first proposal seen for a validator is cached.
         let id_2 = Field::rand(&mut rng);
-        let sig_2 = account.sign(&[id_2], &mut rng).unwrap();
-        assert!(primary.cache_signed_proposal(author, 2, id_2, sig_2));
-        assert_eq!(primary.signed_proposals.read().get(&author).copied().unwrap(), (2, id_2, sig_2));
+        let sig_2 = crate::helpers::endorse(account.private_key(), id_2, &mut rng).1;
+        assert!(primary.cache_signed_proposal(author, 2, id_2, sig_2.clone()));
+        assert_eq!(primary.signed_proposals.read().get(&author).cloned().unwrap(), (2, id_2, sig_2));
 
         // A newer round advances the cache.
         let id_3 = Field::rand(&mut rng);
-        let sig_3 = account.sign(&[id_3], &mut rng).unwrap();
-        assert!(primary.cache_signed_proposal(author, 3, id_3, sig_3));
-        assert_eq!(primary.signed_proposals.read().get(&author).copied().unwrap(), (3, id_3, sig_3));
+        let sig_3 = crate::helpers::endorse(account.private_key(), id_3, &mut rng).1;
+        assert!(primary.cache_signed_proposal(author, 3, id_3, sig_3.clone()));
+        assert_eq!(primary.signed_proposals.read().get(&author).cloned().unwrap(), (3, id_3, sig_3.clone()));
 
         // A conflicting batch for the cached round is refused, and leaves the cache intact.
         let conflicting_id = Field::rand(&mut rng);
-        let conflicting_sig = account.sign(&[conflicting_id], &mut rng).unwrap();
+        let conflicting_sig = crate::helpers::endorse(account.private_key(), conflicting_id, &mut rng).1;
         assert!(!primary.cache_signed_proposal(author, 3, conflicting_id, conflicting_sig));
-        assert_eq!(primary.signed_proposals.read().get(&author).copied().unwrap(), (3, id_3, sig_3));
+        assert_eq!(primary.signed_proposals.read().get(&author).cloned().unwrap(), (3, id_3, sig_3.clone()));
 
         // The regression: a handler for an older round must not downgrade the cache.
         let stale_id = Field::rand(&mut rng);
-        let stale_sig = account.sign(&[stale_id], &mut rng).unwrap();
+        let stale_sig = crate::helpers::endorse(account.private_key(), stale_id, &mut rng).1;
         assert!(!primary.cache_signed_proposal(author, 2, stale_id, stale_sig));
         assert_eq!(
-            primary.signed_proposals.read().get(&author).copied().unwrap(),
+            primary.signed_proposals.read().get(&author).cloned().unwrap(),
             (3, id_3, sig_3),
             "a handler for an older round downgraded the signed-proposal cache"
         );
@@ -3845,9 +3864,9 @@ mod tests {
         // Entries for other validators are independent.
         let other_author = accounts[2].1.address();
         let other_id = Field::rand(&mut rng);
-        let other_sig = account.sign(&[other_id], &mut rng).unwrap();
+        let other_sig = crate::helpers::endorse(account.private_key(), other_id, &mut rng).1;
         assert!(primary.cache_signed_proposal(other_author, 1, other_id, other_sig));
-        assert_eq!(primary.signed_proposals.read().get(&author).copied().unwrap().0, 3);
+        assert_eq!(primary.signed_proposals.read().get(&author).cloned().unwrap().0, 3);
     }
 
     #[test_log::test(tokio::test)]
@@ -4191,7 +4210,7 @@ mod tests {
 
         // Have the primary process only one signature, mimicking a lack of quorum.
         let (socket_addr, signature) = signatures.first().unwrap();
-        primary.process_batch_signature_from_peer(*socket_addr, *signature).await.unwrap();
+        primary.process_batch_signature_from_peer(*socket_addr, signature.clone()).await.unwrap();
 
         // Check the certificate was not created and stored by the primary.
         assert!(!primary.storage.contains_certificate_in_round_from(round, primary.gateway.account().address()));
@@ -4229,7 +4248,7 @@ mod tests {
 
         // Have the primary process only one signature, mimicking a lack of quorum.
         let (socket_addr, signature) = signatures.first().unwrap();
-        primary.process_batch_signature_from_peer(*socket_addr, *signature).await.unwrap();
+        primary.process_batch_signature_from_peer(*socket_addr, signature.clone()).await.unwrap();
 
         // Check the certificate was not created and stored by the primary.
         assert!(!primary.storage.contains_certificate_in_round_from(round, primary.gateway.account().address()));
@@ -4267,8 +4286,8 @@ mod tests {
         // Send a late signature for the batch being certified.
         let (socket_addr, account) =
             accounts.iter().find(|(_, a)| a.address() != primary.gateway.account().address()).unwrap();
-        let signature = account.sign(&[batch_id], &mut rng).unwrap();
-        let batch_signature = BatchSignature::new(batch_id, signature);
+        let signature = crate::helpers::endorse(account.private_key(), batch_id, &mut rng).1;
+        let batch_signature = BatchSignature::new(batch_id, account.address(), signature);
 
         // The signature should be accepted without error (silently dropped).
         assert!(primary.process_batch_signature_from_peer(*socket_addr, batch_signature).await.is_ok());
@@ -4315,8 +4334,8 @@ mod tests {
         // Send a signature for batch B (a genuinely unknown ID).
         let (socket_addr, account) =
             accounts.iter().find(|(_, a)| a.address() != primary.gateway.account().address()).unwrap();
-        let signature = account.sign(&[batch_id_b], &mut rng).unwrap();
-        let batch_signature = BatchSignature::new(batch_id_b, signature);
+        let signature = crate::helpers::endorse(account.private_key(), batch_id_b, &mut rng).1;
+        let batch_signature = BatchSignature::new(batch_id_b, account.address(), signature);
 
         // The signature is for a genuinely unknown ID — should be rejected with an error.
         assert!(primary.process_batch_signature_from_peer(*socket_addr, batch_signature).await.is_err());
@@ -4367,8 +4386,8 @@ mod tests {
         // Send a late signature for the already-certified old batch.
         let (socket_addr, account) =
             accounts.iter().find(|(_, a)| a.address() != primary.gateway.account().address()).unwrap();
-        let signature = account.sign(&[old_batch_id], &mut rng).unwrap();
-        let batch_signature = BatchSignature::new(old_batch_id, signature);
+        let signature = crate::helpers::endorse(account.private_key(), old_batch_id, &mut rng).1;
+        let batch_signature = BatchSignature::new(old_batch_id, account.address(), signature);
 
         // Should be silently accepted (already certified path).
         assert!(primary.process_batch_signature_from_peer(*socket_addr, batch_signature).await.is_ok());
@@ -4400,7 +4419,7 @@ mod tests {
         for (peer_ip, peer_account) in
             accounts.iter().filter(|(_, account)| account.address() != primary.gateway.account().address())
         {
-            let signature = peer_account.sign(&[batch_id], &mut rng).unwrap();
+            let signature = crate::helpers::endorse(peer_account.private_key(), batch_id, &mut rng).1;
             let (result, new_state) = primary.add_signature_to_batch(state, *peer_ip, batch_id, signature);
             state = new_state;
             if let Some(proposal) = result.unwrap() {
@@ -4613,7 +4632,7 @@ mod tests {
 
         let peer_ip = accounts[1].0;
         let batch_id = Field::rand(&mut rng);
-        let signature = accounts[1].1.sign(&[batch_id], &mut rng).unwrap();
+        let signature = crate::helpers::endorse(accounts[1].1.private_key(), batch_id, &mut rng).1;
 
         let (result, new_state) =
             primary.add_signature_to_batch(ProposedBatchState::None, peer_ip, batch_id, signature);
@@ -4630,7 +4649,7 @@ mod tests {
 
         let peer_ip = accounts[1].0;
         let batch_id = Field::rand(&mut rng);
-        let signature = accounts[1].1.sign(&[batch_id], &mut rng).unwrap();
+        let signature = crate::helpers::endorse(accounts[1].1.private_key(), batch_id, &mut rng).1;
 
         let (result, new_state) =
             primary.add_signature_to_batch(ProposedBatchState::Certified(batch_id), peer_ip, batch_id, signature);
@@ -4648,7 +4667,7 @@ mod tests {
         let peer_ip = accounts[1].0;
         let certified_id = Field::rand(&mut rng);
         let other_id = Field::rand(&mut rng);
-        let signature = accounts[1].1.sign(&[other_id], &mut rng).unwrap();
+        let signature = crate::helpers::endorse(accounts[1].1.private_key(), other_id, &mut rng).1;
 
         let (result, new_state) =
             primary.add_signature_to_batch(ProposedBatchState::Certified(certified_id), peer_ip, other_id, signature);
@@ -4685,7 +4704,7 @@ mod tests {
         primary.storage.insert_certificate(certificate, transmissions, Default::default()).unwrap();
 
         let peer_ip = accounts[1].0;
-        let signature = accounts[1].1.sign(&[stored_batch_id], &mut rng).unwrap();
+        let signature = crate::helpers::endorse(accounts[1].1.private_key(), stored_batch_id, &mut rng).1;
 
         let (result, new_state) = primary.add_signature_to_batch(
             ProposedBatchState::Certifying(Box::new(proposal)),
@@ -4719,7 +4738,7 @@ mod tests {
 
         let peer_ip = accounts[1].0;
         let unknown_id = Field::rand(&mut rng);
-        let signature = accounts[1].1.sign(&[unknown_id], &mut rng).unwrap();
+        let signature = crate::helpers::endorse(accounts[1].1.private_key(), unknown_id, &mut rng).1;
 
         let (result, new_state) = primary.add_signature_to_batch(
             ProposedBatchState::Certifying(Box::new(proposal)),
@@ -4752,7 +4771,7 @@ mod tests {
 
         // Only one peer signs — not enough for quorum.
         let peer_ip = accounts[1].0;
-        let signature = accounts[1].1.sign(&[batch_id], &mut rng).unwrap();
+        let signature = crate::helpers::endorse(accounts[1].1.private_key(), batch_id, &mut rng).1;
 
         let (result, new_state) = primary.add_signature_to_batch(
             ProposedBatchState::Certifying(Box::new(proposal)),
@@ -4791,7 +4810,7 @@ mod tests {
         let mut final_result = None;
 
         for (peer_ip, peer_account) in &peers {
-            let signature = peer_account.sign(&[batch_id], &mut rng).unwrap();
+            let signature = crate::helpers::endorse(peer_account.private_key(), batch_id, &mut rng).1;
             let (result, new_state) = primary.add_signature_to_batch(state, *peer_ip, batch_id, signature);
             state = new_state;
             if result.as_ref().unwrap().is_some() {
@@ -4954,7 +4973,8 @@ mod tests {
                 .iter()
                 .skip(1)
                 .map(|(peer_ip, account)| {
-                    (*peer_ip, BatchSignature::new(batch_id, account.sign(&[batch_id], &mut rng).unwrap()))
+                    let signature = crate::helpers::endorse(account.private_key(), batch_id, &mut rng).1;
+                    (*peer_ip, BatchSignature::new(batch_id, account.address(), signature))
                 })
                 .collect();
 
@@ -5062,8 +5082,9 @@ mod tests {
                         .iter()
                         .skip(1)
                         .map(|(peer_ip, account)| {
-                            let signature = account.sign(&[batch_id], &mut rand::rng()).unwrap();
-                            (*peer_ip, BatchSignature::new(batch_id, signature))
+                            let signature =
+                                crate::helpers::endorse(account.private_key(), batch_id, &mut rand::rng()).1;
+                            (*peer_ip, BatchSignature::new(batch_id, account.address(), signature))
                         })
                         .collect();
 

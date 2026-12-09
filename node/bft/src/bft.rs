@@ -1657,10 +1657,10 @@ mod tests {
                         rng,
                     )
                     .unwrap();
-                    let mut signatures = IndexSet::with_capacity(4);
+                    let mut signatures = indexmap::IndexMap::with_capacity(4);
                     for (j, private_key_2) in private_keys.iter().enumerate() {
                         if i != j {
-                            signatures.insert(private_key_2.sign(&[batch_header.batch_id()], rng).unwrap());
+                            signatures.extend([crate::helpers::endorse(private_key_2, batch_header.batch_id(), rng)]);
                         }
                     }
                     let certificate =
@@ -1877,10 +1877,10 @@ mod tests {
                         rng,
                     )
                     .unwrap();
-                    let mut signatures = IndexSet::with_capacity(4);
+                    let mut signatures = indexmap::IndexMap::with_capacity(4);
                     for (j, private_key_2) in private_keys.iter().enumerate() {
                         if i != j {
-                            signatures.insert(private_key_2.sign(&[batch_header.batch_id()], rng).unwrap());
+                            signatures.extend([crate::helpers::endorse(private_key_2, batch_header.batch_id(), rng)]);
                         }
                     }
                     let certificate =

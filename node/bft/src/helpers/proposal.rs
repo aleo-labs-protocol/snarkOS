@@ -14,19 +14,22 @@
 // limitations under the License.
 
 use snarkvm::{
-    console::{
-        account::{Address, Signature},
-        network::Network,
-        types::Field,
-    },
+    console::{account::Address, network::Network, types::Field},
     ledger::{
         committee::Committee,
-        narwhal::{BatchCertificate, BatchHeader, Transmission, TransmissionID},
+        narwhal::{
+            BatchCertificate,
+            BatchHeader,
+            Transmission,
+            TransmissionID,
+            ValidatorKeyRegistry,
+            ValidatorSignature,
+        },
     },
     prelude::{FromBytes, IoResult, Itertools, Read, Result, ToBytes, Write, bail, ensure, error},
 };
 
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexMap;
 use std::collections::HashSet;
 
 /// A pending proposal by a validator.
@@ -45,22 +48,22 @@ pub struct Proposal<N: Network> {
     batch_header: BatchHeader<N>,
     /// The proposed transmissions.
     transmissions: IndexMap<TransmissionID<N>, Transmission<N>>,
-    /// The set of endorsing signatures accumulated so far from other validators
+    /// The endorsing signatures accumulated so far from other validators, by signer, one per signer
     /// (excludes the signature of the proposal author, which is in the `batch_header` component).
-    signatures: IndexSet<Signature<N>>,
+    signatures: IndexMap<Address<N>, ValidatorSignature>,
     /// The addresses of the author and of the `signatures`.
     /// Only [`Proposal::from_parts`] and [`Proposal::add_signature`] write `signatures` and `signers`.
     signers: HashSet<Address<N>>,
 }
 
 impl<N: Network> Proposal<N> {
-    /// Returns a proposal with the signers derived from the author's signature and the given signatures.
+    /// Returns a proposal whose signers are the author and the signers of the given signatures.
     fn from_parts(
         batch_header: BatchHeader<N>,
         transmissions: IndexMap<TransmissionID<N>, Transmission<N>>,
-        signatures: IndexSet<Signature<N>>,
+        signatures: IndexMap<Address<N>, ValidatorSignature>,
     ) -> Self {
-        let signers = signatures.iter().chain(Some(batch_header.signature())).map(Signature::to_address).collect();
+        let signers = signatures.keys().copied().chain(Some(batch_header.author())).collect();
         Self { batch_header, transmissions, signatures, signers }
     }
 
@@ -158,25 +161,26 @@ impl<N: Network> Proposal<N> {
     pub fn add_signature(
         &mut self,
         signer: Address<N>,
-        signature: Signature<N>,
+        signature: ValidatorSignature,
         committee: &Committee<N>,
     ) -> Result<bool> {
         // Ensure the signer is in the committee.
         if !committee.is_committee_member(signer) {
             bail!("Signature from a non-committee member - '{signer}'")
         }
-        // Ensure the signer is new.
+        // Ensure the signer is new. Signing is randomized, so a signer's second signature can differ
+        // from its first, and only the first one counts.
         if self.signers.contains(&signer) {
             return Ok(false);
         }
         // Verify the signature. If the signature is not valid, return an error.
-        // Note: This check ensures the peer's address matches the address of the signature.
-        if !signature.verify(&signer, &[self.batch_id()]) {
-            bail!("Signature verification failed")
+        // Note: This check ensures the signature is by the key registered for the signer's address.
+        if let Err(error) = ValidatorKeyRegistry::<N>::global().verify_batch_id(&signer, self.batch_id(), &signature) {
+            bail!("Signature verification failed: {error}")
         }
 
         // Insert the new signature and its signer, and return success.
-        self.signatures.insert(signature);
+        self.signatures.insert(signer, signature);
         self.signers.insert(signer);
         Ok(true)
     }
@@ -208,8 +212,9 @@ impl<N: Network> ToBytes for Proposal<N> {
         }
         // Write the number of signatures.
         u32::try_from(self.signatures.len()).map_err(error)?.write_le(&mut writer)?;
-        // Write the signatures.
-        for signature in &self.signatures {
+        // Write each signer and its signature.
+        for (signer, signature) in &self.signatures {
+            signer.write_le(&mut writer)?;
             signature.write_le(&mut writer)?;
         }
         Ok(())
@@ -239,10 +244,14 @@ impl<N: Network> FromBytes for Proposal<N> {
         if num_signatures as usize > Committee::<N>::max_committee_size() as usize {
             return Err(error("Invalid number of signatures in the proposal"));
         }
-        // Read the signatures.
-        let mut signatures = IndexSet::default();
+        // Read the signers and their signatures.
+        let registry = ValidatorKeyRegistry::<N>::global();
+        let mut signatures = IndexMap::with_capacity(num_signatures as usize);
         for _ in 0..num_signatures {
-            signatures.insert(FromBytes::read_le(&mut reader)?);
+            let signer = registry.read_address(&mut reader, false)?;
+            if signatures.insert(signer, FromBytes::read_le(&mut reader)?).is_some() {
+                return Err(error(format!("Duplicate signer '{signer}' in the proposal")));
+            }
         }
 
         // Ensure the transmission IDs match in the batch header and transmissions.
@@ -273,6 +282,15 @@ pub(crate) mod tests {
 
     const ITERATIONS: usize = 10;
 
+    /// Signs `batch_id` with the validator signing key that `private_key` derives.
+    fn sign(
+        private_key: &PrivateKey<CurrentNetwork>,
+        batch_id: Field<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> ValidatorSignature {
+        snarkvm::ledger::narwhal::batch_certificate::test_helpers::endorse(private_key, batch_id, rng).1
+    }
+
     pub(crate) fn sample_proposal(rng: &mut TestRng) -> Proposal<CurrentNetwork> {
         let certificate = snarkvm::ledger::narwhal::batch_certificate::test_helpers::sample_batch_certificate(rng);
         let (_, transmissions) = sample_transmissions(&certificate, rng);
@@ -281,7 +299,7 @@ pub(crate) mod tests {
             certificate.transmission_ids().iter().map(|id| (*id, transmissions.get(id).unwrap().0.clone())).collect();
 
         let batch_header = certificate.batch_header().clone();
-        let signatures = certificate.signatures().copied().collect();
+        let signatures = certificate.signatures().map(|(signer, signature)| (*signer, signature.clone())).collect();
 
         Proposal::from_parts(batch_header, transmissions, signatures)
     }
@@ -301,9 +319,9 @@ pub(crate) mod tests {
         (committee, private_keys, proposal)
     }
 
-    /// Derives the signers from the author's signature and the endorsing signatures.
+    /// Derives the signers from the author and the endorsing signatures.
     fn derive_signers(proposal: &Proposal<CurrentNetwork>) -> HashSet<Address<CurrentNetwork>> {
-        proposal.signatures.iter().chain(Some(proposal.batch_header.signature())).map(Signature::to_address).collect()
+        proposal.signatures.keys().copied().chain(Some(proposal.batch_header.author())).collect()
     }
 
     /// Checks `signers`, `nonsigners` and `is_quorum_threshold_reached` against the derived signers.
@@ -342,7 +360,7 @@ pub(crate) mod tests {
 
         let (committee, private_keys, mut proposal) = sample_empty_proposal(4, rng);
         for private_key in &private_keys[1..3] {
-            let signature = private_key.sign(&[proposal.batch_id()], rng).unwrap();
+            let signature = sign(private_key, proposal.batch_id(), rng);
             assert!(proposal.add_signature(Address::try_from(private_key).unwrap(), signature, &committee).unwrap());
         }
 
@@ -350,7 +368,8 @@ pub(crate) mod tests {
         let mut expected_bytes = proposal.batch_header.to_bytes_le().unwrap();
         expected_bytes.extend(0u32.to_le_bytes());
         expected_bytes.extend(2u32.to_le_bytes());
-        for signature in &proposal.signatures {
+        for (signer, signature) in &proposal.signatures {
+            expected_bytes.extend(signer.to_bytes_le().unwrap());
             expected_bytes.extend(signature.to_bytes_le().unwrap());
         }
         assert_eq!(proposal.to_bytes_le().unwrap(), expected_bytes);
@@ -370,23 +389,25 @@ pub(crate) mod tests {
         check_signers(&proposal, &committee);
 
         // The author is already a signer.
-        let signature = private_keys[0].sign(&[proposal.batch_id()], rng).unwrap();
+        let signature = sign(&private_keys[0], proposal.batch_id(), rng);
         assert!(!proposal.add_signature(author, signature, &committee).unwrap());
         assert!(proposal.signatures.is_empty());
         check_signers(&proposal, &committee);
 
         for private_key in &private_keys[1..] {
             let signer = Address::try_from(private_key).unwrap();
-            let signature = private_key.sign(&[proposal.batch_id()], rng).unwrap();
-            assert!(proposal.add_signature(signer, signature, &committee).unwrap());
-            assert!(proposal.signatures.contains(&signature));
+            let signature = sign(private_key, proposal.batch_id(), rng);
+            assert!(proposal.add_signature(signer, signature.clone(), &committee).unwrap());
+            assert_eq!(proposal.signatures.get(&signer), Some(&signature));
             check_signers(&proposal, &committee);
 
             // A second signature by the same signer is not added, whether it is the same signature or a new one.
             let num_signatures = proposal.signatures.len();
-            assert!(!proposal.add_signature(signer, signature, &committee).unwrap());
-            let other_signature = private_key.sign(&[proposal.batch_id()], rng).unwrap();
+            assert!(!proposal.add_signature(signer, signature.clone(), &committee).unwrap());
+            let other_signature = sign(private_key, proposal.batch_id(), rng);
+            assert_ne!(other_signature, signature);
             assert!(!proposal.add_signature(signer, other_signature, &committee).unwrap());
+            assert_eq!(proposal.signatures.get(&signer), Some(&signature));
             assert_eq!(proposal.signatures.len(), num_signatures);
             check_signers(&proposal, &committee);
 
@@ -397,6 +418,23 @@ pub(crate) mod tests {
         }
         assert!(proposal.nonsigners(&committee).is_empty());
         assert!(proposal.is_quorum_threshold_reached(&committee));
+    }
+
+    #[test]
+    fn test_read_rejects_a_repeated_signer() {
+        let rng = &mut TestRng::default();
+
+        let (committee, private_keys, mut proposal) = sample_empty_proposal(4, rng);
+        let signer = Address::try_from(&private_keys[1]).unwrap();
+        assert!(proposal.add_signature(signer, sign(&private_keys[1], proposal.batch_id(), rng), &committee).unwrap());
+
+        // Append a second, different signature by the same signer, and bump the count.
+        let mut bytes = proposal.to_bytes_le().unwrap();
+        let count_at = bytes.len() - 4 - signer.to_bytes_le().unwrap().len() - ValidatorSignature::size_in_bytes();
+        bytes[count_at..count_at + 4].copy_from_slice(&2u32.to_le_bytes());
+        bytes.extend(signer.to_bytes_le().unwrap());
+        bytes.extend(sign(&private_keys[1], proposal.batch_id(), rng).to_bytes_le().unwrap());
+        assert!(Proposal::<CurrentNetwork>::read_le(&bytes[..]).is_err());
     }
 
     #[test]
@@ -411,19 +449,19 @@ pub(crate) mod tests {
         // A signature by a non-member.
         let outsider_key = PrivateKey::new(rng).unwrap();
         let outsider = Address::try_from(&outsider_key).unwrap();
-        let signature = outsider_key.sign(&[batch_id], rng).unwrap();
+        let signature = sign(&outsider_key, batch_id, rng);
         assert!(proposal.add_signature(outsider, signature, &committee).is_err());
 
         // A signature over another message.
-        let signature = private_keys[1].sign(&[batch_id + Field::from_u8(1)], rng).unwrap();
+        let signature = sign(&private_keys[1], batch_id + Field::from_u8(1), rng);
         assert!(proposal.add_signature(signer, signature, &committee).is_err());
 
         // A signature by a member other than the claimed signer.
-        let signature = private_keys[1].sign(&[batch_id], rng).unwrap();
+        let signature = sign(&private_keys[1], batch_id, rng);
         assert!(proposal.add_signature(other, signature, &committee).is_err());
 
         // A signature by a non-member, claimed for a member.
-        let signature = outsider_key.sign(&[batch_id], rng).unwrap();
+        let signature = sign(&outsider_key, batch_id, rng);
         assert!(proposal.add_signature(signer, signature, &committee).is_err());
 
         // None of the rejected signatures changes the proposal.
@@ -433,7 +471,7 @@ pub(crate) mod tests {
 
         // The rejected signers can still sign.
         for private_key in &private_keys[1..3] {
-            let signature = private_key.sign(&[batch_id], rng).unwrap();
+            let signature = sign(private_key, batch_id, rng);
             assert!(proposal.add_signature(Address::try_from(private_key).unwrap(), signature, &committee).unwrap());
             check_signers(&proposal, &committee);
         }

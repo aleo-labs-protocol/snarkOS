@@ -74,7 +74,15 @@ use snarkvm::{
     console::prelude::{FromBytes, Network, Read, ToBytes, Write, error, io_error},
     ledger::{
         block::Block,
-        narwhal::{BatchCertificate, BatchHeader, Data, Transmission, TransmissionID},
+        narwhal::{
+            BatchCertificate,
+            BatchHeader,
+            Data,
+            Transmission,
+            TransmissionID,
+            ValidatorKeyRegistry,
+            ValidatorSignature,
+        },
     },
     prelude::{Address, Field, Signature},
 };

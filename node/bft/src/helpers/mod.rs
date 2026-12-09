@@ -69,3 +69,7 @@ pub fn fmt_id(id: impl ToString) -> String {
     }
     formatted_id
 }
+
+/// Returns the address of `private_key` and its signature on a batch ID, for tests.
+#[cfg(test)]
+pub(crate) use snarkvm::ledger::narwhal::batch_certificate::test_helpers::endorse;

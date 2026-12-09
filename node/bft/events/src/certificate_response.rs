@@ -68,15 +68,15 @@ pub mod prop_tests {
     };
     use snarkvm::{
         console::{
-            account::Signature,
+            account::Address,
             prelude::{FromBytes, ToBytes},
         },
-        ledger::narwhal::{BatchCertificate, BatchHeader},
+        ledger::narwhal::{BatchCertificate, BatchHeader, ValidatorSignature},
         prelude::TestRng,
     };
 
     use bytes::{Buf, BufMut, BytesMut};
-    use indexmap::IndexSet;
+    use indexmap::IndexMap;
     use proptest::{
         collection::vec,
         prelude::{BoxedStrategy, Just, Strategy, any},
@@ -128,13 +128,18 @@ pub mod prop_tests {
         validator_set: &ValidatorSet,
         batch_header: &BatchHeader<CurrentNetwork>,
         rng: &mut TestRng,
-    ) -> IndexSet<Signature<CurrentNetwork>> {
-        let mut signatures = IndexSet::with_capacity(validator_set.0.len());
-        for validator in validator_set.0.iter() {
-            let private_key = validator.private_key;
-            signatures.insert(private_key.sign(&[batch_header.batch_id()], rng).unwrap());
-        }
-        signatures
+    ) -> IndexMap<Address<CurrentNetwork>, ValidatorSignature> {
+        validator_set
+            .0
+            .iter()
+            .map(|validator| {
+                snarkvm::ledger::narwhal::batch_certificate::test_helpers::endorse(
+                    &validator.private_key,
+                    batch_header.batch_id(),
+                    rng,
+                )
+            })
+            .collect()
     }
 
     pub fn any_certificate_response() -> BoxedStrategy<CertificateResponse<CurrentNetwork>> {

@@ -741,7 +741,7 @@ impl<N: Network> Storage<N> {
 
         // Ensure that the signers of the certificate reach the quorum threshold.
         // Note that certificate.signers() only returns the endorsing signers, not the author.
-        let mut signers: HashSet<Address<N>> = certificate.signers().iter().copied().collect();
+        let mut signers: HashSet<Address<N>> = certificate.signers().copied().collect();
         signers.insert(certificate_author);
         ensure!(
             committee_lookback.is_quorum_threshold_reached(&signers),
@@ -849,7 +849,7 @@ impl<N: Network> Storage<N> {
         signers.insert(certificate.author());
 
         // Iterate over the signers.
-        for signer in certificate.signers().iter().copied() {
+        for signer in certificate.signers().copied() {
             // Ensure the signer is in the committee.
             if !committee_lookback.is_committee_member(signer) {
                 return Err(anyhow!("Signer {signer} is not in the committee for round {round} {gc_log}").into());
@@ -1411,7 +1411,8 @@ pub(crate) mod tests {
             rng,
         )
         .unwrap();
-        let signatures = signers.iter().map(|signer| signer.sign(&[batch_header.batch_id()], rng).unwrap()).collect();
+        let signatures =
+            signers.iter().map(|signer| crate::helpers::endorse(signer, batch_header.batch_id(), rng)).collect();
         BatchCertificate::from(batch_header, signatures).unwrap()
     }
 
@@ -1717,7 +1718,7 @@ pub(crate) mod tests {
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| *index != author_index)
-                .map(|(_, private_key)| private_key.sign(&[batch_header.batch_id()], rng).unwrap())
+                .map(|(_, private_key)| crate::helpers::endorse(private_key, batch_header.batch_id(), rng))
                 .collect();
             BatchCertificate::from(batch_header, signatures).unwrap()
         };
@@ -2554,7 +2555,8 @@ pub(crate) mod tests {
             rng,
         )
         .unwrap();
-        let signatures = [private_keys[1].sign(&[batch_header.batch_id()], rng).unwrap()].into_iter().collect();
+        let signatures =
+            [crate::helpers::endorse(&private_keys[1], batch_header.batch_id(), rng)].into_iter().collect();
         let certificate = BatchCertificate::from(batch_header, signatures).unwrap();
 
         // Start its insertion before the first removal, and note the first removal that it precedes.
@@ -2927,10 +2929,10 @@ pub mod prop_tests {
     use snarkos_node_bft_storage_service::BFTMemoryService;
     use snarkvm::{
         ledger::{
-            narwhal::{BatchHeader, Data},
+            narwhal::{BatchHeader, Data, ValidatorSignature},
             puzzle::SolutionID,
         },
-        prelude::{Signature, Uniform},
+        prelude::Uniform,
     };
 
     use ::bytes::Bytes;
@@ -3065,11 +3067,11 @@ pub mod prop_tests {
         validator_set: &ValidatorSet,
         batch_header: &BatchHeader<CurrentNetwork>,
         rng: &mut R,
-    ) -> IndexSet<Signature<CurrentNetwork>> {
-        let mut signatures = IndexSet::with_capacity(validator_set.0.len());
+    ) -> indexmap::IndexMap<Address<CurrentNetwork>, ValidatorSignature> {
+        let mut signatures = indexmap::IndexMap::with_capacity(validator_set.0.len());
         for validator in validator_set.0.iter() {
             let private_key = validator.private_key;
-            signatures.insert(private_key.sign(&[batch_header.batch_id()], rng).unwrap());
+            signatures.extend([crate::helpers::endorse(&private_key, batch_header.batch_id(), rng)]);
         }
         signatures
     }

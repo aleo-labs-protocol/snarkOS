@@ -15,25 +15,26 @@
 
 use snarkos_node_sync::locators::NUM_RECENT_BLOCKS;
 use snarkvm::{
-    console::{
-        account::{Address, Signature},
-        network::Network,
-        types::Field,
-    },
+    console::{account::Address, network::Network, types::Field},
+    ledger::narwhal::{ValidatorKeyRegistry, ValidatorSignature},
     prelude::{FromBytes, IoResult, Read, ToBytes, Write, error},
 };
 
 use std::{collections::HashMap, ops::Deref};
 
 /// The recently-signed batch proposals.
-/// A map of `address` to (`round`, `batch ID`, `signature`).
+/// A map of the batch author's `address` to (`round`, `batch ID`, `signature`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedProposals<N: Network>(pub HashMap<Address<N>, (u64, Field<N>, Signature<N>)>);
+pub struct SignedProposals<N: Network>(pub HashMap<Address<N>, (u64, Field<N>, ValidatorSignature)>);
 
 impl<N: Network> SignedProposals<N> {
-    /// Ensure that every signed proposal is associated with the `expected_signer`.
+    /// Ensure that every signed proposal is signed by `expected_signer`, whose verifying key must be in the
+    /// validator key registry.
     pub fn is_valid(&self, expected_signer: Address<N>) -> bool {
-        self.0.iter().all(|(_, (_, _, signature))| signature.to_address() == expected_signer)
+        let registry = ValidatorKeyRegistry::<N>::global();
+        self.0.iter().all(|(_, (_, batch_id, signature))| {
+            registry.verify_batch_id(&expected_signer, *batch_id, signature).is_ok()
+        })
     }
 }
 
@@ -89,7 +90,7 @@ impl<N: Network> FromBytes for SignedProposals<N> {
 }
 
 impl<N: Network> Deref for SignedProposals<N> {
-    type Target = HashMap<Address<N>, (u64, Field<N>, Signature<N>)>;
+    type Target = HashMap<Address<N>, (u64, Field<N>, ValidatorSignature)>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -128,7 +129,7 @@ pub(crate) mod tests {
             // Add the signed proposal to the map.
             let round = rng.random();
             let batch_id = Field::rand(rng);
-            let signature = signer.sign(&[batch_id], rng).unwrap();
+            let signature = snarkvm::ledger::narwhal::batch_certificate::test_helpers::endorse(signer, batch_id, rng).1;
             signed_proposals.insert(address, (round, batch_id, signature));
         }
 
@@ -158,6 +159,11 @@ pub(crate) mod tests {
             let signed_proposals = sample_signed_proposals(&singer_private_key, rng);
             // Ensure that the signed proposals are valid.
             assert!(signed_proposals.is_valid(singer_address));
+            // They are not valid for another signer, registered or not.
+            let other_private_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+            assert!(!signed_proposals.is_valid(Address::try_from(&other_private_key).unwrap()));
+            snarkvm::ledger::narwhal::ValidatorSigningKey::from_private_key(&other_private_key).unwrap();
+            assert!(!signed_proposals.is_valid(Address::try_from(&other_private_key).unwrap()));
         }
     }
 }

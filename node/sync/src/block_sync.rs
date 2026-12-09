@@ -4137,8 +4137,12 @@ mod tests {
         let batch_header =
             BatchHeader::new(&private_key, 2, 0, Field::from_u32(1), IndexSet::new(), previous_certificate_ids, rng)
                 .unwrap();
-        let signature = PrivateKey::new(rng).unwrap().sign(&[batch_header.batch_id()], rng).unwrap();
-        let certificate = BatchCertificate::from(batch_header, indexset![signature]).unwrap();
+        let endorsement = snarkvm::ledger::narwhal::batch_certificate::test_helpers::endorse(
+            &PrivateKey::new(rng).unwrap(),
+            batch_header.batch_id(),
+            rng,
+        );
+        let certificate = BatchCertificate::from(batch_header, [endorsement].into_iter().collect()).unwrap();
         let subdag = Subdag::from([(2, indexset![certificate])].into()).unwrap();
         sample_block(height, round, Some(subdag), rng)
     }

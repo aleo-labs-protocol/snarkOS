@@ -15,16 +15,18 @@
 
 use super::*;
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// An endorsement of a batch: the signer's address and its signature on the batch ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchSignature<N: Network> {
     pub batch_id: Field<N>,
-    pub signature: Signature<N>,
+    pub signer: Address<N>,
+    pub signature: ValidatorSignature,
 }
 
 impl<N: Network> BatchSignature<N> {
     /// Initializes a new batch signature event.
-    pub fn new(batch_id: Field<N>, signature: Signature<N>) -> Self {
-        Self { batch_id, signature }
+    pub fn new(batch_id: Field<N>, signer: Address<N>, signature: ValidatorSignature) -> Self {
+        Self { batch_id, signer, signature }
     }
 }
 
@@ -39,6 +41,7 @@ impl<N: Network> EventTrait for BatchSignature<N> {
 impl<N: Network> ToBytes for BatchSignature<N> {
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         self.batch_id.write_le(&mut writer)?;
+        self.signer.write_le(&mut writer)?;
         self.signature.write_le(&mut writer)?;
         Ok(())
     }
@@ -47,31 +50,43 @@ impl<N: Network> ToBytes for BatchSignature<N> {
 impl<N: Network> FromBytes for BatchSignature<N> {
     fn read_le<R: Read>(mut reader: R) -> IoResult<Self> {
         let batch_id = Field::read_le(&mut reader)?;
-        let signature = Signature::read_le(&mut reader)?;
+        // The signer's address resolves through the validator key registry, which decodes no curve point.
+        let signer = ValidatorKeyRegistry::<N>::global().read_address(&mut reader, false)?;
+        let signature = ValidatorSignature::read_le(&mut reader)?;
 
-        Ok(Self { batch_id, signature })
+        Ok(Self { batch_id, signer, signature })
     }
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod prop_tests {
     #![cfg_attr(not(test), allow(unused_imports))]
-    use crate::{
-        BatchSignature,
-        certificate_request::prop_tests::any_field,
-        challenge_response::prop_tests::any_signature,
+    use crate::{BatchSignature, certificate_request::prop_tests::any_field};
+    use snarkvm::{
+        console::{
+            account::{Address, PrivateKey},
+            prelude::{FromBytes, ToBytes},
+        },
+        ledger::narwhal::ValidatorSigningKey,
+        utilities::TestRng,
     };
-    use snarkvm::console::prelude::{FromBytes, ToBytes};
 
     use bytes::{Buf, BufMut, BytesMut};
-    use proptest::prelude::{BoxedStrategy, Strategy};
+    use proptest::prelude::{BoxedStrategy, Just, Strategy, any};
     use test_strategy::proptest;
 
     type CurrentNetwork = snarkvm::prelude::MainnetV0;
 
     pub fn any_batch_signature() -> BoxedStrategy<BatchSignature<CurrentNetwork>> {
-        (any_field(), any_signature())
-            .prop_map(|(certificate_id, signature)| BatchSignature::new(certificate_id, signature))
+        (any_field(), any::<u64>())
+            .prop_flat_map(|(batch_id, seed)| {
+                let rng = &mut TestRng::fixed(seed);
+                let private_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+                let signer = Address::try_from(&private_key).unwrap();
+                let signature =
+                    ValidatorSigningKey::from_private_key(&private_key).unwrap().sign_batch_id(batch_id, rng).unwrap();
+                Just(BatchSignature::new(batch_id, signer, signature))
+            })
             .boxed()
     }
 

@@ -145,8 +145,7 @@ impl<N: Network> Default for ScoreSnapshot<N> {
 
 /// The metadata of a certificate that the telemetry tracker keeps track of.
 ///
-/// This is derived on the caller's thread, before the update is enqueued, so that the
-/// (relatively expensive) recovery of the signer addresses can be done in parallel.
+/// This is derived on the caller's thread, before the update is enqueued.
 #[derive(Clone, Debug)]
 pub struct CertificateMetadata<N: Network> {
     /// The round of the certificate.
@@ -163,7 +162,7 @@ impl<N: Network> CertificateMetadata<N> {
     /// Derives the telemetry metadata for the given certificate.
     fn new(certificate: &BatchCertificate<N>) -> Self {
         let author = certificate.author();
-        let signers = [author].into_iter().chain(certificate.signers().iter().copied()).collect::<Vec<_>>();
+        let signers = [author].into_iter().chain(certificate.signers().copied()).collect::<Vec<_>>();
 
         Self { round: certificate.round(), id: certificate.id(), author, signers }
     }
@@ -240,10 +239,8 @@ impl<N: Network> Telemetry<N> {
         // Reserve a queue slot BEFORE deriving the metadata. This ordering is deliberate,
         // and it is the whole point of using `try_reserve` rather than `try_send`.
         //
-        // Deriving the metadata recovers the address of every signer, and each recovery is
-        // a fixed-base scalar multiplication (~39us measured, per signature). A subdag holds
-        // a committee-sized certificate set with a quorum of signatures each, so a single
-        // call is on the order of tens of milliseconds of CPU.
+        // Deriving the metadata copies the address of every signer of every certificate. A
+        // subdag holds a committee-sized certificate set with a quorum of signatures each.
         //
         // `try_send` would take that cost first and only then discover the queue is full,
         // paying in full for a result it immediately discards -- which defeats the purpose,
