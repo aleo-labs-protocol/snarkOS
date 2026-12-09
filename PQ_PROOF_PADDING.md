@@ -204,12 +204,11 @@ Either way, the zip holds `transfer_public` transactions from `pq-load prove` in
 | Padded, 10 TPS, run 2 (profiled) | 16 | 8.4 / 21 s | 1,152 / 1,200 | 192 MB | 689 MiB | 6.16 | 36.6 s | 1.61 | synced |
 | Padded, 10 TPS, **128 MiB frame** | 16 | 10.1 / 43 s | 1,182 / 1,200 | 431 MB | 857 MiB | 5.73 | 35.8 s | 1.46 | **stuck at 35 of 48** |
 | Padded, 10 TPS, **decode `none`, no spin** (profiled) | 11 | 9.8 / 21 s | 925 / 1,200 | 184 MB | 730 MiB | 5.99 | 0 | 1.25 | synced |
-| Padded, 10 TPS, **512 MiB frame, client joins after the load** | 17 | 8.6 / ? | 1,200 / 1,200 | 195 MB | 720 MiB | not kept ³ | not kept ³ | not kept ³ | **stuck at 40 of 48** |
+| Padded, 10 TPS, **512 MiB frame, client joins after the load** | 17 | 8.6 / 20 s | 1,200 / 1,200 | 195 MB | 720 MiB | 5.84 | 36.6 s | 1.60 | **stuck at 40 of 48** |
 | **Spin only**, 10 TPS (no padding) | 74 | 2.07 / 3 s | 1,200 / 1,200 | 0.11 MB | 0.38 MiB | 2.94 | 37.4 s | 1.40 | synced |
 
 ¹ At the end of the drain, 314 transactions (314 MB) were still in validator 0's mempool.
 ² Trivially: the chain had only reached height 37.
-³ Not summarized for this cell; the raw files are kept with the run.
 
 "Blocks in window" counts from the height at load start to the height at the end of the drain. "Copies received" is (router + gateway receipts) / distinct transactions. No submission was refused and none was rejected (`measure` counts rejections).
 
