@@ -62,6 +62,27 @@
 //! else. Turning these type aliases into `pub use` re-exports would make that lint flag every
 //! user of them.
 //!
+//! # Locks, `rayon` and `tokio`
+//!
+//! The rules below apply to every lock of this module. Each module documents the order of its
+//! own locks next to them, for example `certificate_updates` in the storage of the BFT.
+//!
+//! - A thread that waits for `rayon` holds no lock that a `rayon` task can wait for. The `rayon`
+//!   workers that the thread needs can be busy with tasks that wait for the lock, and then no side
+//!   can go on. A wait for `rayon` is a `cfg_*` iterator, `rayon::join`, `rayon::scope` or
+//!   `ThreadPool::install`, and also each call into snarkVM that uses `rayon`, such as the check
+//!   or the advance of a block, or the verification of a proof or a transaction.
+//! - A read lock is enough for that deadlock. The `RwLock` of `parking_lot` is fair: a new reader
+//!   waits behind a queued writer, and that writer can wait for the read lock that the thread
+//!   holds.
+//! - To work in parallel on data under a lock, copy what the work needs, release the lock, and
+//!   then start the parallel work.
+//! - A lock may stay held across `rayon` only when no `rayon` task takes it. A hazard note at the
+//!   lock says so, as on the update lock of the ledger service of the BFT.
+//! - A tokio worker does not wait for `rayon`, and does not wait for a lock that another thread
+//!   holds across `rayon`. The runtime has one worker for each core, so each such wait takes a
+//!   worker from every other task. That work runs in `tokio::task::spawn_blocking`.
+//!
 //! A build with `debug_assertions` and neither cfg, such as the one of `cargo test`, counts the
 //! guards of the [`parking_lot`] locks that each thread holds, and [`assert_no_lock_held`] panics
 //! on a thread that holds one. The `cfg_*` macros of this crate call it before they hand work to
