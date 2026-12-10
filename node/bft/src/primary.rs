@@ -2339,25 +2339,28 @@ impl<N: Network> Primary<N> {
     async fn store_proposal_cache(&self, covers: Option<u64>) -> Result<()> {
         // Hold the lock until the store completes, so that stores stay in order.
         // The guard is owned by the write itself, so it stays held even if this future is dropped.
-        let mut guard = self.proposal_cache_lock.clone().lock_owned().await;
+        let guard = self.proposal_cache_lock.clone().lock_owned().await;
         if covers.is_some_and(|generation| guard.1 >= generation) {
             return Ok(());
         }
         // Read the generation before the snapshot, so the snapshot includes every change it counts.
         let generation = self.proposal_cache_generation.load(Ordering::SeqCst);
-        let proposal = match &*self.proposed_batch.read() {
-            ProposedBatchState::Certifying(p) => Some((**p).clone()),
-            _ => None,
-        };
-        if let Some(proposal) = &proposal {
-            guard.0 = proposal.round();
-        }
-        let signed_proposals = self.signed_proposals.read().clone();
+        let proposed_batch = self.proposed_batch.clone();
+        let signed_proposals = self.signed_proposals.clone();
         let storage = self.storage.clone();
         let node_data_dir = self.node_data_dir.clone();
+        // The snapshot is taken in the blocking task: `get_pending_certificates` waits for `rayon`
+        // workers, which a tokio worker must not do.
         spawn_blocking!({
             let mut guard = guard;
-            // Hazard: this waits for `rayon` workers, which a tokio worker must not do.
+            let proposal = match &*proposed_batch.read() {
+                ProposedBatchState::Certifying(p) => Some((**p).clone()),
+                _ => None,
+            };
+            if let Some(proposal) = &proposal {
+                guard.0 = proposal.round();
+            }
+            let signed_proposals = signed_proposals.read().clone();
             let pending_certificates = storage.get_pending_certificates();
             let proposal_cache = ProposalCache::new(guard.0, proposal, signed_proposals, pending_certificates);
             let result = proposal_cache.store(&node_data_dir);
