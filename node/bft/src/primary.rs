@@ -2353,11 +2353,13 @@ impl<N: Network> Primary<N> {
             guard.0 = proposal.round();
         }
         let signed_proposals = self.signed_proposals.read().clone();
-        let pending_certificates = self.storage.get_pending_certificates();
-        let proposal_cache = ProposalCache::new(guard.0, proposal, signed_proposals, pending_certificates);
+        let storage = self.storage.clone();
         let node_data_dir = self.node_data_dir.clone();
         spawn_blocking!({
             let mut guard = guard;
+            // Hazard: this waits for `rayon` workers, which a tokio worker must not do.
+            let pending_certificates = storage.get_pending_certificates();
+            let proposal_cache = ProposalCache::new(guard.0, proposal, signed_proposals, pending_certificates);
             let result = proposal_cache.store(&node_data_dir);
             if result.is_ok() {
                 guard.1 = generation;
