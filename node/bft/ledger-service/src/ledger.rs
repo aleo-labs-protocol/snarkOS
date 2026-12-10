@@ -30,6 +30,7 @@ use crate::{
 use snarkos_utilities::{DevHotswapConfig, NodeDataDir};
 use snarkos_utilities::{
     Stoppable,
+    cfg_into_iter,
     locks::parking_lot::{Mutex, MutexGuard, RwLock},
 };
 
@@ -55,7 +56,6 @@ use snarkvm::{
         Network,
         Result,
         bail,
-        cfg_into_iter,
         consensus_config_value_by_version,
         transaction_compute_spend_in_microcredits,
     },

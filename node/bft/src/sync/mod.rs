@@ -26,6 +26,8 @@ use crate::{
 use snarkos_node_sync::{BftSyncMode, BlockSync, InsertBlockResponseError, Ping, locators::BlockLocators};
 use snarkos_utilities::{
     CallbackHandle,
+    cfg_into_iter,
+    cfg_iter,
     locks::{parking_lot::Mutex, tokio::Mutex as TMutex},
 };
 
@@ -35,7 +37,7 @@ use snarkvm::{
         types::Field,
     },
     ledger::{CheckBlockError, PendingBlock, authority::Authority, block::Block, narwhal::BatchCertificate},
-    utilities::{cfg_into_iter, cfg_iter, ensure_equals, flatten_error},
+    utilities::{ensure_equals, flatten_error},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};

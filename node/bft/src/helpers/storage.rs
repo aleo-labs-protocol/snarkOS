@@ -18,6 +18,8 @@ use snarkos_node_bft_ledger_service::LedgerService;
 use snarkos_node_bft_storage_service::StorageService;
 use snarkos_utilities::{
     atomic::{AtomicU32, AtomicU64, Ordering},
+    cfg_into_iter,
+    cfg_iter,
     locks::parking_lot::{Mutex, MutexGuard, RwLock},
 };
 use snarkvm::{
@@ -26,7 +28,6 @@ use snarkvm::{
         narwhal::{BatchCertificate, BatchHeader, Transmission, TransmissionID},
     },
     prelude::{Address, Field, Network, Result, anyhow, bail, ensure},
-    utilities::{cfg_into_iter, cfg_iter},
 };
 
 use anyhow::Context;
