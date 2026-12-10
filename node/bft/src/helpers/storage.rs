@@ -1762,7 +1762,7 @@ pub(crate) mod tests {
         // carries neither the transmission nor its ID, so only the ledger and storage know it; any
         // block will do here, hence the sample genesis block.
         let certificate_2 = make_certificate(1, rng);
-        let block = crate::test_helpers::sample_genesis_block(rng);
+        let block = crate::test_helpers::sample_genesis_block();
         storage
             .sync_certificate_with_block(&block, certificate_2.clone(), &Default::default(), false)
             .expect("syncing a certificate referencing a previously-aborted transmission must succeed");
@@ -1789,7 +1789,7 @@ pub(crate) mod tests {
             <CurrentNetwork as Network>::TransmissionChecksum::from(rng.random::<u128>()),
         );
         let (storage, make_certificate) = sample_storage_and_certificates_for_transmission(transmission_id, true, rng);
-        let block = crate::test_helpers::sample_genesis_block(rng);
+        let block = crate::test_helpers::sample_genesis_block();
 
         // The round entry holds the ID of the certificate itself.
         let certificate = make_certificate(0, rng);
@@ -1819,7 +1819,7 @@ pub(crate) mod tests {
             <CurrentNetwork as Network>::TransmissionChecksum::from(rng.random::<u128>()),
         );
         let (storage, make_certificate) = sample_storage_and_certificates_for_transmission(transmission_id, false, rng);
-        let block = crate::test_helpers::sample_genesis_block(rng);
+        let block = crate::test_helpers::sample_genesis_block();
 
         // Storage has the transmission through the first certificate.
         let certificate_1 = make_certificate(0, rng);

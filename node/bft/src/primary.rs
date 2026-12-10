@@ -2456,14 +2456,73 @@ mod tests {
         (accounts, Committee::<CurrentNetwork>::new(1, members).unwrap())
     }
 
-    // Returns a primary and a list of accounts in the configured committee.
+    /// The start of the name of each node data directory of a test. The ID of the process follows it.
+    const NODE_DATA_PREFIX: &str = "snarkos-primary-test-";
+
+    /// The memory file system of the machine.
+    #[cfg(all(shuttle, unix))]
+    const MEMORY_DIR: &str = "/dev/shm";
+
     /// Returns a fresh, existing node data directory, so that proposal cache stores succeed.
+    ///
+    /// Hazard: a store of the proposal cache syncs its file and its directory. On a disk, the
+    /// syncs take most of the time of an execution of a shuttle test. A `--cfg shuttle` build thus
+    /// uses the memory file system, if the machine has one that the test can write to.
+    ///
+    /// Hazard: each user of the machine can write to the parent directory. With a name that another
+    /// user can know, that user can make the directory first, and put a link in the place of the
+    /// proposal cache file. The name thus has a random end, and only the owner can use the directory.
     fn test_node_data_dir() -> NodeDataDir {
-        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("snarkos-primary-test-{}-{id}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        NodeDataDir::new(dir)
+        let prefix = format!("{NODE_DATA_PREFIX}{}-", std::process::id());
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(&prefix);
+        #[cfg(unix)]
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+
+        #[cfg(all(shuttle, unix))]
+        {
+            static REMOVE_OLD: std::sync::Once = std::sync::Once::new();
+            REMOVE_OLD.call_once(remove_node_data_of_ended_processes);
+
+            if let Ok(dir) = builder.tempdir_in(MEMORY_DIR) {
+                return NodeDataDir::new(dir.keep());
+            }
+        }
+
+        NodeDataDir::new(builder.tempdir().unwrap().keep())
+    }
+
+    /// Removes the node data directories that test processes of this user left in the memory file
+    /// system.
+    ///
+    /// Hazard: an execution that fails does not remove its directory, and neither does a process
+    /// that is killed. Nothing else clears the memory file system before the machine restarts.
+    ///
+    /// Hazard: each user of the machine can make a directory with such a name. A removal of the
+    /// directory of another user goes through files that this user did not make.
+    #[cfg(all(shuttle, unix))]
+    fn remove_node_data_of_ended_processes() {
+        use std::os::unix::fs::MetadataExt;
+
+        // Without the list of the processes, each process looks ended.
+        let Ok(user_id) = std::fs::metadata("/proc/self").map(|metadata| metadata.uid()) else { return };
+        let Ok(entries) = std::fs::read_dir(MEMORY_DIR) else { return };
+        for entry in entries.flatten() {
+            // The metadata is that of a link, and not of the directory that the link gives.
+            if !entry.metadata().is_ok_and(|metadata| metadata.is_dir() && metadata.uid() == user_id) {
+                continue;
+            }
+            let name = entry.file_name();
+            let process_id = name.to_str().and_then(|name| name.strip_prefix(NODE_DATA_PREFIX)?.split('-').next());
+            let Some(process_id) = process_id.filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+            else {
+                continue;
+            };
+            if !std::path::Path::new("/proc").join(process_id).exists() {
+                // Another test process can remove the same directory.
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
     }
 
     fn primary_with_committee(
@@ -4859,7 +4918,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         let ledger = runtime.block_on(async {
-            let genesis = sample_genesis_block(rng);
+            let genesis = sample_genesis_block();
             let ledger = Arc::new(CoreLedgerService::new(
                 spawn_blocking!(CurrentLedger::load(genesis, StorageMode::new_test(None))).unwrap(),
                 SimpleStoppable::new(),
@@ -4912,12 +4971,15 @@ mod tests {
     #[cfg(shuttle)]
     mod shuttle_tests {
         use super::*;
-        use crate::helpers::init_primary_channels;
+        use crate::{helpers::init_primary_channels, test_helpers::test_rng};
         use snarkos_utilities::{
             shuttle::future::block_on,
-            shuttle_test::{assert_occurred, check, check_async},
+            shuttle_test::{assert_occurred, check, check_async, input_seed},
             time::{Instant, sleep},
         };
+
+        use rand::SeedableRng;
+        use rand_chacha::ChaChaRng;
         use std::{
             sync::atomic::{AtomicUsize, Ordering},
             time::Duration,
@@ -4931,7 +4993,7 @@ mod tests {
         #[test]
         fn signatures_of_all_peers_arrive_together() {
             let round = 1;
-            let mut rng = TestRng::default();
+            let mut rng = test_rng();
             let (accounts, committee) = sample_committee(&mut rng);
             let author = accounts[0].1.address();
             let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V1).unwrap();
@@ -4983,8 +5045,16 @@ mod tests {
                     assert_eq!(certificates.len(), 1);
                     assert_eq!((certificates[0].author(), certificates[0].batch_id()), (author, batch_id));
                     assert_eq!(*primary.proposed_batch.read(), ProposedBatchState::None);
+                    remove_node_data_dir(&primary);
                 });
             });
+        }
+
+        /// Removes the node data directory of the primary. Hazard: each execution of a test
+        /// makes a primary with a directory of its own.
+        fn remove_node_data_dir(primary: &Primary<CurrentNetwork>) {
+            // The machine can clear its memory file system during a test.
+            let _ = std::fs::remove_dir_all(primary.node_data_dir.path());
         }
 
         /// Returns the certificate of each peer of the primary for round 1, with no transmissions.
@@ -5027,7 +5097,7 @@ mod tests {
             /// millisecond puts the checks after them.
             const TIME_TO_REST: Duration = Duration::from_millis(2 * MAX_BATCH_DELAY.as_millis() as u64 + 1);
 
-            let mut rng = TestRng::default();
+            let mut rng = test_rng();
             let (accounts, committee) = sample_committee(&mut rng);
             let author = accounts[0].1.address();
             let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V1).unwrap();
@@ -5045,6 +5115,8 @@ mod tests {
                 let (accounts, committee, solution) = (accounts.clone(), committee.clone(), solution.clone());
                 let peer_certificates = peer_certificates.clone();
                 let (num_certified, num_expired) = (num_certified_.clone(), num_expired_.clone());
+                // The nonces of the signatures of the peers. A `TestRng` prints a line when it drops.
+                let mut rng = ChaChaRng::seed_from_u64(input_seed());
                 async move {
                     let primary = primary_with_committee(0, &accounts, committee, height);
                     map_account_addresses(&primary, &accounts);
@@ -5062,7 +5134,7 @@ mod tests {
                         .iter()
                         .skip(1)
                         .map(|(peer_ip, account)| {
-                            let signature = account.sign(&[batch_id], &mut rand::rng()).unwrap();
+                            let signature = account.sign(&[batch_id], &mut rng).unwrap();
                             (*peer_ip, BatchSignature::new(batch_id, signature))
                         })
                         .collect();
@@ -5124,6 +5196,7 @@ mod tests {
 
                     // The handlers wait for events for ever. Let the execution end without them.
                     primary.handles.lock().clear();
+                    remove_node_data_dir(&primary);
                 }
             });
 
@@ -5177,7 +5250,7 @@ mod tests {
             static NUM_PROPOSED_FIRST: AtomicUsize = AtomicUsize::new(0);
             static NUM_CERTIFICATES_FIRST: AtomicUsize = AtomicUsize::new(0);
 
-            let mut rng = TestRng::default();
+            let mut rng = test_rng();
             let (accounts, committee) = sample_committee(&mut rng);
             let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V1).unwrap();
             let peer_certificates = sample_peer_certificates(&accounts, &committee, &mut rng);
@@ -5211,6 +5284,7 @@ mod tests {
 
                     // The handlers wait for events for ever. Let the execution end without them.
                     primary.handles.lock().clear();
+                    remove_node_data_dir(&primary);
                 }
             });
 
