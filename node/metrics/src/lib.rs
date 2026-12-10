@@ -22,12 +22,10 @@ pub use names::*;
 // this crate uses as `metrics::`.
 pub use snarkvm::metrics::*;
 
-use rayon::prelude::*;
-
 use snarkos_utilities::locks::parking_lot::Mutex;
 use snarkvm::{
     ledger::puzzle::SolutionID,
-    prelude::{Block, Network, Transaction, cfg_iter},
+    prelude::{Block, Network, Transaction},
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -35,7 +33,7 @@ use std::{
     sync::{
         Arc,
         OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
@@ -180,31 +178,22 @@ impl Drop for MetricsShutdownGuard {
 pub fn update_block_metrics<N: Network>(block: &Block<N>) {
     use snarkvm::ledger::ConfirmedTransaction;
 
-    let accepted_deploy = AtomicUsize::new(0);
-    let accepted_execute = AtomicUsize::new(0);
-    let rejected_deploy = AtomicUsize::new(0);
-    let rejected_execute = AtomicUsize::new(0);
+    // Hazard: the ledger calls this while it holds its update lock, so `rayon` work here would
+    // wait for `rayon` with that lock held.
+    let (mut accepted_deploy, mut accepted_execute, mut rejected_deploy, mut rejected_execute) = (0usize, 0, 0, 0);
+    for transaction in block.transactions().iter() {
+        match transaction {
+            ConfirmedTransaction::AcceptedDeploy(..) => accepted_deploy += 1,
+            ConfirmedTransaction::AcceptedExecute(..) => accepted_execute += 1,
+            ConfirmedTransaction::RejectedDeploy(..) => rejected_deploy += 1,
+            ConfirmedTransaction::RejectedExecute(..) => rejected_execute += 1,
+        }
+    }
 
-    // Add transaction to atomic counter based on enum type match.
-    cfg_iter!(block.transactions()).for_each(|tx| match tx {
-        ConfirmedTransaction::AcceptedDeploy(_, _, _) => {
-            accepted_deploy.fetch_add(1, Ordering::Relaxed);
-        }
-        ConfirmedTransaction::AcceptedExecute(_, _, _) => {
-            accepted_execute.fetch_add(1, Ordering::Relaxed);
-        }
-        ConfirmedTransaction::RejectedDeploy(_, _, _, _) => {
-            rejected_deploy.fetch_add(1, Ordering::Relaxed);
-        }
-        ConfirmedTransaction::RejectedExecute(_, _, _, _) => {
-            rejected_execute.fetch_add(1, Ordering::Relaxed);
-        }
-    });
-
-    increment_gauge(blocks::ACCEPTED_DEPLOY, accepted_deploy.load(Ordering::Relaxed) as f64);
-    increment_gauge(blocks::ACCEPTED_EXECUTE, accepted_execute.load(Ordering::Relaxed) as f64);
-    increment_gauge(blocks::REJECTED_DEPLOY, rejected_deploy.load(Ordering::Relaxed) as f64);
-    increment_gauge(blocks::REJECTED_EXECUTE, rejected_execute.load(Ordering::Relaxed) as f64);
+    increment_gauge(blocks::ACCEPTED_DEPLOY, accepted_deploy as f64);
+    increment_gauge(blocks::ACCEPTED_EXECUTE, accepted_execute as f64);
+    increment_gauge(blocks::REJECTED_DEPLOY, rejected_deploy as f64);
+    increment_gauge(blocks::REJECTED_EXECUTE, rejected_execute as f64);
 
     // Update aborted transactions and solutions.
     increment_gauge(blocks::ABORTED_TRANSACTIONS, block.aborted_transaction_ids().len() as f64);
