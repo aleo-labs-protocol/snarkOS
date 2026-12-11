@@ -247,10 +247,8 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Prover<N, C> {
             header.proof_target()
         );
 
-        // Save the latest epoch hash in the node.
-        self.latest_epoch_hash.write().replace(epoch_hash);
-        // Save the latest block header in the node.
-        self.latest_block_header.write().replace(header);
+        // Save the latest epoch hash and block header in the node.
+        *self.latest_puzzle_state.write() = Some(PuzzleState { epoch_hash, header });
 
         trace!("Received 'PuzzleResponse' from '{peer_ip}' (Block {block_height})");
         true
@@ -263,12 +261,14 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Prover<N, C> {
         serialized: UnconfirmedSolution<N>,
         solution: Solution<N>,
     ) -> bool {
-        // Retrieve the latest epoch hash.
-        let epoch_hash = *self.latest_epoch_hash.read();
-        // Retrieve the latest proof target.
-        let proof_target = self.latest_block_header.read().as_ref().map(|header| header.proof_target());
+        // Retrieve the latest epoch hash, proof target and block height.
+        let latest_state = self
+            .latest_puzzle_state
+            .read()
+            .as_ref()
+            .map(|state| (state.epoch_hash, state.header.proof_target(), state.header.height()));
 
-        if let (Some(epoch_hash), Some(proof_target)) = (epoch_hash, proof_target) {
+        if let Some((epoch_hash, proof_target, height)) = latest_state {
             // Ensure that the solution is valid for the given epoch.
             let puzzle = self.puzzle.clone();
             let is_valid =
@@ -286,9 +286,7 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Prover<N, C> {
                 }
                 // If error occurs after the first 10 blocks of the epoch, log it as a warning, otherwise ignore.
                 Err(error) => {
-                    if let Some(height) = self.latest_block_header.read().as_ref().map(|header| header.height())
-                        && height % N::NUM_BLOCKS_PER_EPOCH > 10
-                    {
+                    if height % N::NUM_BLOCKS_PER_EPOCH > 10 {
                         warn!("Failed to verify the solution - {error}")
                     }
                 }
