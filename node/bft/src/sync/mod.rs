@@ -102,6 +102,10 @@ pub struct Sync<N: Network> {
     /// Blocks need to be processed in order, hence a BTree map.
     ///
     /// Whenever a new block is added to this map, BlockSync::set_sync_height needs to be called.
+    ///
+    /// Hazard: `try_sync_storage_with_block` holds this lock across the check and the advance of
+    /// blocks, which use `rayon` inside snarkVM. That is safe only while no `rayon` task takes
+    /// this lock.
     pending_blocks: Arc<Mutex<VecDeque<PendingBlock<N>>>>,
 }
 

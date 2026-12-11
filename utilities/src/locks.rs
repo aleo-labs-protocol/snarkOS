@@ -78,10 +78,14 @@
 //! - To work in parallel on data under a lock, copy what the work needs, release the lock, and
 //!   then start the parallel work.
 //! - A lock may stay held across `rayon` only when no `rayon` task takes it. A hazard note at the
-//!   lock says so, as on the update lock of the ledger service of the BFT.
+//!   lock says so, as on the update lock of the ledger service of the BFT and on the pending
+//!   blocks of the BFT sync.
 //! - A tokio worker does not wait for `rayon`, and does not wait for a lock that another thread
 //!   holds across `rayon`. The runtime has one worker for each core, so each such wait takes a
-//!   worker from every other task. That work runs in `tokio::task::spawn_blocking`.
+//!   worker from every other task. That work runs in `tokio::task::spawn_blocking`. Hazard: the
+//!   code does not meet this rule yet. Several BFT paths wait for `rayon` on a tokio worker, for
+//!   example the check of an incoming certificate, the transmissions of a peer's proposal, and
+//!   block sync.
 //!
 //! A build with `debug_assertions` and neither cfg, such as the one of `cargo test`, counts the
 //! guards of the [`parking_lot`] locks that each thread holds, and [`assert_no_lock_held`] panics
@@ -99,6 +103,9 @@
 //!   work inside snarkVM, such as in a ledger call, escape it.
 //! - It counts the guards of one thread. A thread that holds a lock while it waits for another
 //!   thread that runs `rayon` escapes it.
+//! - It panics, and a panic fails a test only where the test sees it. A panic in a spawned task
+//!   that nobody awaits is lost, the sync loop logs one and goes on, and `spawn_blocking` and the
+//!   REST handlers turn one into an error.
 //! - A `rayon` worker that holds a guard and waits for `rayon` can run another queued task. A
 //!   check in that task counts the guard of the outer one, and the panic names the inner site.
 
