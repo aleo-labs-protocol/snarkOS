@@ -24,7 +24,7 @@ disallowed-macros = [
   { path = "snarkvm_utilities::cfg_iter", reason = "use snarkos_utilities::cfg_iter, which checks that no lock is held" },
   { path = "snarkvm_utilities::cfg_iter_mut", reason = "use snarkos_utilities::cfg_iter_mut, which checks that no lock is held" },
   { path = "snarkvm_utilities::cfg_into_iter", reason = "use snarkos_utilities::cfg_into_iter, which checks that no lock is held" },
-  { path = "snarkvm_utilities::cfg_sorted_by", reason = "use snarkos_utilities::cfg_sorted_by, which checks that no lock is held" },
+  { path = "snarkvm_utilities::cfg_sorted_by", reason = "add a wrapper to snarkos_utilities that checks that no lock is held, after the arguments are evaluated: the sort runs at once" },
   { path = "snarkvm_utilities::cfg_chunks", reason = "add a wrapper to snarkos_utilities that checks that no lock is held" },
   { path = "snarkvm_utilities::cfg_chunks_mut", reason = "add a wrapper to snarkos_utilities that checks that no lock is held" },
   { path = "snarkvm_utilities::cfg_par_bridge", reason = "add a wrapper to snarkos_utilities that checks that no lock is held" },
@@ -34,4 +34,7 @@ disallowed-macros = [
   { path = "snarkvm_utilities::cfg_find_map", reason = "add a wrapper to snarkos_utilities that checks that no lock is held" },
   { path = "snarkvm_utilities::cfg_sort_unstable_by", reason = "add a wrapper to snarkos_utilities that checks that no lock is held" },
   { path = "snarkvm_utilities::cfg_sort_by_cached_key", reason = "add a wrapper to snarkos_utilities that checks that no lock is held" },
+  { path = "snarkvm_utilities::cfg_reduce", reason = "add a wrapper to snarkos_utilities that checks that no lock is held" },
+  { path = "snarkvm_utilities::cfg_reduce_with", reason = "add a wrapper to snarkos_utilities that checks that no lock is held" },
+  { path = "snarkvm_utilities::cfg_zip_fold", reason = "add a wrapper to snarkos_utilities that checks that no lock is held" },
 ]

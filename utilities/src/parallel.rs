@@ -16,11 +16,16 @@
 //! The `rayon` macros of `snarkvm::utilities`, each behind a call to
 //! [`assert_no_lock_held`](crate::locks::assert_no_lock_held).
 //!
-//! `clippy.toml` disallows snarkVM's macros of these names. A macro expands to `::snarkvm::...`,
-//! so the crate that calls it needs a `snarkvm` dependency with the `utilities` feature.
+//! `clippy.toml` disallows snarkVM's macros of these names, and its other `rayon` macros, which
+//! have no wrapper yet. A macro expands to `::snarkvm::...`, so the crate that calls it needs a
+//! `snarkvm` dependency with the `utilities` feature.
 //!
-//! Hazard: the check runs where the iterator is made. An iterator made before a lock is taken
-//! and consumed while the lock is held escapes it.
+//! Hazards:
+//! - The check runs where the iterator is made. An iterator made before a lock is taken and
+//!   consumed while the lock is held escapes it.
+//! - The check runs before the arguments are evaluated. A guard that an argument takes escapes
+//!   it. A wrapper for a macro that runs `rayon` at once, such as `cfg_sorted_by!`, must check
+//!   after its arguments are evaluated.
 
 /// Asserts that the thread holds no lock, then expands to `snarkvm::utilities::cfg_iter!`.
 #[macro_export]
@@ -51,17 +56,6 @@ macro_rules! cfg_into_iter {
         $crate::locks::assert_no_lock_held();
         #[allow(clippy::disallowed_macros)]
         let iter = ::snarkvm::utilities::cfg_into_iter!($($args)*);
-        iter
-    }};
-}
-
-/// Asserts that the thread holds no lock, then expands to `snarkvm::utilities::cfg_sorted_by!`.
-#[macro_export]
-macro_rules! cfg_sorted_by {
-    ($($args:tt)*) => {{
-        $crate::locks::assert_no_lock_held();
-        #[allow(clippy::disallowed_macros)]
-        let iter = ::snarkvm::utilities::cfg_sorted_by!($($args)*);
         iter
     }};
 }

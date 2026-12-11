@@ -97,6 +97,8 @@
 //! Hazards of the check:
 //! - It sees only the `cfg_*` macros of this crate. A direct call of `rayon`, and the `rayon`
 //!   work inside snarkVM, such as in a ledger call, escape it.
+//! - It counts the guards of one thread. A thread that holds a lock while it waits for another
+//!   thread that runs `rayon` escapes it.
 //! - A `rayon` worker that holds a guard and waits for `rayon` can run another queued task. A
 //!   check in that task counts the guard of the outer one, and the panic names the inner site.
 
