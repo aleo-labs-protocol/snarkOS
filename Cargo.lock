@@ -6009,7 +6009,6 @@ version = "5.1.0"
 dependencies = [
  "built",
  "metrics-exporter-prometheus",
- "rayon",
  "shuttle-tokio-impl",
  "snarkos-utilities",
  "snarkvm",
