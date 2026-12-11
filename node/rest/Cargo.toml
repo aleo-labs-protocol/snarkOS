@@ -1,6 +1,6 @@
 [package]
 name = "snarkos-node-rest"
-version = "5.1.0"
+version = "5.1.1"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "A REST API server for a decentralized virtual machine"
 homepage = "https://aleo.org"
