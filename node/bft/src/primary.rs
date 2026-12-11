@@ -64,6 +64,7 @@ use snarkos_node_sync::{BlockSync, DUMMY_SELF_IP, Ping};
 use snarkos_utilities::{
     CallbackHandle,
     NodeDataDir,
+    cfg_iter_mut,
     locks::{
         parking_lot::{Mutex, RwLock},
         tokio::RwLock as TRwLock,

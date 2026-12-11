@@ -45,11 +45,11 @@ use snarkos_node_router::{
     messages::{Message, UnconfirmedTransaction},
 };
 use snarkos_node_sync::BlockSync;
-use snarkos_utilities::locks::parking_lot::Mutex;
+use snarkos_utilities::{cfg_into_iter, locks::parking_lot::Mutex};
 use snarkvm::{
     console::{program::ProgramID, types::Field},
     ledger::narwhal::Data,
-    prelude::{Ledger, Network, VM, cfg_into_iter, store::ConsensusStorage},
+    prelude::{Ledger, Network, VM, store::ConsensusStorage},
 };
 
 use anyhow::{Context, Result, ensure};
