@@ -38,7 +38,7 @@ use snarkvm::{
     utilities::{cfg_into_iter, cfg_iter, ensure_equals, flatten_error},
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -919,9 +919,6 @@ impl<N: Network> Sync<N> {
         );
         pending_blocks.push_back(new_block);
 
-        // Fetch the latest block height.
-        let ledger_block_height = self.ledger.latest_block_height();
-
         // We can only commit a pending block when there are at least two, as a successor with sufficient votes is required.
         let Some(penultimate_index) = pending_blocks.len().checked_sub(1) else {
             return Ok(true);
@@ -966,19 +963,39 @@ impl<N: Network> Sync<N> {
             }
         };
 
+        // Hazard: another update can advance the ledger before this one begins. The height stays
+        // current while this update is held, against each writer that takes the update lock. CDN
+        // sync advances the ledger without it, and runs before this sync starts.
+        let ledger_block_height = self.ledger.latest_block_height();
+        while let Some(pending_block) = pending_blocks.front()
+            && pending_block.height() <= ledger_block_height
+        {
+            let height = pending_block.height();
+            if self.ledger.get_block_hash(height).ok() != Some(pending_block.hash()) {
+                // The pending blocks build on a block that the ledger does not have.
+                warn!("The ledger has another block at height {height}. Removing all pending blocks.");
+                pending_blocks.clear();
+                return Ok(false);
+            }
+            trace!("Removing pending block at height {height} that the ledger has.");
+            pending_blocks.pop_front();
+        }
         let start_height = ledger_block_height + 1;
-        ensure!(commit_height >= start_height, "Invalid commit height");
+        if commit_height < start_height {
+            return Ok(true);
+        }
         let num_blocks = (commit_height - start_height + 1) as usize;
 
         // Create a more detailed log message if we are committing more than one block at a time.
         if num_blocks > 1 {
-            trace!(
-                "Attempting to commit {chain_length} pending block(s) starting at height {start_height}.",
-                chain_length = pending_blocks.len(),
-            );
+            trace!("Attempting to commit {num_blocks} pending block(s) starting at height {start_height}.",);
         }
 
-        for pending_block in pending_blocks.drain(0..num_blocks) {
+        // The pending blocks after a failed one build on it, so a failed check removes them all.
+        for _ in 0..num_blocks {
+            let Some(pending_block) = pending_blocks.pop_front() else {
+                bail!("The pending blocks end before the commit height {commit_height}");
+            };
             let hash = pending_block.hash();
             let height = pending_block.height();
             let storage = self.storage.clone();
@@ -989,11 +1006,12 @@ impl<N: Network> Sync<N> {
                 | Err(CheckBlockError::BlockAlreadyExists { .. })
                 | Err(CheckBlockError::InvalidRound { .. }) => {
                     // If the block was outdated, stop here and request a retry.
-                    // The outdated pending block has already been removed (due to the `drain` call above)
                     debug!("Pending block at height {height} became obsolete. Will retry with updated prefix.");
+                    pending_blocks.clear();
                     return Ok(false);
                 }
                 Err(err) => {
+                    pending_blocks.clear();
                     return Err(err
                         .into_anyhow()
                         .context(format!("Failed to check contents of pending block {hash} at height {height}")));
@@ -1833,6 +1851,88 @@ mod tests {
         // Ensure blocks 1 and 2 were added to the ledger.
         assert!(syncing_ledger.contains_block_height(1));
         assert!(syncing_ledger.contains_block_height(2));
+    }
+
+    /// Another update advances the ledger by the first pending block while the sync waits to begin
+    /// its own update. The sync must still commit the pending blocks after that one.
+    ///
+    /// The order of the two updates comes from a sleep after the sync takes the lock of the pending
+    /// blocks. If the sync does not reach the wait for the update in time, the test passes without
+    /// the race.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_commit_chain_after_another_update_advances_the_ledger() {
+        let rng = &mut TestRng::default();
+        let (genesis, mut blocks) = setup_commit_chain(rng).await;
+        let max_gc_rounds = BatchHeader::<CurrentNetwork>::MAX_GC_ROUNDS as u64;
+
+        let syncing_ledger = Arc::new(CoreLedgerService::new(
+            spawn_blocking!(CurrentLedger::load(genesis, StorageMode::new_test(None))).unwrap(),
+            SimpleStoppable::new(),
+        ));
+        let account = Account::new(rng).unwrap();
+        let syncing_storage =
+            Storage::new(syncing_ledger.clone(), Arc::new(BFTMemoryService::new()), max_gc_rounds).unwrap();
+        let gateway = Gateway::new(
+            account.clone(),
+            syncing_storage.clone(),
+            syncing_ledger.clone(),
+            None,
+            &[],
+            false,
+            NodeDataDir::new_test(None),
+            None,
+        )
+        .unwrap();
+        let block_sync = Arc::new(BlockSync::new(syncing_ledger.clone(), ConnectionMode::Gateway));
+        let sync = Sync::new(gateway, syncing_storage.clone(), syncing_ledger.clone(), block_sync.clone());
+        let syncing_bft = BFT::new(
+            account,
+            syncing_storage,
+            syncing_ledger.clone(),
+            block_sync,
+            None,
+            &[],
+            false,
+            NodeDataDir::new_test(None),
+            None,
+            1,
+        )
+        .unwrap();
+        let callback = Arc::new(syncing_bft);
+        sync.initialize(Some(Arc::downgrade(&callback) as _)).unwrap();
+
+        // Blocks 1 and 2 are pending. Block 3 lets the sync commit both.
+        let last_block = blocks.pop().unwrap();
+        let first_block = blocks[0].clone();
+        for block in blocks {
+            sync.sync_storage_with_block(block, false).await.unwrap();
+        }
+        assert_eq!(syncing_ledger.latest_block_height(), 0);
+
+        // Another update holds the update lock, and adds block 1 once the sync waits for it.
+        let (held_sender, held_receiver) = std::sync::mpsc::channel();
+        let (advance_sender, advance_receiver) = std::sync::mpsc::channel::<()>();
+        let ledger = syncing_ledger.clone();
+        let other_update = std::thread::spawn(move || {
+            let update = ledger.begin_ledger_update().expect("no other update runs");
+            held_sender.send(()).expect("the test waits for this");
+            advance_receiver.recv().expect("the test sends this");
+            update.advance_to_next_block(&first_block).expect("block 1 is the next block");
+        });
+        held_receiver.recv().unwrap();
+
+        let sync_ = sync.clone();
+        let syncing = tokio::spawn(async move { sync_.sync_storage_with_block(last_block, false).await });
+        while sync.pending_blocks.try_lock().is_some() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        advance_sender.send(()).unwrap();
+        other_update.join().unwrap();
+        syncing.await.unwrap().unwrap();
+
+        assert_eq!(syncing_ledger.latest_block_height(), 2);
     }
 
     /// Tests that the ledger builds no block from a subdag that also holds the certificates of the latest block.
