@@ -362,18 +362,27 @@ impl<N: Network> Sync<N> {
     /// Syncs the storage with the ledger at bootup.
     ///
     /// This is called when starting the validator and after finishing a sync without BFT.
+    ///
+    /// It works on a copy of the pending blocks, and does not hold their lock while it waits for
+    /// `rayon`. Two callers hold the async `response_lock` across the call.
+    /// Hazard: the copy stays correct only because nothing adds a pending block meanwhile. The
+    /// callers run before sync starts, or hold `response_lock`, under which all pending blocks are
+    /// added.
     fn sync_storage_with_ledger_at_bootup(&self) -> Result<()> {
-        let mut pending_blocks = self.pending_blocks.lock();
         let latest_ledger_block = self.ledger.latest_block();
 
-        // Remove any obsolete pending blocks.
-        while let Some(block) = pending_blocks.front()
-            && block.height() <= latest_ledger_block.height()
-        {
-            pending_blocks.pop_front();
-        }
+        let pending_blocks: Vec<PendingBlock<N>> = {
+            let mut pending_blocks = self.pending_blocks.lock();
+            // Remove any obsolete pending blocks.
+            while let Some(block) = pending_blocks.front()
+                && block.height() <= latest_ledger_block.height()
+            {
+                pending_blocks.pop_front();
+            }
+            pending_blocks.iter().cloned().collect()
+        };
 
-        let latest_block: &Block<N> = pending_blocks.back().map(|block| block.deref()).unwrap_or(&latest_ledger_block);
+        let latest_block: &Block<N> = pending_blocks.last().map(|block| block.deref()).unwrap_or(&latest_ledger_block);
         let max_height = latest_block.height();
 
         // Determine the maximum number of blocks corresponding to rounds
