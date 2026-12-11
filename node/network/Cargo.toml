@@ -64,10 +64,6 @@ package = "shuttle-tokio-impl"
 version = "0.1.2"
 features = [ "io-util", "net" ]
 
-[dependencies.tokio-util]
-workspace = true
-features = [ "codec" ]
-
 [dev-dependencies.snarkvm]
 workspace = true
 features = [ "test-helpers" ]
