@@ -458,9 +458,11 @@ log "✅ Validator $last_node rejoined at height $rejoin_height without forking.
 # Log checks. The release binary may log the certificate sync race error, and may warn of the
 # upgrade once it is required. Validator 0's release binary leaks one task from its metrics
 # exporter when it stops. The last validator's release binary exits with the upgrade error, and
-# leaves tasks running when it does. This build may log none of these.
+# leaves tasks running when it does. If a subdag commit is in flight when it stops, it logs that
+# the commit failed because the node is shutting down. This build may log none of these.
 release_metrics_leak="There are 1 surplus live tasks"
 surplus_tasks="There are [0-9]+ surplus live tasks"
+stop_commit_error="BFT failed to advance the subdag for round [0-9]+ — Unable to advance to the next block — Node is shutting down\\.$"
 for ((node_index = 0; node_index < last_node; node_index++)); do
   node_log="$log_dir/validator-$node_index.log"
   expected="$RELEASE_CERTIFICATE_SYNC_RACE_ERROR|$stop_warning_prefix"
@@ -471,7 +473,8 @@ for ((node_index = 0; node_index < last_node; node_index++)); do
   fail_on_unexpected_errors "$node_log" "${UPGRADED_AT[node_index]}" "" "Upgraded validator $node_index"
 done
 fail_on_unexpected_errors "$log_dir/validator-$last_node.log" "" \
-  "$RELEASE_CERTIFICATE_SYNC_RACE_ERROR|$stop_warning_prefix|$upgrade_stop|$surplus_tasks" "Validator $last_node on the release"
+  "$RELEASE_CERTIFICATE_SYNC_RACE_ERROR|$stop_warning_prefix|$upgrade_stop|$surplus_tasks|$stop_commit_error" \
+  "Validator $last_node on the release"
 fail_on_unexpected_errors "$upgraded_log" "" "" "Upgraded validator $last_node"
 
 log "🎉 Test passed! Validator $last_node stopped before the activation height without forking, the upgraded validators continued, and it rejoined once upgraded."

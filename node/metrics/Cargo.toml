@@ -25,9 +25,6 @@ version = "0.19"
 default-features = false
 features = [ "http-listener" ]
 
-[dependencies.rayon]
-workspace = true
-
 [dependencies.snarkos-utilities]
 workspace = true
 
