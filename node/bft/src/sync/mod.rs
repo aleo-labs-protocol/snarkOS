@@ -597,6 +597,8 @@ impl<N: Network> Sync<N> {
                 let Some(block) = self.block_sync.peek_next_block(next_height) else {
                     break;
                 };
+                // Warm the verification caches for the blocks queued behind this one while it is processed.
+                self.block_sync.prefetch_queued_blocks(next_height);
                 info!("Trying to sync next block at height {} with the BFT...", block.height());
                 let timer = Instant::now();
                 // Sync the storage with the block.
@@ -642,6 +644,8 @@ impl<N: Network> Sync<N> {
                 let Some(block) = self.block_sync.peek_next_block(next_height) else {
                     break;
                 };
+                // Warm the verification caches for the blocks queued behind this one while it is processed.
+                self.block_sync.prefetch_queued_blocks(next_height);
                 info!("Syncing the ledger to block {}...", block.height());
                 let timer = Instant::now();
 

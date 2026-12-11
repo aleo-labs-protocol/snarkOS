@@ -44,7 +44,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     ops::Range,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
@@ -84,6 +87,15 @@ const BLOCK_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// The maximum number of outstanding block requests.
 /// Once a node hits this limit, it will not issue any new requests until existing requests time out or receive responses.
 const MAX_BLOCK_REQUESTS: usize = 50; // 50 requests
+
+/// The number of queued blocks ahead of the one being checked whose verification caches are warmed
+/// (see [`BlockSync::prefetch_queued_blocks`]).
+///
+/// The sequential path spends tens of milliseconds per block once the proofs are cached, while
+/// computing the proof target of a solution synthesizes the epoch circuit, which takes about a second.
+/// The depth covers that, and stays far below the number of queued blocks a node holds:
+/// [`MAX_BLOCK_REQUESTS`] requests of up to [`DataBlocks::MAXIMUM_NUMBER_OF_BLOCKS`] blocks each.
+const BLOCK_PREFETCH_DEPTH: u32 = 32; // blocks
 
 /// The maximum number of blocks tolerated before the primary is considered behind its peers.
 pub const MAX_BLOCKS_BEHIND: u32 = 1; // blocks
@@ -328,6 +340,10 @@ pub struct BlockSync<N: Network> {
     /// When this node sent each peer its recent block requests, within the interval of the
     /// peers' block request limit.
     sent_block_requests: Mutex<HashMap<SocketAddr, VecDeque<Instant>>>,
+
+    /// The highest height whose block checks were dispatched for prefetching
+    /// (see [`Self::prefetch_queued_blocks`]).
+    prefetched_height: AtomicU32,
 }
 
 impl<N: Network> BlockSync<N> {
@@ -359,6 +375,7 @@ impl<N: Network> BlockSync<N> {
             trusted_peers_only: false,
             stuck_since: Default::default(),
             sent_block_requests: Default::default(),
+            prefetched_height: Default::default(),
         }
     }
 
@@ -928,6 +945,31 @@ impl<N: Network> BlockSync<N> {
         }
     }
 
+    /// Warms the ledger's verification caches for the blocks queued at the heights after `next_height`,
+    /// up to [`BLOCK_PREFETCH_DEPTH`] ahead, on blocking tasks that run while the block at `next_height`
+    /// is checked and written. Each height is dispatched once, and the dispatch stops at the first
+    /// height without a queued block, as blocks are processed in order.
+    ///
+    /// This is a cache warmer (see [`LedgerService::prefetch_block_checks`]). The tasks are not awaited,
+    /// their results are discarded, and the blocks are checked in full when the ledger reaches them.
+    /// A queued block is fixed once its request completes: a response must carry the hash the request
+    /// names, when the peers' locators name one, and every peer asked for the height must send the
+    /// same block. A block that is removed and requested again, after the block before it failed, is
+    /// dispatched again when it arrives (see [`Self::try_advancing_block_synchronization`]); if that
+    /// never happened, a different block at the height would merely miss the caches.
+    pub fn prefetch_queued_blocks(&self, next_height: u32) {
+        let first = self.prefetched_height.load(Ordering::Relaxed).max(next_height).saturating_add(1);
+        let last = next_height.saturating_add(BLOCK_PREFETCH_DEPTH);
+        for height in first..=last {
+            let Some(block) = self.peek_next_block(height) else {
+                break;
+            };
+            let ledger = self.ledger.clone();
+            tokio::task::spawn_blocking(move || ledger.prefetch_block_checks(&block));
+            self.prefetched_height.store(height, Ordering::Relaxed);
+        }
+    }
+
     /// Attempts to advance synchronization by processing completed block responses.
     ///
     /// Returns true, if new blocks were added to the ledger.
@@ -973,6 +1015,9 @@ impl<N: Network> BlockSync<N> {
                 warn!("Block height mismatch: expected {}, found {}", current_height + 1, block.height());
                 break;
             }
+
+            // Warm the verification caches for the blocks queued behind this one while it is checked.
+            self.prefetch_queued_blocks(next_height);
 
             let ledger = self.ledger.clone();
 
@@ -1031,6 +1076,8 @@ impl<N: Network> BlockSync<N> {
                         self.remove_peer(peer_ip);
                         self.remove_block_responses_from(*peer_ip);
                     }
+                    // The blocks that replace the removed ones are prefetched in turn.
+                    self.prefetched_height.fetch_min(current_height, Ordering::Relaxed);
                     self.set_sync_height(current_height);
                     return Err(error);
                 }
@@ -2292,6 +2339,7 @@ mod tests {
             trusted_peers_only: sync.trusted_peers_only,
             stuck_since: Default::default(),
             sent_block_requests: Default::default(),
+            prefetched_height: Default::default(),
         }
     }
 
@@ -4149,11 +4197,7 @@ mod tests {
         ledger: MockLedgerService<CurrentNetwork>,
         blocks: Vec<Block<CurrentNetwork>>,
     ) -> BlockSync<CurrentNetwork> {
-        let sync = BlockSync::<CurrentNetwork>::new(Arc::new(ledger), ConnectionMode::Router);
-        add_peers(&sync, 1, 2, 1_200, 0);
-        insert_requests_to(&sync, sample_peer_ip(1), 1_001..1_001 + blocks.len() as u32);
-        sync.insert_block_responses(sample_peer_ip(1), blocks, None).unwrap();
-        sync
+        sample_sync_with_responses_on(Arc::new(ledger), blocks)
     }
 
     /// Tests that a block that fails the ledger check is removed with the sender and its other
@@ -4240,5 +4284,79 @@ mod tests {
         assert!(sync.requests.read().is_empty());
         assert!(sync.locators.read().contains_key(&sender));
         assert!(sent_by_request_passes(&sync).await.iter().any(|(_, start, _)| *start == 1_002));
+    }
+
+    /// Returns block sync on `ledger`, as [`sample_sync_with_responses`] does, sharing the mock ledger.
+    fn sample_sync_with_responses_on(
+        ledger: Arc<MockLedgerService<CurrentNetwork>>,
+        blocks: Vec<Block<CurrentNetwork>>,
+    ) -> BlockSync<CurrentNetwork> {
+        let sync = BlockSync::<CurrentNetwork>::new(ledger, ConnectionMode::Router);
+        add_peers(&sync, 1, 2, 1_200, 0);
+        insert_requests_to(&sync, sample_peer_ip(1), 1_001..1_001 + blocks.len() as u32);
+        sync.insert_block_responses(sample_peer_ip(1), blocks, None).unwrap();
+        sync
+    }
+
+    /// Returns the heights the mock ledger recorded as prefetched, sorted, once it recorded `expected`
+    /// of them. The prefetch tasks run on blocking tasks that block sync does not await.
+    async fn prefetched_heights(ledger: &MockLedgerService<CurrentNetwork>, expected: usize) -> Vec<u32> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let mut heights = ledger.prefetched_heights();
+                if heights.len() >= expected {
+                    heights.sort_unstable();
+                    return heights;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the prefetch tasks did not run in time")
+    }
+
+    /// Tests that the checks of the queued blocks behind the one being processed are prefetched, each
+    /// once, and that the ledger advances through all of them.
+    #[tokio::test]
+    async fn test_advancing_prefetches_queued_blocks() {
+        let rng = &mut TestRng::default();
+        let blocks: Vec<_> = (1_001..1_004).map(|height| sample_quorum_block(height, 2 * height as u64, rng)).collect();
+        let ledger =
+            Arc::new(sample_ledger_service(1_000).with_valid_block_hashes(blocks.iter().map(|block| block.hash())));
+        let sync = sample_sync_with_responses_on(ledger.clone(), blocks);
+        assert_eq!(sync.prefetched_height.load(Ordering::Relaxed), 0);
+
+        assert!(sync.try_advancing_block_synchronization().await.unwrap());
+        assert_eq!(sync.ledger.latest_block_height(), 1_003);
+        // The first block is checked on the main path, the queued blocks behind it are prefetched.
+        assert_eq!(sync.prefetched_height.load(Ordering::Relaxed), 1_003);
+        assert_eq!(prefetched_heights(&ledger, 2).await, vec![1_002, 1_003]);
+    }
+
+    /// Tests that the blocks that replace the ones removed after a failed check are prefetched in turn.
+    #[tokio::test]
+    async fn test_failed_check_resets_prefetch_watermark() {
+        let rng = &mut TestRng::default();
+        let other = sample_peer_ip(2);
+        // The round of the mock ledger's latest block is 2_000.
+        let bad = vec![sample_quorum_block(1_001, 3_000, rng), sample_quorum_block(1_002, 3_002, rng)];
+        let good = vec![sample_quorum_block(1_001, 2_002, rng), sample_quorum_block(1_002, 2_004, rng)];
+        let ledger =
+            Arc::new(sample_ledger_service(1_000).with_valid_block_hashes(good.iter().map(|block| block.hash())));
+        let sync = sample_sync_with_responses_on(ledger.clone(), bad);
+
+        sync.try_advancing_block_synchronization().await.unwrap_err();
+        assert_eq!(sync.ledger.latest_block_height(), 1_000);
+        // The second bad block was dispatched before the first failed; the failure lowers the watermark.
+        assert_eq!(prefetched_heights(&ledger, 1).await, vec![1_002]);
+        assert_eq!(sync.prefetched_height.load(Ordering::Relaxed), 1_000);
+
+        assert_eq!(sent_by_request_passes(&sync).await.first(), Some(&(other, 1_001, 1_006)));
+        sync.insert_block_responses(other, good, None).unwrap();
+        assert!(sync.try_advancing_block_synchronization().await.unwrap());
+        assert_eq!(sync.ledger.latest_block_height(), 1_002);
+        assert_eq!(sync.prefetched_height.load(Ordering::Relaxed), 1_002);
+        // The replacement at height 1_002 was prefetched in turn.
+        assert_eq!(prefetched_heights(&ledger, 2).await, vec![1_002, 1_002]);
     }
 }
