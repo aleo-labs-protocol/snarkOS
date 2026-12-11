@@ -26,7 +26,7 @@ use snarkvm::{
         narwhal::{BatchCertificate, BatchHeader, Transmission, TransmissionID},
     },
     prelude::{Address, Field, Network, Result, anyhow, bail, ensure},
-    utilities::{cfg_into_iter, cfg_iter, cfg_sorted_by},
+    utilities::{cfg_into_iter, cfg_iter},
 };
 
 use anyhow::Context;
@@ -542,26 +542,23 @@ impl<N: Network> Storage<N> {
 
     /// Returns the certificates that have not yet been included in the ledger.
     /// Note that the order of this set is by round and then insertion.
+    ///
+    /// Hazard: block sync inserts certificates in `rayon` tasks, and each insertion waits for the
+    /// write lock of `rounds`. A `rayon` call made while a lock of storage is held can thus wait
+    /// for ever for a worker that waits for that lock. This holds no lock while it reads the ledger.
     pub(crate) fn get_pending_certificates(&self) -> IndexSet<BatchCertificate<N>> {
-        // Obtain the read locks.
-        let rounds = self.rounds.read();
+        let certificate_ids: Vec<_> = {
+            let rounds = self.rounds.read();
+            let mut sorted_rounds: Vec<_> = rounds.iter().collect();
+            sorted_rounds.sort_unstable_by_key(|(round, _)| **round);
+            sorted_rounds.into_iter().flat_map(|(_, entries)| entries.iter().map(|(id, _)| *id)).collect()
+        };
+        let pending_ids: Vec<_> = cfg_into_iter!(certificate_ids)
+            .filter(|certificate_id| !self.ledger.contains_certificate(certificate_id).unwrap_or(false))
+            .collect();
+        // Garbage collection can remove a certificate after the read of `rounds`.
         let certificates = self.certificates.read();
-
-        // Iterate over the rounds.
-        cfg_sorted_by!(rounds.clone(), |a, _, b, _| a.cmp(b))
-            .flat_map(|(_, certificates_for_round)| {
-                // Iterate over the certificates for the round.
-                cfg_into_iter!(certificates_for_round).filter_map(|(certificate_id, _)| {
-                    // Skip the certificate if it already exists in the ledger.
-                    if self.ledger.contains_certificate(&certificate_id).unwrap_or(false) {
-                        None
-                    } else {
-                        // Add the certificate to the pending certificates.
-                        certificates.get(&certificate_id).cloned()
-                    }
-                })
-            })
-            .collect()
+        pending_ids.into_iter().filter_map(|certificate_id| certificates.get(&certificate_id).cloned()).collect()
     }
 
     /// Checks the given `batch_header` for validity, returning the missing transmissions from storage.
@@ -1559,6 +1556,25 @@ pub(crate) mod tests {
         assert_eq!(storage.get_certificate_for_round_with_author(round, author), None);
         // Ensure the storage is empty.
         assert_storage(&storage, &[], &[], &[], &Default::default());
+    }
+
+    #[test]
+    fn test_get_pending_certificates_orders_by_round_then_insertion() {
+        let rng = &mut TestRng::default();
+
+        let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+        let ledger = Arc::new(MockLedgerService::new(committee));
+        let storage = Storage::<CurrentNetwork>::new(ledger, Arc::new(BFTMemoryService::new()), 10).unwrap();
+
+        use snarkvm::ledger::narwhal::batch_certificate::test_helpers::sample_batch_certificate_for_round;
+        let round_3 = [sample_batch_certificate_for_round(3, rng), sample_batch_certificate_for_round(3, rng)];
+        let round_2 = sample_batch_certificate_for_round(2, rng);
+        for certificate in [&round_3[0], &round_2, &round_3[1]] {
+            storage.testing_only_insert_certificate_testing_only(certificate.clone());
+        }
+
+        let pending: Vec<_> = storage.get_pending_certificates().into_iter().collect();
+        assert_eq!(pending, [round_2, round_3[0].clone(), round_3[1].clone()]);
     }
 
     #[test]
