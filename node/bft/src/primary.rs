@@ -103,7 +103,7 @@ use std::{
     time::Instant,
 };
 use tokio::{sync::Notify, task::JoinHandle};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 /// The state of the primary's batch proposal.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -140,6 +140,16 @@ impl<N: Network> ProposedBatchState<N> {
 
 /// A helper type to keep track of the state of the primary's batch proposal.
 pub type ProposedBatch<N> = RwLock<ProposedBatchState<N>>;
+
+/// The primary's latest own proposal, and the resends of its pending proposal.
+#[derive(Default)]
+struct OwnProposalState {
+    /// Holds the most recent round and timestamp that the primary proposed a batch for.
+    latest_proposal: Option<(u64, i64)>,
+    /// Cancels the resends launched by the latest recheck of the pending proposal when it is
+    /// dropped. Replaced on every recheck, so at most one set of resends is in flight.
+    resend_guard: Option<DropGuard>,
+}
 
 /// This callback trait allows listening to changes in the Primary, such as round advancement.
 /// This is implemented by [`BFT`].
@@ -185,17 +195,13 @@ pub struct Primary<N: Network> {
     #[cfg(feature = "metrics")]
     batch_propose_start: Arc<Mutex<Option<Instant>>>,
 
-    /// Holds the most recent round and timestamp that the primary proposed a batch for.
+    /// The latest proposal and the resends of the pending proposal.
     /// TODO(kaimast): avoiding using an async lock here, so this can be merged with the `proposed_batch`,
     /// to have a unified `primary_state` field.
-    latest_proposal_timestamp: Arc<TRwLock<Option<(u64, i64)>>>,
+    own_proposal: Arc<TRwLock<OwnProposalState>>,
 
     /// The recently-signed batch proposals.
     signed_proposals: Arc<RwLock<SignedProposals<N>>>,
-
-    /// Cancels the resends launched by the latest recheck of the pending proposal.
-    /// Replaced (and the old one cancelled) on every recheck, so at most one set of resends is in flight.
-    resend_token: Arc<Mutex<CancellationToken>>,
 
     /// The batch proposals and batch certificates from peers that could not be validated
     /// because the ledger is behind, pending their next summary in the log.
@@ -276,9 +282,8 @@ impl<N: Network> Primary<N> {
             proposed_batch: Default::default(),
             #[cfg(feature = "metrics")]
             batch_propose_start: Default::default(),
-            latest_proposal_timestamp: Default::default(),
+            own_proposal: Default::default(),
             signed_proposals: Default::default(),
-            resend_token: Default::default(),
             skipped_while_syncing: Default::default(),
             handles: Default::default(),
             shutdown: Default::default(),
@@ -300,7 +305,7 @@ impl<N: Network> Primary<N> {
                     let (latest_certificate_round, proposed_batch, signed_proposals, pending_certificates) =
                         proposal_cache.into();
 
-                    *self.latest_proposal_timestamp.write().await = Some((latest_certificate_round, now()));
+                    self.own_proposal.write().await.latest_proposal = Some((latest_certificate_round, now()));
                     self.proposal_cache_lock.lock().await.0 = latest_certificate_round;
                     *self.proposed_batch.write() = match proposed_batch {
                         Some(p) => ProposedBatchState::Certifying(Box::new(p)),
@@ -504,7 +509,7 @@ impl<N: Network> proposal_task::BatchPropose for Primary<N> {
         // `Primary::propose_batch` records the round of each batch. Hazard: this reads the round
         // after that call released its lock, so it is the round of this batch only as long as
         // nothing else calls `Primary::propose_batch` at the same time.
-        Ok(self.latest_proposal_timestamp.read().await.map(|(round, _)| round))
+        Ok(self.own_proposal.read().await.latest_proposal.map(|(round, _)| round))
     }
 }
 
@@ -522,11 +527,8 @@ impl<N: Network> Primary<N> {
     /// - `Ok(false)` if the batch was not proposed for a benign reason, e.g., the timestamp is too soon after the previous certificate.
     /// - `Err(err)` if an unexpected error occured.
     async fn propose_batch(&self) -> Result<bool> {
-        // Ensure there are not concurrent executions of this function.
-        //
-        // Note, in the current design, this function is only invoked from the batch proposal task, and it is technically
-        // not possible for there to be concurrent invocations of the function, but we keep this lock for now.
-        let mut lock_guard = self.latest_proposal_timestamp.write().await;
+        // The write guard also ensures there are no concurrent executions of this function.
+        let mut lock_guard = self.own_proposal.write().await;
 
         // Check if the proposed batch has expired, and clear it if it has expired.
         if let Err(err) = self
@@ -548,7 +550,7 @@ impl<N: Network> Primary<N> {
         ensure!(round > 0, "Round 0 cannot have transaction batches");
 
         // If the current storage round is below the latest proposal round, then return early.
-        if let Some((latest_round, _)) = &*lock_guard
+        if let Some((latest_round, _)) = &lock_guard.latest_proposal
             && round < *latest_round
         {
             warn!("Cannot propose a batch for round {round} - the latest proposal cache round is {latest_round}");
@@ -593,7 +595,7 @@ impl<N: Network> Primary<N> {
                 // Supersede the previous recheck's resends, now that their replacements are about to be spawned.
                 // Note: this is done after the fallible steps above, so a failure keeps the previous resends alive.
                 let token = round_token.child_token();
-                std::mem::replace(&mut *self.resend_token.lock(), token.clone()).cancel();
+                lock_guard.resend_guard = Some(token.clone().drop_guard());
                 // Iterate through the non-signers.
                 for address in proposal.nonsigners(&committee_lookback) {
                     // Resolve the address to the peer IP.
@@ -638,7 +640,7 @@ impl<N: Network> Primary<N> {
         metrics::gauge(metrics::bft::PROPOSAL_ROUND, round as f64);
 
         // Ensure that the primary does not create a new proposal too quickly.
-        if let Some((_, latest_timestamp)) = &*lock_guard
+        if let Some((_, latest_timestamp)) = &lock_guard.latest_proposal
             && !self.check_own_proposal_timestamp(previous_round, *latest_timestamp, now())?
         {
             return Ok(false);
@@ -662,7 +664,7 @@ impl<N: Network> Primary<N> {
         // good for network reliability and should not be prevented for the already existing proposed_batch.
         // If a certificate already exists for the current round, an attempt should be made to advance the
         // round as early as possible.
-        if let Some((latest_round, _)) = &*lock_guard
+        if let Some((latest_round, _)) = &lock_guard.latest_proposal
             && *latest_round == round
         {
             debug!("Primary is safely skipping a batch proposal - round {round} already proposed");
@@ -914,7 +916,7 @@ impl<N: Network> Primary<N> {
         info!("Proposing a batch with {} transmissions for round {round}...", transmissions.len());
 
         // Update the latest proposed round and timestamp.
-        *lock_guard = Some((round, current_timestamp));
+        lock_guard.latest_proposal = Some((round, current_timestamp));
         // Retrieve the private key.
         let private_key = *self.gateway.account().private_key();
         // Retrieve the committee ID.
@@ -1514,7 +1516,7 @@ impl<N: Network> Primary<N> {
         // Determine if we are currently proposing a round that is relevant.
         // Note: This is important, because while our peers have advanced,
         // they may not be proposing yet, and thus still able to sign our proposed batch.
-        let should_advance = match &*self.latest_proposal_timestamp.read().await {
+        let should_advance = match &self.own_proposal.read().await.latest_proposal {
             // We advance if the proposal round is less than the current round that was just certified.
             Some((latest_round, _)) => *latest_round < certificate_round,
             // If there's no proposal, we consider advancing.
@@ -2344,7 +2346,7 @@ impl<N: Network> Primary<N> {
     /// Stores the current proposal cache to disk, leaving the in-memory state unchanged.
     ///
     /// The latest round is read and updated under `proposal_cache_lock`, so this never awaits
-    /// `latest_proposal_timestamp`, which `propose_batch` holds for writing.
+    /// `own_proposal`, which `propose_batch` holds for writing.
     ///
     /// If `covers` is given and the stored generation already covers it, the change is already
     /// durable and nothing is written.
@@ -3256,9 +3258,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Signing does not wait on `latest_proposal_timestamp`, which `propose_batch` holds for writing.
+    /// Signing does not wait on `own_proposal`, which `propose_batch` holds for writing.
     #[test_log::test(tokio::test)]
-    async fn test_batch_propose_from_peer_does_not_await_proposal_timestamp() {
+    async fn test_batch_propose_from_peer_does_not_await_own_proposal() {
         let mut rng = TestRng::default();
         let (primary, accounts) = primary_without_handlers(&mut rng);
 
@@ -3280,14 +3282,14 @@ mod tests {
         }
         primary.gateway.resolver().write().insert_peer(peer_ip, peer_ip, Some(peer_account.1.address()));
 
-        // Hold the timestamp lock, as `propose_batch` does, while the proposal is signed.
-        let _timestamp_guard = primary.latest_proposal_timestamp.write().await;
+        // Hold the own proposal lock, as `propose_batch` does, while the proposal is signed.
+        let _own_proposal_guard = primary.own_proposal.write().await;
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             primary.process_batch_propose_from_peer(peer_ip, (*proposal.batch_header()).clone().into()),
         )
         .await;
-        assert!(result.expect("signing waited on the proposal timestamp lock").is_ok());
+        assert!(result.expect("signing waited on the own proposal lock").is_ok());
         assert!(primary.signed_proposals.read().get(&peer_account.1.address()).is_some());
     }
 
@@ -3796,12 +3798,12 @@ mod tests {
 
         // The first recheck resends the proposal.
         assert!(!primary.propose_batch().await.unwrap());
-        let first = primary.resend_token.lock().clone();
+        let first = primary.own_proposal.read().await.resend_guard.as_ref().unwrap().token().clone();
         assert!(!first.is_cancelled());
 
         // The second recheck supersedes the first one's resends.
         assert!(!primary.propose_batch().await.unwrap());
-        let second = primary.resend_token.lock().clone();
+        let second = primary.own_proposal.read().await.resend_guard.as_ref().unwrap().token().clone();
         assert!(first.is_cancelled());
         assert!(!second.is_cancelled());
 
@@ -4039,13 +4041,9 @@ mod tests {
         primary.workers()[0].process_unconfirmed_transaction(transaction_id, transaction).await.unwrap();
 
         // Set the proposal lock to a round ahead of the storage.
-        let (old_proposal_round, old_proposal_timestamp) = primary
-            .latest_proposal_timestamp
-            .read()
-            .await
-            .map(|(round, timestamp)| (round, timestamp))
-            .unwrap_or((0, 0));
-        *primary.latest_proposal_timestamp.write().await =
+        let (old_proposal_round, old_proposal_timestamp) =
+            primary.own_proposal.read().await.latest_proposal.unwrap_or((0, 0));
+        primary.own_proposal.write().await.latest_proposal =
             Some((round + 1, old_proposal_timestamp + MIN_BATCH_DELAY.as_secs() as i64));
 
         // Propose a batch and enforce that it fails.
@@ -4053,7 +4051,7 @@ mod tests {
         assert!(primary.proposed_batch.read().is_none());
 
         // Set the proposal lock back to the old round.
-        *primary.latest_proposal_timestamp.write().await = Some((old_proposal_round, old_proposal_timestamp));
+        primary.own_proposal.write().await.latest_proposal = Some((old_proposal_round, old_proposal_timestamp));
 
         // Try to propose a batch again. This time, it should succeed.
         assert!(primary.propose_batch().await.is_ok());
