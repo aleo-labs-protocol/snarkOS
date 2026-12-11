@@ -541,6 +541,7 @@ impl<N: Network> Storage<N> {
     }
 
     /// Returns the certificates that have not yet been included in the ledger.
+    /// If a ledger lookup fails, logs the error and skips that certificate.
     /// Note that the order of this set is by round and then insertion.
     ///
     /// Hazard: block sync inserts certificates in `rayon` tasks, and each insertion waits for the
@@ -554,7 +555,16 @@ impl<N: Network> Storage<N> {
             sorted_rounds.into_iter().flat_map(|(_, entries)| entries.iter().map(|(id, _)| *id)).collect()
         };
         let pending_ids: Vec<_> = cfg_into_iter!(certificate_ids)
-            .filter(|certificate_id| !self.ledger.contains_certificate(certificate_id).unwrap_or(false))
+            .filter(|certificate_id| match self.ledger.contains_certificate(certificate_id) {
+                Ok(committed) => !committed,
+                Err(err) => {
+                    warn!(
+                        "Skipping certificate '{}' in the proposal cache: ledger lookup failed - {err:#}",
+                        fmt_id(certificate_id)
+                    );
+                    false
+                }
+            })
             .collect();
         // Garbage collection can remove a certificate after the read of `rounds`.
         let certificates = self.certificates.read();
@@ -1575,6 +1585,22 @@ pub(crate) mod tests {
 
         let pending: Vec<_> = storage.get_pending_certificates().into_iter().collect();
         assert_eq!(pending, [round_2, round_3[0].clone(), round_3[1].clone()]);
+    }
+
+    #[test]
+    fn test_get_pending_certificates_skips_failed_ledger_lookups() {
+        use snarkvm::ledger::narwhal::batch_certificate::test_helpers::sample_batch_certificate_for_round;
+
+        let rng = &mut TestRng::default();
+        let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+        let unreadable = sample_batch_certificate_for_round(2, rng);
+        let pending = sample_batch_certificate_for_round(3, rng);
+        let ledger = Arc::new(MockLedgerService::new(committee).with_unreadable_certificate_ids([unreadable.id()]));
+        let storage = Storage::<CurrentNetwork>::new(ledger, Arc::new(BFTMemoryService::new()), 10).unwrap();
+        storage.testing_only_insert_certificate_testing_only(unreadable);
+        storage.testing_only_insert_certificate_testing_only(pending.clone());
+
+        assert_eq!(storage.get_pending_certificates(), indexset! { pending });
     }
 
     #[test]
