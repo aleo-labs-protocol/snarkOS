@@ -18,6 +18,8 @@ use snarkos_node_bft_ledger_service::LedgerService;
 use snarkos_node_bft_storage_service::StorageService;
 use snarkos_utilities::{
     atomic::{AtomicU32, AtomicU64, Ordering},
+    cfg_into_iter,
+    cfg_iter,
     locks::parking_lot::{Mutex, MutexGuard, RwLock},
 };
 use snarkvm::{
@@ -26,7 +28,6 @@ use snarkvm::{
         narwhal::{BatchCertificate, BatchHeader, Transmission, TransmissionID},
     },
     prelude::{Address, Field, Network, Result, anyhow, bail, ensure},
-    utilities::{cfg_into_iter, cfg_iter},
 };
 
 use anyhow::Context;
@@ -1575,6 +1576,87 @@ pub(crate) mod tests {
 
         let pending: Vec<_> = storage.get_pending_certificates().into_iter().collect();
         assert_eq!(pending, [round_2, round_3[0].clone(), round_3[1].clone()]);
+    }
+
+    /// The name of [`get_pending_certificates_races_block_sync_on_one_rayon_thread`], which
+    /// [`test_get_pending_certificates_does_not_deadlock_with_block_sync`] runs in a child process.
+    const ONE_RAYON_THREAD_TEST: &str =
+        "helpers::storage::tests::get_pending_certificates_races_block_sync_on_one_rayon_thread";
+
+    /// Runs [`get_pending_certificates_races_block_sync_on_one_rayon_thread`] in a child process
+    /// with one `rayon` thread, and fails if the child does not end in time.
+    ///
+    /// The child process has a global `rayon` pool of its own, so the other tests keep theirs.
+    #[test]
+    fn test_get_pending_certificates_does_not_deadlock_with_block_sync() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([ONE_RAYON_THREAD_TEST, "--exact", "--ignored", "--test-threads=1"])
+            .env("RAYON_NUM_THREADS", "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                let mut output = String::new();
+                std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut output).unwrap();
+                assert!(status.success(), "the child test failed: {status}\n{output}");
+                assert!(output.contains("1 passed"), "the child test did not run:\n{output}");
+                return;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("`get_pending_certificates` and a certificate insertion deadlocked on one `rayon` thread");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    /// Stores the proposal cache and syncs a block at the same time, as a validator that catches up
+    /// does, with one `rayon` thread.
+    ///
+    /// A thread that is not a `rayon` worker calls `get_pending_certificates` in a loop, like the
+    /// store of the proposal cache. Another one inserts a certificate through a `rayon` iterator,
+    /// like block sync, and removes it again. If `get_pending_certificates` waits for `rayon` while
+    /// it holds a lock of storage, the insertion on the one worker waits for that lock, and neither
+    /// side can go on.
+    #[test]
+    #[ignore = "run by test_get_pending_certificates_does_not_deadlock_with_block_sync"]
+    fn get_pending_certificates_races_block_sync_on_one_rayon_thread() {
+        assert_eq!(rayon::current_num_threads(), 1, "set RAYON_NUM_THREADS=1");
+        let rng = &mut TestRng::default();
+
+        let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+        let ledger = Arc::new(MockLedgerService::new(committee));
+        let storage = Storage::<CurrentNetwork>::new(ledger, Arc::new(BFTMemoryService::new()), 10).unwrap();
+
+        use snarkvm::ledger::narwhal::batch_certificate::test_helpers::sample_batch_certificate_for_round;
+        // With several rounds, the iterator of `get_pending_certificates` splits, so it needs a
+        // `rayon` worker. With one round, `rayon` runs it on the calling thread.
+        for round in 2..=6 {
+            storage.testing_only_insert_certificate_testing_only(sample_batch_certificate_for_round(round, rng));
+        }
+        let certificate = sample_batch_certificate_for_round(7, rng);
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let syncing = {
+            let (storage, stop) = (storage.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    // `join` runs the insertion on the `rayon` worker, as the iterator of block sync
+                    // does with the certificates of a block.
+                    rayon::join(|| storage.testing_only_insert_certificate_testing_only(certificate.clone()), || ());
+                    storage.remove_certificate(certificate.id());
+                }
+            })
+        };
+        for _ in 0..10_000 {
+            storage.get_pending_certificates();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        syncing.join().unwrap();
     }
 
     #[test]

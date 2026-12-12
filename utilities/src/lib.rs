@@ -25,6 +25,8 @@ pub mod atomic;
 
 pub mod locks;
 
+mod parallel;
+
 /// The `shuttle` concurrency testing tool, for the tests of a `--cfg shuttle` build; see [`locks`].
 #[cfg(shuttle)]
 pub use ::shuttle;
