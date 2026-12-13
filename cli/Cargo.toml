@@ -1,6 +1,6 @@
 [package]
 name = "snarkos-cli"
-version = "5.1.0"
+version = "5.1.1"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "Command-line interface for snarkOS"
 homepage = "https://aleo.org"
