@@ -541,7 +541,8 @@ impl<N: Network> Storage<N> {
     }
 
     /// Returns the certificates that have not yet been included in the ledger.
-    /// If a ledger lookup fails, logs the error and skips that certificate.
+    /// If a ledger lookup fails, logs the error and keeps that certificate: a committed certificate in the
+    /// cache costs one warning when the cache loads, while a dropped uncommitted one is lost.
     /// Note that the order of this set is by round and then insertion.
     ///
     /// Hazard: block sync inserts certificates in `rayon` tasks, and each insertion waits for the
@@ -559,10 +560,10 @@ impl<N: Network> Storage<N> {
                 Ok(committed) => !committed,
                 Err(err) => {
                     warn!(
-                        "Skipping certificate '{}' in the proposal cache: ledger lookup failed - {err:#}",
+                        "Keeping certificate '{}' in the proposal cache: ledger lookup failed - {err:#}",
                         fmt_id(certificate_id)
                     );
-                    false
+                    true
                 }
             })
             .collect();
@@ -1588,7 +1589,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_get_pending_certificates_skips_failed_ledger_lookups() {
+    fn test_get_pending_certificates_keeps_failed_ledger_lookups() {
         use snarkvm::ledger::narwhal::batch_certificate::test_helpers::sample_batch_certificate_for_round;
 
         let rng = &mut TestRng::default();
@@ -1597,10 +1598,10 @@ pub(crate) mod tests {
         let pending = sample_batch_certificate_for_round(3, rng);
         let ledger = Arc::new(MockLedgerService::new(committee).with_unreadable_certificate_ids([unreadable.id()]));
         let storage = Storage::<CurrentNetwork>::new(ledger, Arc::new(BFTMemoryService::new()), 10).unwrap();
-        storage.testing_only_insert_certificate_testing_only(unreadable);
+        storage.testing_only_insert_certificate_testing_only(unreadable.clone());
         storage.testing_only_insert_certificate_testing_only(pending.clone());
 
-        assert_eq!(storage.get_pending_certificates(), indexset! { pending });
+        assert_eq!(storage.get_pending_certificates(), indexset! { unreadable, pending });
     }
 
     #[test]
