@@ -68,12 +68,13 @@
 //! caught up: the handle records the highest round affected by a drop, and the
 //! worker publishes the `gc_round` its scores were computed at.
 
+use snarkos_utilities::cfg_iter;
 use snarkvm::{
     ledger::{
         committee::Committee,
         narwhal::{BatchCertificate, BatchHeader, Subdag},
     },
-    prelude::{Address, Field, Network, cfg_iter},
+    prelude::{Address, Field, Network},
 };
 
 use crate::helpers::now;
