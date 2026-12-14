@@ -1002,11 +1002,15 @@ impl<N: Network> Sync<N> {
 
             let block = match ledger_update.check_block_content(pending_block) {
                 Ok(block) => block,
-                Err(CheckBlockError::InvalidHeight { .. })
-                | Err(CheckBlockError::BlockAlreadyExists { .. })
-                | Err(CheckBlockError::InvalidRound { .. }) => {
-                    // If the block was outdated, stop here and request a retry.
-                    debug!("Pending block at height {height} became obsolete. Will retry with updated prefix.");
+                Err(
+                    err @ (CheckBlockError::InvalidHeight { .. }
+                    | CheckBlockError::BlockAlreadyExists { .. }
+                    | CheckBlockError::InvalidRound { .. }),
+                ) => {
+                    // Under the update lock, only `InvalidRound` reaches this arm.
+                    debug!(
+                        "Pending block at height {height} does not follow the ledger: {err}. Removing all pending blocks."
+                    );
                     pending_blocks.clear();
                     return Ok(false);
                 }
