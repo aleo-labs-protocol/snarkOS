@@ -72,6 +72,30 @@ pub trait LedgerUpdateService<N: Network> {
     fn advance_to_next_block(&self, block: &Block<N>) -> Result<()>;
 }
 
+/// How many blocks before the height of `ConsensusVersion::V25`, which retires the prover puzzle,
+/// a node stops taking in solutions: it proposes none, and it ignores the ones its peers send or
+/// advertise. Validators keep signing batch proposals that contain solutions until V25 itself, so
+/// that a proposal made just before this cutoff can still gather a quorum of signatures.
+///
+/// This is the margin at which a build without V25 stops building blocks: `snarkos-node-bft`
+/// asserts that it equals its `REQUIRED_UPGRADE_SAFETY_MARGIN`.
+pub const SOLUTION_CUTOFF_MARGIN: u32 = 100;
+
+/// Returns `true` if a block at `next_height` is at or after the solution cutoff, which is
+/// [`SOLUTION_CUTOFF_MARGIN`] blocks before the given height of `ConsensusVersion::V25`.
+///
+/// An unscheduled V25 (`u32::MAX`) has no solution cutoff. A V25 height below the margin, as on a
+/// test network, puts the cutoff at genesis.
+pub const fn is_at_or_after_solution_cutoff(next_height: u32, v25_height: u32) -> bool {
+    v25_height != u32::MAX && next_height >= v25_height.saturating_sub(SOLUTION_CUTOFF_MARGIN)
+}
+
+/// Returns `true` if the block after the given height is at or after the solution cutoff of the network.
+pub fn is_solution_cutoff_reached_after<N: Network>(latest_height: u32) -> bool {
+    N::CONSENSUS_HEIGHT(ConsensusVersion::V25)
+        .is_ok_and(|v25_height| is_at_or_after_solution_cutoff(latest_height.saturating_add(1), v25_height))
+}
+
 #[async_trait]
 pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     /// Returns the latest round in the ledger.
@@ -79,6 +103,20 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
 
     /// Returns the latest block height in the ledger.
     fn latest_block_height(&self) -> u32;
+
+    /// Returns `true` if the prover puzzle is retired for the next block, which is from `ConsensusVersion::V25`.
+    fn is_puzzle_retired(&self) -> bool {
+        N::CONSENSUS_VERSION(self.latest_block_height().saturating_add(1))
+            .is_ok_and(|version| version >= ConsensusVersion::V25)
+    }
+
+    /// Returns `true` if the next block is at or after the solution cutoff, which is
+    /// [`SOLUTION_CUTOFF_MARGIN`] blocks before `ConsensusVersion::V25`, so it turns `true` that
+    /// many blocks before [`Self::is_puzzle_retired`] does. It is `false` at every height while V25
+    /// is unscheduled.
+    fn is_solution_cutoff_reached(&self) -> bool {
+        is_solution_cutoff_reached_after::<N>(self.latest_block_height())
+    }
 
     /// Returns the latest block in the ledger.
     fn latest_block(&self) -> Block<N>;
@@ -223,4 +261,69 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     ) -> Result<u64>;
 
     fn is_stopped(&self) -> bool;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snarkvm::prelude::MainnetV0;
+
+    #[test]
+    fn the_solution_cutoff_is_the_margin_before_v25() {
+        for v25_height in [SOLUTION_CUTOFF_MARGIN + 1, 1_000, 22_437_000, u32::MAX - 1] {
+            let cutoff_height = v25_height - SOLUTION_CUTOFF_MARGIN;
+            assert!(!is_at_or_after_solution_cutoff(0, v25_height));
+            assert!(!is_at_or_after_solution_cutoff(cutoff_height - 1, v25_height));
+            assert!(is_at_or_after_solution_cutoff(cutoff_height, v25_height));
+            assert!(is_at_or_after_solution_cutoff(cutoff_height + 1, v25_height));
+            // The cutoff is reached wherever the puzzle is retired.
+            assert!(is_at_or_after_solution_cutoff(v25_height - 1, v25_height));
+            assert!(is_at_or_after_solution_cutoff(v25_height, v25_height));
+            assert!(is_at_or_after_solution_cutoff(u32::MAX, v25_height));
+        }
+    }
+
+    #[test]
+    fn the_solution_cutoff_saturates_at_genesis() {
+        // A V25 within the margin of genesis, as on a test network, puts the cutoff at genesis.
+        for v25_height in [0, 1, 28, SOLUTION_CUTOFF_MARGIN - 1, SOLUTION_CUTOFF_MARGIN] {
+            for next_height in [0, 1, v25_height, u32::MAX] {
+                assert!(is_at_or_after_solution_cutoff(next_height, v25_height));
+            }
+        }
+    }
+
+    #[test]
+    fn an_unscheduled_v25_has_no_solution_cutoff() {
+        for next_height in
+            [0, 1, u32::MAX - SOLUTION_CUTOFF_MARGIN - 1, u32::MAX - SOLUTION_CUTOFF_MARGIN, u32::MAX - 1, u32::MAX]
+        {
+            assert!(!is_at_or_after_solution_cutoff(next_height, u32::MAX));
+        }
+    }
+
+    #[test]
+    fn the_solution_cutoff_of_a_network_follows_its_v25_height() {
+        type N = MainnetV0;
+
+        match N::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap() {
+            // While V25 is unscheduled, the cutoff is never reached.
+            u32::MAX => {
+                for latest_height in [0, 1, u32::MAX - SOLUTION_CUTOFF_MARGIN - 1, u32::MAX - 1, u32::MAX] {
+                    assert!(!is_solution_cutoff_reached_after::<N>(latest_height));
+                }
+            }
+            // Once V25 is scheduled, the cutoff is reached when the next block is at the margin before it.
+            v25_height => {
+                let cutoff_height = v25_height.saturating_sub(SOLUTION_CUTOFF_MARGIN);
+                if let Some(latest_height) = cutoff_height.checked_sub(2) {
+                    assert!(!is_solution_cutoff_reached_after::<N>(latest_height));
+                }
+                assert!(is_solution_cutoff_reached_after::<N>(cutoff_height.saturating_sub(1)));
+                assert!(is_solution_cutoff_reached_after::<N>(cutoff_height));
+                assert!(is_solution_cutoff_reached_after::<N>(v25_height));
+                assert!(is_solution_cutoff_reached_after::<N>(u32::MAX));
+            }
+        }
+    }
 }
