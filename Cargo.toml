@@ -47,7 +47,9 @@ members = [
 unexpected_cfgs = { level = "warn", check-cfg = [ 'cfg(locktick)', 'cfg(shuttle)' ] }
 
 [workspace.dependencies.snarkvm]
-path = "../snarkVM-pq-proof-padding"
+#path = "../snarkVM-pq-proof-padding"
+git = "https://github.com/aleo-labs-protocol/snarkVM.git"
+rev = "7c3be73add206d2aba10f8a3378d1886405bc01e" #proto/pq-proof-padding
 #version = "=4.12.0"
 default-features = false
 
