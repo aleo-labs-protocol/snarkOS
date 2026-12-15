@@ -140,7 +140,17 @@ impl<N: Network, C: ConsensusStorage<N>> Heartbeat<N> for Prover<N, C> {
         // Find the sync peers.
         if let Some((sync_peers, _)) = self.sync.find_sync_peers() {
             // Choose the peer with the highest block height.
-            if let Some((peer_ip, _)) = sync_peers.into_iter().max_by_key(|(_, height)| *height) {
+            if let Some((peer_ip, height)) = sync_peers.into_iter().max_by_key(|(_, height)| *height) {
+                // From V25, the prover puzzle is retired, so the prover stops.
+                if N::CONSENSUS_VERSION(height.saturating_add(1)).is_ok_and(|version| version >= ConsensusVersion::V25)
+                {
+                    self.signal_handler.stop_with_error(format!(
+                        "The prover puzzle is retired from {} (block {}), so prover nodes are no longer supported",
+                        ConsensusVersion::V25,
+                        N::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap_or(u32::MAX),
+                    ));
+                    return;
+                }
                 // Request the puzzle from the peer.
                 self.router().send(peer_ip, Message::PuzzleRequest(PuzzleRequest));
             }
