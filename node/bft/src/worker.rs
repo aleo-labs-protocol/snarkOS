@@ -1801,6 +1801,40 @@ mod tests {
         fn test_storage_gc_on_initialization() {
             check_async(ITERATIONS, super::test_storage_gc_on_initialization);
         }
+
+        #[test]
+        fn test_process_transmission_id_from_ping_fetches_solutions_before_the_solution_cutoff() {
+            check_async(
+                ITERATIONS,
+                super::test_process_transmission_id_from_ping_fetches_solutions_before_the_solution_cutoff,
+            );
+        }
+
+        #[test]
+        fn test_process_transmission_id_from_ping_skips_solutions_from_the_solution_cutoff() {
+            check_async(
+                ITERATIONS,
+                super::test_process_transmission_id_from_ping_skips_solutions_from_the_solution_cutoff,
+            );
+        }
+
+        #[test]
+        fn test_process_transmission_from_ping_drops_solutions_from_the_solution_cutoff() {
+            check_async(
+                ITERATIONS,
+                super::test_process_transmission_from_ping_drops_solutions_from_the_solution_cutoff,
+            );
+        }
+
+        #[test]
+        fn test_get_or_fetch_solution_from_the_solution_cutoff() {
+            check_async(ITERATIONS, super::test_get_or_fetch_solution_from_the_solution_cutoff);
+        }
+
+        #[test]
+        fn test_process_solution_from_the_solution_cutoff() {
+            check_async(ITERATIONS, super::test_process_solution_from_the_solution_cutoff);
+        }
     }
 }
 
