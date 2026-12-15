@@ -964,7 +964,7 @@ mod tests {
     }
 
     /// Before the solution cutoff, a solution ID from a worker ping is fetched.
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_transmission_id_from_ping_fetches_solutions_before_the_solution_cutoff() {
         let rng = &mut TestRng::default();
         let worker = worker_at_solution_cutoff(false, rng);
@@ -976,7 +976,7 @@ mod tests {
     }
 
     /// From the solution cutoff, a solution ID from a worker ping is not fetched, while a transaction ID still is.
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_transmission_id_from_ping_skips_solutions_from_the_solution_cutoff() {
         let rng = &mut TestRng::default();
         let worker = worker_at_solution_cutoff(true, rng);
@@ -994,7 +994,7 @@ mod tests {
     /// A solution whose fetch a worker ping began before the solution cutoff is not queued once the
     /// cutoff is reached. The solution of a peer's batch still is, as a validator signs such a
     /// batch until V25 and has to hold its transmissions.
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_transmission_from_ping_drops_solutions_from_the_solution_cutoff() {
         let rng = &mut TestRng::default();
         let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
@@ -1023,7 +1023,7 @@ mod tests {
 
     /// From the solution cutoff, a worker still fetches a solution on request, as it has to for
     /// the solutions of a certified batch.
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_get_or_fetch_solution_from_the_solution_cutoff() {
         let rng = &mut TestRng::default();
         let worker = worker_at_solution_cutoff(true, rng);
@@ -1250,7 +1250,7 @@ mod tests {
     }
 
     /// From the solution cutoff, a solution is not added to the ready queue, but it still resolves a pending request.
-    #[tokio::test]
+    #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_solution_from_the_solution_cutoff() {
         let rng = &mut TestRng::default();
         // Sample a committee.
