@@ -22,7 +22,7 @@ Jobs run in one of two places:
 | Event | Runs |
 |---|---|
 | Pull request into `staging` | `fmt`, `deny`, `shellcheck`, `source-checks`, `machete`, `lint`, `lint-locktick`, `test-shuttle`, `test`, `build-snarkos`, `devnet` |
-| Schedule, on `staging`, every six hours at 47 minutes past | the above, plus `devnet-merge`, `windows`, `each-feature` |
+| Schedule, on `staging`, every six hours at 47 minutes past | the above, plus `devnet-debug`, `devnet-merge`, `windows`, `each-feature` |
 | Pull request into `release/**` | the first row, plus `devnet-merge`, `windows`, `devnet-release` |
 | Push to `release/**`, or manual dispatch | the first row, plus `devnet-merge`, `windows`, `each-feature`, `devnet-release` |
 
@@ -90,6 +90,7 @@ jobs run on every event.
 | `build-snarkos` | `cpu` | all | 60 | release `snarkos` with `dev-network`, as an artifact |
 | `devnet (devnet)` | `cpu` | all | 40 | `test_db_backup.sh`, `test_devnet.sh` |
 | `devnet (simple-node)` | `cpu` | all | 60 | `test_simple_node.sh` |
+| `devnet-debug` | `cpu` | schedule | 180 | debug build with `dev-network`, then `test_restart_majority.sh`, `test_reset_minority.sh` and a scan of all validator logs |
 | `devnet-merge (dev-on-prod-restart)` | `cpu` | merge | 90 | release `snarkos` with `dev-committee-override`, then `test_dev_on_prod_restart.sh` |
 | `devnet-merge (chaotic-minority-reset)` | `cpu` | merge | 45 | `test_reset_minority.sh`, with delays |
 | `devnet-merge (chaotic-majority-restart)` | `cpu` | merge | 45 | `test_restart_majority.sh`, with delays |
@@ -145,6 +146,18 @@ scripts from `.ci` on one box. The `dev-on-prod-restart` entry instead builds
 the node with `--features dev-committee-override`, because `--dev-on-prod`
 needs production network parameters. A box has one runner slot, so the nodes' fixed
 ports never collide with another job's.
+
+On a due upstream schedule, `devnet-debug` has 180 minutes to build and run
+both seven-validator tests. It runs `cargo build --locked --features dev-network`
+once and adds `${CARGO_TARGET_DIR:-target}/debug` to `PATH`. Default features
+include `metrics`. The dev profile enables the lock assertion in
+`utilities/src/locks.rs` without the locktick or shuttle aliases.
+
+Majority restart runs first on an empty ledger. Minority reset cleans each
+validator before starting, so it can reuse the same ports. A worker panic can
+leave the node running, and majority restart checks `ERROR` lines only after
+the last restart. The job therefore scans every validator log in full and
+fails if it finds the lock assertion or cannot read the logs.
 
 Each `test` and devnet job on the fleet gets its own home directory and
 `TMPDIR`, so ledgers and node data from one run never reach the next.
