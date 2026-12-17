@@ -21,13 +21,17 @@ def log_time(line):
 
 
 def read_log(node):
-    """Returns the last stats line, as (time, counters, {map: (put, stored)}), and the proposal cache stores."""
-    stats, stores = None, []
-    for line in open(f"{run}/node-{node}.log", errors="replace"):
+    """Returns the stats lines, each as (time, counters, {map: (put, stored)}), and the proposal cache stores.
+
+    For a validator that the run restarted, reads its log up to the restart: the counters start again after it.
+    """
+    stats, stores = [], []
+    path = f"{run}/node-{node}.before-restart.log"
+    for line in open(path if os.path.exists(path) else f"{run}/node-{node}.log", errors="replace"):
         if "RocksDB writes:" in line:
-            counters = {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", line)}
+            counters = {key: float(value) for key, value in re.findall(r"(\w+)=([\d.]+)", line)}
             maps = {int(i): (int(p), int(s)) for i, p, s in re.findall(r"(\d+):(\d+)/(\d+)", line.split("=")[-1])}
-            stats = (log_time(line), counters, maps)
+            stats.append((log_time(line), counters, maps))
         elif m := re.search(r"Storing the proposal cache \((\d+) bytes\)", line):
             stores.append((log_time(line), int(m[1])))
     return stats, stores
@@ -48,9 +52,9 @@ final = {os.path.basename(path): int(size) for size, path in (line.split() for l
 
 for node in sorted(samples):
     stats, stores = read_log(node)
-    if stats is None:
+    if not stats:
         continue
-    time, counters, maps = stats
+    time, counters, maps = stats[-1]
     io = min(samples[node], key=lambda sample: abs(sample["time"] - time))
     written, cancelled = io["write_bytes"], io["cancelled_write_bytes"]
     cache = sum(size for at, size in stores if at <= io["time"])
@@ -74,17 +78,48 @@ for node in sorted(samples):
     if counters["blob"]:
         print(f"    of flush and compaction, to blob files: {mb(counters['blob'])} MB; "
               f"moved by blob garbage collection: {mb(counters['blob_gc'])} MB")
+    if "bft_write_gib" in counters:
+        # RocksDB gives a column family's flush and total write bytes in GiB, to 3 and 2 decimal places.
+        flush = counters["bft_flush_gib"] * 2**30
+        compaction = counters["bft_write_gib"] * 2**30 - flush
+        print("    by column family, flush and compaction: "
+              f"BFT {flush / tx_bytes:.2f} x and {compaction / tx_bytes:.2f} x; "
+              f"default {(counters['flush'] - flush) / tx_bytes:.2f} x and "
+              f"{(counters['compact_write'] - compaction) / tx_bytes:.2f} x")
+        size = lambda c: c["bft_live_sst"] + c["bft_live_blob"]
+        peak = max(stats, key=lambda entry: size(entry[1]))
+        print(f"  BFT column family: at most {mb(size(peak[1]))} MB, {time - peak[0]:.0f} s before the last stats line; "
+              f"then {mb(counters['bft_live_sst'])} MB of table files and {mb(counters['bft_live_blob'])} MB of blob "
+              f"files, {mb(counters['bft_blob_garbage'])} MB of it known garbage")
+    print(f"  default column family at the last stats line: {mb(counters['live_sst'])} MB of table files and "
+          f"{mb(counters['live_blob'])} MB of blob files")
     ledger = final.get(f"ledger-{node}", 0)
     print(f"  ledger directory after shutdown: {mb(ledger)} MB, {ledger / tx_bytes:.2f} x")
 
-dumps = gzip.open(f"{run}/rocksdb-LOG-0.gz", "rt", errors="replace").read().split("------- DUMPING STATS -------")
-print("\nnode 0, RocksDB's last stats dump: Level Files Size Read(GB) Write(GB) W-Amp Comp(cnt) Wblob(GB)")
-for line in [dump for dump in dumps if "** Compaction Stats" in dump][-1].splitlines():
+log = gzip.open(f"{run}/rocksdb-LOG-0.gz", "rt", errors="replace").read()
+print("\nnode 0, RocksDB's last stats dump, by column family: Level Files Size Read(GB) Write(GB) W-Amp Comp(cnt) Wblob(GB)")
+dumps = [dump for dump in log.split("------- DUMPING STATS -------") if "** Compaction Stats" in dump]
+for line in dumps[-1].splitlines():
     fields = line.split()
-    if re.match(r"\s*(L\d|Sum) ", line):
-        print("  " + " ".join([fields[0], fields[1], fields[2] + fields[3], fields[5], fields[8], fields[12], fields[17], fields[22]]))
-    elif line.startswith(("Cumulative stall", "Blob file count")):
-        print("  " + line)
+    if m := re.match(r"\*\* Compaction Stats \[(\w+)\] \*\*", line):
+        family = m[1]
+    elif re.match(r"\s*(L\d|Sum) ", line):
+        print(f"  {family}: " + " ".join([fields[0], fields[1], fields[2] + fields[3], fields[5], fields[8], fields[12], fields[17], fields[22]]))
+    elif line.startswith("Blob file count"):
+        print(f"  {family}: {line}")
+
+# The files left after shutdown, by the column family that RocksDB's log says created them.
+created = {int(number): (family, kind) for family, kind, number in
+           re.findall(r'"cf_name": "(\w+)", "job": \d+, "event": "(table|blob)_file_creation", "file_number": (\d+)', log)}
+left = collections.Counter()
+for line in open(f"{run}/ledger-files-0.txt") if os.path.exists(f"{run}/ledger-files-0.txt") else []:
+    size, name = line.split()
+    stem, _, extension = name.partition(".")
+    family, kind = created.get(int(stem), ("unknown", extension)) if extension in ("sst", "blob") else ("", "other files")
+    left[f"{family} {kind}".strip()] += int(size)
+if left:
+    print("node 0, ledger directory after shutdown: " +
+          "; ".join(f"{name} {mb(size)} MB, {size / tx_bytes:.2f} x" for name, size in sorted(left.items())))
 
 disk = [sample["disk_sectors_written"] for sample in samples[0]]
 net = sum(rows[-1]["write_bytes"] - rows[-1]["cancelled_write_bytes"] for rows in samples.values())

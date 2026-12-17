@@ -2,8 +2,7 @@
 #
 # Runs one cell of pq-proof-padding-devnet.sh and breaks down what each node wrote to disk.
 # See "Disk writes" in PQ_PROOF_PADDING.md. It takes that script's settings, with DRAIN defaulting to 90 so
-# that compactions settle, and sets PQ_ROCKSDB_STATS_SECS=15 on the nodes. The other storage settings pass through:
-# PQ_ROCKSDB_BLOB_MIN_SIZE, PQ_ROCKSDB_BLOB_GC and PQ_BFT_SPLIT_CERTIFICATE_IDS.
+# that compactions settle, and sets PQ_ROCKSDB_STATS_SECS=15 on the nodes. The other storage settings pass through.
 # RUN_DIR must be on the disk to measure, not on tmpfs. It keeps the samples, the first validator's RocksDB LOG and
 # disk-writes.txt; the ledgers stay until the next run in RUN_DIR.
 
@@ -23,5 +22,6 @@ wait "$sampler"
 
 gzip -c "$(find "$RUN_DIR/ledger-0" -name LOG | head -1)" > "$RUN_DIR/rocksdb-LOG-0.gz"
 du -sb "$RUN_DIR"/ledger-* "$RUN_DIR"/node-*.log > "$RUN_DIR/du-final.txt"
+find "$RUN_DIR/ledger-0" -type f -printf '%s\t%f\n' > "$RUN_DIR/ledger-files-0.txt"
 python3 "$scripts/pq-disk-writes-report.py" "$RUN_DIR" | tee "$RUN_DIR/disk-writes.txt"
 exit "$status"

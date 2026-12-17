@@ -18,9 +18,12 @@
 #   LATE_CLIENT_AFTER  Seconds into the load to start the second client (default DURATION / 2).
 #   DRAIN              Seconds to wait after the load for the last transactions to confirm (default 30).
 #   SYNC_TIMEOUT       Seconds to wait for the second client to reach the tip (default 600).
+#   RESTART_VALIDATOR  A validator to stop and start again on its ledger at the end (default: none). The run
+#                      then reports how long it took to answer REST, to reach the tip and whether it certifies.
 # The nodes inherit PQ_PROOF_PADDING_DECODE, PQ_VERIFY_EXTRA_US_EXECUTION, PQ_VERIFY_EXTRA_US_FEE,
 # PQ_ROUTER_BLOCK_RESPONSE_MAX_MIB, PQ_GATEWAY_MAX_FRAME_MIB, PQ_ROCKSDB_BLOB_MIN_SIZE, PQ_ROCKSDB_BLOB_GC,
-# PQ_ROCKSDB_STATS_SECS and PQ_BFT_SPLIT_CERTIFICATE_IDS.
+# PQ_ROCKSDB_STATS_SECS, PQ_BFT_SPLIT_CERTIFICATE_IDS, PQ_ROCKSDB_BFT_COLUMN_FAMILY, PQ_ROCKSDB_BFT_BLOB_MIN_SIZE
+# and PQ_ROCKSDB_BFT_BLOB_GC.
 
 set -euo pipefail
 
@@ -78,7 +81,7 @@ start_node() {
     --node "0.0.0.0:$(router_port "$index")" --rest "127.0.0.1:$(rest_port "$index")" --rest-rps 100000 --nojwt \
     --metrics --metrics-ip "127.0.0.1:$(metrics_port "$index")" \
     --ledger-storage "ledger-$index" --node-data-storage "data-$index" --logfile "node-$index.log" "$@" \
-    > "stdout-$index.log" 2>&1 &
+    >> "stdout-$index.log" 2>&1 &
   PIDS[$index]=$!
   log "Started node $index ($role) with PID ${PIDS[$index]}"
 }
@@ -102,11 +105,12 @@ client_routers=$(join "127.0.0.1:$(router_port $CLIENT)" "127.0.0.1:$(router_por
 validator_routers=()
 for v in $(seq 0 $((NUM_VALIDATORS - 1))); do validator_routers+=("127.0.0.1:$(router_port "$v")"); done
 
-for v in $(seq 0 $((NUM_VALIDATORS - 1))); do
-  others=()
+start_validator() {
+  local v=$1 others=()
   for w in $(seq 0 $((NUM_VALIDATORS - 1))); do [[ $w != "$v" ]] && others+=("127.0.0.1:$(bft_port "$w")"); done
   start_node "$v" --validator --bft "0.0.0.0:$(bft_port "$v")" --validators "$(join "${others[@]}")" --peers "$client_routers"
-done
+}
+for v in $(seq 0 $((NUM_VALIDATORS - 1))); do start_validator "$v"; done
 start_node $CLIENT --client --peers "$(join "${validator_routers[@]}")"
 
 log "Waiting for height $START_HEIGHT..."
@@ -163,4 +167,27 @@ ticks=$(getconf CLK_TCK)
 seconds=$(echo "$(tail -1 cpu-after.txt) - $(tail -1 cpu-before.txt)" | bc)
 command join <(head -n -1 cpu-before.txt) <(head -n -1 cpu-after.txt) | awk -v t="$ticks" -v d="$seconds" \
   '{printf "node %s: %.1f CPU seconds over %.0f s (%.2f cores)\n", $1, ($3-$2)/t, d, ($3-$2)/t/d}' | tee -a run.log
+
+if [[ -n "${RESTART_VALIDATOR:-}" ]]; then
+  v=$RESTART_VALIDATOR
+  since() { echo "$(date +%s.%N) - $1" | bc | xargs printf '%.1f'; }
+  certified() { curl -sf "http://127.0.0.1:$(metrics_port "$v")/metrics" | awk '$1 == "snarkos_bft_primary_certified_batches" {print $2}'; }
+  cp "node-$v.log" "node-$v.before-restart.log"
+  log "Stopping validator $v at height $(height_of "$v")."
+  mark=$(date +%s.%N)
+  kill -INT "${PIDS[$v]}"
+  wait "${PIDS[$v]}" || true
+  log "Validator $v stopped after $(since "$mark") s; starting it again in 20 s."
+  sleep 20
+  mark=$(date +%s.%N)
+  start_validator "$v"
+  until (( $(height_of "$v") >= 0 )); do sleep 0.2; done
+  log "Validator $v answered REST after $(since "$mark") s, at height $(height_of "$v") of $(height_of 0)."
+  deadline=$(( $(date +%s) + SYNC_TIMEOUT ))
+  until (( $(height_of "$v") >= $(height_of 0) )) || (( $(date +%s) > deadline )); do sleep 1; done
+  log "Validator $v at height $(height_of "$v") of $(height_of 0) after $(since "$mark") s."
+  before=$(certified)
+  sleep 30
+  log "Validator $v certified $(( $(certified) - ${before:-0} )) batches in the next 30 s, and is at height $(height_of "$v") of $(height_of 0)."
+fi
 log "Done."
