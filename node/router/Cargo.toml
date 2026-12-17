@@ -112,6 +112,9 @@ features = [ "codec" ]
 [dependencies.tracing]
 workspace = true
 
+[dev-dependencies.bytes]
+workspace = true
+
 [dev-dependencies.deadline]
 version = "0.2"
 

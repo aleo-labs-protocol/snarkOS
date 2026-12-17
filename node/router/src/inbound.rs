@@ -119,6 +119,19 @@ pub trait Inbound<N: Network>: Reading + Outbound<N> {
         // Update the last seen timestamp of the peer.
         self.router().update_last_seen_for_connected_peer(peer_ip);
 
+        // The prover puzzle is retired from V25, and its messages are dropped from the solution cutoff
+        // before it, from which validators no longer propose solutions. The messages are neither
+        // verified, queued nor relayed. The sender is not penalized, as a peer that lags behind this
+        // node's tip may still send them.
+        if matches!(
+            message,
+            Message::PuzzleRequest(..) | Message::PuzzleResponse(..) | Message::UnconfirmedSolution(..)
+        ) && self.router().ledger().is_solution_cutoff_reached()
+        {
+            trace!("Dropping '{}' from '{peer_ip}' - past the solution cutoff of the prover puzzle", message.name());
+            return Ok(true);
+        }
+
         // This match statement handles the inbound message by deserializing the message,
         // checking that the message is valid, and then calling the appropriate (trait) handler.
         match message {
