@@ -254,6 +254,81 @@ Either way, the zip holds `transfer_public` transactions from `pq-load prove` in
 - On this hardware today's per-byte handling costs roughly 0.4 to 0.6 CPU-seconds per MB per validator, before the checksum fix. At the design load of 50 TPS × 1 MB, that is 20 to 30 cores per validator: a limit before bandwidth, until the checksum is fixed.
 - Re-measure after fixing it. The local devnet cannot speak to links; the AWS runs must.
 
+## Disk writes
+
+A validator writes many times the bytes of the transactions it stores (`notes/25`, and the Gauntlet runs: about 9 at 2 TPS and 26 at 25 TPS, from `iostat`). This section says how to measure which component writes, and what the local runs showed.
+
+### Measuring
+
+Any node of a build with the `metrics` feature, started with `PQ_ROCKSDB_STATS_SECS=15`, logs one line every 15 s, at `INFO`:
+
+```
+RocksDB writes: user=… wal=… flush=… compact_write=… compact_read=… blob=… blob_gc=… live_sst=… live_blob=… maps(put/stored)={0:…/…,31:…/…,32:…/…}
+```
+
+- Every counter is cumulative since the node started, in bytes.
+- `user` is the key and value bytes the node put into RocksDB; `wal`, `flush` and `compact_write` are what RocksDB wrote for them. `blob` is the part of `flush` and `compact_write` that went to blob files.
+- `maps` lists each map that took at least 1 MiB: its number, the bytes put into it, and its approximate size in table files now (blob files are not counted). Map 0 is the BFT layer's stored transmissions, 31 the execution proofs, 32 the fee proofs, and 82 the certificate IDs of `PQ_BFT_SPLIT_CERTIFICATE_IDS`.
+- RocksDB's own `LOG`, in the ledger directory, gets the per-level compaction table at the same period.
+- A validator also logs `Storing the proposal cache (N bytes)` at `DEBUG` for every write of the proposal cache.
+- The same figures are Prometheus counters (see [Metrics](#metrics)), so a Gauntlet run can scrape them or collect the log lines.
+
+Locally, `scripts/pq-disk-writes.sh` runs one cell of the devnet script, samples every node's `/proc/<pid>/io` every 5 s, and prints the breakdown and its difference from `write_bytes`:
+
+```bash
+RUN_DIR=$PWD/runs/disk-5 POOL=pool.jsonl FUNDING=funding.jsonl SNARKOS=$SNARKOS \
+  TPS=5 DURATION=180 EXEC_PROOF_SIZE=500000 FEE_PROOF_SIZE=500000 \
+  PQ_PROOF_PADDING_DECODE=field PQ_VERIFY_EXTRA_US_EXECUTION=20000 PQ_VERIFY_EXTRA_US_FEE=5000 \
+  PQ_ROUTER_BLOCK_RESPONSE_MAX_MIB=512 \
+  scripts/pq-disk-writes.sh
+```
+
+Add `PQ_ROCKSDB_BLOB_MIN_SIZE=4096` or `PQ_BFT_SPLIT_CERTIFICATE_IDS=1` for the other rows below. `RUN_DIR` must be on a real disk.
+
+### Local results (2026-12-16)
+
+**Setup** *(measured)*: the same host and devnet as above (4 validators, a client, a late client; ledgers on one NVMe disk, ext4), 1,001,312-byte transactions for 180 s, then 90 s of drain and the block measurement. Each figure is cumulative from node start to the node's last stats line, the mean of the 4 validators, as a multiple of the transaction bytes in the measured blocks. One run per row, except where a second run is shown.
+
+| Run | TPS | Put into RocksDB | of which BFT transmissions | Write-ahead log | Flush | Compaction | Proposal cache | Written (`write_bytes`) | Reaching the disk ¹ | Block interval, mean / max | Accepted |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
+| Baseline | 2 | 6.65 | 5.64 | 6.65 | 2.13 | 5.16 | 2.00 | 15.96 | 9.39 | 2.08 / 3 s | 360 / 360 |
+| Baseline | 5 | 6.01 | 5.00 | 6.01 | 2.34 | 9.66 | 1.58 | 19.59 | 13.59 | 2.13 / 3 s | 900 / 900 |
+| Baseline | 20 | 3.18 | 2.18 | 3.18 | 2.53 | 11.92 | 1.14 | 18.79 | 15.61 | 6.97 / 22 s | 3,597 / 3,600 |
+| Baseline, second run | 20 | 3.11 | 2.10 | 3.11 | 2.45 | 11.86 | 1.12 | 18.54 | 15.44 | 5.42 / 19 s | 3,586 / 3,600 |
+| Blob files | 5 | 6.16 | 5.16 | 6.16 | 2.28 | 0.03 | 1.52 | 10.01 | 3.90 | 2.12 / 3 s | 900 / 900 |
+| Blob files | 20 | 4.32 | 3.32 | 4.32 | 2.88 | 0.04 | 1.50 | 8.75 | 4.45 | 3.18 / 5 s | 3,600 / 3,600 |
+| Blob files, second run | 20 | 4.42 | 3.42 | 4.42 | 2.90 | 0.04 | 1.45 | 8.82 | 4.42 | 3.06 / 6 s | 3,600 / 3,600 |
+| Separate certificate IDs | 5 | 2.00 | 1.00 | 2.00 | 1.98 | 4.79 | 1.04 | 9.82 | 7.84 | 2.13 / 3 s | 900 / 900 |
+| Separate certificate IDs | 20 | 2.01 | 1.01 | 2.01 | 2.01 | 10.07 | 1.25 | 15.35 | 13.33 | 4.95 / 17 s | 3,573 / 3,600 |
+| Both | 5 | 2.01 | 1.00 | 2.01 | 1.97 | 0.01 | 1.39 | 5.39 | 3.42 | 2.13 / 3 s | 900 / 900 |
+| Both | 20 | 2.00 | 1.00 | 2.00 | 2.00 | 0.03 | 1.55 | 5.59 | 3.59 | 2.97 / 5 s | 3,600 / 3,600 |
+| Both, with blob garbage collection | 20 | 2.00 | 1.00 | 2.00 | 1.99 | 4.54 | 1.45 | 9.99 | 8.00 | 3.00 / 6 s | 3,600 / 3,600 |
+
+¹ `write_bytes` less `cancelled_write_bytes`: what the process dirtied, less what it deleted before the kernel wrote it. The disk's own counter of sectors written exceeded the sum of this over the six nodes by 0.5 to 5% (0.7 to 1.9 GB) in nine runs, and by 7.5% (19 GB) in the first 20 TPS baseline; other work on the host writes to the same disk. The first run of each blob row is left out of that check: a build wrote to the disk during it. "Accepted" counts the blocks up to the end of the drain; whether the rest confirmed later was not checked.
+
+The node log is under 0.01 in every run (`--verbosity 1`). The parts sum to `write_bytes` within 0.1% on every validator.
+
+**What writes** *(measured)*:
+
+1. **A validator puts each transaction into RocksDB 3 to 7 times, not once.** The ledger takes it once (half in the execution map, half in the fee map). The BFT layer's `Transmissions` map takes the rest: its value is the transmission plus the IDs of the certificates that include it, and every certificate that includes a stored transmission reads the value, adds its ID and writes the whole value back. Removing a certificate at garbage collection does the same, until the last one deletes the entry *(from code)*. Several validators put the same transaction in their batches, so a transaction's megabyte is written once for each certificate that includes it, and again for each but the last when they are removed.
+2. **Compaction is the largest writer**: 5 to 12 times the transaction bytes, a third to two thirds of everything written.
+3. **The write-ahead log equals the bytes put, and almost none of it reaches the disk.** RocksDB never syncs it here (`0 syncs` in its stats), and deletes each log file once its memtable is flushed, seconds later, before the kernel writes it out: `cancelled_write_bytes` equals the log bytes to within one log file. So `iostat` does not see it; `write_bytes` does.
+4. **The proposal cache is 1 to 2 times the transaction bytes, and it is synced.** A validator rewrites the file before it publishes a proposal and before each signature it sends, about once per validator per round (at 2 TPS, 1,260 writes on validator 0 while the chain advanced 326 rounds). While its own proposal waits for signatures, every rewrite carries that proposal's transactions.
+5. **A client writes much less**: it puts each transaction once (1.00), and wrote 2.7, 3.9 and 5.6 times the transaction bytes at 2, 5 and 20 TPS, the growth being compaction (0.75, 1.86, 3.60).
+
+**Stored bytes** *(measured)*: after shutdown a client's ledger directory is 1.00 to 1.01 times the transaction bytes. A validator's was 1.65 to 2.0: the ledger's one copy, plus BFT transmissions not yet removed or not yet compacted away. The BFT layer removes a transmission when its certificates are garbage-collected, 100 rounds on (`MAX_GC_ROUNDS`, from code). No other map took more than 2 MB in any run.
+
+**Why the ratio grows with load** *(measured, for these runs)*: only compaction grows. Compaction bytes per flushed byte rise with the volume already flushed, in every baseline run (validator 0): 0.6 to 1.3 at 0.25 GB, 1.8 to 2.5 at 0.75 GB, 2.7 to 3.6 at 2 GB, 4.7 at 9 GB. From 0.5 GB on, at equal volume, the faster run had compacted less than the slower one, not more. More data means more levels: two below level 0 at 2 and 5 TPS, three at 20. That the keys are hashes, so that each compaction overlaps most of the next level, is the likely reason *(inferred)*. A run of fixed length at a higher rate pushes more bytes, so its ratio is higher; a longer run at the same rate would be too. The bytes put per transaction byte do not grow with the rate. These runs do not reproduce the Gauntlet's 26: that run had 5 validators, 7.5 GB of transactions and a longer window, and none of those was varied here.
+
+**The fixes tested** *(measured)*:
+
+- **Blob files** (`PQ_ROCKSDB_BLOB_MIN_SIZE=4096`) remove compaction: bytes reaching the disk fall from 13.6 to 3.9 times the transaction bytes at 5 TPS and from 15.6 to 4.4 at 20 TPS. At 20 TPS the network also keeps up: blocks every 3.1 to 3.2 s instead of 5.4 to 7.0 s, and every transaction confirmed within the drain. The cost is space: nothing reclaims the blob files, so a validator's ledger directory ended at 2.3 to 2.7 times the transaction bytes instead of 1.65 to 2.0, and would stay there.
+- **Blob garbage collection** (`PQ_ROCKSDB_BLOB_GC=1`, with both other settings) wrote 4.5 times the transaction bytes moving blobs, and the directory was no smaller at the end of the run. It is not worth turning on as it is.
+- **Separate certificate IDs** (`PQ_BFT_SPLIT_CERTIFICATE_IDS=1`) brings the bytes put to 2.0: once for the BFT layer, once for the ledger. Alone, it takes the bytes reaching the disk from 13.6 to 7.8 at 5 TPS, and only from 15.5 to 13.3 at 20 TPS, where compaction dominates.
+- **Both** bring the bytes reaching the disk to 3.4 to 3.6 times the transaction bytes: 2.0 of flush and 1.4 to 1.6 of proposal cache.
+
+**Not done**: more than 4 validators, runs longer than 180 s, a restart on a ledger with blob files, the proposal cache (a design question: what must be on disk before a signature is sent), and keeping the BFT transmissions out of the blob files so that their space comes back. With `PQ_BFT_SPLIT_CERTIFICATE_IDS` the two maps are written by separate writes, so a crash between them can leave a transmission without its certificate IDs; the prototype does not handle that.
+
 ## Deviations from the plan and the brief
 
 - The plan names a `test_network` feature; the feature that exists, and was used, is `dev-network`.
