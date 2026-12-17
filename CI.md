@@ -67,7 +67,7 @@ There `schedule-due` is skipped, and so is every job after it.
 
 A job marked "merge" runs on the schedule, on pull requests into and pushes to
 `release/**`, and on manual dispatch. A job marked "release" runs on the last
-two rows of the table above. `each-feature` runs on no pull request. The other
+three rows of the table above. `each-feature` runs on no pull request. The other
 jobs run on every event.
 
 | Job | Runner | Trigger | Timeout (min) | What it runs |
