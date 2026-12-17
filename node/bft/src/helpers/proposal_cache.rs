@@ -92,10 +92,11 @@ impl<N: Network> ProposalCache<N> {
     /// Store the proposal cache to the file system.
     pub fn store(&self, node_data_dir: &NodeDataDir) -> Result<()> {
         let path = node_data_dir.current_proposal_cache_path();
-        debug!("Storing the proposal cache to {}...", path.display());
-
         // Serialize the proposal cache.
         let bytes = self.to_bytes_le()?;
+        debug!("Storing the proposal cache ({} bytes) to {}...", bytes.len(), path.display());
+        #[cfg(feature = "metrics")]
+        metrics::increment_counter_by(metrics::bft::PROPOSAL_CACHE_BYTES, bytes.len() as u64);
         // Store the proposal cache to a temporary file, sync it, and rename it over the cache path,
         // so that a crash mid-write never leaves a torn cache file.
         let tmp_path = path.with_extension("tmp");

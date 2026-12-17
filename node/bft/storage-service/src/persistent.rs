@@ -44,6 +44,10 @@ use std::{
 };
 use tracing::error;
 
+/// Set to 1 to keep the certificate IDs of each transmission in a map of their own, so that a certificate
+/// that refers to a stored transmission does not rewrite the transmission. A ledger must keep one setting.
+pub const ENV_SPLIT_CERTIFICATE_IDS: &str = "PQ_BFT_SPLIT_CERTIFICATE_IDS";
+
 /// A BFT persistent storage service.
 #[derive(Debug)]
 pub struct BFTPersistentStorage<N: Network> {
@@ -58,6 +62,9 @@ pub struct BFTPersistentStorage<N: Network> {
     /// hold the guard for the full update. This also guarantees that `get_transmission`'s cache
     /// probe can never observe a removal that has been applied to storage but not yet to the cache.
     cache_transmissions: Mutex<LruCache<TransmissionID<N>, (Transmission<N>, IndexSet<Field<N>>)>>,
+    /// With `PQ_BFT_SPLIT_CERTIFICATE_IDS=1`, the map of `transmission ID` to `certificate IDs`.
+    /// `transmissions` then holds each transmission with an empty set, and is written once per transmission.
+    certificate_ids: Option<DataMap<TransmissionID<N>, IndexSet<Field<N>>>>,
 }
 
 impl<N: Network> BFTPersistentStorage<N> {
@@ -68,6 +75,15 @@ impl<N: Network> BFTPersistentStorage<N> {
             NonZeroUsize::new((max_committee_size as usize) * (BatchHeader::<N>::MAX_TRANSMISSIONS_PER_BATCH) * 2)
                 .ok_or_else(|| anyhow!("Could not construct NonZeroUsize"))?;
 
+        let certificate_ids = match std::env::var(ENV_SPLIT_CERTIFICATE_IDS).as_deref() {
+            Ok("1") => Some(internal::RocksDB::open_map(
+                N::ID,
+                storage_mode.clone(),
+                MapID::BFT(BFTMap::TransmissionCertificateIDs),
+            )?),
+            _ => None,
+        };
+
         Ok(Self {
             transmissions: internal::RocksDB::open_map(N::ID, storage_mode.clone(), MapID::BFT(BFTMap::Transmissions))?,
             aborted_transmission_ids: internal::RocksDB::open_map(
@@ -76,7 +92,43 @@ impl<N: Network> BFTPersistentStorage<N> {
                 MapID::BFT(BFTMap::AbortedTransmissionIDs),
             )?,
             cache_transmissions: Mutex::new(LruCache::new(capacity)),
+            certificate_ids,
         })
+    }
+
+    /// Returns the transmission and its certificate IDs.
+    fn read(&self, id: &TransmissionID<N>) -> Result<Option<(Transmission<N>, IndexSet<Field<N>>)>> {
+        let Some(entry) = self.transmissions.get_confirmed(id)? else { return Ok(None) };
+        let (transmission, mut certificate_ids) = entry.into_owned();
+        if let Some(map) = &self.certificate_ids {
+            certificate_ids = map.get_confirmed(id)?.map(Cow::into_owned).unwrap_or_default();
+        }
+        Ok(Some((transmission, certificate_ids)))
+    }
+
+    /// Stores the certificate IDs of a transmission, and the transmission itself unless it is stored already.
+    fn write(
+        &self,
+        id: TransmissionID<N>,
+        transmission: &Transmission<N>,
+        certificate_ids: &IndexSet<Field<N>>,
+        is_stored: bool,
+    ) -> Result<()> {
+        let Some(map) = &self.certificate_ids else {
+            return self.transmissions.insert(id, (transmission.clone(), certificate_ids.clone()));
+        };
+        if !is_stored {
+            self.transmissions.insert(id, (transmission.clone(), IndexSet::new()))?;
+        }
+        map.insert(id, certificate_ids.clone())
+    }
+
+    /// Removes a transmission and its certificate IDs.
+    fn delete(&self, id: &TransmissionID<N>) -> Result<()> {
+        if let Some(map) = &self.certificate_ids {
+            map.remove(id)?;
+        }
+        self.transmissions.remove(id)
     }
 }
 
@@ -145,12 +197,11 @@ impl<N: Network> StorageService<N> for BFTPersistentStorage<N> {
         // First, handle the non-aborted transmissions.
         'outer: for transmission_id in transmission_ids {
             // Try to fetch from the persistent storage.
-            let (transmission, certificate_ids) = match self.transmissions.get_confirmed(&transmission_id) {
-                Ok(Some(entry)) => {
+            let (transmission, certificate_ids, is_stored) = match self.read(&transmission_id) {
+                Ok(Some((transmission, mut certificate_ids))) => {
                     // The transmission exists in storage; update its certificate IDs.
-                    let (transmission, mut certificate_ids) = (*entry).clone();
                     certificate_ids.insert(certificate_id);
-                    (transmission, certificate_ids)
+                    (transmission, certificate_ids, true)
                 }
                 Ok(None) => {
                     // The transmission is missing from persistent storage.
@@ -174,7 +225,7 @@ impl<N: Network> StorageService<N> for BFTPersistentStorage<N> {
                     };
                     // Prepare the set of certificate IDs.
                     let certificate_ids = indexset! { certificate_id };
-                    (transmission, certificate_ids)
+                    (transmission, certificate_ids, false)
                 }
                 Err(e) => {
                     // Handle any errors during the retrieval.
@@ -183,7 +234,7 @@ impl<N: Network> StorageService<N> for BFTPersistentStorage<N> {
                 }
             };
             // Insert the transmission into persistent storage.
-            match self.transmissions.insert(transmission_id, (transmission.clone(), certificate_ids.clone())) {
+            match self.write(transmission_id, &transmission, &certificate_ids, is_stored) {
                 // Insert the transmission into the cache.
                 Ok(()) => {
                     cache.put(transmission_id, (transmission, certificate_ids));
@@ -232,15 +283,14 @@ impl<N: Network> StorageService<N> for BFTPersistentStorage<N> {
         // If this is the last certificate ID for the transmission ID, remove the transmission.
         for transmission_id in transmission_ids {
             // Retrieve the transmission entry.
-            match self.transmissions.get_confirmed(transmission_id) {
-                Ok(Some(entry)) => {
-                    let (transmission, mut certificate_ids) = (*entry).clone();
+            match self.read(transmission_id) {
+                Ok(Some((transmission, mut certificate_ids))) => {
                     // Insert the certificate ID into the set.
                     certificate_ids.swap_remove(certificate_id);
                     // If there are no more certificate IDs for the transmission ID, remove the transmission.
                     if certificate_ids.is_empty() {
                         // Remove the transmission entry.
-                        if let Err(e) = self.transmissions.remove(transmission_id) {
+                        if let Err(e) = self.delete(transmission_id) {
                             error!("Failed to remove transmission {transmission_id} (now empty) from storage - {e}");
                         }
                         // Remove the transmission from the cache.
@@ -249,10 +299,7 @@ impl<N: Network> StorageService<N> for BFTPersistentStorage<N> {
                     // Otherwise, update the transmission entry.
                     else {
                         // Update the transmission entry.
-                        match self
-                            .transmissions
-                            .insert(*transmission_id, (transmission.clone(), certificate_ids.clone()))
-                        {
+                        match self.write(*transmission_id, &transmission, &certificate_ids, true) {
                             // Update the transmission in the cache.
                             Ok(()) => {
                                 cache.put(*transmission_id, (transmission, certificate_ids));
@@ -312,7 +359,8 @@ impl<N: Network> StorageService<N> for BFTPersistentStorage<N> {
     /// Returns a HashMap over the `(transmission ID, (transmission, certificate IDs))` entries.
     #[cfg(any(test, feature = "test-helpers"))]
     fn as_hashmap(&self) -> HashMap<TransmissionID<N>, (Transmission<N>, IndexSet<Field<N>>)> {
-        self.transmissions.iter_confirmed().map(|(k, v)| (k.into_owned(), (*v).clone())).collect()
+        let ids = self.transmissions.keys_confirmed().map(Cow::into_owned);
+        ids.filter_map(|id| self.read(&id).ok().flatten().map(|entry| (id, entry))).collect()
     }
 }
 

@@ -13,7 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub(super) const COUNTER_NAMES: [&str; 15] = [
+pub(super) const COUNTER_NAMES: [&str; 16] = [
+    bft::PROPOSAL_CACHE_BYTES,
     bft::LEADERS_ELECTED,
     bft::ROUND_ADVANCES,
     bft::LEADER_TIMEOUTS,
@@ -120,6 +121,8 @@ pub mod bft {
     /// The transmission responses for a pending request, labeled by `outcome`
     /// (`well_formed` or `malformed`).
     pub const TRANSMISSION_RESPONSES: &str = "snarkos_bft_transmission_responses_total";
+    /// The bytes written to the proposal cache file.
+    pub const PROPOSAL_CACHE_BYTES: &str = "snarkos_bft_proposal_cache_bytes_total";
     /// The rounds this node's storage advanced, one per increment of the storage round.
     pub const ROUND_ADVANCES: &str = "snarkos_bft_round_advances_total";
     /// The even rounds this node advanced without the leader's certificate, after

@@ -24,6 +24,12 @@ All settings come from environment variables, so one build serves a whole grid o
 | `PQ_VERIFY_EXTRA_US_FEE` | microseconds | 0 | The same, for each fee proof. |
 | `PQ_ROUTER_BLOCK_RESPONSE_MAX_MIB` | 1 to 4095 | 128 | The router's frame cap for `BlockResponse` (5 blocks per response, unchanged). |
 | `PQ_GATEWAY_MAX_FRAME_MIB` | 1 to 4095 | 256 | The gateway's frame cap for every BFT event. |
+| `PQ_ROCKSDB_BLOB_MIN_SIZE` | bytes | unset | RocksDB keeps values of at least this size in blob files, which compaction does not rewrite. Unset: no blob files. |
+| `PQ_ROCKSDB_BLOB_GC` | `1` | unset | With blob files, compaction also garbage-collects them. |
+| `PQ_ROCKSDB_STATS_SECS` | seconds | unset | RocksDB dumps its stats to `LOG` in the ledger directory this often, and the node logs a `RocksDB writes:` line every 15 s (see [Disk writes](#disk-writes)). |
+| `PQ_BFT_SPLIT_CERTIFICATE_IDS` | `1` | unset | A validator keeps each stored transmission's certificate IDs in a map of their own, so a certificate does not rewrite the transmissions it refers to. |
+
+The last four are local to a node: nodes of one network may differ. A ledger must keep one value of `PQ_BFT_SPLIT_CERTIFICATE_IDS`, so start from a fresh ledger when changing it.
 
 The padding sizes are not node settings. The submitter chooses them, per transaction (see [Tools](#tools)).
 
@@ -104,6 +110,8 @@ New Prometheus series, with `--metrics`:
 | `snarkos_consensus_transaction_receipts_distinct_total` | distinct transaction IDs received, over a window of the last 100,000 IDs |
 | `snarkos_consensus_mempool_transactions`, `snarkos_consensus_mempool_bytes` | transactions in the queue, and their serialized bytes |
 | `snarkos_verification_execution_proofs_total`, `..._fee_proofs_total`, `..._extra_spin_micros_total` | proofs verified (cache misses), and spin time |
+| `snarkos_bft_proposal_cache_bytes_total` | bytes written to the proposal cache file |
+| `snarkvm_rocksdb_user_write_bytes_total`, `..._wal_write_bytes_total`, `..._blob_write_bytes_total` | key and value bytes put into RocksDB, bytes written to its write-ahead log, and bytes written to blob files (a part of the existing flush and compaction counters) |
 
 **Gossip amplification** is the copies of each transaction a node receives from peers: `receipts_total{path="router"}` plus `receipts_total{path="gateway"}`, divided by `receipts_distinct_total`. Adding `path="rest"` also counts the original submission.
 

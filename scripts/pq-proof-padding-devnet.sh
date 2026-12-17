@@ -19,7 +19,8 @@
 #   DRAIN              Seconds to wait after the load for the last transactions to confirm (default 30).
 #   SYNC_TIMEOUT       Seconds to wait for the second client to reach the tip (default 600).
 # The nodes inherit PQ_PROOF_PADDING_DECODE, PQ_VERIFY_EXTRA_US_EXECUTION, PQ_VERIFY_EXTRA_US_FEE,
-# PQ_ROUTER_BLOCK_RESPONSE_MAX_MIB and PQ_GATEWAY_MAX_FRAME_MIB.
+# PQ_ROUTER_BLOCK_RESPONSE_MAX_MIB, PQ_GATEWAY_MAX_FRAME_MIB, PQ_ROCKSDB_BLOB_MIN_SIZE, PQ_ROCKSDB_BLOB_GC,
+# PQ_ROCKSDB_STATS_SECS and PQ_BFT_SPLIT_CERTIFICATE_IDS.
 
 set -euo pipefail
 
