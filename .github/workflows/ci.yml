@@ -477,8 +477,9 @@ jobs:
   devnet-debug:
     needs: schedule-due
     if: >-
-      github.event_name == 'schedule' && github.repository == 'aleo-labs-protocol/snarkOS' &&
-      needs.schedule-due.outputs.due == 'true'
+      !cancelled() && github.repository == 'aleo-labs-protocol/snarkOS' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'schedule' && needs.schedule-due.outputs.due == 'true'))
     runs-on: [self-hosted, linux, x64, cpu]
     timeout-minutes: 180
     steps:
@@ -499,11 +500,11 @@ jobs:
       - name: Reset a minority of validators
         run: ./.ci/test_reset_minority.sh
       # A worker can panic before the last restart and leave the node running.
-      - name: Check all validator logs for lock assertion failures
+      - name: Check all validator logs for panics and lock assertion failures
         shell: bash
         run: |
           status=0
-          grep -nHF 'enters `rayon` while it holds' .logs-*/validator-*.log || status=$?
+          grep -nHF -e "enters \`rayon\` while it holds" -e 'snarkOS encountered an unexpected error' .logs-*/validator-*.log || status=$?
           [[ $status == 1 ]]
       - name: Stop nodes
         if: always()
