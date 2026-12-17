@@ -474,6 +474,42 @@ jobs:
         if: always()
         run: *stop-nodes
 
+  devnet-debug:
+    needs: schedule-due
+    if: >-
+      !cancelled() && github.repository == 'aleo-labs-protocol/snarkOS' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'schedule' && needs.schedule-due.outputs.due == 'true'))
+    runs-on: [self-hosted, linux, x64, cpu]
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: aleo-labs-protocol/gh-actions/.github/actions/runner-job-setup@v2
+      - name: Stop leftover nodes
+        run: *stop-nodes
+      - uses: ./.github/actions/job-home
+      - name: Build snarkOS with debug assertions
+        run: |
+          cargo build --locked --features dev-network
+          echo "${CARGO_TARGET_DIR:-target}/debug" >> "$GITHUB_PATH"
+      - name: Restart a majority of validators
+        run: |
+          [[ "$(command -v snarkos)" -ef "${CARGO_TARGET_DIR:-target}/debug/snarkos" ]]
+          ./.ci/test_restart_majority.sh
+      - name: Reset a minority of validators
+        run: ./.ci/test_reset_minority.sh
+      # A worker can panic before the last restart and leave the node running.
+      - name: Check all validator logs for panics and lock assertion failures
+        shell: bash
+        run: |
+          status=0
+          grep -nHF -e "enters \`rayon\` while it holds" -e 'snarkOS encountered an unexpected error' .logs-*/validator-*.log || status=$?
+          [[ $status == 1 ]]
+      - name: Stop nodes
+        if: always()
+        run: *stop-nodes
+
   # Slower devnets. On every push to a release branch, on pull requests into
   # one, on the schedule and on demand.
   devnet-merge:
@@ -630,7 +666,7 @@ jobs:
   # green again. `checked` is false for a run that was not due.
   notify:
     if: always() && github.event_name == 'schedule' && github.repository == 'aleo-labs-protocol/snarkOS'
-    needs: [schedule-due, check-shared-refs, fmt, deny, shellcheck, source-checks, merge-fixup, machete, release-graph, lint, lint-locktick, test-hosted, test, test-shuttle, build-snarkos, devnet, devnet-merge, devnet-release, windows, each-feature]
+    needs: [schedule-due, check-shared-refs, fmt, deny, shellcheck, source-checks, merge-fixup, machete, release-graph, lint, lint-locktick, test-hosted, test, test-shuttle, build-snarkos, devnet, devnet-debug, devnet-merge, devnet-release, windows, each-feature]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: { actions: read }
