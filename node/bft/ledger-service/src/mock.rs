@@ -46,6 +46,7 @@ use tracing::*;
 pub struct MockLedgerService<N: Network> {
     committee: Committee<N>,
     height_to_round_and_hash: Mutex<BTreeMap<u32, (u64, N::BlockHash)>>,
+    unreadable_certificate_ids: HashSet<Field<N>>,
     /// The transmission IDs the ledger knows without being able to produce a transmission for them,
     /// as is the case for the ones it recorded as aborted.
     known_transmission_ids: HashSet<TransmissionID<N>>,
@@ -77,6 +78,7 @@ impl<N: Network> MockLedgerService<N> {
         Self {
             committee,
             height_to_round_and_hash: Default::default(),
+            unreadable_certificate_ids: Default::default(),
             known_transmission_ids: Default::default(),
             unreadable_transmission_ids: Default::default(),
             valid_block_hashes: Default::default(),
@@ -117,6 +119,12 @@ impl<N: Network> MockLedgerService<N> {
     /// Makes `advance_to_next_block` fail for the blocks with the given hashes, as a failed ledger write would.
     pub fn with_unwritable_block_hashes(mut self, hashes: impl IntoIterator<Item = N::BlockHash>) -> Self {
         self.unwritable_block_hashes.extend(hashes);
+        self
+    }
+
+    /// Makes the containment check fail for the given certificate IDs.
+    pub fn with_unreadable_certificate_ids(mut self, ids: impl IntoIterator<Item = Field<N>>) -> Self {
+        self.unreadable_certificate_ids.extend(ids);
         self
     }
 
@@ -299,8 +307,11 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         Ok(self.committee.clone())
     }
 
-    /// Returns `false` for all queries.
+    /// Returns `false`, unless the mock was configured to fail on the certificate ID.
     fn contains_certificate(&self, certificate_id: &Field<N>) -> Result<bool> {
+        if self.unreadable_certificate_ids.contains(certificate_id) {
+            bail!("[MockLedgerService] Unable to read certificate ID {}", fmt_id(certificate_id));
+        }
         trace!("[MockLedgerService] Contains certificate ID {} - false", fmt_id(certificate_id));
         Ok(false)
     }

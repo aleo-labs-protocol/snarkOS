@@ -67,6 +67,12 @@ use std::{
 };
 use tokio::task::JoinHandle;
 
+/// The epoch hash and block header from one puzzle response.
+struct PuzzleState<N: Network> {
+    epoch_hash: N::BlockHash,
+    header: Header<N>,
+}
+
 /// A prover is a light node, capable of producing proofs for consensus.
 #[derive(Clone)]
 pub struct Prover<N: Network, C: ConsensusStorage<N>> {
@@ -78,10 +84,8 @@ pub struct Prover<N: Network, C: ConsensusStorage<N>> {
     genesis: Block<N>,
     /// The puzzle.
     puzzle: Puzzle<N>,
-    /// The latest epoch hash.
-    latest_epoch_hash: Arc<RwLock<Option<N::BlockHash>>>,
-    /// The latest block header.
-    latest_block_header: Arc<RwLock<Option<Header<N>>>>,
+    /// The epoch hash and block header from the latest puzzle response.
+    latest_puzzle_state: Arc<RwLock<Option<PuzzleState<N>>>>,
     /// The number of puzzle instances.
     puzzle_instances: Arc<AtomicU8>,
     /// The maximum number of puzzle instances.
@@ -139,8 +143,7 @@ impl<N: Network, C: ConsensusStorage<N>> Prover<N, C> {
             sync: Arc::new(sync),
             genesis,
             puzzle: VM::<N, C>::new_puzzle()?,
-            latest_epoch_hash: Default::default(),
-            latest_block_header: Default::default(),
+            latest_puzzle_state: Default::default(),
             puzzle_instances: Default::default(),
             max_puzzle_instances: u8::try_from(max_puzzle_instances)?,
             handles: Default::default(),
@@ -202,10 +205,10 @@ impl<N: Network, C: ConsensusStorage<N>> Prover<N, C> {
             if self.router.number_of_connected_peers() == 0 {
                 debug!("Skipping an iteration of the puzzle (no connected peers)");
                 let anchor_time = self
-                    .latest_block_header
+                    .latest_puzzle_state
                     .read()
                     .as_ref()
-                    .and_then(|header| consensus_config_value!(N, ANCHOR_TIMES, header.height()))
+                    .and_then(|state| consensus_config_value!(N, ANCHOR_TIMES, state.header.height()))
                     .unwrap_or_else(|| N::ANCHOR_TIMES.last().unwrap().1);
                 tokio::time::sleep(Duration::from_secs(anchor_time as u64)).await;
                 continue;
@@ -218,17 +221,15 @@ impl<N: Network, C: ConsensusStorage<N>> Prover<N, C> {
                 continue;
             }
 
-            // Read the latest epoch hash.
-            let latest_epoch_hash = *self.latest_epoch_hash.read();
             // Read the latest state.
             let latest_state = self
-                .latest_block_header
+                .latest_puzzle_state
                 .read()
                 .as_ref()
-                .map(|header| (header.coinbase_target(), header.proof_target()));
+                .map(|state| (state.epoch_hash, state.header.coinbase_target(), state.header.proof_target()));
 
-            // If the latest epoch hash and latest state exists, then proceed to generate a solution.
-            if let (Some(epoch_hash), Some((coinbase_target, proof_target))) = (latest_epoch_hash, latest_state) {
+            // If the latest state exists, then proceed to generate a solution.
+            if let Some((epoch_hash, coinbase_target, proof_target)) = latest_state {
                 // Execute the puzzle.
                 let prover = self.clone();
                 let result = tokio::task::spawn_blocking(move || {

@@ -26,6 +26,8 @@ use crate::{
 use snarkos_node_sync::{BftSyncMode, BlockSync, InsertBlockResponseError, Ping, locators::BlockLocators};
 use snarkos_utilities::{
     CallbackHandle,
+    cfg_into_iter,
+    cfg_iter,
     locks::{parking_lot::Mutex, tokio::Mutex as TMutex},
 };
 
@@ -35,7 +37,7 @@ use snarkvm::{
         types::Field,
     },
     ledger::{CheckBlockError, PendingBlock, authority::Authority, block::Block, narwhal::BatchCertificate},
-    utilities::{cfg_into_iter, cfg_iter, ensure_equals, flatten_error},
+    utilities::{ensure_equals, flatten_error},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -1008,11 +1010,15 @@ impl<N: Network> Sync<N> {
 
             let block = match ledger_update.check_block_content(pending_block) {
                 Ok(block) => block,
-                Err(CheckBlockError::InvalidHeight { .. })
-                | Err(CheckBlockError::BlockAlreadyExists { .. })
-                | Err(CheckBlockError::InvalidRound { .. }) => {
-                    // If the block was outdated, stop here and request a retry.
-                    debug!("Pending block at height {height} became obsolete. Will retry with updated prefix.");
+                Err(
+                    err @ (CheckBlockError::InvalidHeight { .. }
+                    | CheckBlockError::BlockAlreadyExists { .. }
+                    | CheckBlockError::InvalidRound { .. }),
+                ) => {
+                    // Under the update lock, only `InvalidRound` reaches this arm.
+                    debug!(
+                        "Pending block at height {height} does not follow the ledger: {err}. Removing all pending blocks."
+                    );
                     pending_blocks.clear();
                     return Ok(false);
                 }

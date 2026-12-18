@@ -30,6 +30,7 @@ use crate::{
 use snarkos_utilities::{DevHotswapConfig, NodeDataDir};
 use snarkos_utilities::{
     Stoppable,
+    cfg_into_iter,
     locks::parking_lot::{Mutex, MutexGuard, RwLock},
 };
 
@@ -55,7 +56,6 @@ use snarkvm::{
         Network,
         Result,
         bail,
-        cfg_into_iter,
         consensus_config_value_by_version,
         transaction_compute_spend_in_microcredits,
     },
@@ -74,6 +74,11 @@ pub struct CoreLedgerService<N: Network, C: ConsensusStorage<N>> {
     ledger: Ledger<N, C>,
     latest_leader: Arc<RwLock<Option<(u64, Address<N>)>>>,
     stoppable: Arc<dyn Stoppable>,
+    /// Serializes the updates of the ledger. A [`LedgerUpdate`] holds it.
+    ///
+    /// Hazard: it stays held across the check and the advance of a block, which use `rayon` inside
+    /// snarkVM. That is safe only while no `rayon` task takes this lock. The lock check of
+    /// `snarkos_utilities::locks` does not see the `rayon` work of snarkVM.
     update_lock: Arc<Mutex<()>>,
     /// The deployment freeze policy, read at most once per block.
     deployment_freeze: Arc<DeploymentFreezeCache<N>>,
