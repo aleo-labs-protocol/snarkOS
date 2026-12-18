@@ -228,7 +228,8 @@ pub(super) const fn debit_of<N: Network>(action: &BuiltinAction<N>) -> u64 {
         | BuiltinAction::TransferPublic { amount, .. } => *amount,
         BuiltinAction::UnbondPublic { .. }
         | BuiltinAction::ClaimUnbondPublic { .. }
-        | BuiltinAction::SetValidatorState { .. } => 0,
+        | BuiltinAction::SetValidatorState { .. }
+        | BuiltinAction::ProtocolVote(..) => 0,
     }
 }
 

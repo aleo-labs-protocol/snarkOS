@@ -25,12 +25,7 @@ use crate::{
     helpers::{Pending, Ready, Storage, WorkerReceiver, fmt_id, max_redundant_requests, spawn_until_cancelled},
     spawn_blocking,
 };
-use snarkos_node_bft_ledger_service::{
-    LedgerService,
-    check_deployment_not_frozen,
-    deserialize_transaction_strict,
-    is_deployment,
-};
+use snarkos_node_bft_ledger_service::{AdmissionClass, LedgerService, deserialize_transaction_strict};
 use snarkos_utilities::{
     locks::parking_lot::{Mutex, RwLock},
     time::timeout,
@@ -404,12 +399,20 @@ impl<N: Network> Worker<N> {
         if !is_well_formed {
             return;
         }
-        // On the worker-ping path, turn deployments away while they are frozen. A peer's batch proposal
-        // is not filtered here, so this node never refuses to sign over a frozen deployment.
+        // On the worker-ping path, turn away a transaction that the admission policy refuses: a deployment
+        // while deployments are frozen, and every transaction that carries a proof while proofs are
+        // disabled. It is classed by its first bytes, without deserializing it. A peer's batch proposal is
+        // not filtered here, so this node never refuses to sign over such a transaction.
+        let class = match &transmission {
+            Transmission::Transaction(transaction) => AdmissionClass::of_data(transaction),
+            _ => AdmissionClass::Proofless,
+        };
+        let policy = match class {
+            AdmissionClass::Proofless => Default::default(),
+            _ => self.ledger.admission_policy(),
+        };
         if source == TransmissionSource::Ping
-            && let Transmission::Transaction(transaction) = &transmission
-            && is_deployment(transaction)
-            && let Err(error) = check_deployment_not_frozen(self.ledger.deployment_freeze_policy())
+            && let Err(error) = policy.check(class)
         {
             trace!(
                 "Worker {} - Skipping transmission '{}' - {error}",
@@ -420,9 +423,12 @@ impl<N: Network> Worker<N> {
         }
         // If the transmission is a deserialized execution, capture it so it can be verified
         // immediately below (only if it is actually inserted). This takes heavy transaction
-        // verification out of the hot path during block generation.
+        // verification out of the hot path during block generation. While proofs are disabled, no block
+        // verifies an execution, so an execution from a peer's batch proposal is not verified here either.
         let execution_to_verify = match (transmission_id, &transmission) {
-            (TransmissionID::Transaction(tx_id, _), Transmission::Transaction(Data::Object(tx))) if tx.is_execute() => {
+            (TransmissionID::Transaction(tx_id, _), Transmission::Transaction(Data::Object(tx)))
+                if tx.is_execute() && !policy.turns_away_proofs() =>
+            {
                 Some((tx_id, tx.clone()))
             }
             _ => None,
@@ -527,32 +533,45 @@ impl<N: Network> Worker<N> {
         if self.contains_transmission(transmission_id) {
             return Ok(false);
         }
-        // Turn deployments away while they are frozen, before any check of the fee or proofs. Consensus
-        // drops queued deployments before sending them here, but not the transmissions it reinserts
-        // after it fails to advance to a block. One already held, from a peer's batch, is reported as
-        // held instead: the primary drops it at the next proposal.
-        let is_deploy = is_deployment(&transaction);
-        if is_deploy {
-            check_deployment_not_frozen(self.ledger.deployment_freeze_policy())?;
-        }
+        // Turn away a transaction that the admission policy refuses, before it is deserialized and before
+        // any check of the fee or proofs: a deployment while deployments are frozen, and every transaction
+        // that carries a proof while proofs are disabled. Consensus drops such queued transactions before
+        // sending them here, but not the transmissions it reinserts after it fails to advance to a block.
+        // One already held, from a peer's batch, is reported as held instead: the primary drops it at the
+        // next proposal.
+        let class = AdmissionClass::of_data(&transaction);
+        class.check(|| self.ledger.admission_policy())?;
         // Deserialize the transaction. If the transaction exceeds the maximum size, then return an error.
         let transaction = spawn_blocking!(deserialize_transaction_strict(transaction))?;
+        // A proof switch vote goes to the front of the ready queue if it passes on the committed state.
+        let vote = transaction.protocol_vote().cloned();
 
         // Check that the transaction is well-formed and unique.
         #[cfg(feature = "metrics")]
         let timer = metrics::TransactionCheckTimer::start("worker", &transaction);
-        // The ledger reads the deployment freeze again when the check is about to start, since a freeze
+        // The ledger reads the admission policy again when the check is about to start, since a vote
         // can pass while the transaction waits to be deserialized or for a thread to check it.
         let result = self.ledger.check_transaction_for_admission(transaction_id, transaction).await;
         #[cfg(feature = "metrics")]
         timer.finish(&result);
         result?;
-        // A freeze can also pass during the check. Read it again before the deployment can be proposed.
-        if is_deploy {
-            check_deployment_not_frozen(self.ledger.deployment_freeze_policy())?;
-        }
-        // Adds the transaction to the ready queue.
-        if self.ready.write().insert(transmission_id, transmission) {
+        // A vote can also pass during the check. Read the policy again before the transaction can be proposed.
+        class.check(|| self.ledger.admission_policy())?;
+        // Adds the transaction to the ready queue: a vote that passes at the front, so that the next batch
+        // of this node proposes it first, and every other transaction at the back. The vote is tallied on a
+        // blocking thread, and a vote that this node cannot tally goes to the back.
+        let is_passing_vote = match vote {
+            Some(vote) => {
+                let ledger = self.ledger.clone();
+                spawn_blocking!(ledger.check_protocol_vote(&vote)).unwrap_or(false)
+            }
+            None => false,
+        };
+        let inserted = match is_passing_vote {
+            true => self.ready.write().insert_front(transmission_id, transmission),
+            false => self.ready.write().insert(transmission_id, transmission),
+        };
+        if inserted {
             trace!(
                 "Worker {} - Added unconfirmed transaction '{}'",
                 self.id,
@@ -739,8 +758,20 @@ impl<N: Network> Worker<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{helpers::CALLBACK_EXPIRATION_IN_SECS, test_helpers::sample_transaction};
-    use snarkos_node_bft_ledger_service::{BeginLedgerUpdateError, LedgerService, LedgerUpdateService};
+    use crate::{
+        helpers::CALLBACK_EXPIRATION_IN_SECS,
+        test_helpers::{sample_transaction, sample_vote_transaction},
+    };
+    use snarkos_node_bft_ledger_service::{
+        AdmissionPolicy,
+        BeginLedgerUpdateError,
+        DeploymentsFrozen,
+        LedgerService,
+        LedgerUpdateService,
+        ProofsDisabled,
+        carries_proof,
+        is_deployment,
+    };
     use snarkos_node_bft_storage_service::BFTMemoryService;
     use snarkvm::{
         console::{network::Network, types::Field},
@@ -753,7 +784,7 @@ mod tests {
             test_helpers::{sample_builtin_transaction, sample_deployment_transaction},
         },
         prelude::{Address, ToBytes},
-        synthesizer::process::aleo_protocol_controls::FreezeWindow,
+        synthesizer::process::aleo_protocol_controls::{FreezeWindow, ProtocolVote},
     };
 
     use bytes::Bytes;
@@ -764,6 +795,9 @@ mod tests {
     type CurrentNetwork = snarkvm::prelude::MainnetV0;
 
     const ITERATIONS: usize = 100;
+
+    const FREEZE: FreezeWindow = FreezeWindow { start: 20, end: 30 };
+    const DISABLED: FreezeWindow = FreezeWindow { start: 20, end: u32::MAX };
 
     mock! {
         Gateway<N: Network> {}
@@ -823,7 +857,8 @@ mod tests {
             fn begin_ledger_update<'a>(&'a self) -> Result<Box<dyn LedgerUpdateService<N> + 'a>, BeginLedgerUpdateError>;
             fn transaction_spend_in_microcredits(&self, transaction: &Transaction<N>, consensus_version: ConsensusVersion) -> Result<u64>;
             fn is_stopped(&self) -> bool;
-            fn deployment_freeze_policy(&self) -> Option<FreezeWindow>;
+            fn admission_policy(&self) -> AdmissionPolicy;
+            fn check_protocol_vote(&self, vote: &ProtocolVote<N>) -> Result<bool>;
         }
     }
 
@@ -838,6 +873,7 @@ mod tests {
         let committee_clone = committee.clone();
         // Setup the mock ledger.
         let mut mock_ledger = MockLedger::default();
+        mock_ledger.expect_admission_policy().returning(AdmissionPolicy::default);
         mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
         mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
         mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
@@ -857,6 +893,7 @@ mod tests {
         // Setup the mock gateway and ledger.
         let gateway = MockGateway::default();
         let mut mock_ledger = MockLedger::default();
+        mock_ledger.expect_admission_policy().returning(AdmissionPolicy::default);
         mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
         mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
         mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
@@ -895,6 +932,7 @@ mod tests {
         // Setup the mock gateway and ledger.
         let gateway = MockGateway::default();
         let mut mock_ledger = MockLedger::default();
+        mock_ledger.expect_admission_policy().returning(AdmissionPolicy::default);
         mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
         mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
         mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
@@ -942,6 +980,7 @@ mod tests {
         // Setup the mock gateway and ledger.
         let gateway = MockGateway::default();
         let mut mock_ledger = MockLedger::default();
+        mock_ledger.expect_admission_policy().returning(AdmissionPolicy::default);
         mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
         mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
         mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
@@ -985,6 +1024,7 @@ mod tests {
             Some(rx)
         });
         let mut mock_ledger = MockLedger::default();
+        mock_ledger.expect_admission_policy().returning(AdmissionPolicy::default);
         mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
         mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
         mock_ledger.expect_ensure_transmission_is_well_formed().returning(|_, _| Ok(()));
@@ -1025,6 +1065,7 @@ mod tests {
             Some(rx)
         });
         let mut mock_ledger = MockLedger::default();
+        mock_ledger.expect_admission_policy().returning(AdmissionPolicy::default);
         mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
         mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
         mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
@@ -1062,6 +1103,7 @@ mod tests {
             Some(rx)
         });
         let mut mock_ledger = MockLedger::default();
+        mock_ledger.expect_admission_policy().returning(AdmissionPolicy::default);
         mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
         mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
         mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
@@ -1099,6 +1141,7 @@ mod tests {
             Some(rx)
         });
         let mut mock_ledger = MockLedger::default();
+        mock_ledger.expect_admission_policy().returning(AdmissionPolicy::default);
         mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
         mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
         mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
@@ -1142,7 +1185,7 @@ mod tests {
         mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
         mock_ledger.expect_check_transaction_basic().returning(|_, _| Err(anyhow!("")));
         // The random transaction below reads as a deployment if its second byte is zero.
-        mock_ledger.expect_deployment_freeze_policy().returning(|| None);
+        mock_ledger.expect_admission_policy().returning(AdmissionPolicy::default);
         let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
         // Initialize the storage.
         let storage = Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
@@ -1175,7 +1218,7 @@ mod tests {
         mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
         mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
         mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
-        mock_ledger.expect_deployment_freeze_policy().returning(|| Some(FreezeWindow { start: 20, end: 30 }));
+        mock_ledger.expect_admission_policy().returning(|| AdmissionPolicy::deployments_frozen(FREEZE));
         // A frozen deployment is turned away before its fee or proofs are checked.
         mock_ledger.expect_check_transaction_basic().never();
         let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
@@ -1222,7 +1265,7 @@ mod tests {
         mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
         mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
         mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
-        mock_ledger.expect_deployment_freeze_policy().returning(|| Some(FreezeWindow { start: 20, end: 30 }));
+        mock_ledger.expect_admission_policy().returning(|| AdmissionPolicy::deployments_frozen(FREEZE));
         mock_ledger.expect_check_transaction_basic().times(1).returning(|_, _| Ok(()));
         let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
         // Initialize the storage.
@@ -1252,9 +1295,15 @@ mod tests {
         assert!(worker.ready.read().contains(transmission_id));
     }
 
-    /// Has a freeze pass after the first `unfrozen_reads` reads of the policy, sends a deployment to the
-    /// worker's local admission, and checks that it is turned away after `expected_checks` checks.
-    async fn check_freeze_passes_during_admission(unfrozen_reads: usize, expected_checks: usize) {
+    /// Has `policy` take effect after the first `admitting_reads` reads of the policy, sends the transaction
+    /// to the worker's local admission, and checks that it is turned away after `expected_checks` checks.
+    /// Returns the refusal.
+    async fn check_vote_passes_during_admission(
+        transaction: Transaction<CurrentNetwork>,
+        policy: AdmissionPolicy,
+        admitting_reads: usize,
+        expected_checks: usize,
+    ) -> anyhow::Error {
         let rng = &mut TestRng::default();
         // Sample a committee.
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
@@ -1266,10 +1315,10 @@ mod tests {
         mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
         mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
         let reads = std::sync::atomic::AtomicUsize::new(0);
-        mock_ledger.expect_deployment_freeze_policy().returning(move || {
-            match reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < unfrozen_reads {
-                true => None,
-                false => Some(FreezeWindow { start: 20, end: 30 }),
+        mock_ledger.expect_admission_policy().returning(move || {
+            match reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < admitting_reads {
+                true => AdmissionPolicy::default(),
+                false => policy,
             }
         });
         mock_ledger.expect_check_transaction_basic().times(expected_checks).returning(|_, _| Ok(()));
@@ -1279,15 +1328,23 @@ mod tests {
 
         // Create the Worker.
         let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
-        let deployment = sample_deployment_transaction(2, 0, false, true, rng);
-        let transaction_id = deployment.id();
-        let deployment = Data::Buffer(deployment.to_bytes_le().unwrap().into());
-        let checksum = deployment.to_checksum::<CurrentNetwork>().unwrap();
+        let transaction_id = transaction.id();
+        let transaction = Data::Buffer(transaction.to_bytes_le().unwrap().into());
+        let checksum = transaction.to_checksum::<CurrentNetwork>().unwrap();
         let transmission_id = TransmissionID::Transaction(transaction_id, checksum);
 
-        let error = worker.process_unconfirmed_transaction(transaction_id, deployment).await.unwrap_err();
-        assert!(error.to_string().contains("frozen") && error.to_string().contains("30"), "{error}");
+        let error = worker.process_unconfirmed_transaction(transaction_id, transaction).await.unwrap_err();
         assert!(!worker.ready.read().contains(transmission_id));
+        error
+    }
+
+    /// Checks that a freeze that passes after `admitting_reads` reads of the policy turns a deployment away.
+    async fn check_freeze_passes_during_admission(admitting_reads: usize, expected_checks: usize) {
+        let deployment = sample_deployment_transaction(2, 0, false, true, &mut TestRng::default());
+        let policy = AdmissionPolicy::deployments_frozen(FREEZE);
+        let error = check_vote_passes_during_admission(deployment, policy, admitting_reads, expected_checks).await;
+        assert!(DeploymentsFrozen::is_in(&error), "{error}");
+        assert!(error.to_string().contains("frozen") && error.to_string().contains("30"), "{error}");
     }
 
     /// A freeze that passes after the worker's first read, while the deployment waits to be deserialized
@@ -1303,6 +1360,199 @@ mod tests {
         check_freeze_passes_during_admission(2, 1).await;
     }
 
+    /// While proofs are disabled, the worker turns a deployment, an execution and a fee transaction away,
+    /// from its memory pool and from a worker ping, before it deserializes or checks them. It stores one
+    /// from a peer's batch proposal, and does not verify it.
+    #[cfg_attr(not(shuttle), tokio::test)]
+    async fn test_proofs_disabled() {
+        let rng = &mut TestRng::default();
+        // Sample a committee.
+        let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+        let committee_clone = committee.clone();
+        // Setup the mock gateway and a ledger that reports disabled proofs.
+        let gateway = MockGateway::default();
+        let mut mock_ledger = MockLedger::default();
+        mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
+        mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
+        mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
+        mock_ledger.expect_admission_policy().returning(|| AdmissionPolicy::proofs_disabled(DISABLED));
+        // No proof is checked: not on admission, and not for an execution in a peer's batch proposal.
+        mock_ledger.expect_check_transaction_basic().never();
+        let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
+        // Initialize the storage.
+        let storage = Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
+
+        // Create the Worker.
+        let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
+        let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
+        let execution = sample_transaction(rng);
+        for transaction in [
+            sample_deployment_transaction(2, 0, false, true, rng),
+            execution.clone(),
+            snarkvm::ledger::test_helpers::sample_fee_public_transaction(rng),
+        ] {
+            let transaction_id = transaction.id();
+            // Use the serialized form, as a transaction arrives from a peer. The bytes after the version and
+            // the variant are not a transaction, so the worker fails if it deserializes them.
+            let mut bytes = transaction.to_bytes_le().unwrap();
+            bytes.truncate(2);
+            bytes.extend([0xff; 64]);
+            let transaction = Data::Buffer(bytes.into());
+            assert!(carries_proof(&transaction));
+            let checksum = transaction.to_checksum::<CurrentNetwork>().unwrap();
+            let transmission_id = TransmissionID::Transaction(transaction_id, checksum);
+
+            // The node's own memory pool (fed by REST and by peers through `Consensus`) refuses it.
+            let error = worker.process_unconfirmed_transaction(transaction_id, transaction.clone()).await.unwrap_err();
+            assert!(ProofsDisabled::is_in(&error), "{error}");
+            assert!(!worker.ready.read().contains(transmission_id));
+
+            // One fetched after a worker ping is dropped.
+            worker.process_transmission_from_ping(
+                peer_ip,
+                transmission_id,
+                Transmission::Transaction(transaction.clone()),
+            );
+            assert!(!worker.ready.read().contains(transmission_id));
+
+            // One in a peer's batch proposal is still stored, so this node never refuses to sign over it.
+            worker.process_transmission_from_peer(
+                peer_ip,
+                transmission_id,
+                Transmission::Transaction(transaction.clone()),
+            );
+            assert!(worker.ready.read().contains(transmission_id));
+            // Submitted again through the memory pool, it is reported as already held, not refused.
+            assert!(!worker.process_unconfirmed_transaction(transaction_id, transaction).await.unwrap());
+        }
+
+        // A deserialized execution in a peer's batch proposal is stored, and is not verified.
+        let transaction_id = execution.id();
+        let execution = Data::Object(execution);
+        let transmission_id =
+            TransmissionID::Transaction(transaction_id, execution.to_checksum::<CurrentNetwork>().unwrap());
+        worker.process_transmission_from_peer(peer_ip, transmission_id, Transmission::Transaction(execution));
+        assert!(worker.ready.read().contains(transmission_id));
+    }
+
+    /// A built-in transaction carries no proof: the worker admits it while proofs are disabled, on the
+    /// ledger's check, from the memory pool and from a worker ping, and does not read the policy for it.
+    #[cfg_attr(not(shuttle), tokio::test)]
+    async fn test_builtins_are_admitted_while_proofs_are_disabled() {
+        let rng = &mut TestRng::default();
+        // Sample a committee.
+        let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+        let committee_clone = committee.clone();
+        // Setup the mock gateway and a ledger that reports disabled proofs and accepts every check.
+        let gateway = MockGateway::default();
+        let mut mock_ledger = MockLedger::default();
+        mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
+        mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
+        mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
+        mock_ledger.expect_admission_policy().never().returning(|| AdmissionPolicy::proofs_disabled(DISABLED));
+        mock_ledger.expect_check_transaction_basic().times(1).returning(|_, _| Ok(()));
+        let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
+        // Initialize the storage.
+        let storage = Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
+
+        // Create the Worker.
+        let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
+        let builtin = sample_builtin_transaction(rng);
+        let transaction_id = builtin.id();
+        // Use the serialized form, as a transaction arrives from a peer.
+        let builtin = Data::Buffer(builtin.to_bytes_le().unwrap().into());
+        assert!(!carries_proof(&builtin));
+        let checksum = builtin.to_checksum::<CurrentNetwork>().unwrap();
+        let transmission_id = TransmissionID::Transaction(transaction_id, checksum);
+        let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
+
+        // The node's own memory pool admits it, on the ledger's check.
+        assert!(worker.process_unconfirmed_transaction(transaction_id, builtin.clone()).await.unwrap());
+        assert!(worker.ready.read().contains(transmission_id));
+
+        // A built-in fetched after a worker ping is kept.
+        assert_eq!(worker.remove_front().map(|(id, _)| id), Some(transmission_id));
+        assert!(!worker.ready.read().contains(transmission_id));
+        worker.process_transmission_from_ping(peer_ip, transmission_id, Transmission::Transaction(builtin));
+        assert!(worker.ready.read().contains(transmission_id));
+    }
+
+    /// A proof switch vote that passes on the committed state goes to the front of the ready queue. A vote
+    /// that does not pass goes to the back, as any other built-in does. The policy is not read for either.
+    /// The votes are tallied on a thread other than the one that admits them.
+    #[cfg_attr(not(shuttle), tokio::test)]
+    async fn test_passing_votes_go_to_the_front_of_the_ready_queue() {
+        let rng = &mut TestRng::default();
+        // Sample a committee.
+        let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+        let committee_clone = committee.clone();
+        // Setup the mock gateway and a ledger that accepts every check, and passes the votes with nonce 1.
+        let gateway = MockGateway::default();
+        let mut mock_ledger = MockLedger::default();
+        mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
+        mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
+        mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
+        mock_ledger.expect_admission_policy().never().returning(|| AdmissionPolicy::proofs_disabled(DISABLED));
+        mock_ledger.expect_check_transaction_basic().times(4).returning(|_, _| Ok(()));
+        let tally_threads = Arc::new(Mutex::new(Vec::new()));
+        let tally_threads_clone = tally_threads.clone();
+        mock_ledger.expect_check_protocol_vote().times(2).returning(move |vote| {
+            tally_threads_clone.lock().push(std::thread::current().id());
+            Ok(vote.vote.nonce == 1)
+        });
+        let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
+        // Initialize the storage.
+        let storage = Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
+
+        // Create the Worker.
+        let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
+        let add = |transaction: Transaction<CurrentNetwork>| {
+            let worker = worker.clone();
+            async move {
+                let transaction_id = transaction.id();
+                let data = Data::Buffer(transaction.to_bytes_le().unwrap().into());
+                let checksum = data.to_checksum::<CurrentNetwork>().unwrap();
+                assert!(worker.process_unconfirmed_transaction(transaction_id, data).await.unwrap());
+                TransmissionID::Transaction(transaction_id, checksum)
+            }
+        };
+
+        let first = add(sample_builtin_transaction(rng)).await;
+        let failing_vote = add(sample_vote_transaction(rng, 0)).await;
+        let second = add(sample_builtin_transaction(rng)).await;
+        let passing_vote = add(sample_vote_transaction(rng, 1)).await;
+        let order: Vec<_> = std::iter::from_fn(|| worker.remove_front()).map(|(id, _)| id).collect();
+        assert_eq!(order, vec![passing_vote, first, failing_vote, second]);
+        // A `tokio::test` runs its tasks on the thread of the test. Shuttle runs every task, the blocking ones
+        // included, on one thread.
+        #[cfg(not(shuttle))]
+        {
+            let tally_threads = tally_threads.lock().clone();
+            assert!(tally_threads.iter().all(|thread| *thread != std::thread::current().id()), "{tally_threads:?}");
+        }
+    }
+
+    /// Checks that a disable that passes after `admitting_reads` reads of the policy turns an execution away.
+    async fn check_disable_passes_during_admission(admitting_reads: usize, expected_checks: usize) {
+        let execution = sample_transaction(&mut TestRng::default());
+        let policy = AdmissionPolicy::proofs_disabled(DISABLED);
+        let error = check_vote_passes_during_admission(execution, policy, admitting_reads, expected_checks).await;
+        assert!(ProofsDisabled::is_in(&error), "{error}");
+    }
+
+    /// A disable that passes after the worker's first read, while the execution waits to be deserialized
+    /// or for a thread, keeps the execution from being checked.
+    #[cfg_attr(not(shuttle), tokio::test)]
+    async fn test_proof_disable_passes_before_check() {
+        check_disable_passes_during_admission(1, 0).await;
+    }
+
+    /// A disable that passes while the execution is checked keeps it out of the ready queue.
+    #[cfg_attr(not(shuttle), tokio::test)]
+    async fn test_proof_disable_passes_during_check() {
+        check_disable_passes_during_admission(2, 1).await;
+    }
+
     #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_flood_transmission_requests() {
         let rng = &mut TestRng::default();
@@ -1316,6 +1566,7 @@ mod tests {
             Some(rx)
         });
         let mut mock_ledger = MockLedger::default();
+        mock_ledger.expect_admission_policy().returning(AdmissionPolicy::default);
         mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
         mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
         mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
@@ -1400,6 +1651,7 @@ mod tests {
 
             // Setup the mock gateway and ledger.
             let mut mock_ledger = MockLedger::default();
+            mock_ledger.expect_admission_policy().returning(AdmissionPolicy::default);
             mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
 
             let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
@@ -1445,6 +1697,7 @@ mod tests {
                 let mut gateway = MockGateway::default();
                 gateway.expect_send().returning(|_, _| Some(oneshot::channel().1));
                 let mut mock_ledger = MockLedger::default();
+                mock_ledger.expect_admission_policy().returning(AdmissionPolicy::default);
                 mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
                 mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
                 mock_ledger.expect_ensure_transmission_is_well_formed().returning(|_, _| Ok(()));
@@ -1518,6 +1771,7 @@ mod tests {
                     Some(oneshot::channel().1)
                 });
                 let mut mock_ledger = MockLedger::default();
+                mock_ledger.expect_admission_policy().returning(AdmissionPolicy::default);
                 mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
                 mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
                 mock_ledger.expect_ensure_transmission_is_well_formed().returning(|_, _| Ok(()));
@@ -1637,6 +1891,31 @@ mod tests {
         #[test]
         fn test_deployment_freeze_passes_during_check() {
             check_async(ITERATIONS, super::test_deployment_freeze_passes_during_check);
+        }
+
+        #[test]
+        fn test_proofs_disabled() {
+            check_async(ITERATIONS, super::test_proofs_disabled);
+        }
+
+        #[test]
+        fn test_builtins_are_admitted_while_proofs_are_disabled() {
+            check_async(ITERATIONS, super::test_builtins_are_admitted_while_proofs_are_disabled);
+        }
+
+        #[test]
+        fn test_passing_votes_go_to_the_front_of_the_ready_queue() {
+            check_async(ITERATIONS, super::test_passing_votes_go_to_the_front_of_the_ready_queue);
+        }
+
+        #[test]
+        fn test_proof_disable_passes_before_check() {
+            check_async(ITERATIONS, super::test_proof_disable_passes_before_check);
+        }
+
+        #[test]
+        fn test_proof_disable_passes_during_check() {
+            check_async(ITERATIONS, super::test_proof_disable_passes_during_check);
         }
 
         #[test]
