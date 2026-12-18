@@ -14,12 +14,14 @@
 // limitations under the License.
 
 use crate::{
+    AdmissionClass,
+    AdmissionPolicy,
+    AdmissionPolicyCache,
     BeginLedgerUpdateError,
     CommitteeNotFound,
-    DeploymentFreezeCache,
     LedgerService,
     LedgerUpdateService,
-    check_unless_frozen,
+    check_if_admissible,
     deserialize_solution_strict,
     deserialize_transaction_strict,
     fmt_id,
@@ -59,7 +61,7 @@ use snarkvm::{
         consensus_config_value_by_version,
         transaction_compute_spend_in_microcredits,
     },
-    synthesizer::process::aleo_protocol_controls::FreezeWindow,
+    synthesizer::process::aleo_protocol_controls::ProtocolVote,
 };
 
 use anyhow::{anyhow, ensure};
@@ -80,8 +82,8 @@ pub struct CoreLedgerService<N: Network, C: ConsensusStorage<N>> {
     /// snarkVM. That is safe only while no `rayon` task takes this lock. The lock check of
     /// `snarkos_utilities::locks` does not see the `rayon` work of snarkVM.
     update_lock: Arc<Mutex<()>>,
-    /// The deployment freeze policy, read at most once per block.
-    deployment_freeze: Arc<DeploymentFreezeCache<N>>,
+    /// The admission policy, read at most once per block.
+    admission_policy: Arc<AdmissionPolicyCache<N>>,
 }
 
 /// A transactional update to the ledger.
@@ -176,14 +178,14 @@ impl<N: Network, C: ConsensusStorage<N>> CoreLedgerService<N, C> {
             latest_leader: Default::default(),
             stoppable,
             update_lock: Default::default(),
-            deployment_freeze: Default::default(),
+            admission_policy: Default::default(),
         }
     }
 
-    /// Returns the deployment freeze policy cache. A node shares it with its REST server and router,
+    /// Returns the admission policy cache. A node shares it with its REST server and router,
     /// so the policy is read from the ledger at most once per block.
-    pub fn deployment_freeze(&self) -> &Arc<DeploymentFreezeCache<N>> {
-        &self.deployment_freeze
+    pub fn admission_policy_cache(&self) -> &Arc<AdmissionPolicyCache<N>> {
+        &self.admission_policy
     }
 
     /// Returns the deterministic dev committee for rounds at or after the hotswap start,
@@ -537,9 +539,14 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
         }
     }
 
-    /// Returns the deployment freeze window, if deployments are frozen for the next block (node policy).
-    fn deployment_freeze_policy(&self) -> Option<FreezeWindow> {
-        self.deployment_freeze.policy(&self.ledger)
+    /// Returns the admission policy for the next block: the deployment freeze and the proof switch (node policy).
+    fn admission_policy(&self) -> AdmissionPolicy {
+        self.admission_policy.policy(&self.ledger)
+    }
+
+    /// Returns `true` if the proof switch vote would pass in the next block, given the committed state.
+    fn check_protocol_vote(&self, vote: &ProtocolVote<N>) -> Result<bool> {
+        self.ledger.vm().check_protocol_vote(vote, self.ledger.latest_height().saturating_add(1))
     }
 
     /// Checks the given transaction is well-formed and unique.
@@ -558,13 +565,13 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
     /// blocking thread, and returns the transaction.
     async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
         let ledger = self.ledger.clone();
-        let deployment_freeze = self.deployment_freeze.clone();
+        let admission_policy = self.admission_policy.clone();
         spawn_blocking!({
-            // A freeze can pass while the admission waits for a fee check slot or a thread, so the freeze is read
+            // A vote can pass while the admission waits for a fee check slot or a thread, so the policy is read
             // again just before the check.
-            check_unless_frozen(
-                transaction.is_deploy(),
-                || deployment_freeze.policy(&ledger),
+            check_if_admissible(
+                AdmissionClass::of(&transaction),
+                || admission_policy.policy(&ledger),
                 || match transaction.fee_transition() {
                     // A transaction without a fee transition is checked in full: the VM applies its own fee
                     // exemption to an execution, and checks a built-in natively.
@@ -581,21 +588,21 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
         self.ledger.contains_serial_number(serial_number)
     }
 
-    /// Checks a transaction that this node admits from its own memory pool. The deployment freeze is
-    /// read again inside the blocking task, just before the check, so a freeze that passes while the
-    /// task waits for a thread keeps the deployment from being verified.
+    /// Checks a transaction that this node admits from its own memory pool. The admission policy is
+    /// read again inside the blocking task, just before the check, so a vote that passes while the
+    /// task waits for a thread keeps the transaction from being verified.
     async fn check_transaction_for_admission(
         &self,
         transaction_id: N::TransactionID,
         transaction: Transaction<N>,
     ) -> Result<()> {
         check_transaction_id_and_kind(transaction_id, &transaction)?;
-        // Check the transaction is well-formed, unless it is a deployment and deployments are frozen.
+        // Check the transaction is well-formed, unless the admission policy turns it away.
         let ledger = self.ledger.clone();
-        let deployment_freeze = self.deployment_freeze.clone();
-        spawn_blocking!(check_unless_frozen(
-            transaction.is_deploy(),
-            || deployment_freeze.policy(&ledger),
+        let admission_policy = self.admission_policy.clone();
+        spawn_blocking!(check_if_admissible(
+            AdmissionClass::of(&transaction),
+            || admission_policy.policy(&ledger),
             || ledger.check_transaction_basic(&transaction, None, &mut rand::rng()),
         ))
     }

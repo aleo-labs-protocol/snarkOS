@@ -30,7 +30,7 @@ use crate::{
         UnconfirmedTransaction,
     },
 };
-use snarkos_node_bft_ledger_service::is_deployment;
+use snarkos_node_bft_ledger_service::{AdmissionClass, AdmissionPolicy, ProofsDisabled};
 use snarkos_node_tcp::protocols::Reading;
 use snarkvm::{
     ledger::narwhal::Data,
@@ -83,10 +83,11 @@ pub trait Inbound<N: Network>: Reading + Outbound<N> {
         }
     }
 
-    /// Returns `true` if the node turns deployments away, during a deployment freeze. The router then
-    /// drops an unconfirmed deployment before deserializing it or recording it as seen.
-    fn turns_away_deployments(&self) -> bool {
-        false
+    /// Returns the node's admission policy: the deployment freeze and the proof switch. The router
+    /// drops an unconfirmed transaction that the policy refuses before deserializing it or recording it
+    /// as seen. The default refuses nothing.
+    fn admission_policy(&self) -> AdmissionPolicy {
+        AdmissionPolicy::default()
     }
 
     /// Handles the inbound message from the peer. The returned value indicates whether
@@ -320,16 +321,18 @@ pub trait Inbound<N: Network>: Reading + Outbound<N> {
                     trace!("Skipped processing unconfirmed transaction '{}' (node is syncing)", message.transaction_id);
                     return Ok(true);
                 }
-                // During a deployment freeze, drop a deployment before deserializing it. It is not recorded
-                // as seen, so the same peer can send it again after the freeze.
-                if is_deployment(&message.transaction) && self.turns_away_deployments() {
+                // During a deployment freeze, drop a deployment before deserializing it, and while proofs are
+                // disabled, drop every transaction that carries a proof. The transaction is classed by its
+                // first bytes. It is not recorded as seen, so the same peer can send it again when the policy
+                // admits it.
+                if let Err(error) = AdmissionClass::of_data(&message.transaction).check(|| self.admission_policy()) {
+                    let outcome = match ProofsDisabled::is_in(&error) {
+                        true => "proofs_disabled",
+                        false => "frozen",
+                    };
                     #[cfg(feature = "metrics")]
-                    metrics::increment_counter_1(
-                        metrics::router::UNCONFIRMED_TRANSACTIONS_INBOUND,
-                        "outcome",
-                        "frozen",
-                    );
-                    trace!("Skipping a deployment 'UnconfirmedTransaction' from '{peer_ip}' (deployments are frozen)");
+                    metrics::increment_counter_1(metrics::router::UNCONFIRMED_TRANSACTIONS_INBOUND, "outcome", outcome);
+                    trace!("Skipping an 'UnconfirmedTransaction' from '{peer_ip}' ({outcome})");
                     return Ok(true);
                 }
                 // Update the timestamp for the unconfirmed transaction.
