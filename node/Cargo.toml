@@ -59,10 +59,6 @@ workspace = true
 [dependencies.colored]
 workspace = true
 
-[dependencies.futures-util]
-workspace = true
-features = [ "sink" ]
-
 [dependencies.lru]
 workspace = true
 
@@ -135,9 +131,6 @@ package = "shuttle-tokio-impl"
 version = "0.1.2"
 features = [ "rt", "signal" ]
 
-[dependencies.tokio-stream]
-version = "0.1"
-
 [dependencies.tokio-util]
 workspace = true
 
@@ -149,6 +142,10 @@ workspace = true
 
 [dev-dependencies.deadline]
 version = "0.2"
+
+[dev-dependencies.futures-util]
+workspace = true
+features = [ "sink" ]
 
 [dev-dependencies.paste]
 version = "1"

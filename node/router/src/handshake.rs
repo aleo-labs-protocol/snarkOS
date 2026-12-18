@@ -84,23 +84,54 @@ macro_rules! expect_message {
     }};
 }
 
+/// A codec that a [`HandshakeStream`] can decode with.
+///
+/// Each of its frames starts with a little-endian length prefix of [`FRAME_LENGTH_PREFIX_SIZE`]
+/// bytes, which gives the size of the frame's body. Its decoder may take a whole frame and return
+/// nothing, if it does not handle that kind of message.
+pub trait HandshakeCodec: Decoder<Error = io::Error> {
+    /// Returns the largest size in bytes that this codec accepts for the body of a frame.
+    fn max_frame_length(&self) -> usize;
+}
+
+impl<N: Network> HandshakeCodec for MessageCodec<N> {
+    fn max_frame_length(&self) -> usize {
+        MessageCodec::max_frame_length(self)
+    }
+}
+
 /// A connection's stream for the duration of the handshake.
 ///
 /// The connection's reader takes over the stream after the handshake, with a buffer of its own. A
 /// peer may send its first message directly behind its last handshake message, and bytes that the
 /// handshake read beyond that message would be lost to the reader. This type therefore reads each
 /// message exactly, where a `Framed` reads whatever the socket holds.
-struct HandshakeStream<'a, N: Network> {
+pub struct HandshakeStream<'a, C> {
     stream: &'a mut TcpStream,
-    codec: MessageCodec<N>,
+    codec: C,
+    /// The bytes that were taken from the stream before this type got it, and that no message has
+    /// used yet.
+    read_ahead: BytesMut,
 }
 
-impl<'a, N: Network> HandshakeStream<'a, N> {
-    fn new(stream: &'a mut TcpStream) -> Self {
-        Self { stream, codec: MessageCodec::handshake() }
+impl<'a, C: HandshakeCodec> HandshakeStream<'a, C> {
+    pub fn new(stream: &'a mut TcpStream, codec: C) -> Self {
+        Self::with_read_ahead(stream, codec, &[])
     }
 
-    async fn send(&mut self, message: Message<N>) -> io::Result<()> {
+    /// Returns a handshake stream for a connection whose first bytes were already taken from
+    /// `stream`, as protocol detection does. `read_ahead` holds those bytes, and the peer's
+    /// messages are read from them before they are read from `stream`.
+    ///
+    /// Hazard: bytes of `read_ahead` beyond the last message that the handshake reads are lost.
+    pub fn with_read_ahead(stream: &'a mut TcpStream, codec: C, read_ahead: &[u8]) -> Self {
+        Self { stream, codec, read_ahead: BytesMut::from(read_ahead) }
+    }
+
+    pub async fn send<M>(&mut self, message: M) -> io::Result<()>
+    where
+        C: Encoder<M, Error = io::Error>,
+    {
         let mut frame = BytesMut::new();
         self.codec.encode(message, &mut frame)?;
         self.stream.write_all(&frame).await?;
@@ -109,9 +140,28 @@ impl<'a, N: Network> HandshakeStream<'a, N> {
 
     /// Returns the next message from the peer, or `None` if the peer closed the connection before
     /// the first byte of one. Reads the message's frame from the stream, and not a byte beyond it.
-    async fn try_next(&mut self) -> io::Result<Option<Message<N>>> {
+    /// Skips each frame that the codec takes without returning a message.
+    pub async fn try_next(&mut self) -> io::Result<Option<C::Item>> {
+        while let Some(mut frame) = self.read_frame().await? {
+            match self.codec.decode(&mut frame)? {
+                Some(message) => return Ok(Some(message)),
+                None if frame.is_empty() => continue,
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "the handshake message's frame is incomplete",
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Returns the peer's next frame with its length prefix, or `None` if the peer closed the
+    /// connection before the first byte of one.
+    async fn read_frame(&mut self) -> io::Result<Option<BytesMut>> {
         let mut length_prefix = [0u8; FRAME_LENGTH_PREFIX_SIZE];
-        let mut num_read = 0;
+        let mut num_read = self.take_read_ahead(&mut length_prefix);
         while num_read < length_prefix.len() {
             match self.stream.read(&mut length_prefix[num_read..]).await? {
                 0 if num_read == 0 => return Ok(None),
@@ -131,19 +181,26 @@ impl<'a, N: Network> HandshakeStream<'a, N> {
         }
 
         let mut frame = BytesMut::zeroed(FRAME_LENGTH_PREFIX_SIZE + body_size);
-        frame[..FRAME_LENGTH_PREFIX_SIZE].copy_from_slice(&length_prefix);
-        self.stream.read_exact(&mut frame[FRAME_LENGTH_PREFIX_SIZE..]).await?;
+        let (frame_length_prefix, body) = frame.split_at_mut(FRAME_LENGTH_PREFIX_SIZE);
+        frame_length_prefix.copy_from_slice(&length_prefix);
+        let num_taken = self.take_read_ahead(body);
+        self.stream.read_exact(&mut body[num_taken..]).await?;
 
-        match self.codec.decode(&mut frame)? {
-            Some(message) => Ok(Some(message)),
-            None => Err(io::Error::new(io::ErrorKind::InvalidData, "the handshake message's frame is incomplete")),
-        }
+        Ok(Some(frame))
+    }
+
+    /// Moves bytes from the front of `read_ahead` to the front of `buffer`, as many as both allow.
+    /// Returns their number.
+    fn take_read_ahead(&mut self, buffer: &mut [u8]) -> usize {
+        let num_taken = buffer.len().min(self.read_ahead.len());
+        buffer[..num_taken].copy_from_slice(&self.read_ahead.split_to(num_taken));
+        num_taken
     }
 }
 
 /// Send the given message to the peer.
 async fn send<N: Network>(
-    stream: &mut HandshakeStream<'_, N>,
+    stream: &mut HandshakeStream<'_, MessageCodec<N>>,
     peer_addr: SocketAddr,
     message: Message<N>,
 ) -> io::Result<()> {
@@ -233,7 +290,7 @@ impl<N: Network> Router<N> {
         let connecting = self.add_connecting_peer(peer_addr)?;
 
         // Construct the stream.
-        let mut stream = HandshakeStream::new(stream);
+        let mut stream = HandshakeStream::new(stream, MessageCodec::handshake());
 
         // Determine the snarkOS SHA to send to the peer.
         let current_block_height = self.ledger.latest_block_height();
@@ -311,7 +368,7 @@ impl<N: Network> Router<N> {
         restrictions_id: Field<N>,
     ) -> Result<(ChallengeRequest<N>, ConnectingPeerGuard<'a, N>), ConnectError> {
         // Construct the stream.
-        let mut stream = HandshakeStream::new(stream);
+        let mut stream = HandshakeStream::new(stream, MessageCodec::handshake());
 
         /* Step 1: Receive the challenge request. */
 
@@ -506,7 +563,7 @@ mod tests {
 
     /// Returns the next message on the given stream, as the handshake reads it.
     async fn try_next(stream: &mut TcpStream) -> io::Result<Option<Message<CurrentNetwork>>> {
-        let mut stream = HandshakeStream::<CurrentNetwork>::new(stream);
+        let mut stream = HandshakeStream::new(stream, MessageCodec::<CurrentNetwork>::handshake());
         timeout(READ_TIMEOUT, stream.try_next()).await.expect("the handshake stream did not return")
     }
 
@@ -514,6 +571,24 @@ mod tests {
         let mut frame = BytesMut::new();
         MessageCodec::<CurrentNetwork>::handshake().encode(message, &mut frame).unwrap();
         frame
+    }
+
+    /// A codec that does not handle `PeerRequest`.
+    struct NoPeerRequestCodec(MessageCodec<CurrentNetwork>);
+
+    impl Decoder for NoPeerRequestCodec {
+        type Error = io::Error;
+        type Item = Message<CurrentNetwork>;
+
+        fn decode(&mut self, source: &mut BytesMut) -> io::Result<Option<Self::Item>> {
+            Ok(self.0.decode(source)?.filter(|message| !matches!(message, Message::PeerRequest(..))))
+        }
+    }
+
+    impl HandshakeCodec for NoPeerRequestCodec {
+        fn max_frame_length(&self) -> usize {
+            self.0.max_frame_length()
+        }
     }
 
     #[tokio::test]
@@ -524,6 +599,51 @@ mod tests {
         peer.write_all(&bytes).await.unwrap();
 
         assert!(matches!(try_next(&mut stream).await, Ok(Some(Message::PeerRequest(..)))));
+
+        let mut behind = [0u8; 6];
+        timeout(READ_TIMEOUT, stream.read_exact(&mut behind)).await.unwrap().unwrap();
+        assert_eq!(&behind, b"behind");
+    }
+
+    /// The bytes that were read ahead end at every position in two messages: inside a length prefix,
+    /// inside a body, and at the end of a frame.
+    #[tokio::test]
+    async fn handshake_stream_reads_the_bytes_read_ahead_before_the_stream() {
+        let mut bytes = encoded(Message::PeerRequest(PeerRequest));
+        bytes.extend_from_slice(&encoded(Message::from(DisconnectReason::NoReasonGiven)));
+        let num_message_bytes = bytes.len();
+        bytes.extend_from_slice(b"behind");
+
+        for num_read_ahead in 0..=num_message_bytes {
+            let (mut stream, mut peer) = connection().await;
+            let (read_ahead, on_the_stream) = bytes.split_at(num_read_ahead);
+            peer.write_all(on_the_stream).await.unwrap();
+
+            let codec = MessageCodec::<CurrentNetwork>::handshake();
+            let mut handshake_stream = HandshakeStream::with_read_ahead(&mut stream, codec, read_ahead);
+            let first = timeout(READ_TIMEOUT, handshake_stream.try_next()).await.unwrap();
+            assert!(matches!(first, Ok(Some(Message::PeerRequest(..)))), "{num_read_ahead} bytes read ahead");
+            let second = timeout(READ_TIMEOUT, handshake_stream.try_next()).await.unwrap();
+            assert!(matches!(second, Ok(Some(Message::Disconnect(..)))), "{num_read_ahead} bytes read ahead");
+
+            let mut behind = [0u8; 6];
+            timeout(READ_TIMEOUT, stream.read_exact(&mut behind)).await.unwrap().unwrap();
+            assert_eq!(&behind, b"behind", "{num_read_ahead} bytes read ahead");
+        }
+    }
+
+    #[tokio::test]
+    async fn handshake_stream_skips_a_message_that_its_codec_does_not_handle() {
+        let (mut stream, mut peer) = connection().await;
+        let mut bytes = encoded(Message::PeerRequest(PeerRequest));
+        bytes.extend_from_slice(&encoded(Message::from(DisconnectReason::NoReasonGiven)));
+        bytes.extend_from_slice(b"behind");
+        peer.write_all(&bytes).await.unwrap();
+
+        let codec = NoPeerRequestCodec(MessageCodec::handshake());
+        let mut handshake_stream = HandshakeStream::new(&mut stream, codec);
+        let message = timeout(READ_TIMEOUT, handshake_stream.try_next()).await.unwrap();
+        assert!(matches!(message, Ok(Some(Message::Disconnect(..)))));
 
         let mut behind = [0u8; 6];
         timeout(READ_TIMEOUT, stream.read_exact(&mut behind)).await.unwrap().unwrap();
