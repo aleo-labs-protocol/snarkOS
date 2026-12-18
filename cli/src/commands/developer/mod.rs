@@ -31,6 +31,9 @@ pub use scan::*;
 mod transfer_private;
 pub use transfer_private::*;
 
+mod transfer_public;
+pub use transfer_public::*;
+
 use crate::helpers::{
     args::{api_version_of, network_id_parser, prepare_endpoint},
     logger::initialize_terminal_logger,
@@ -95,6 +98,8 @@ pub enum DeveloperCommand {
     Scan(Scan),
     /// Execute the `credits.aleo/transfer_private` function.
     TransferPrivate(TransferPrivate),
+    /// Transfer public credits with a built-in transaction: one signature, no proof.
+    TransferPublic(TransferPublic),
 }
 
 /// Use the Provable explorer's API by default.
@@ -235,6 +240,7 @@ impl Developer {
             Execute(execute) => execute.parse::<N>(),
             Scan(scan) => scan.parse::<N>(),
             TransferPrivate(transfer_private) => transfer_private.parse::<N>(),
+            TransferPublic(transfer_public) => transfer_public.parse::<N>(),
         }
     }
 
