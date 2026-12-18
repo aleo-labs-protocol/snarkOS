@@ -865,12 +865,12 @@ mod route_tests {
     };
     use snarkvm::{
         ledger::{
-            block::{Execution, Header, Transaction, Transactions},
+            block::{BuiltinAction, Execution, Header, Transaction, Transactions},
             committee::test_helpers::sample_committee,
             store::{StorageMode, helpers::memory::ConsensusMemory},
-            test_helpers::sample_genesis_committee,
+            test_helpers::{sample_builtin_transaction_of, sample_genesis_committee},
         },
-        prelude::{Address, Identifier, MainnetV0, Plaintext, PrivateKey, Program, Value},
+        prelude::{Address, Identifier, MainnetV0, Plaintext, PrivateKey, Program, Uniform, Value},
         synthesizer::{
             process::aleo_protocol_controls::{FreezeWindow, PROTOCOL_CONTROLS_PROGRAM_ID},
             program::FinalizeStoreTrait,
@@ -997,6 +997,29 @@ mod route_tests {
         let (status, body) = post_json(&rest, "/transaction/broadcast", &deployment).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
+    }
+
+    /// A built-in transaction takes the executions' verification lane and is checked in full. Before `V25`
+    /// the VM refuses it; this ledger is at its genesis block, which is before `V25` on every network.
+    #[tokio::test]
+    async fn transaction_broadcast_checks_a_builtin_in_full() {
+        let rest = sample_rest().await;
+        let rng = &mut TestRng::default();
+        let action = BuiltinAction::TransferPublic { recipient: Uniform::rand(rng), amount: 1 };
+        let builtin =
+            sample_builtin_transaction_of(rest.ledger.latest_hash(), rest.ledger.latest_state_root(), action, rng);
+
+        // A deployment freeze does not refuse it.
+        rest.deployment_freeze.set_policy_at(rest.ledger.latest_hash(), Some(FreezeWindow { start: 20, end: 30 }));
+        let executions_queued = rest.verification_slots.executions.queued.available_permits();
+        let deploys_queued = rest.verification_slots.deploys.queued.available_permits();
+        let (status, body) = post_json(&rest, "/transaction/broadcast", &builtin).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
+        assert!(body.contains("Built-in transactions are inactive at height 1"), "{body}");
+        // The lanes are given back.
+        assert_eq!(rest.verification_slots.executions.queued.available_permits(), executions_queued);
+        assert_eq!(rest.verification_slots.deploys.queued.available_permits(), deploys_queued);
     }
 
     #[tokio::test]

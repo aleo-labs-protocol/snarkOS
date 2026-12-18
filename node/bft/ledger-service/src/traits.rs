@@ -176,8 +176,8 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     /// the public payer's confirmed balance, and the fee's global state root. The deployment or execution
     /// itself is not checked.
     ///
-    /// A transaction without a fee is checked in full, as by [`Self::check_transaction_basic`], so the
-    /// VM decides whether it is exempt from the fee.
+    /// A transaction without a fee transition is checked in full, as by [`Self::check_transaction_basic`]:
+    /// the VM decides whether an execution is exempt from the fee, and checks a built-in natively.
     ///
     /// Only the memory pool's admission uses this. A deployment is refused, unchecked, if deployments are
     /// frozen when the check is about to start.

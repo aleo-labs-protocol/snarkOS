@@ -475,18 +475,23 @@ impl Developer {
 
     /// Fails if the confirmed transaction was rejected.
     ///
-    /// A rejected deployment or execution is still included in a block, but only its fee is applied.
+    /// A rejected transaction is still included in a block, but only its fee is applied.
     fn ensure_accepted<N: Network>(
         confirmed: &ConfirmedTransaction<N>,
         transaction_id: &N::TransactionID,
     ) -> Result<()> {
         match confirmed {
-            ConfirmedTransaction::AcceptedDeploy(..) | ConfirmedTransaction::AcceptedExecute(..) => Ok(()),
+            ConfirmedTransaction::AcceptedDeploy(..)
+            | ConfirmedTransaction::AcceptedExecute(..)
+            | ConfirmedTransaction::AcceptedBuiltin(..) => Ok(()),
             ConfirmedTransaction::RejectedDeploy(..) => {
                 bail!("❌ Deployment {transaction_id} was rejected, and only its fee was paid")
             }
             ConfirmedTransaction::RejectedExecute(..) => {
                 bail!("❌ Execution {transaction_id} was rejected, and only its fee was paid")
+            }
+            ConfirmedTransaction::RejectedBuiltin(..) => {
+                bail!("❌ Built-in transaction {transaction_id} was rejected, and only its fee was paid")
             }
         }
     }
@@ -616,7 +621,14 @@ impl Developer {
                                 broadcast_endpoint
                             )
                         }
-                        _ => unreachable!(),
+                        Transaction::Builtin(..) => {
+                            println!(
+                                "⌛ Built-in transaction {transaction_id} ('{}') has been broadcast to {}.",
+                                operation.bold(),
+                                broadcast_endpoint
+                            )
+                        }
+                        Transaction::Fee(..) => unreachable!(),
                     }
 
                     // If wait is enabled, wait for transaction confirmation
@@ -635,6 +647,9 @@ impl Developer {
                             Transaction::Execute(..) => {
                                 println!("✅ Execution {transaction_id} ('{}') confirmed!", operation.bold())
                             }
+                            Transaction::Builtin(..) => {
+                                println!("✅ Built-in transaction {transaction_id} ('{}') confirmed!", operation.bold())
+                            }
                             Transaction::Fee(..) => unreachable!(),
                         }
                     }
@@ -649,6 +664,12 @@ impl Developer {
                     Transaction::Execute(..) => {
                         return Err(error.context(anyhow!(
                             "Failed to broadcast execution '{op}' to {broadcast_endpoint}",
+                            op = operation.bold()
+                        )));
+                    }
+                    Transaction::Builtin(..) => {
+                        return Err(error.context(anyhow!(
+                            "Failed to broadcast built-in transaction '{op}' to {broadcast_endpoint}",
                             op = operation.bold()
                         )));
                     }
