@@ -70,6 +70,8 @@ pub struct MockLedgerService<N: Network> {
     num_fee_checks: AtomicUsize,
     /// The deployment freeze the ledger reports for the next block.
     deployment_freeze: Mutex<Option<FreezeWindow>>,
+    /// The heights of the blocks whose checks were prefetched, in order.
+    prefetched_heights: Mutex<Vec<u32>>,
 }
 
 impl<N: Network> MockLedgerService<N> {
@@ -89,7 +91,13 @@ impl<N: Network> MockLedgerService<N> {
             paused_state_root: Default::default(),
             num_fee_checks: Default::default(),
             deployment_freeze: Default::default(),
+            prefetched_heights: Default::default(),
         }
+    }
+
+    /// Returns the heights of the blocks whose checks were prefetched, in order.
+    pub fn prefetched_heights(&self) -> Vec<u32> {
+        self.prefetched_heights.lock().clone()
     }
 
     /// Initializes a new mock ledger service at the specified height.
@@ -427,6 +435,11 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
     /// Returns the configured deployment freeze.
     fn deployment_freeze_policy(&self) -> Option<FreezeWindow> {
         *self.deployment_freeze.lock()
+    }
+
+    /// Records the height of the block, there are no caches to warm.
+    fn prefetch_block_checks(&self, block: &Block<N>) {
+        self.prefetched_heights.lock().push(block.height());
     }
 }
 
