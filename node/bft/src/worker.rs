@@ -750,7 +750,7 @@ mod tests {
             PendingBlock,
             committee::Committee,
             narwhal::{BatchCertificate, Transmission, TransmissionID},
-            test_helpers::sample_deployment_transaction,
+            test_helpers::{sample_builtin_transaction, sample_deployment_transaction},
         },
         prelude::{Address, ToBytes},
         synthesizer::process::aleo_protocol_controls::FreezeWindow,
@@ -1208,6 +1208,50 @@ mod tests {
         assert!(!worker.process_unconfirmed_transaction(transaction_id, deployment).await.unwrap());
     }
 
+    /// A built-in transaction is not a deployment: the worker admits it during a deployment freeze, on
+    /// the ledger's check, from the memory pool and from a worker ping.
+    #[cfg_attr(not(shuttle), tokio::test)]
+    async fn test_builtins_are_admitted_during_a_deployment_freeze() {
+        let rng = &mut TestRng::default();
+        // Sample a committee.
+        let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+        let committee_clone = committee.clone();
+        // Setup the mock gateway and a ledger that reports a deployment freeze and accepts every check.
+        let gateway = MockGateway::default();
+        let mut mock_ledger = MockLedger::default();
+        mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
+        mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
+        mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
+        mock_ledger.expect_deployment_freeze_policy().returning(|| Some(FreezeWindow { start: 20, end: 30 }));
+        mock_ledger.expect_check_transaction_basic().times(1).returning(|_, _| Ok(()));
+        let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
+        // Initialize the storage.
+        let storage = Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
+
+        // Create the Worker.
+        let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
+        let builtin = sample_builtin_transaction(rng);
+        let transaction_id = builtin.id();
+        // Use the serialized form, as a transaction arrives from a peer.
+        let builtin = Data::Buffer(builtin.to_bytes_le().unwrap().into());
+        assert!(!is_deployment(&builtin));
+        let checksum = builtin.to_checksum::<CurrentNetwork>().unwrap();
+        let transmission_id = TransmissionID::Transaction(transaction_id, checksum);
+        let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
+
+        // The node's own memory pool admits it, on the ledger's check.
+        assert!(worker.process_unconfirmed_transaction(transaction_id, builtin.clone()).await.unwrap());
+        assert!(worker.ready.read().contains(transmission_id));
+        // Submitted again, it is reported as already held.
+        assert!(!worker.process_unconfirmed_transaction(transaction_id, builtin.clone()).await.unwrap());
+
+        // A built-in fetched after a worker ping is kept.
+        assert_eq!(worker.remove_front().map(|(id, _)| id), Some(transmission_id));
+        assert!(!worker.ready.read().contains(transmission_id));
+        worker.process_transmission_from_ping(peer_ip, transmission_id, Transmission::Transaction(builtin));
+        assert!(worker.ready.read().contains(transmission_id));
+    }
+
     /// Has a freeze pass after the first `unfrozen_reads` reads of the policy, sends a deployment to the
     /// worker's local admission, and checks that it is turned away after `expected_checks` checks.
     async fn check_freeze_passes_during_admission(unfrozen_reads: usize, expected_checks: usize) {
@@ -1578,6 +1622,11 @@ mod tests {
         #[test]
         fn test_deployments_frozen() {
             check_async(ITERATIONS, super::test_deployments_frozen);
+        }
+
+        #[test]
+        fn test_builtins_are_admitted_during_a_deployment_freeze() {
+            check_async(ITERATIONS, super::test_builtins_are_admitted_during_a_deployment_freeze);
         }
 
         #[test]
