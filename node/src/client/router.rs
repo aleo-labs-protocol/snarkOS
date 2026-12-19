@@ -190,9 +190,9 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Client<N, C> {
         self.router().is_valid_message_version(message_version)
     }
 
-    /// Returns `true` during a deployment freeze.
-    fn turns_away_deployments(&self) -> bool {
-        self.deployment_freeze.policy(&self.ledger).is_some()
+    /// Returns the admission policy for the next block of this node's ledger.
+    fn admission_policy(&self) -> AdmissionPolicy {
+        self.admission_policy.policy(&self.ledger)
     }
 
     /// Handles a `BlockRequest` message.
@@ -326,15 +326,17 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Client<N, C> {
         serialized: UnconfirmedTransaction<N>,
         transaction: Transaction<N>,
     ) -> bool {
+        // Turn away a transaction that the admission policy refuses: a deployment while deployments are
+        // frozen, and every transaction that carries a proof while proofs are disabled. It is neither
+        // queued nor propagated.
+        if let Err(error) = AdmissionClass::of(&transaction).check(|| self.admission_policy.policy(&self.ledger)) {
+            trace!("[UnconfirmedTransaction] Ignoring a transaction from '{peer_ip}' - {error}");
+            return true; // Maintain the connection.
+        }
         // Try to add the transaction to a verification queue, without changing LRU status of known transactions.
         match &transaction {
             Transaction::<N>::Fee(..) => (), // Fee Transactions are not valid.
             Transaction::<N>::Deploy(..) => {
-                // Turn deployments away while they are frozen: they are neither queued nor propagated.
-                if let Err(error) = check_deployment_not_frozen(self.deployment_freeze.policy(&self.ledger)) {
-                    trace!("[UnconfirmedTransaction] Ignoring a deployment from '{peer_ip}' - {error}");
-                    return true; // Maintain the connection.
-                }
                 let mut deploy_queue = self.deploy_queue.lock();
                 if !deploy_queue.contains(&transaction.id()) {
                     deploy_queue.put(transaction.id(), (peer_ip, serialized, transaction, 0));
@@ -363,6 +365,7 @@ mod tests {
         ledger::{
             block::Block,
             store::{StorageMode, helpers::memory::ConsensusMemory},
+            test_helpers::sample_builtin_transaction,
         },
         prelude::{FromBytes, MainnetV0, TestRng},
         synthesizer::process::aleo_protocol_controls::FreezeWindow,
@@ -371,6 +374,9 @@ mod tests {
     use std::str::FromStr;
 
     type CurrentNetwork = MainnetV0;
+
+    const FREEZE: FreezeWindow = FreezeWindow { start: 20, end: 30 };
+    const DISABLED: FreezeWindow = FreezeWindow { start: 20, end: u32::MAX };
 
     async fn sample_client() -> Client<CurrentNetwork, ConsensusMemory<CurrentNetwork>> {
         Client::new(
@@ -408,14 +414,99 @@ mod tests {
         let peer_ip = SocketAddr::from(([127, 0, 0, 1], 4130));
 
         // During a freeze, the deployment is not queued for verification and propagation.
-        client.deployment_freeze.set_policy_at(client.ledger.latest_hash(), Some(FreezeWindow { start: 20, end: 30 }));
+        client.admission_policy.set_policy_at(client.ledger.latest_hash(), AdmissionPolicy::deployments_frozen(FREEZE));
         assert!(client.unconfirmed_transaction(peer_ip, serialized.clone(), deployment.clone()).await);
         assert!(client.deploy_queue.lock().is_empty());
 
         // After a thaw or expiry, it is queued again.
-        client.deployment_freeze.set_policy_at(client.ledger.latest_hash(), None);
+        client.admission_policy.set_policy_at(client.ledger.latest_hash(), AdmissionPolicy::default());
         assert!(client.unconfirmed_transaction(peer_ip, serialized, deployment).await);
         assert_eq!(client.deploy_queue.lock().len(), 1);
+
+        client.shut_down().await;
+    }
+
+    /// While proofs are disabled, a client neither queues nor propagates a deployment or an execution
+    /// from a peer, and it queues a built-in. After an enable, it queues the execution.
+    #[tokio::test]
+    async fn test_client_ignores_proof_carrying_transactions_from_peers_while_proofs_are_disabled() {
+        use snarkvm::ledger::test_helpers::{sample_deployment_transaction, sample_execution_transaction_with_fee};
+        let client = sample_client().await;
+        let rng = &mut TestRng::default();
+        let deployment = sample_deployment_transaction(2, 0, false, true, rng);
+        let execution = sample_execution_transaction_with_fee(true, rng, 0);
+        let builtin = sample_builtin_transaction(rng);
+        let peer_ip = SocketAddr::from(([127, 0, 0, 1], 4130));
+        let send = |transaction: &Transaction<CurrentNetwork>| {
+            client.unconfirmed_transaction(
+                peer_ip,
+                UnconfirmedTransaction::from(transaction.clone()),
+                transaction.clone(),
+            )
+        };
+
+        client.admission_policy.set_policy_at(client.ledger.latest_hash(), AdmissionPolicy::proofs_disabled(DISABLED));
+        assert!(send(&deployment).await);
+        assert!(send(&execution).await);
+        assert!(client.deploy_queue.lock().is_empty());
+        assert!(client.execute_queue.lock().is_empty());
+        // A built-in is queued for verification and propagation.
+        assert!(send(&builtin).await);
+        assert!(client.execute_queue.lock().contains(&builtin.id()));
+
+        // After an enable, the deployment and the execution are queued.
+        client.admission_policy.set_policy_at(client.ledger.latest_hash(), AdmissionPolicy::default());
+        assert!(send(&deployment).await);
+        assert!(send(&execution).await);
+        assert_eq!(client.deploy_queue.lock().len(), 1);
+        assert_eq!(client.execute_queue.lock().len(), 2);
+
+        client.shut_down().await;
+    }
+
+    /// While proofs are disabled, the router drops an unconfirmed transaction whose bytes begin as a
+    /// deployment, an execution or a fee transaction before it deserializes it, and does not record it as
+    /// seen. It deserializes and dispatches a built-in.
+    #[tokio::test]
+    async fn test_router_drops_proof_carrying_transactions_from_peers_without_deserializing() {
+        use snarkos_node_network::PeerPoolHandling;
+        use snarkvm::{
+            ledger::{narwhal::Data, test_helpers::sample_execution_transaction_with_fee},
+            prelude::{ToBytes, Uniform},
+        };
+        let client = sample_client().await;
+        let rng = &mut TestRng::default();
+        let peer_addr = SocketAddr::from(([127, 0, 0, 1], 50_000));
+        let peer_ip = SocketAddr::from(([127, 0, 0, 1], 4130));
+        client.router().resolver().write().insert_peer(peer_ip, peer_addr, None);
+        let message = |transaction_id, bytes: Vec<u8>| {
+            Message::UnconfirmedTransaction(UnconfirmedTransaction {
+                transaction_id,
+                transaction: Data::Buffer(bytes.into()),
+            })
+        };
+        // Bytes that begin as each proof-carrying variant, and do not deserialize.
+        let malformed = |variant: u8| [vec![1, variant], vec![0xff; 64]].concat();
+        let execution = sample_execution_transaction_with_fee(true, rng, 0);
+        let builtin = sample_builtin_transaction(rng);
+
+        client.admission_policy.set_policy_at(client.ledger.latest_hash(), AdmissionPolicy::proofs_disabled(DISABLED));
+        for variant in 0..=2 {
+            let kept = client.inbound(peer_addr, message(Uniform::rand(rng), malformed(variant))).await;
+            assert!(kept.unwrap(), "the router deserialized the transaction, or dropped the peer");
+        }
+        assert!(client.inbound(peer_addr, message(execution.id(), execution.to_bytes_le().unwrap())).await.unwrap());
+        assert!(client.execute_queue.lock().is_empty());
+        // A built-in is deserialized and queued.
+        assert!(client.inbound(peer_addr, message(builtin.id(), builtin.to_bytes_le().unwrap())).await.unwrap());
+        assert!(client.execute_queue.lock().contains(&builtin.id()));
+
+        // After an enable, the execution dropped above is queued: it was not recorded as seen.
+        client.admission_policy.set_policy_at(client.ledger.latest_hash(), AdmissionPolicy::default());
+        assert!(client.inbound(peer_addr, message(execution.id(), execution.to_bytes_le().unwrap())).await.unwrap());
+        assert!(client.execute_queue.lock().contains(&execution.id()));
+        // The malformed bytes are now deserialized, which fails.
+        assert!(client.inbound(peer_addr, message(Uniform::rand(rng), malformed(1))).await.is_err());
 
         client.shut_down().await;
     }

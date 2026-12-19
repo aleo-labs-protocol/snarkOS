@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use super::*;
+use snarkos_node_bft_ledger_service::AdmissionPolicy;
 use snarkos_node_network::{PeerPoolHandling, harden_socket};
 use snarkos_node_router::messages::{
     BlockRequest,
@@ -187,9 +188,9 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Validator<N, C> {
         self.router().is_valid_message_version(message_version)
     }
 
-    /// Returns `true` during a deployment freeze.
-    fn turns_away_deployments(&self) -> bool {
-        self.consensus.deployment_freeze_policy().is_some()
+    /// Returns the admission policy that the memory pool applies.
+    fn admission_policy(&self) -> AdmissionPolicy {
+        self.consensus.admission_policy()
     }
 
     /// Retrieves the blocks within the block request range, and returns the block response to the peer.

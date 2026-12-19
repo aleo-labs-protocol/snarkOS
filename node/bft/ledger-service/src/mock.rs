@@ -13,19 +13,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{BeginLedgerUpdateError, LedgerService, LedgerUpdateService, fmt_id};
+use crate::{AdmissionClass, AdmissionPolicy, BeginLedgerUpdateError, LedgerService, LedgerUpdateService, fmt_id};
 use snarkvm::{
     ledger::{
         Block,
         CheckBlockError,
         PendingBlock,
         Transaction,
+        block::PROOF_SWITCH_CONSENSUS_VERSION,
         committee::Committee,
         narwhal::{BatchCertificate, Data, Subdag, Transmission, TransmissionID},
         puzzle::{Solution, SolutionID},
     },
     prelude::{Address, ConsensusVersion, Field, Network, Result, Zero, bail, consensus_config_value},
-    synthesizer::process::aleo_protocol_controls::FreezeWindow,
+    synthesizer::process::aleo_protocol_controls::{FreezeWindow, ProofSwitchVote, ProtocolVote},
 };
 
 use indexmap::IndexMap;
@@ -38,6 +39,7 @@ use std::{
         Barrier,
         atomic::{AtomicUsize, Ordering},
     },
+    thread::ThreadId,
 };
 use tracing::*;
 
@@ -68,11 +70,17 @@ pub struct MockLedgerService<N: Network> {
     paused_state_root: Mutex<Option<(N::StateRoot, Arc<Barrier>)>>,
     /// The number of fee checks run.
     num_fee_checks: AtomicUsize,
-    /// The deployment freeze the ledger reports for the next block.
-    deployment_freeze: Mutex<Option<FreezeWindow>>,
+    /// The admission policy the ledger reports for the next block.
+    admission_policy: Mutex<AdmissionPolicy>,
+    /// The vote messages that `check_protocol_vote` reports as passing.
+    passing_votes: Mutex<HashSet<ProofSwitchVote>>,
+    /// The vote messages on which `check_protocol_vote` panics.
+    panicking_votes: Mutex<HashSet<ProofSwitchVote>>,
     /// The consensus version of the next block. As the VM does, the checks refuse a built-in transaction
-    /// before the consensus version of its action.
+    /// before the consensus version of its action, and no vote passes before `PROOF_SWITCH_CONSENSUS_VERSION`.
     consensus_version: Mutex<ConsensusVersion>,
+    /// The thread that each call of `check_protocol_vote` ran on, in order.
+    vote_tally_threads: Mutex<Vec<ThreadId>>,
 }
 
 impl<N: Network> MockLedgerService<N> {
@@ -91,8 +99,11 @@ impl<N: Network> MockLedgerService<N> {
             unknown_state_roots: Default::default(),
             paused_state_root: Default::default(),
             num_fee_checks: Default::default(),
-            deployment_freeze: Default::default(),
+            admission_policy: Default::default(),
+            passing_votes: Default::default(),
+            panicking_votes: Default::default(),
             consensus_version: Mutex::new(ConsensusVersion::latest()),
+            vote_tally_threads: Default::default(),
         }
     }
 
@@ -189,7 +200,30 @@ impl<N: Network> MockLedgerService<N> {
 
     /// Reports the given deployment freeze, or none, for the next block from now on.
     pub fn set_deployment_freeze(&self, freeze: Option<FreezeWindow>) {
-        *self.deployment_freeze.lock() = freeze;
+        self.admission_policy.lock().deployments = freeze;
+    }
+
+    /// Reports the given proof switch window, or none, for the next block from now on.
+    pub fn set_proof_switch(&self, window: Option<FreezeWindow>) {
+        self.admission_policy.lock().proofs = window;
+    }
+
+    /// Reports a proof switch vote with the given message as passing, or not, from now on.
+    pub fn set_vote_passes(&self, message: ProofSwitchVote, passes: bool) {
+        match passes {
+            true => self.passing_votes.lock().insert(message),
+            false => self.passing_votes.lock().remove(&message),
+        };
+    }
+
+    /// Makes `check_protocol_vote` panic on a vote with the given message from now on.
+    pub fn set_vote_panics(&self, message: ProofSwitchVote) {
+        self.panicking_votes.lock().insert(message);
+    }
+
+    /// Returns the thread that each call of `check_protocol_vote` ran on, in order.
+    pub fn vote_tally_threads(&self) -> Vec<ThreadId> {
+        self.vote_tally_threads.lock().clone()
     }
 
     /// Sets the consensus version of the next block from now on. It is the latest version until a test
@@ -204,7 +238,10 @@ impl<N: Network> MockLedgerService<N> {
         if let Some(signed) = transaction.builtin()
             && version < signed.body.action.consensus_version()
         {
-            bail!("[MockLedgerService] Built-in transactions are inactive at {version:?}");
+            bail!(
+                "[MockLedgerService] Built-in '{}' transactions are inactive at {version:?}",
+                signed.body.function_name()
+            );
         }
         Ok(())
     }
@@ -402,10 +439,8 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
     /// Returns the transaction, unless the mock was configured to fail its fee check, or it is a built-in
     /// transaction that the consensus version of the next block refuses.
     async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
-        // As the core ledger does, refuse a deployment during a freeze before the check.
-        if transaction.is_deploy() {
-            crate::check_deployment_not_frozen(self.deployment_freeze_policy())?;
-        }
+        // As the core ledger does, refuse a transaction that the admission policy turns away before the check.
+        self.admission_policy().check(AdmissionClass::of(&transaction))?;
         self.num_fee_checks.fetch_add(1, Ordering::Relaxed);
         // The ledger checks a built-in transaction in full in place of a fee check.
         self.check_builtin_is_active(&transaction)?;
@@ -449,9 +484,19 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         false
     }
 
-    /// Returns the configured deployment freeze.
-    fn deployment_freeze_policy(&self) -> Option<FreezeWindow> {
-        *self.deployment_freeze.lock()
+    /// Returns the configured admission policy.
+    fn admission_policy(&self) -> AdmissionPolicy {
+        *self.admission_policy.lock()
+    }
+
+    /// Returns `true` if a test set the vote message as passing, from `PROOF_SWITCH_CONSENSUS_VERSION`. Panics if
+    /// a test set it to panic.
+    fn check_protocol_vote(&self, vote: &ProtocolVote<N>) -> Result<bool> {
+        self.vote_tally_threads.lock().push(std::thread::current().id());
+        let panics = self.panicking_votes.lock().contains(&vote.vote);
+        assert!(!panics, "[MockLedgerService] The tally of the vote panics");
+        let is_active = *self.consensus_version.lock() >= PROOF_SWITCH_CONSENSUS_VERSION;
+        Ok(is_active && self.passing_votes.lock().contains(&vote.vote))
     }
 }
 

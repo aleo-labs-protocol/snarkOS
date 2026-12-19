@@ -25,6 +25,9 @@ pub use deployment_freeze::*;
 mod execute;
 pub use execute::*;
 
+mod proof_switch;
+pub use proof_switch::*;
+
 mod scan;
 pub use scan::*;
 
@@ -106,6 +109,9 @@ pub enum DeveloperCommand {
     DeploymentFreeze(DeploymentFreeze),
     /// Execute a program function.
     Execute(Execute),
+    /// Vote on, or show, the proof switch: the validator vote that stops the acceptance of the proofs of a
+    /// named proof system.
+    ProofSwitch(ProofSwitch),
     /// Scan the node for records.
     Scan(Scan),
     /// Open or close a validator to new stakers with a built-in transaction: one signature, no proof. Runs
@@ -259,6 +265,7 @@ impl Developer {
             Deploy(deploy) => deploy.parse::<N>(),
             DeploymentFreeze(deployment_freeze) => deployment_freeze.parse::<N>(),
             Execute(execute) => execute.parse::<N>(),
+            ProofSwitch(proof_switch) => proof_switch.parse::<N>(),
             Scan(scan) => scan.parse::<N>(),
             SetValidatorState(set_validator_state) => set_validator_state.parse::<N>(),
             TransferPrivate(transfer_private) => transfer_private.parse::<N>(),

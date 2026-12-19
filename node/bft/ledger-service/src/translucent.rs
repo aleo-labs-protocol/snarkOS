@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{BeginLedgerUpdateError, CoreLedgerService, LedgerService, LedgerUpdateService};
+use crate::{AdmissionPolicy, BeginLedgerUpdateError, CoreLedgerService, LedgerService, LedgerUpdateService};
 
 use snarkos_utilities::Stoppable;
 
@@ -30,7 +30,7 @@ use snarkvm::{
         store::ConsensusStorage,
     },
     prelude::{Address, ConsensusVersion, Field, Network, Result, narwhal::BatchCertificate},
-    synthesizer::process::aleo_protocol_controls::FreezeWindow,
+    synthesizer::process::aleo_protocol_controls::ProtocolVote,
 };
 
 use async_trait::async_trait;
@@ -181,9 +181,14 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for TranslucentLedgerS
         Ok(())
     }
 
-    /// Returns the deployment freeze policy of the inner ledger.
-    fn deployment_freeze_policy(&self) -> Option<FreezeWindow> {
-        self.inner.deployment_freeze_policy()
+    /// Returns the admission policy of the inner ledger.
+    fn admission_policy(&self) -> AdmissionPolicy {
+        self.inner.admission_policy()
+    }
+
+    /// Returns the answer of the inner ledger.
+    fn check_protocol_vote(&self, vote: &ProtocolVote<N>) -> Result<bool> {
+        self.inner.check_protocol_vote(vote)
     }
 
     /// Always succeeds.
