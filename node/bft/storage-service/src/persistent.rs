@@ -41,12 +41,16 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     num::NonZeroUsize,
+    time::{Duration, Instant},
 };
 use tracing::error;
 
 /// Set to 1 to keep the certificate IDs of each transmission in a map of their own, so that a certificate
 /// that refers to a stored transmission does not rewrite the transmission. A ledger must keep one setting.
 pub const ENV_SPLIT_CERTIFICATE_IDS: &str = "PQ_BFT_SPLIT_CERTIFICATE_IDS";
+/// Sets a period in seconds: after a removal, flush the BFT maps if they were last flushed longer ago than that.
+/// A deletion frees space only once it is flushed and compacted, and deletions alone may never fill a memtable.
+pub const ENV_FLUSH_AFTER_REMOVE_SECS: &str = "PQ_BFT_FLUSH_AFTER_REMOVE_SECS";
 
 /// A BFT persistent storage service.
 #[derive(Debug)]
@@ -65,6 +69,8 @@ pub struct BFTPersistentStorage<N: Network> {
     /// With `PQ_BFT_SPLIT_CERTIFICATE_IDS=1`, the map of `transmission ID` to `certificate IDs`.
     /// `transmissions` then holds each transmission with an empty set, and is written once per transmission.
     certificate_ids: Option<DataMap<TransmissionID<N>, IndexSet<Field<N>>>>,
+    /// With `PQ_BFT_FLUSH_AFTER_REMOVE_SECS`, the period, and when a removal last started a flush.
+    flush_after_remove: Option<(Duration, Mutex<Instant>)>,
 }
 
 impl<N: Network> BFTPersistentStorage<N> {
@@ -83,6 +89,10 @@ impl<N: Network> BFTPersistentStorage<N> {
             )?),
             _ => None,
         };
+        let flush_after_remove = match std::env::var(ENV_FLUSH_AFTER_REMOVE_SECS) {
+            Ok(secs) => Some((Duration::from_secs(secs.trim().parse()?), Mutex::new(Instant::now()))),
+            Err(_) => None,
+        };
 
         Ok(Self {
             transmissions: internal::RocksDB::open_map(N::ID, storage_mode.clone(), MapID::BFT(BFTMap::Transmissions))?,
@@ -93,6 +103,7 @@ impl<N: Network> BFTPersistentStorage<N> {
             )?,
             cache_transmissions: Mutex::new(LruCache::new(capacity)),
             certificate_ids,
+            flush_after_remove,
         })
     }
 
@@ -354,6 +365,17 @@ impl<N: Network> StorageService<N> for BFTPersistentStorage<N> {
                 }
             }
         }
+        drop(cache);
+
+        if let Some((period, last)) = &self.flush_after_remove {
+            let mut last = last.lock();
+            if last.elapsed() >= *period {
+                *last = Instant::now();
+                if let Err(e) = self.transmissions.start_flush() {
+                    error!("Failed to flush the BFT maps after a removal - {e}");
+                }
+            }
+        }
     }
 
     /// Returns a HashMap over the `(transmission ID, (transmission, certificate IDs))` entries.
@@ -482,6 +504,36 @@ mod tests {
         assert!(storage.get_transmission(transmission_id).is_none());
         assert!(!storage.contains_retrievable_transmission(transmission_id));
         assert!(!storage.contains_aborted_transmission(transmission_id));
+    }
+
+    /// Removing every certificate that refers to a transmission deletes its keys from every map, with or
+    /// without `PQ_BFT_SPLIT_CERTIFICATE_IDS`.
+    #[test]
+    fn test_remove_transmissions_deletes_every_key() {
+        let rng = &mut TestRng::default();
+        let storage = BFTPersistentStorage::<CurrentNetwork>::open(StorageMode::new_test(None)).unwrap();
+        let transmission_id = sample_transmission_id(rng);
+        let certificate_ids = [Field::rand(rng), Field::rand(rng)];
+
+        for certificate_id in certificate_ids {
+            storage.insert_transmissions(
+                certificate_id,
+                indexset![transmission_id],
+                Default::default(),
+                [(transmission_id, sample_transmission(b"payload"))].into(),
+            );
+        }
+        let count = |storage: &BFTPersistentStorage<CurrentNetwork>| {
+            let split = storage.certificate_ids.as_ref().map_or(0, |map| map.keys_confirmed().count());
+            (storage.transmissions.keys_confirmed().count(), split)
+        };
+        let split = usize::from(storage.certificate_ids.is_some());
+        assert_eq!(count(&storage), (1, split));
+
+        storage.remove_transmissions(&certificate_ids[0], &indexset![transmission_id]);
+        assert_eq!(count(&storage), (1, split));
+        storage.remove_transmissions(&certificate_ids[1], &indexset![transmission_id]);
+        assert_eq!(count(&storage), (0, 0));
     }
 
     /// The cache `contains_retrievable_transmission` consults first must not outlive the storage
