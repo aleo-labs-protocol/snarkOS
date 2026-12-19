@@ -49,7 +49,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [ 'cfg(locktick)', 'cfg(shuttle)
 [workspace.dependencies.snarkvm]
 #path = "../snarkVM-pq-disk-writes"
 git = "https://github.com/aleo-labs-protocol/snarkVM.git"
-rev = "142f97ed93e00fd8ecb6f95f6d723a47bf32b1fc" #proto/pq-disk-writes
+rev = "9b4eae98f85072b2878f18f42d80a2f8aa9bba47" #proto/pq-disk-writes
 #version = "=4.12.0"
 default-features = false
 
