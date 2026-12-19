@@ -611,12 +611,7 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                     // For each execution, spawn a task to verify it.
                     tokio::task::spawn_blocking(move || {
                         // First collect the state roots.
-                        let state_roots = [
-                            transaction.execution().map(|t| t.global_state_root()),
-                            transaction.fee_transition().map(|t| t.global_state_root()),
-                        ]
-                        .into_iter()
-                        .flatten();
+                        let state_roots = transaction.global_state_roots();
 
                         // Check if the state roots are in the ledger; if not, re-check later, or drop.
                         for state_root in state_roots {

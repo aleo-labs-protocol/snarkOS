@@ -174,6 +174,8 @@ impl<N: Network> Message<N> {
         (ConsensusVersion::V22, 33),
         (ConsensusVersion::V23, Self::STATUS_MESSAGE_VERSION),
         (ConsensusVersion::V24, 35),
+        (ConsensusVersion::V25, 36),
+        (ConsensusVersion::V26, 37),
     ];
 
     /// Returns the latest message version whose consensus upgrade has a scheduled block height.
@@ -433,6 +435,50 @@ mod tests {
         assert_eq!(Versions::latest_message_version_with(up_to(ConsensusVersion::V23)), status_version);
         assert_eq!(Versions::message_version_of(version_at(v23_height - 1)), status_version - 1);
         assert_eq!(Versions::message_version_of(version_at(v23_height)), status_version);
+    }
+
+    /// Tests that the message version of the built-in transactions (ARC-53) takes effect with
+    /// `ConsensusVersion::V25`, under snarkVM's test heights: a node advertises it once V25 is
+    /// scheduled, and requires it from the V25 height on.
+    #[test]
+    fn test_message_version_follows_v25() {
+        type Versions = Message<MainnetV0>;
+        let (previous_version, version) = (35, 36);
+        assert!(Versions::VERSIONS.contains(&(ConsensusVersion::V24, previous_version)));
+        assert!(Versions::VERSIONS.contains(&(ConsensusVersion::V25, version)));
+
+        let heights = snarkvm::console::network::TEST_CONSENSUS_VERSION_HEIGHTS;
+        let height_of = |version| heights.iter().find(|(v, _)| *v == version).map(|(_, height)| *height);
+        let version_at = |height| heights.iter().rev().find(|(_, start)| *start <= height).unwrap().0;
+        let v25_height = height_of(ConsensusVersion::V25).unwrap();
+
+        let up_to = |last| move |version| (version <= last).then(|| height_of(version)).flatten();
+        assert_eq!(Versions::latest_message_version_with(up_to(ConsensusVersion::V24)), previous_version);
+        assert_eq!(Versions::latest_message_version_with(up_to(ConsensusVersion::V25)), version);
+        assert_eq!(Versions::message_version_of(version_at(v25_height - 1)), previous_version);
+        assert_eq!(Versions::message_version_of(version_at(v25_height)), version);
+    }
+
+    /// Tests that the message version of the proof switch (ARC-53) takes effect with
+    /// `ConsensusVersion::V26`, under snarkVM's test heights: a node advertises it once V26 is
+    /// scheduled, and requires it from the V26 height on.
+    #[test]
+    fn test_message_version_follows_v26() {
+        type Versions = Message<MainnetV0>;
+        let (previous_version, version) = (36, 37);
+        assert!(Versions::VERSIONS.contains(&(ConsensusVersion::V25, previous_version)));
+        assert!(Versions::VERSIONS.contains(&(ConsensusVersion::V26, version)));
+
+        let heights = snarkvm::console::network::TEST_CONSENSUS_VERSION_HEIGHTS;
+        let height_of = |version| heights.iter().find(|(v, _)| *v == version).map(|(_, height)| *height);
+        let version_at = |height| heights.iter().rev().find(|(_, start)| *start <= height).unwrap().0;
+        let v26_height = height_of(ConsensusVersion::V26).unwrap();
+
+        let up_to = |last| move |version| (version <= last).then(|| height_of(version)).flatten();
+        assert_eq!(Versions::latest_message_version_with(up_to(ConsensusVersion::V25)), previous_version);
+        assert_eq!(Versions::latest_message_version_with(up_to(ConsensusVersion::V26)), version);
+        assert_eq!(Versions::message_version_of(version_at(v26_height - 1)), previous_version);
+        assert_eq!(Versions::message_version_of(version_at(v26_height)), version);
     }
 
     #[test]

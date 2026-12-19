@@ -77,7 +77,7 @@ use tokio::{
 /// The capacity of the queue reserved for deployments.
 /// Note: This is an inbound queue capacity, not a Narwhal-enforced capacity.
 const CAPACITY_FOR_DEPLOYMENTS: usize = 1 << 10;
-/// The capacity of the queue reserved for executions.
+/// The capacity of the queue reserved for executions and built-in transactions.
 /// Note: This is an inbound queue capacity, not a Narwhal-enforced capacity.
 const CAPACITY_FOR_EXECUTIONS: usize = 1 << 10;
 /// The capacity of the queue reserved for solutions.
@@ -672,7 +672,7 @@ impl<N: Network> Consensus<N> {
             Via::Client => transaction,
             Via::Gossip => {
                 // Before any proof work, check that the memory pool would admit the transaction.
-                if !self.transactions_queue.read().would_admit(transaction.is_execute(), priority_fee) {
+                if !self.transactions_queue.read().would_admit(is_deploy, priority_fee) {
                     self.seen_transactions.lock().forget([&transaction_id]);
                     #[cfg(feature = "metrics")]
                     {
@@ -778,49 +778,19 @@ impl<N: Network> Consensus<N> {
         transactions.extend({
             // Acquire the lock on the transactions queue.
             let mut tx_queue = self.transactions_queue.write();
-            // Determine the number of deployments to send. None are sent while deployments are frozen.
+            // None of the deployments are sent while deployments are frozen.
             // A deployment queued after the drop above stays queued: the next call drops and forgets it
             // during the freeze, or sends it after the thaw. Sending it would have the worker refuse it
             // while consensus still records it as seen. The policy is read under the queue lock, so a
             // deployment sent here was queued, and recorded as seen, before the freeze, and the first
             // forget for the freeze forgets it.
-            let num_deployments = match self.ledger.deployment_freeze_policy() {
+            let max_deployments = match self.ledger.deployment_freeze_policy() {
                 Some(_) => 0,
-                None => tx_queue.deployments.len().min(capacity).min(deployment_budget),
+                None => deployment_budget,
             };
-            // Determine the number of executions to send.
-            let num_executions = tx_queue.executions.len().min(capacity.saturating_sub(num_deployments));
-            // Create an iterator which will select interleaved deployments and executions within the capacity.
-            // Note: interleaving ensures we will never have consecutive invalid deployments blocking the queue.
-            let selector_iter = (0..num_deployments).map(|_| true).interleave((0..num_executions).map(|_| false));
-            // Drain the transactions from the queue, interleaving deployments and executions.
-            let queued = selector_iter
-                .filter_map(
-                    |select_deployment| {
-                        if select_deployment { tx_queue.deployments.pop() } else { tx_queue.executions.pop() }
-                    },
-                )
-                .map(|(_, queued)| queued)
-                .collect_vec();
+            let queued = tx_queue.pop_interval(capacity, max_deployments);
             #[cfg(feature = "metrics")]
-            {
-                metrics::gauge(
-                    metrics::consensus::DEPLOYMENTS_PRIORITY_QUEUE_SIZE,
-                    tx_queue.deployments.priority_len() as f64,
-                );
-                metrics::gauge(
-                    metrics::consensus::DEPLOYMENTS_ZERO_FEE_QUEUE_SIZE,
-                    tx_queue.deployments.zero_fee_len() as f64,
-                );
-                metrics::gauge(
-                    metrics::consensus::EXECUTIONS_PRIORITY_QUEUE_SIZE,
-                    tx_queue.executions.priority_len() as f64,
-                );
-                metrics::gauge(
-                    metrics::consensus::EXECUTIONS_ZERO_FEE_QUEUE_SIZE,
-                    tx_queue.executions.zero_fee_len() as f64,
-                );
-            }
+            tx_queue.update_metrics();
             queued
         });
         // Iterate over the transactions.
@@ -841,6 +811,7 @@ impl<N: Network> Consensus<N> {
                 Transaction::Deploy(..) => "deployment",
                 Transaction::Execute(..) => "execution",
                 Transaction::Fee(..) => "fee",
+                Transaction::Builtin(..) => "built-in",
             };
             trace!("Adding unconfirmed {tx_type_str} transaction '{}' to the memory pool...", fmt_id(transaction_id));
             // Send the unconfirmed transaction to the primary, and run the callback once it is verified.
@@ -883,10 +854,11 @@ impl<N: Network> Consensus<N> {
         Ok(())
     }
 
-    /// Checks the fee of the given transaction, or the whole transaction if it has no fee, and returns the
-    /// transaction. The record a private fee consumes must not be spent in the ledger; then the ledger
-    /// checks the fee (see [`LedgerService::check_fee`]), at most `MAX_PARALLEL_FEE_CHECKS` at a time. The
-    /// deployment or execution proof is left to the BFT worker.
+    /// Checks the fee of the given transaction, or the whole transaction if it has no fee transition (a
+    /// built-in, or an execution without a fee), and returns the transaction. The record a private fee
+    /// consumes must not be spent in the ledger; then the ledger checks the fee (see
+    /// [`LedgerService::check_fee`]), at most `MAX_PARALLEL_FEE_CHECKS` at a time. The deployment or
+    /// execution proof is left to the BFT worker.
     async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
         // The fee proof is valid for a record that is already spent.
         if let Some(fee) = transaction.fee_transition() {
@@ -934,13 +906,7 @@ impl<N: Network> Consensus<N> {
     /// Returns `false` if the ledger does not contain a global state root that the transaction refers to.
     /// A failed lookup counts as known, so that the worker's check reports the error.
     fn knows_state_roots(&self, transaction: &Transaction<N>) -> bool {
-        [
-            transaction.execution().map(|execution| execution.global_state_root()),
-            transaction.fee_transition().map(|fee| fee.global_state_root()),
-        ]
-        .into_iter()
-        .flatten()
-        .all(|state_root| self.ledger.contains_state_root(&state_root).unwrap_or(true))
+        transaction.global_state_roots().all(|state_root| self.ledger.contains_state_root(&state_root).unwrap_or(true))
     }
 
     /// Forgets a transaction dropped before the BFT worker checked it: the seen cache forgets it, so that
@@ -969,9 +935,10 @@ impl<N: Network> Consensus<N> {
     }
 
     /// Takes up to `capacity` held-back transactions whose global state root this node now knows, and at most
-    /// `MAX_DEPLOYMENTS_PER_INTERVAL` deployments among them, or none while deployments are frozen. Checks the unknown roots once per block height. A
-    /// transaction whose root is known but that does not fit stays held back, however long it has waited, and can
-    /// be taken by any later call. Drops a transaction whose root is still unknown after
+    /// `MAX_DEPLOYMENTS_PER_INTERVAL` deployments among them, or none while deployments are frozen. Checks the
+    /// unknown roots once per block height. A transaction whose root is known but that does not fit stays held
+    /// back, however long it has waited, and can be taken by any later call. Drops a transaction whose root is
+    /// still unknown after
     /// `MAX_STATE_ROOT_WAIT_BLOCKS`, and forgets it in the seen cache so that it can be resubmitted.
     fn take_awaited_transactions(&self, capacity: usize) -> Vec<Queued<N>> {
         let height = self.ledger.latest_block_height();
@@ -1429,13 +1396,18 @@ mod tests {
     use snarkvm::{
         ledger::{
             Ledger,
-            block::{Execution, Fee},
+            block::{BUILTIN_CONSENSUS_VERSION, BuiltinAction, Execution, Fee},
             committee::test_helpers::sample_committee,
             puzzle::PartialSolution,
             store::helpers::memory::ConsensusMemory,
-            test_helpers::{sample_execution_transaction_with_fee, sample_genesis_block},
+            test_helpers::{
+                sample_builtin_transaction,
+                sample_builtin_transaction_of,
+                sample_execution_transaction_with_fee,
+                sample_genesis_block,
+            },
         },
-        prelude::{MainnetV0, TestRng},
+        prelude::{MainnetV0, TestRng, Uniform},
     };
     use std::{collections::HashSet, fmt::Debug, hash::Hash, net::Ipv4Addr, time::Duration};
     use tokio::sync::{mpsc, oneshot};
@@ -1483,7 +1455,7 @@ mod tests {
         };
         let execution = Execution::from(execution.transitions().cloned(), state_root, execution.proof().cloned())
             .expect("the sample's transitions form an execution");
-        let fee = Fee::from_unchecked(fee.transition().clone(), state_root, fee.proof().cloned());
+        let fee = Fee::from_unchecked(fee.transition().clone(), state_root, fee.authorization().clone());
         Transaction::from_execution(execution, Some(fee)).expect("the execution and fee form a transaction")
     }
 
@@ -1714,27 +1686,135 @@ mod tests {
         assert!(!is_seen(&consensus, &waiting.id()));
     }
 
+    /// A built-in transaction is admitted on the full check the ledger runs in place of a fee check, and
+    /// queued with the executions.
     #[tokio::test]
-    async fn held_back_deployments_count_against_the_deployment_budget() {
+    async fn a_builtin_is_admitted_and_queued_with_the_executions() {
         let mut rng = TestRng::default();
-        let deployment = sample_deployment_transaction(&mut rng);
-        let size = deployment.to_bytes_le().unwrap().len();
+        let builtin = sample_builtin_transaction(&mut rng);
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        assert!(consensus.admit_unconfirmed_transaction(builtin.clone(), noop()).await.unwrap());
+        assert_eq!(ledger.num_fee_checks(), 1);
+        assert!(consensus.contains_transaction(&builtin.id()));
+        assert!(is_seen(&consensus, &builtin.id()));
+        let queue = consensus.transactions_queue.read();
+        assert!(queue.contains(&builtin.id()));
+        assert_eq!((queue.deployments.len(), queue.executions.len()), (0, 1));
+    }
+
+    /// A built-in transaction whose check fails is rejected, and stays seen, as an execution with an
+    /// invalid fee does.
+    #[tokio::test]
+    async fn an_invalid_builtin_is_rejected_and_stays_seen() {
+        let mut rng = TestRng::default();
+        let invalid = sample_builtin_transaction(&mut rng);
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_invalid_fees([invalid.id()]));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        assert!(consensus.admit_unconfirmed_transaction(invalid.clone(), noop()).await.is_err());
+        assert_eq!(ledger.num_fee_checks(), 1);
+        assert!(!consensus.contains_transaction(&invalid.id()));
+        assert!(is_seen(&consensus, &invalid.id()));
+    }
+
+    /// From `V25`, a built-in transfer from a peer is admitted, and the send loop passes it to the BFT, which
+    /// relays it once its worker accepts it. Before `V25`, its check fails. The mock ledger refuses built-in
+    /// transactions before `BUILTIN_CONSENSUS_VERSION`, as the VM does.
+    #[tokio::test]
+    async fn a_builtin_transfer_is_admitted_from_v25() {
+        assert_eq!(BUILTIN_CONSENSUS_VERSION, ConsensusVersion::V25);
+        let mut rng = TestRng::default();
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        ledger.set_consensus_version(ConsensusVersion::V24);
+        let refused = sample_builtin_transaction(&mut rng);
+        let error = consensus.admit_unconfirmed_transaction(refused.clone(), noop()).await.unwrap_err();
+        assert!(error.to_string().contains("Built-in transactions are inactive at V24"), "{error}");
+        assert!(!consensus.contains_transaction(&refused.id()));
+
+        ledger.set_consensus_version(ConsensusVersion::V25);
+        let builtin = sample_builtin_transaction(&mut rng);
+        assert!(consensus.admit_unconfirmed_transaction(builtin.clone(), noop()).await.unwrap());
+        let capacity = Primary::<CurrentNetwork>::MAX_TRANSMISSIONS_TOLERANCE;
+        let sending = consensus.transactions_queue.write().pop_interval(capacity, 0);
+        assert_eq!(sending.iter().map(|queued| queued.transaction.id()).collect_vec(), vec![builtin.id()]);
+    }
+
+    /// Before `V25`, the VM refuses a built-in transaction, so the memory pool rejects it. The ledger
+    /// is at its genesis block, which is before `V25` on every network.
+    #[tokio::test]
+    async fn a_builtin_is_refused_before_v25() {
+        let mut rng = TestRng::default();
+        let genesis = sample_genesis_block(&mut rng);
+        let ledger = tokio::task::spawn_blocking(move || {
+            Ledger::<CurrentNetwork, ConsensusMemory<CurrentNetwork>>::load(genesis, StorageMode::new_test(None))
+        })
+        .await
+        .expect("the ledger task panicked")
+        .expect("couldn't load the ledger");
+        assert!(
+            <CurrentNetwork as Network>::CONSENSUS_VERSION(ledger.latest_height() + 1).unwrap() < ConsensusVersion::V25
+        );
+        let action = BuiltinAction::TransferPublic { recipient: Uniform::rand(&mut rng), amount: rng.random() };
+        let builtin = sample_builtin_transaction_of(ledger.latest_hash(), ledger.latest_state_root(), action, &mut rng);
+        let ledger = Arc::new(CoreLedgerService::new(ledger, SimpleStoppable::new()));
+        let consensus = sample_consensus_at(ledger, None, &mut rng).await;
+
+        let error = consensus.admit_unconfirmed_transaction(builtin.clone(), noop()).await.unwrap_err();
+        assert!(error.to_string().contains("Built-in transactions are inactive at height 1"), "{error}");
+        assert!(!consensus.contains_transaction(&builtin.id()));
+    }
+
+    /// A built-in transaction is held back until this node knows its global state root.
+    #[tokio::test]
+    async fn a_builtin_is_held_back_until_its_state_root_is_known() {
+        let mut rng = TestRng::default();
+        let waiting = sample_builtin_transaction(&mut rng);
+        let state_root = waiting.builtin().unwrap().body.state_root;
+        let ledger =
+            Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        consensus.admit_unconfirmed_transaction(waiting.clone(), noop()).await.unwrap();
+        assert!(!consensus.contains_transaction(&waiting.id()));
+        assert_eq!(ledger.num_fee_checks(), 0);
+        assert_eq!(consensus.awaiting_state_root.lock().entries.len(), 1);
+
+        ledger.learn_state_root(&state_root);
+        ledger.advance_height();
+        let ready = consensus.take_awaited_transactions(10);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].transaction.id(), waiting.id());
+    }
+
+    /// Held-back built-ins have no budget of their own: as many as fit are taken at once.
+    #[tokio::test]
+    async fn held_back_builtins_are_taken_up_to_the_capacity() {
+        const NUM_BUILTINS: usize = 300;
+        let mut rng = TestRng::default();
         let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
 
         {
             let mut awaiting = consensus.awaiting_state_root.lock();
-            for _ in 0..=MAX_DEPLOYMENTS_PER_INTERVAL {
-                assert!(awaiting.push(Queued { transaction: deployment.clone(), on_verified: noop() }, 0, size));
+            for _ in 0..NUM_BUILTINS {
+                let builtin = sample_builtin_transaction(&mut rng);
+                let size = builtin.to_bytes_le().unwrap().len();
+                assert!(awaiting.push(Queued { transaction: builtin, on_verified: noop() }, 0, size));
             }
         }
         ledger.advance_height();
-        assert_eq!(consensus.take_awaited_transactions(10).len(), MAX_DEPLOYMENTS_PER_INTERVAL);
+        let ready = consensus.take_awaited_transactions(NUM_BUILTINS - 1);
+        assert_eq!(ready.len(), NUM_BUILTINS - 1);
+        assert!(ready.iter().all(|queued| queued.transaction.is_builtin()));
         {
             let awaiting = consensus.awaiting_state_root.lock();
             assert_eq!((awaiting.entries.len(), awaiting.resolved.len(), awaiting.num_entries), (0, 1, 1));
         }
-        // The next pass takes the remaining deployment without waiting for another block.
+        // The next pass takes the remaining built-in without waiting for another block.
         assert_eq!(consensus.take_awaited_transactions(10).len(), 1);
         let awaiting = consensus.awaiting_state_root.lock();
         assert_eq!((awaiting.resolved.len(), awaiting.num_entries, awaiting.num_bytes), (0, 0, 0));

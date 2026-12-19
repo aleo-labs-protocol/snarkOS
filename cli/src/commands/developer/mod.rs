@@ -28,8 +28,14 @@ pub use execute::*;
 mod scan;
 pub use scan::*;
 
+mod staking;
+pub use staking::*;
+
 mod transfer_private;
 pub use transfer_private::*;
+
+mod transfer_public;
+pub use transfer_public::*;
 
 use crate::helpers::{
     args::{api_version_of, network_id_parser, prepare_endpoint},
@@ -83,6 +89,15 @@ struct ParsedQuery<N: Network> {
 /// Commands to deploy and execute transactions
 #[derive(Debug, Parser)]
 pub enum DeveloperCommand {
+    /// Bond credits to a validator with a built-in transaction: one signature, no proof. Runs the finalize of
+    /// `credits.aleo/bond_public`.
+    BondPublic(BondPublic),
+    /// Bond credits as a validator with a built-in transaction: one signature, no proof. Runs the finalize of
+    /// `credits.aleo/bond_validator`.
+    BondValidator(BondValidator),
+    /// Claim unbonded credits with a built-in transaction: one signature, no proof. Runs the finalize of
+    /// `credits.aleo/claim_unbond_public`.
+    ClaimUnbondPublic(ClaimUnbondPublic),
     /// Decrypt a ciphertext.
     Decrypt(Decrypt),
     /// Deploy a program.
@@ -93,8 +108,16 @@ pub enum DeveloperCommand {
     Execute(Execute),
     /// Scan the node for records.
     Scan(Scan),
+    /// Open or close a validator to new stakers with a built-in transaction: one signature, no proof. Runs
+    /// the finalize of `credits.aleo/set_validator_state`.
+    SetValidatorState(SetValidatorState),
     /// Execute the `credits.aleo/transfer_private` function.
     TransferPrivate(TransferPrivate),
+    /// Transfer public credits with a built-in transaction: one signature, no proof.
+    TransferPublic(TransferPublic),
+    /// Unbond credits with a built-in transaction: one signature, no proof. Runs the finalize of
+    /// `credits.aleo/unbond_public`.
+    UnbondPublic(UnbondPublic),
 }
 
 /// Use the Provable explorer's API by default.
@@ -229,12 +252,18 @@ impl Developer {
         use DeveloperCommand::*;
 
         match self.command {
+            BondPublic(bond_public) => bond_public.parse::<N>(),
+            BondValidator(bond_validator) => bond_validator.parse::<N>(),
+            ClaimUnbondPublic(claim_unbond_public) => claim_unbond_public.parse::<N>(),
             Decrypt(decrypt) => decrypt.parse::<N>(),
             Deploy(deploy) => deploy.parse::<N>(),
             DeploymentFreeze(deployment_freeze) => deployment_freeze.parse::<N>(),
             Execute(execute) => execute.parse::<N>(),
             Scan(scan) => scan.parse::<N>(),
+            SetValidatorState(set_validator_state) => set_validator_state.parse::<N>(),
             TransferPrivate(transfer_private) => transfer_private.parse::<N>(),
+            TransferPublic(transfer_public) => transfer_public.parse::<N>(),
+            UnbondPublic(unbond_public) => unbond_public.parse::<N>(),
         }
     }
 
@@ -475,18 +504,23 @@ impl Developer {
 
     /// Fails if the confirmed transaction was rejected.
     ///
-    /// A rejected deployment or execution is still included in a block, but only its fee is applied.
+    /// A rejected transaction is still included in a block, but only its fee is applied.
     fn ensure_accepted<N: Network>(
         confirmed: &ConfirmedTransaction<N>,
         transaction_id: &N::TransactionID,
     ) -> Result<()> {
         match confirmed {
-            ConfirmedTransaction::AcceptedDeploy(..) | ConfirmedTransaction::AcceptedExecute(..) => Ok(()),
+            ConfirmedTransaction::AcceptedDeploy(..)
+            | ConfirmedTransaction::AcceptedExecute(..)
+            | ConfirmedTransaction::AcceptedBuiltin(..) => Ok(()),
             ConfirmedTransaction::RejectedDeploy(..) => {
                 bail!("❌ Deployment {transaction_id} was rejected, and only its fee was paid")
             }
             ConfirmedTransaction::RejectedExecute(..) => {
                 bail!("❌ Execution {transaction_id} was rejected, and only its fee was paid")
+            }
+            ConfirmedTransaction::RejectedBuiltin(..) => {
+                bail!("❌ Built-in transaction {transaction_id} was rejected, and only its fee was paid")
             }
         }
     }
@@ -616,7 +650,14 @@ impl Developer {
                                 broadcast_endpoint
                             )
                         }
-                        _ => unreachable!(),
+                        Transaction::Builtin(..) => {
+                            println!(
+                                "⌛ Built-in transaction {transaction_id} ('{}') has been broadcast to {}.",
+                                operation.bold(),
+                                broadcast_endpoint
+                            )
+                        }
+                        Transaction::Fee(..) => unreachable!(),
                     }
 
                     // If wait is enabled, wait for transaction confirmation
@@ -635,6 +676,9 @@ impl Developer {
                             Transaction::Execute(..) => {
                                 println!("✅ Execution {transaction_id} ('{}') confirmed!", operation.bold())
                             }
+                            Transaction::Builtin(..) => {
+                                println!("✅ Built-in transaction {transaction_id} ('{}') confirmed!", operation.bold())
+                            }
                             Transaction::Fee(..) => unreachable!(),
                         }
                     }
@@ -649,6 +693,12 @@ impl Developer {
                     Transaction::Execute(..) => {
                         return Err(error.context(anyhow!(
                             "Failed to broadcast execution '{op}' to {broadcast_endpoint}",
+                            op = operation.bold()
+                        )));
+                    }
+                    Transaction::Builtin(..) => {
+                        return Err(error.context(anyhow!(
+                            "Failed to broadcast built-in transaction '{op}' to {broadcast_endpoint}",
                             op = operation.bold()
                         )));
                     }

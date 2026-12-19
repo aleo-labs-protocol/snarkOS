@@ -70,6 +70,9 @@ pub struct MockLedgerService<N: Network> {
     num_fee_checks: AtomicUsize,
     /// The deployment freeze the ledger reports for the next block.
     deployment_freeze: Mutex<Option<FreezeWindow>>,
+    /// The consensus version of the next block. As the VM does, the checks refuse a built-in transaction
+    /// before the consensus version of its action.
+    consensus_version: Mutex<ConsensusVersion>,
 }
 
 impl<N: Network> MockLedgerService<N> {
@@ -89,6 +92,7 @@ impl<N: Network> MockLedgerService<N> {
             paused_state_root: Default::default(),
             num_fee_checks: Default::default(),
             deployment_freeze: Default::default(),
+            consensus_version: Mutex::new(ConsensusVersion::latest()),
         }
     }
 
@@ -186,6 +190,23 @@ impl<N: Network> MockLedgerService<N> {
     /// Reports the given deployment freeze, or none, for the next block from now on.
     pub fn set_deployment_freeze(&self, freeze: Option<FreezeWindow>) {
         *self.deployment_freeze.lock() = freeze;
+    }
+
+    /// Sets the consensus version of the next block from now on. It is the latest version until a test
+    /// sets another.
+    pub fn set_consensus_version(&self, version: ConsensusVersion) {
+        *self.consensus_version.lock() = version;
+    }
+
+    /// Fails for a built-in transaction that the VM refuses at the consensus version of the next block.
+    fn check_builtin_is_active(&self, transaction: &Transaction<N>) -> Result<()> {
+        let version = *self.consensus_version.lock();
+        if let Some(signed) = transaction.builtin()
+            && version < signed.body.action.consensus_version()
+        {
+            bail!("[MockLedgerService] Built-in transactions are inactive at {version:?}");
+        }
+        Ok(())
     }
 }
 
@@ -371,19 +392,23 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
     async fn check_transaction_basic(
         &self,
         transaction_id: N::TransactionID,
-        _transaction: Transaction<N>,
+        transaction: Transaction<N>,
     ) -> Result<()> {
+        self.check_builtin_is_active(&transaction)?;
         trace!("[MockLedgerService] Check transaction basic {:?} - Ok", fmt_id(transaction_id));
         Ok(())
     }
 
-    /// Returns the transaction, unless the mock was configured to fail its fee check.
+    /// Returns the transaction, unless the mock was configured to fail its fee check, or it is a built-in
+    /// transaction that the consensus version of the next block refuses.
     async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
         // As the core ledger does, refuse a deployment during a freeze before the check.
         if transaction.is_deploy() {
             crate::check_deployment_not_frozen(self.deployment_freeze_policy())?;
         }
         self.num_fee_checks.fetch_add(1, Ordering::Relaxed);
+        // The ledger checks a built-in transaction in full in place of a fee check.
+        self.check_builtin_is_active(&transaction)?;
         if self.invalid_fee_transaction_ids.contains(&transaction.id()) {
             bail!("[MockLedgerService] Invalid fee in transaction {}", fmt_id(transaction.id()));
         }
