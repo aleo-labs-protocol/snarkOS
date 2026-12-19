@@ -327,7 +327,47 @@ The node log is under 0.01 in every run (`--verbosity 1`). The parts sum to `wri
 - **Separate certificate IDs** (`PQ_BFT_SPLIT_CERTIFICATE_IDS=1`) brings the bytes put to 2.0: once for the BFT layer, once for the ledger. Alone, it takes the bytes reaching the disk from 13.6 to 7.8 at 5 TPS, and only from 15.5 to 13.3 at 20 TPS, where compaction dominates.
 - **Both** bring the bytes reaching the disk to 3.4 to 3.6 times the transaction bytes: 2.0 of flush and 1.4 to 1.6 of proposal cache.
 
-**Not done**: more than 4 validators, runs longer than 180 s, a restart on a ledger with blob files, the proposal cache (a design question: what must be on disk before a signature is sent), and keeping the BFT transmissions out of the blob files so that their space comes back. With `PQ_BFT_SPLIT_CERTIFICATE_IDS` the two maps are written by separate writes, so a crash between them can leave a transmission without its certificate IDs; the prototype does not handle that.
+### A column family for the BFT maps (2026-12-17 and 18)
+
+Blob files are cheap for the ledger's proofs, which are never deleted, and costly for the BFT layer's copies, which are deleted about 100 rounds later and leave garbage in the blob files. Blob settings are per column family, so these runs keep the BFT maps in a column family of their own.
+
+**Settings** (all local to a node; unset leaves a node as before):
+
+| Variable | Effect |
+|---|---|
+| `PQ_ROCKSDB_BFT_COLUMN_FAMILY=1` | The BFT maps are in column family `bft`. Writes stay in the one atomic batch. A ledger must keep the setting it was created with; opening it with the other one fails with a message. |
+| `PQ_ROCKSDB_BFT_BLOB_MIN_SIZE`, `PQ_ROCKSDB_BFT_BLOB_GC` | `PQ_ROCKSDB_BLOB_MIN_SIZE` and `PQ_ROCKSDB_BLOB_GC` for the `bft` column family. |
+| `PQ_BFT_FLUSH_AFTER_REMOVE_SECS=<s>` | After a removal, start a flush of the BFT maps if the last one was longer ago than this. |
+| `PQ_ROCKSDB_MAX_TOTAL_WAL_MIB=<MiB>` | RocksDB's `max_total_wal_size`. |
+
+The `bft` column family also compacts a table file once 64 of any 128 entries in a row are deletions.
+
+**Setup** *(measured)*: as above, with `PQ_ROCKSDB_BLOB_MIN_SIZE=4096` and `PQ_ROCKSDB_BFT_COLUMN_FAMILY=1` in every row, and `PQ_BFT_SPLIT_CERTIFICATE_IDS=1` in every row but one. Drain 300 s, so that every load-time certificate is garbage-collected before the end. "Fix" is `PQ_BFT_FLUSH_AFTER_REMOVE_SECS=30 PQ_ROCKSDB_MAX_TOTAL_WAL_MIB=256`. Mean of the 4 validators, multiples of the transaction bytes.
+
+| Run | TPS, seconds | BFT column family | Fix | Flush | Compaction | of which blob GC | Proposal cache | Reaching the disk | Ledger directory after | BFT table and blob files after | Block interval under load, mean / max |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| One family, "Both" above, for reference | 20, 180 | none: blob files for all | no | 2.00 | 0.03 | 0.00 | 1.55 | 3.59 | 2.00 | (BFT in the default family) | 3.79 / 5 s |
+| A | 20, 180 | plain tree | no | 1.99 | 4.05 | 0.00 | 1.28 | 9.32 | 2.13 | 0.99 | 8.96 / 28 s |
+| B | 20, 180 | blob files, GC | no | 1.98 | 1.52 | 1.51 | 1.59 | 7.10 | 2.05 | 0.99 | 4.04 / 6 s |
+| C, no split | 20, 180 | plain tree | no | 2.62 | 8.45 | 0.00 | 1.23 | 15.69 | 1.31 | 0.05 | 8.16 / 38 s |
+| A with the fix | 20, 180 | plain tree | yes | 2.00 | 5.29 | 0.00 | 1.21 | 10.51 | 1.00 | 0.00 | 7.52 / 15 s |
+| B with the fix ² | 20, 180 | blob files, GC | yes | 2.00 | 1.91 | 1.89 | 1.47 | 7.39 | 1.00 | 0.00 | 4.14 / 6 s |
+| A, 10 minutes | 5, 600 | plain tree | no | 1.98 | 5.54 | 0.00 | 1.17 | 10.71 | 1.24 | 0.20 | 2.15 / 3 s |
+| A with the fix, 10 minutes | 5, 600 | plain tree | yes | 2.00 | 6.19 | 0.00 | 1.52 | 11.71 | 1.01 | 0.00 | 2.21 / 4 s |
+
+The block interval here is over the blocks from the first to the last that carried load transactions, so it is not the measure of the table above; on this measure the single-family "Both" run is 3.79 / 5 s. Every run accepted every transaction. ² The disk took 25% more than the nodes wrote during this run; see "Disturbed".
+
+**What they show** *(measured)*:
+
+1. **Deleted BFT entries kept their space without the fix.** With the split, a removal writes only deletion markers, which never filled a memtable once the load stopped: in run A the `bft` column family did not flush again for the last 18 minutes, and 0.99 of the 1.00 written was still in its files at the end. A unit test shows the removal deletes every key (`test_remove_transmissions_deletes_every_key`, with the settings on and off), so this is RocksDB not reclaiming deletions, not a removal bug. Without the split the removal rewrites whole transmissions, which kept flushing and compacting, so that run freed most of it. The single-family "Both" row above ended at 2.00 for the same reason.
+2. **With the fix the space comes back**: the ledger directory ends at 1.00 in every run, and the `bft` files are empty. Under a steady 5 TPS for 600 s the `bft` column family stayed below 0.3 with or without the fix; the fix matters once the load drops, when deletions alone no longer fill a memtable.
+3. **Two column families make the write-ahead log reach the disk.** With more than one column family, RocksDB syncs the closed log files before each flush, so that a flushed family never gets ahead of the others' unflushed writes (`needs_to_sync_closed_wals` in `db/db_impl/db_impl_compaction_flush.cc`; `rocksdb.wal.synced` 66 to 75, against 0 with one family). `cancelled_write_bytes` is 0 in every run here, against about 2.0 in "Both". That adds the whole log, 2.0 times the transaction bytes, to what reaches the disk. `PQ_ROCKSDB_MAX_TOTAL_WAL_MIB` does not change it.
+4. **BFT copies in a plain tree cost 4 to 6 in compaction, and the blocks come slower** (7.5 to 9.0 s between loaded blocks at 20 TPS, against about 4 s). In blob files with garbage collection the compaction is 1.5 to 1.9, all of it moving blobs.
+5. **A restart on a ledger with blob files in both families works**: in run B validator 3 was stopped after the drain and started again on its ledger; it answered REST after 2.7 s, at height 383 of 390, and certified 23 batches in the next 30 s, reaching the tip.
+
+**Disturbed**: during the first run with the fix at 20 TPS and the run with BFT blob files and the fix, the disk took 37% and 25% more than the six nodes wrote (other runs: 1 to 5%); something else on the host was writing. Their per-process figures stand. The first one's block interval (25.9 s mean, 3,092 of 3,600 accepted in the drain) is not used; the row shown is its rerun, during which the disk took 2.7% more.
+
+**Not done**: more than 4 validators, runs longer than 10 minutes, the proposal cache (a design question: what must be on disk before a signature is sent), and a design with one column family that frees the BFT copies' space without blob garbage collection. With `PQ_BFT_SPLIT_CERTIFICATE_IDS` the two maps are written by separate writes, so a crash between them can leave a transmission without its certificate IDs; the prototype does not handle that.
 
 ## Deviations from the plan and the brief
 
