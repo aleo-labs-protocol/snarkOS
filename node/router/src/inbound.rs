@@ -289,15 +289,13 @@ pub trait Inbound<N: Network>: Reading + Outbound<N> {
                     trace!("Skipping 'UnconfirmedSolution' from '{peer_ip}'");
                     return Ok(true);
                 }
-                // Clone the serialized message.
-                let serialized = message.clone();
                 // Perform the deferred non-blocking deserialization of the solution.
-                let solution = match message.solution.deserialize().await {
-                    Ok(solution) => solution,
+                let (solution, serialized) = match deserialize_unconfirmed_solution(message).await {
+                    Ok(deserialized) => deserialized,
                     Err(error) => bail!("[UnconfirmedSolution] {error}"),
                 };
                 // Check that the solution parameters match.
-                if message.solution_id != solution.id() {
+                if serialized.solution_id != solution.id() {
                     bail!("Peer '{peer_ip}' is not following the 'UnconfirmedSolution' protocol")
                 }
                 #[cfg(feature = "metrics")]
@@ -462,11 +460,37 @@ async fn deserialize_unconfirmed_transaction<N: Network>(
     .await?
 }
 
+/// Deserializes the solution in an `UnconfirmedSolution` message. Returns it with a copy of the message that holds
+/// the solution's own serialization, which is what the node keeps and relays later.
+async fn deserialize_unconfirmed_solution<N: Network>(
+    message: UnconfirmedSolution<N>,
+) -> Result<(Solution<N>, UnconfirmedSolution<N>)> {
+    let UnconfirmedSolution { solution_id, solution } = message;
+    let bytes = match solution {
+        Data::Object(solution) => {
+            return Ok((solution, UnconfirmedSolution { solution_id, solution: Data::Object(solution) }));
+        }
+        Data::Buffer(bytes) => bytes,
+    };
+    spawn_blocking(move || {
+        let solution = Solution::read_le(&bytes[..])?;
+        // The message keeps the solution's own serialization, not the bytes received. Those can be longer: the reader
+        // ignores bytes after the solution.
+        let bytes = solution.to_bytes_le()?.into();
+        Ok((solution, UnconfirmedSolution { solution_id, solution: Data::Buffer(bytes) }))
+    })
+    .await?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use snarkvm::{ledger::test_helpers::sample_execution_transaction_with_fee, prelude::TestRng};
+    use snarkvm::{
+        console::account::{Address, PrivateKey},
+        ledger::{puzzle::PartialSolution, test_helpers::sample_execution_transaction_with_fee},
+        prelude::{MainnetV0, Rng, TestRng},
+    };
 
     #[tokio::test]
     async fn a_repeated_transition_is_not_relayed() {
@@ -511,6 +535,24 @@ mod tests {
         match serialized.transaction {
             Data::Buffer(relayed) => assert_eq!(relayed, bytes),
             Data::Object(_) => panic!("The message should hold the transaction's bytes"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bytes_after_an_unconfirmed_solution_are_dropped() {
+        let rng = &mut TestRng::default();
+        let address = Address::try_from(PrivateKey::<MainnetV0>::new(rng).unwrap()).unwrap();
+        let solution = Solution::new(PartialSolution::new(rng.random(), address, rng.random()).unwrap(), rng.random());
+        let bytes = solution.to_bytes_le().unwrap();
+        let mut padded = bytes.clone();
+        padded.extend([0u8; 1024]);
+        let message = UnconfirmedSolution { solution_id: solution.id(), solution: Data::Buffer(padded.into()) };
+
+        let (deserialized, serialized) = deserialize_unconfirmed_solution(message).await.unwrap();
+        assert_eq!(deserialized, solution);
+        match serialized.solution {
+            Data::Buffer(relayed) => assert_eq!(relayed, bytes),
+            Data::Object(_) => panic!("The message should hold the solution's bytes"),
         }
     }
 }
