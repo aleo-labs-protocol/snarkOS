@@ -3267,31 +3267,40 @@ mod tests {
         assert!(primary.signed_proposals.read().get(&peer_account.1.address()).is_some());
     }
 
-    /// Returns a primary with the given ledger, the proposal of a peer for round 1 that contains a
-    /// solution and a transaction, and the IP of the peer. The primary holds the transmissions of
-    /// the proposal, and its resolver knows the peer.
-    fn primary_and_peer_proposal_with_solution(
+    /// Returns a primary with the given ledger, the proposal of a peer for round 1, and the IP of the
+    /// peer. The proposal contains a transaction, and a solution if `with_solution` is set. The
+    /// primary holds the transmissions of the proposal, and its resolver knows the peer.
+    fn primary_and_peer_proposal(
         accounts: &[(SocketAddr, Account<CurrentNetwork>)],
         ledger: MockLedgerService<CurrentNetwork>,
+        with_solution: bool,
         rng: &mut TestRng,
     ) -> (Primary<CurrentNetwork>, Proposal<CurrentNetwork>, SocketAddr) {
         let primary = primary_with_ledger(0, accounts, ledger);
 
-        // Create a valid proposal, with a solution, from an author that isn't the primary.
+        // Create a valid proposal from an author that isn't the primary.
         let round = 1;
         let peer_account = &accounts[1];
         let peer_ip = peer_account.0;
+        let committee = primary.ledger.current_committee().unwrap();
         let timestamp = now() + MIN_BATCH_DELAY.as_secs() as i64;
-        let proposal = create_test_proposal(
-            &peer_account.1,
-            primary.ledger.current_committee().unwrap(),
-            round,
-            Default::default(),
-            timestamp,
-            1,
-            rng,
-        );
-        assert!(proposal.transmissions().keys().any(|id| matches!(id, TransmissionID::Solution(..))));
+        let proposal = if with_solution {
+            create_test_proposal(&peer_account.1, committee, round, Default::default(), timestamp, 1, rng)
+        } else {
+            let (transaction_id, transaction) = sample_unconfirmed_transaction(rng);
+            let transmission_id = (&transaction_id, &transaction.to_checksum::<CurrentNetwork>().unwrap()).into();
+            let transmissions = [(transmission_id, Transmission::Transaction(transaction))].into_iter().collect();
+            create_test_proposal_with(
+                &peer_account.1,
+                committee,
+                round,
+                Default::default(),
+                timestamp,
+                transmissions,
+                rng,
+            )
+        };
+        assert_eq!(proposal.transmissions().keys().any(|id| matches!(id, TransmissionID::Solution(..))), with_solution);
 
         // Make sure the primary is aware of the transmissions in the proposal.
         for (transmission_id, transmission) in proposal.transmissions() {
@@ -3312,7 +3321,7 @@ mod tests {
         let (accounts, committee) = sample_committee(&mut rng);
         let ledger = MockLedgerService::new(committee).with_solution_cutoff_reached();
         assert!(ledger.is_solution_cutoff_reached() && !ledger.is_puzzle_retired());
-        let (primary, proposal, peer_ip) = primary_and_peer_proposal_with_solution(&accounts, ledger, &mut rng);
+        let (primary, proposal, peer_ip) = primary_and_peer_proposal(&accounts, ledger, true, &mut rng);
 
         // The primary signs the proposal.
         primary.process_batch_propose_from_peer(peer_ip, (*proposal.batch_header()).clone().into()).await.unwrap();
@@ -3333,7 +3342,7 @@ mod tests {
         let mut rng = TestRng::default();
         let (accounts, committee) = sample_committee(&mut rng);
         let ledger = MockLedgerService::new(committee).with_retired_puzzle();
-        let (primary, proposal, peer_ip) = primary_and_peer_proposal_with_solution(&accounts, ledger, &mut rng);
+        let (primary, proposal, peer_ip) = primary_and_peer_proposal(&accounts, ledger, true, &mut rng);
 
         // Processing the proposal does not fail, but the primary does not sign it.
         primary.process_batch_propose_from_peer(peer_ip, (*proposal.batch_header()).clone().into()).await.unwrap();
@@ -3347,34 +3356,12 @@ mod tests {
     async fn test_batch_propose_from_peer_without_solution_from_v25() {
         let mut rng = TestRng::default();
         let (accounts, committee) = sample_committee(&mut rng);
-        let primary = primary_with_ledger(0, &accounts, MockLedgerService::new(committee).with_retired_puzzle());
-
-        // Create a valid proposal, with a transaction only, from an author that isn't the primary.
-        let peer_account = &accounts[1];
-        let peer_ip = peer_account.0;
-        let (transaction_id, transaction) = sample_unconfirmed_transaction(&mut rng);
-        let transmission_id = (&transaction_id, &transaction.to_checksum::<CurrentNetwork>().unwrap()).into();
-        let committee = primary.ledger.current_committee().unwrap();
-        let batch_header = BatchHeader::new(
-            peer_account.1.private_key(),
-            1,
-            now() + MIN_BATCH_DELAY.as_secs() as i64,
-            committee.id(),
-            [transmission_id].into(),
-            Default::default(),
-            &mut rng,
-        )
-        .unwrap();
-        primary.workers()[0].process_transmission_from_peer(
-            peer_ip,
-            transmission_id,
-            Transmission::Transaction(transaction),
-        );
-        primary.gateway.resolver().write().insert_peer(peer_ip, peer_ip, Some(peer_account.1.address()));
+        let ledger = MockLedgerService::new(committee).with_retired_puzzle();
+        let (primary, proposal, peer_ip) = primary_and_peer_proposal(&accounts, ledger, false, &mut rng);
 
         // The primary signs the proposal.
-        primary.process_batch_propose_from_peer(peer_ip, batch_header.into()).await.unwrap();
-        assert!(primary.signed_proposals.read().get(&peer_account.1.address()).is_some());
+        primary.process_batch_propose_from_peer(peer_ip, (*proposal.batch_header()).clone().into()).await.unwrap();
+        assert!(primary.signed_proposals.read().get(&accounts[1].1.address()).is_some());
     }
 
     /// From V25, a certified batch that contains a solution is still stored, along with the

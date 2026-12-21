@@ -17,20 +17,14 @@ mod common;
 use common::*;
 
 use snarkos_node_bft_ledger_service::MockLedgerService;
-use snarkos_node_network::{NodeType, PeerPoolHandling};
+use snarkos_node_network::PeerPoolHandling;
 use snarkos_node_router::{
     Inbound,
-    Router,
     messages::{Message, PuzzleRequest, PuzzleResponse, UnconfirmedSolution},
 };
-use snarkos_utilities::NodeDataDir;
 use snarkvm::{ledger::narwhal::Data, prelude::MainnetV0 as CurrentNetwork, utilities::TestRng};
 
-use bytes::Bytes;
-use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::Arc,
-};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 /// Where the ledger of a node is, relative to the retirement of the prover puzzle.
 #[derive(Clone, Copy)]
@@ -44,28 +38,15 @@ enum Height {
 }
 
 /// Initializes a client router, with one resolvable peer, whose ledger reports the given height.
-async fn client(height: Height, rng: &mut TestRng) -> (TestRouter<CurrentNetwork>, SocketAddr) {
+async fn client_at(height: Height, rng: &mut TestRng) -> (TestRouter<CurrentNetwork>, SocketAddr) {
     let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
     let ledger_service = MockLedgerService::new(committee);
-    let ledger_service = Arc::new(match height {
+    let ledger_service = match height {
         Height::BeforeSolutionCutoff => ledger_service,
         Height::FromSolutionCutoff => ledger_service.with_solution_cutoff_reached(),
         Height::FromV25 => ledger_service.with_retired_puzzle(),
-    });
-    let router: TestRouter<CurrentNetwork> = Router::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        NodeType::Client,
-        sample_account(rng),
-        ledger_service,
-        &[],
-        10,
-        false,
-        NodeDataDir::new_test(None),
-        true,
-    )
-    .await
-    .expect("couldn't create router")
-    .into();
+    };
+    let router = client_with_ledger(ledger_service, 0, 10, rng).await;
 
     // `inbound` drops a message from a peer it cannot resolve.
     let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4130);
@@ -83,7 +64,7 @@ fn unrequested_puzzle_response() -> Message<CurrentNetwork> {
 fn malformed_unconfirmed_solution() -> Message<CurrentNetwork> {
     Message::UnconfirmedSolution(UnconfirmedSolution {
         solution_id: 1u64.into(),
-        solution: Data::Buffer(Bytes::from(vec![0u8; 16])),
+        solution: Data::Buffer(vec![0u8; 16].into()),
     })
 }
 
@@ -94,7 +75,7 @@ const EXCESSIVE_PUZZLE_REQUESTS: usize =
 #[tokio::test]
 async fn puzzle_messages_violate_the_protocol_before_the_solution_cutoff() {
     let rng = &mut TestRng::default();
-    let (router, peer_addr) = client(Height::BeforeSolutionCutoff, rng).await;
+    let (router, peer_addr) = client_at(Height::BeforeSolutionCutoff, rng).await;
 
     assert!(router.inbound(peer_addr, unrequested_puzzle_response()).await.is_err());
     assert!(router.inbound(peer_addr, malformed_unconfirmed_solution()).await.is_err());
@@ -112,7 +93,7 @@ async fn puzzle_messages_are_dropped_from_the_solution_cutoff() {
 
     // The messages are dropped from the solution cutoff, 100 blocks before V25, and from V25.
     for height in [Height::FromSolutionCutoff, Height::FromV25] {
-        let (router, peer_addr) = client(height, rng).await;
+        let (router, peer_addr) = client_at(height, rng).await;
 
         // Each message is dropped, and the connection stays active.
         assert!(router.inbound(peer_addr, unrequested_puzzle_response()).await.unwrap());

@@ -96,6 +96,11 @@ pub fn is_solution_cutoff_reached_after<N: Network>(latest_height: u32) -> bool 
         .is_ok_and(|v25_height| is_at_or_after_solution_cutoff(latest_height.saturating_add(1), v25_height))
 }
 
+/// Returns `true` if the block after the given height is from `ConsensusVersion::V25`, which retires the prover puzzle.
+pub fn is_puzzle_retired_after<N: Network>(latest_height: u32) -> bool {
+    N::CONSENSUS_VERSION(latest_height.saturating_add(1)).is_ok_and(|version| version >= ConsensusVersion::V25)
+}
+
 #[async_trait]
 pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     /// Returns the latest round in the ledger.
@@ -106,8 +111,7 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
 
     /// Returns `true` if the prover puzzle is retired for the next block, which is from `ConsensusVersion::V25`.
     fn is_puzzle_retired(&self) -> bool {
-        N::CONSENSUS_VERSION(self.latest_block_height().saturating_add(1))
-            .is_ok_and(|version| version >= ConsensusVersion::V25)
+        is_puzzle_retired_after::<N>(self.latest_block_height())
     }
 
     /// Returns `true` if the next block is at or after the solution cutoff, which is

@@ -1603,15 +1603,14 @@ mod route_tests {
             ("/v2/mainnet", StatusCode::GONE),
         ] {
             // The broadcast route answers without reading the body, which here is not a solution.
-            let mut request = Request::builder()
+            let request = Request::builder()
                 .method(Method::POST)
                 .uri(format!("{prefix}/solution/broadcast?check_solution=true"))
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from("not a solution"))
                 .unwrap();
-            request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4130))));
-            let response = router.clone().oneshot(request).await.unwrap();
-            assert_eq!(response.status(), expected_status, "{prefix} still serves the broadcast route");
+            let (status, _) = send_request(router.clone(), request).await;
+            assert_eq!(status, expected_status, "{prefix} still serves the broadcast route");
 
             // The limits route answers without parsing the address.
             for address in [prover_address, "not-an-address"] {

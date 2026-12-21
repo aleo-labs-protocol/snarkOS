@@ -15,6 +15,7 @@
 
 use super::*;
 
+use crate::bft::ledger_service::is_puzzle_retired_after;
 use snarkos_node_network::harden_socket;
 use snarkos_node_router::messages::{
     BlockRequest,
@@ -142,8 +143,7 @@ impl<N: Network, C: ConsensusStorage<N>> Heartbeat<N> for Prover<N, C> {
             // Choose the peer with the highest block height.
             if let Some((peer_ip, height)) = sync_peers.into_iter().max_by_key(|(_, height)| *height) {
                 // From V25, the prover puzzle is retired, so the prover stops.
-                if N::CONSENSUS_VERSION(height.saturating_add(1)).is_ok_and(|version| version >= ConsensusVersion::V25)
-                {
+                if is_puzzle_retired_after::<N>(height) {
                     self.signal_handler.stop_with_error(format!(
                         "The prover puzzle is retired from {} (block {}), so prover nodes are no longer supported",
                         ConsensusVersion::V25,
