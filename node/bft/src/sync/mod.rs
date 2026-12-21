@@ -40,7 +40,7 @@ use snarkvm::{
     utilities::{ensure_equals, flatten_error},
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -92,21 +92,16 @@ pub struct Sync<N: Network> {
     sync_callback: Arc<CallbackHandle<Weak<dyn SyncCallback<N>>>>,
     /// Handles to the spawned background tasks.
     handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
-    /// The response lock.
-    response_lock: Arc<TMutex<()>>,
-
-    /// The latest block responses.
+    /// The blocks whose addition to the ledger waits for a later block to confirm them, in order
+    /// of height.
     ///
-    /// This is used in [`Sync::sync_storage_with_block()`] to accumulate blocks
-    /// whose addition to the ledger is deferred until certain checks pass.
-    /// Blocks need to be processed in order, hence a BTree map.
+    /// [`Sync::sync_storage_with_block()`] adds blocks here.
+    /// Whenever a new block is added, BlockSync::set_sync_height needs to be called.
     ///
-    /// Whenever a new block is added to this map, BlockSync::set_sync_height needs to be called.
-    ///
-    /// Hazard: `try_sync_storage_with_block` holds this lock across the check and the advance of
-    /// blocks, which use `rayon` inside snarkVM. That is safe only while no `rayon` task takes
-    /// this lock.
-    pending_blocks: Arc<Mutex<VecDeque<PendingBlock<N>>>>,
+    /// The holder of this lock is the only code that processes block responses, and it passes the
+    /// pending blocks down as `&mut`. It holds the lock across `rayon` work and across `.await`.
+    /// Hazard: code that runs on `rayon` must not wait for this lock with `blocking_lock`.
+    pending_blocks: Arc<TMutex<VecDeque<PendingBlock<N>>>>,
 }
 
 impl<N: Network> Sync<N> {
@@ -133,7 +128,6 @@ impl<N: Network> Sync<N> {
             pending: Default::default(),
             sync_callback: Default::default(),
             handles: Default::default(),
-            response_lock: Default::default(),
             pending_blocks: Default::default(),
         }
     }
@@ -154,7 +148,9 @@ impl<N: Network> Sync<N> {
         info!("Syncing storage with the ledger...");
 
         // Sync the storage with the ledger.
-        self.sync_storage_with_ledger_at_bootup()
+        let mut pending_blocks =
+            self.pending_blocks.try_lock().map_err(|_| anyhow!("The sync module is already processing blocks"))?;
+        self.sync_storage_with_ledger_at_bootup(&mut pending_blocks)
             .with_context(|| "Syncing storage with the ledger at bootup failed")?;
 
         debug!("Finished initial block synchronization at startup");
@@ -368,27 +364,17 @@ impl<N: Network> Sync<N> {
     /// Syncs the storage with the ledger at bootup.
     ///
     /// This is called when starting the validator and after finishing a sync without BFT.
-    ///
-    /// It works on a copy of the pending blocks, and does not hold their lock while it waits for
-    /// `rayon`. Two callers hold the async `response_lock` across the call.
-    /// Hazard: the copy stays correct only because nothing adds a pending block meanwhile. The
-    /// callers run before sync starts, or hold `response_lock`, under which all pending blocks are
-    /// added.
-    fn sync_storage_with_ledger_at_bootup(&self) -> Result<()> {
+    fn sync_storage_with_ledger_at_bootup(&self, pending_blocks: &mut VecDeque<PendingBlock<N>>) -> Result<()> {
         let latest_ledger_block = self.ledger.latest_block();
 
-        let pending_blocks: Vec<PendingBlock<N>> = {
-            let mut pending_blocks = self.pending_blocks.lock();
-            // Remove any obsolete pending blocks.
-            while let Some(block) = pending_blocks.front()
-                && block.height() <= latest_ledger_block.height()
-            {
-                pending_blocks.pop_front();
-            }
-            pending_blocks.iter().cloned().collect()
-        };
+        // Remove any obsolete pending blocks.
+        while let Some(block) = pending_blocks.front()
+            && block.height() <= latest_ledger_block.height()
+        {
+            pending_blocks.pop_front();
+        }
 
-        let latest_block: &Block<N> = pending_blocks.last().map(|block| block.deref()).unwrap_or(&latest_ledger_block);
+        let latest_block: &Block<N> = pending_blocks.back().map(|block| block.deref()).unwrap_or(&latest_ledger_block);
         let max_height = latest_block.height();
 
         // Determine the maximum number of blocks corresponding to rounds
@@ -488,9 +474,8 @@ impl<N: Network> Sync<N> {
 
     /// Returns which height we are synchronized to.
     /// If there are queued block responses, this might be higher than the latest block in the ledger.
-    fn compute_sync_height(&self) -> u32 {
+    fn compute_sync_height(&self, pending_blocks: &mut VecDeque<PendingBlock<N>>) -> u32 {
         let ledger_height = self.ledger.latest_block_height();
-        let mut pending_blocks = self.pending_blocks.lock();
 
         // Remove any old responses.
         while let Some(b) = pending_blocks.front()
@@ -540,8 +525,7 @@ impl<N: Network> Sync<N> {
     /// It will also pass certificates from synced blocks to the BFT module so that consensus can progress as expected
     /// (see [`Self::sync_storage_with_block`] for more details).
     async fn try_advancing_block_synchronization_inner(&self) -> Result<bool> {
-        // Acquire the response lock.
-        let _lock = self.response_lock.lock().await;
+        let mut pending_blocks = self.pending_blocks.lock().await;
 
         // For sanity, set the sync height again.
         // (if the sync height is already larger or equal, this is a noop)
@@ -580,7 +564,7 @@ impl<N: Network> Sync<N> {
 
         // Retrieve the current height, based on the ledger height and the
         // (unconfirmed) blocks that are already queued up.
-        let start_height = self.compute_sync_height();
+        let start_height = self.compute_sync_height(&mut pending_blocks);
 
         // A node that has entered fast-sync must complete the transition via
         // `sync_storage_with_ledger_at_bootup` before it is allowed to use the BFT/DAG path.
@@ -595,7 +579,7 @@ impl<N: Network> Sync<N> {
 
             if was_in_fast_sync {
                 debug!("Finished catching up with the network. Switching to DAG sync.");
-                self.sync_storage_with_ledger_at_bootup()?;
+                self.sync_storage_with_ledger_at_bootup(&mut pending_blocks)?;
             }
 
             // The height is incremented as blocks are added.
@@ -615,7 +599,7 @@ impl<N: Network> Sync<N> {
                 info!("Trying to sync next block at height {} with the BFT...", block.height());
                 let timer = Instant::now();
                 // Sync the storage with the block.
-                match self.sync_storage_with_block(block, true).await {
+                match self.sync_storage_with_block(&mut pending_blocks, block, true).await {
                     Ok(_) => {
                         // Update the current height if sync succeeds.
                         current_height = next_height;
@@ -661,7 +645,7 @@ impl<N: Network> Sync<N> {
                 let timer = Instant::now();
 
                 // Sync the ledger with the block without BFT.
-                match self.sync_storage_with_block(block, false).await {
+                match self.sync_storage_with_block(&mut pending_blocks, block, false).await {
                     Ok(_) => {
                         // Update the current height if sync succeeds.
                         current_height = next_height;
@@ -681,7 +665,8 @@ impl<N: Network> Sync<N> {
             if within_gc {
                 info!("Finished catching up with the network. Switching back to DAG sync.");
                 self.block_sync.set_bft_sync_mode(BftSyncMode::Dag);
-                self.sync_storage_with_ledger_at_bootup().with_context(|| "BFT sync (with bootup routine) failed")?;
+                self.sync_storage_with_ledger_at_bootup(&mut pending_blocks)
+                    .with_context(|| "BFT sync (with bootup routine) failed")?;
             }
 
             cleanup(start_height, current_height, None)
@@ -815,7 +800,12 @@ impl<N: Network> Sync<N> {
     /// # Usage
     /// This function assumes that blocks are passed in order, i.e.,
     /// that the given block is a direct successor of the block that was last passed to this function.
-    async fn sync_storage_with_block(&self, new_block: Block<N>, within_gc_range: bool) -> Result<()> {
+    async fn sync_storage_with_block(
+        &self,
+        pending_blocks: &mut VecDeque<PendingBlock<N>>,
+        new_block: Block<N>,
+        within_gc_range: bool,
+    ) -> Result<()> {
         let new_block_height = new_block.height();
 
         // If this block has already been processed, return early.
@@ -830,16 +820,26 @@ impl<N: Network> Sync<N> {
             self.add_block_subdag_to_bft(&new_block)?;
         }
 
+        // The blocking task owns the pending blocks until it returns them.
+        // Hazard: if the task panics, or this future is dropped before the task returns, the
+        // pending blocks are lost and the sync starts again from the ledger height.
+        let mut blocks = std::mem::take(pending_blocks);
+
         // This optimistically performs updates to the pending block set.
         let _self = self.clone();
+        let (blocks, result) = spawn_blocking!({
+            let mut sync_with_block = || {
+                while !_self.try_sync_storage_with_block(&mut blocks, &new_block, within_gc_range)? {
+                    trace!("Retrying to sync storage with block at height {new_block_height}");
+                }
+                Ok(())
+            };
+            let result = sync_with_block();
+            Ok((blocks, result))
+        })?;
 
-        spawn_blocking!({
-            while !_self.try_sync_storage_with_block(&new_block, within_gc_range)? {
-                trace!("Retrying to sync storage with block at height {new_block_height}");
-            }
-
-            Ok(())
-        })
+        *pending_blocks = blocks;
+        result
     }
 
     /// Tries to sync the storage with the given block.
@@ -852,10 +852,12 @@ impl<N: Network> Sync<N> {
     /// - Ok(true) if the storage was synced with the block, or a pending block already exists for the given height.
     /// - Ok(false) if the block, or one of the pending blocks, is out of order.
     /// - Err(anyhow::Error) if any other error occured.
-    fn try_sync_storage_with_block(&self, new_block: &Block<N>, within_gc_range: bool) -> Result<bool> {
-        // Acquire the pending blocks lock.
-        let mut pending_blocks = self.pending_blocks.lock();
-
+    fn try_sync_storage_with_block(
+        &self,
+        pending_blocks: &mut VecDeque<PendingBlock<N>>,
+        new_block: &Block<N>,
+        within_gc_range: bool,
+    ) -> Result<bool> {
         if let Some(tail) = pending_blocks.back() {
             if tail.height() >= new_block.height() {
                 debug!(
@@ -925,9 +927,6 @@ impl<N: Network> Sync<N> {
         );
         pending_blocks.push_back(new_block);
 
-        // Fetch the latest block height.
-        let ledger_block_height = self.ledger.latest_block_height();
-
         // We can only commit a pending block when there are at least two, as a successor with sufficient votes is required.
         let Some(penultimate_index) = pending_blocks.len().checked_sub(1) else {
             return Ok(true);
@@ -969,34 +968,59 @@ impl<N: Network> Sync<N> {
             }
         };
 
+        // Hazard: another update can advance the ledger before this one begins. The height stays
+        // current while this update is held, against each writer that takes the update lock. CDN
+        // sync advances the ledger without it, and runs before this sync starts.
+        let ledger_block_height = self.ledger.latest_block_height();
+        while let Some(pending_block) = pending_blocks.front()
+            && pending_block.height() <= ledger_block_height
+        {
+            let height = pending_block.height();
+            if self.ledger.get_block_hash(height).ok() != Some(pending_block.hash()) {
+                // The pending blocks build on a block that the ledger does not have.
+                warn!("The ledger has another block at height {height}. Removing all pending blocks.");
+                pending_blocks.clear();
+                return Ok(false);
+            }
+            trace!("Removing pending block at height {height} that the ledger has.");
+            pending_blocks.pop_front();
+        }
         let start_height = ledger_block_height + 1;
-        ensure!(commit_height >= start_height, "Invalid commit height");
+        if commit_height < start_height {
+            return Ok(true);
+        }
         let num_blocks = (commit_height - start_height + 1) as usize;
 
         // Create a more detailed log message if we are committing more than one block at a time.
         if num_blocks > 1 {
-            trace!(
-                "Attempting to commit {chain_length} pending block(s) starting at height {start_height}.",
-                chain_length = pending_blocks.len(),
-            );
+            trace!("Attempting to commit {num_blocks} pending block(s) starting at height {start_height}.",);
         }
 
-        for pending_block in pending_blocks.drain(0..num_blocks) {
+        // The pending blocks after a failed one build on it, so a failed check removes them all.
+        for _ in 0..num_blocks {
+            let Some(pending_block) = pending_blocks.pop_front() else {
+                bail!("The pending blocks end before the commit height {commit_height}");
+            };
             let hash = pending_block.hash();
             let height = pending_block.height();
             let storage = self.storage.clone();
 
             let block = match ledger_update.check_block_content(pending_block) {
                 Ok(block) => block,
-                Err(CheckBlockError::InvalidHeight { .. })
-                | Err(CheckBlockError::BlockAlreadyExists { .. })
-                | Err(CheckBlockError::InvalidRound { .. }) => {
-                    // If the block was outdated, stop here and request a retry.
-                    // The outdated pending block has already been removed (due to the `drain` call above)
-                    debug!("Pending block at height {height} became obsolete. Will retry with updated prefix.");
+                Err(
+                    err @ (CheckBlockError::InvalidHeight { .. }
+                    | CheckBlockError::BlockAlreadyExists { .. }
+                    | CheckBlockError::InvalidRound { .. }),
+                ) => {
+                    // Under the update lock, only `InvalidRound` reaches this arm.
+                    debug!(
+                        "Pending block at height {height} does not follow the ledger: {err}. Removing all pending blocks."
+                    );
+                    pending_blocks.clear();
                     return Ok(false);
                 }
                 Err(err) => {
+                    pending_blocks.clear();
                     return Err(err
                         .into_anyhow()
                         .context(format!("Failed to check contents of pending block {hash} at height {height}")));
@@ -1131,8 +1155,8 @@ impl<N: Network> Sync<N> {
         info!("Shutting down the sync module...");
         // Remove the callback.
         self.sync_callback.clear();
-        // Acquire the response lock.
-        let _lock = self.response_lock.lock().await;
+        // Wait for the processing of block responses to stop.
+        let _lock = self.pending_blocks.lock().await;
         // Abort the tasks.
         self.handles.lock().iter().for_each(|handle| handle.abort());
     }
@@ -1175,6 +1199,14 @@ mod tests {
     type CurrentNetwork = MainnetV0;
     type CurrentLedger = Ledger<CurrentNetwork, ConsensusMemory<CurrentNetwork>>;
     type CurrentConsensusStore = ConsensusStore<CurrentNetwork, ConsensusMemory<CurrentNetwork>>;
+
+    impl<N: Network> Sync<N> {
+        /// Takes the lock of the pending blocks, and syncs the storage with `new_block`.
+        async fn sync_block(&self, new_block: Block<N>, within_gc_range: bool) -> Result<()> {
+            let mut pending_blocks = self.pending_blocks.lock().await;
+            self.sync_storage_with_block(&mut pending_blocks, new_block, within_gc_range).await
+        }
+    }
 
     /// Returns the genesis block of a ledger with four validators, and their private keys.
     ///
@@ -1488,14 +1520,14 @@ mod tests {
 
         // Insert the blocks into the new sync module
         for block in blocks {
-            sync.sync_storage_with_block(block, true).await.unwrap();
+            sync.sync_block(block, true).await.unwrap();
             // Availability threshold is not met, so we should not advance yet.
             assert_eq!(syncing_bft.testing_only_latest_committed_round(), 0);
         }
 
         // Only for the final block, the availability threshold is met,
         // because certificates for the subsequent round are already in storage.
-        sync.sync_storage_with_block(last_block, true).await.unwrap();
+        sync.sync_block(last_block, true).await.unwrap();
 
         // Ensure the leaders are committed.
         // (blocks are not created as there is no active consensus instance)
@@ -1555,7 +1587,7 @@ mod tests {
 
         // Sync all blocks in order.
         for block in &blocks {
-            sync.sync_storage_with_block(block.clone(), true).await.unwrap();
+            sync.sync_block(block.clone(), true).await.unwrap();
         }
 
         // The last block stays pending (no successor to satisfy availability threshold).
@@ -1652,14 +1684,14 @@ mod tests {
         // Insert all but the last block into the sync module
         // These are added without BFT.
         for block in blocks {
-            sync.sync_storage_with_block(block, false).await.unwrap();
+            sync.sync_block(block, false).await.unwrap();
 
             // Availability threshold is not met, so we should not advance yet.
             assert_eq!(syncing_ledger.latest_block_height(), 0);
         }
 
         // -- Switch to BFT --
-        sync.sync_storage_with_ledger_at_bootup().unwrap();
+        sync.sync_storage_with_ledger_at_bootup(&mut *sync.pending_blocks.try_lock().unwrap()).unwrap();
 
         // Ensure blocks did not commit yet.
         assert_eq!(syncing_ledger.latest_block_height(), 0);
@@ -1667,7 +1699,7 @@ mod tests {
 
         // Only for the final block, the availability threshold is met,
         // because certificates for the subsequent round are already in storage.
-        sync.sync_storage_with_block(last_block, true).await.unwrap();
+        sync.sync_block(last_block, true).await.unwrap();
 
         // Ensure blocks 1 and 2 were added to the ledger.
         // Unlike with normal sync, the ledger is advanced by Sync when pending blocks are committed.
@@ -1740,7 +1772,7 @@ mod tests {
         // Certificates are inserted into the BFT DAG but the availability threshold
         // is not yet met, so the ledger should not advance.
         for block in blocks {
-            sync.sync_storage_with_block(block, true).await.unwrap();
+            sync.sync_block(block, true).await.unwrap();
             assert_eq!(syncing_ledger.latest_block_height(), 0);
         }
 
@@ -1751,7 +1783,7 @@ mod tests {
         // threshold for block 2, so the ledger advances to height 2.
         // Block 3 (the fast-sync one) remains pending — it needs a further successor
         // with enough votes to be confirmed.
-        sync.sync_storage_with_block(last_block, false).await.unwrap();
+        sync.sync_block(last_block, false).await.unwrap();
 
         // Blocks 1 and 2 should have been committed to the ledger.
         assert_eq!(syncing_ledger.latest_block_height(), 2);
@@ -1822,7 +1854,7 @@ mod tests {
 
         // Insert all but the last block into the sync module
         for block in blocks {
-            sync.sync_storage_with_block(block, false).await.unwrap();
+            sync.sync_block(block, false).await.unwrap();
 
             // Availability threshold is not met, so we should not advance yet.
             assert_eq!(syncing_ledger.latest_block_height(), 0);
@@ -1830,12 +1862,94 @@ mod tests {
 
         // Only for the final block, the availability threshold is met,
         // because certificates for the subsequent round are already in storage.
-        sync.sync_storage_with_block(last_block, false).await.unwrap();
+        sync.sync_block(last_block, false).await.unwrap();
         assert_eq!(syncing_ledger.latest_block_height(), 2);
 
         // Ensure blocks 1 and 2 were added to the ledger.
         assert!(syncing_ledger.contains_block_height(1));
         assert!(syncing_ledger.contains_block_height(2));
+    }
+
+    /// Another update advances the ledger by the first pending block while the sync waits to begin
+    /// its own update. The sync must still commit the pending blocks after that one.
+    ///
+    /// The order of the two updates comes from a sleep after the sync takes the lock of the pending
+    /// blocks. If the sync does not reach the wait for the update in time, the test passes without
+    /// the race.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_commit_chain_after_another_update_advances_the_ledger() {
+        let rng = &mut TestRng::default();
+        let (genesis, mut blocks) = setup_commit_chain(rng).await;
+        let max_gc_rounds = BatchHeader::<CurrentNetwork>::MAX_GC_ROUNDS as u64;
+
+        let syncing_ledger = Arc::new(CoreLedgerService::new(
+            spawn_blocking!(CurrentLedger::load(genesis, StorageMode::new_test(None))).unwrap(),
+            SimpleStoppable::new(),
+        ));
+        let account = Account::new(rng).unwrap();
+        let syncing_storage =
+            Storage::new(syncing_ledger.clone(), Arc::new(BFTMemoryService::new()), max_gc_rounds).unwrap();
+        let gateway = Gateway::new(
+            account.clone(),
+            syncing_storage.clone(),
+            syncing_ledger.clone(),
+            None,
+            &[],
+            false,
+            NodeDataDir::new_test(None),
+            None,
+        )
+        .unwrap();
+        let block_sync = Arc::new(BlockSync::new(syncing_ledger.clone(), ConnectionMode::Gateway));
+        let sync = Sync::new(gateway, syncing_storage.clone(), syncing_ledger.clone(), block_sync.clone());
+        let syncing_bft = BFT::new(
+            account,
+            syncing_storage,
+            syncing_ledger.clone(),
+            block_sync,
+            None,
+            &[],
+            false,
+            NodeDataDir::new_test(None),
+            None,
+            1,
+        )
+        .unwrap();
+        let callback = Arc::new(syncing_bft);
+        sync.initialize(Some(Arc::downgrade(&callback) as _)).unwrap();
+
+        // Blocks 1 and 2 are pending. Block 3 lets the sync commit both.
+        let last_block = blocks.pop().unwrap();
+        let first_block = blocks[0].clone();
+        for block in blocks {
+            sync.sync_block(block, false).await.unwrap();
+        }
+        assert_eq!(syncing_ledger.latest_block_height(), 0);
+
+        // Another update holds the update lock, and adds block 1 once the sync waits for it.
+        let (held_sender, held_receiver) = std::sync::mpsc::channel();
+        let (advance_sender, advance_receiver) = std::sync::mpsc::channel::<()>();
+        let ledger = syncing_ledger.clone();
+        let other_update = std::thread::spawn(move || {
+            let update = ledger.begin_ledger_update().expect("no other update runs");
+            held_sender.send(()).expect("the test waits for this");
+            advance_receiver.recv().expect("the test sends this");
+            update.advance_to_next_block(&first_block).expect("block 1 is the next block");
+        });
+        held_receiver.recv().unwrap();
+
+        let sync_ = sync.clone();
+        let syncing = tokio::spawn(async move { sync_.sync_block(last_block, false).await });
+        while sync.pending_blocks.try_lock().is_ok() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        advance_sender.send(()).unwrap();
+        other_update.join().unwrap();
+        syncing.await.unwrap().unwrap();
+
+        assert_eq!(syncing_ledger.latest_block_height(), 2);
     }
 
     /// Tests that the ledger builds no block from a subdag that also holds the certificates of the latest block.
@@ -2232,8 +2346,8 @@ mod tests {
         assert_eq!(stale_transmissions.keys().copied().collect::<HashSet<_>>(), HashSet::from([first_id, second_id]));
 
         // Block sync adds the first reference block. The second one is the successor that it needs to do so.
-        validator.sync.sync_storage_with_block(first_block.clone(), true).await.unwrap();
-        validator.sync.sync_storage_with_block(second_block.clone(), true).await.unwrap();
+        validator.sync.sync_block(first_block.clone(), true).await.unwrap();
+        validator.sync.sync_block(second_block.clone(), true).await.unwrap();
         assert_eq!(validator.ledger_service.latest_block_height(), 1);
         assert_eq!(validator.bft.testing_only_latest_committed_round(), 2);
 
