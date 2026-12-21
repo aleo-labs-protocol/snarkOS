@@ -892,21 +892,20 @@ mod tests {
         assert!(check(&enable, 3, enabled, 600).unwrap_err().contains("not disabled"));
     }
 
-    /// Submit refuses to send before the switch version, `V26`, which comes after the built-in version,
-    /// `V25`. No network schedules it, so every height is before it. Submit asks the node for its height
-    /// only.
+    /// Submit refuses to send before the switch version, `V25`, which is also the built-in version. No
+    /// network schedules it, so every height is before it. Submit asks the node for its height only.
     #[test]
     fn test_submit_refuses_before_the_switch_version() {
-        assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, snarkvm::prelude::ConsensusVersion::V26);
-        assert!(BUILTIN_CONSENSUS_VERSION < PROOF_SWITCH_CONSENSUS_VERSION);
+        assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, snarkvm::prelude::ConsensusVersion::V25);
+        assert_eq!(BUILTIN_CONSENSUS_VERSION, PROOF_SWITCH_CONSENSUS_VERSION);
         let error = ensure_votes_accepted::<CurrentNetwork>(1_000_000).unwrap_err().to_string();
-        assert!(error.contains("accepts votes on the proof switch from V26"), "{error}");
+        assert!(error.contains("accepts votes on the proof switch from V25"), "{error}");
 
         let (_, _, committee) = sample_committee(3, &mut TestRng::default());
         let (url, requested) = stub_node(node_routes(700, ProofSystem::Varuna, None, Some(0), &committee));
         let args = ["submit", "--signatures", "votes.txt", "--payload", ARC_LITERAL, "--dev-key", "0", "--dry-run"];
         let error = run(&[&args[..], &["--endpoint", &url]].concat()).unwrap_err();
-        assert!(format!("{error:#}").contains("accepts votes on the proof switch from V26"), "{error:#}");
+        assert!(format!("{error:#}").contains("accepts votes on the proof switch from V25"), "{error:#}");
         let requested: Vec<_> = requested.try_iter().collect();
         assert!(requested.len() == 1 && requested[0].ends_with("block/height/latest"), "{requested:?}");
     }

@@ -2945,18 +2945,19 @@ mod tests {
         assert!(sending[1..].iter().all(|queued| queued.transaction.is_builtin()));
     }
 
-    /// At `V25`, a vote has no exemption and its check refuses it, while a built-in transfer is admitted. From
-    /// `PROOF_SWITCH_CONSENSUS_VERSION` (`V26`), the vote is admitted, held and sent first. The mock ledger
-    /// applies the versions of the VM.
+    /// Before `PROOF_SWITCH_CONSENSUS_VERSION` (`V25`), which is also the version of the other built-ins, a vote
+    /// has no exemption and its check refuses it, as it refuses a built-in transfer. From `V25`, the transfer is
+    /// admitted, and the vote is admitted, held and sent first. The mock ledger applies the versions of the VM.
     #[tokio::test]
-    async fn a_vote_is_refused_at_v25_and_admitted_at_v26() {
-        assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, ConsensusVersion::V26);
+    async fn a_vote_is_refused_before_v25_and_admitted_from_v25() {
+        assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, ConsensusVersion::V25);
+        assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, BUILTIN_CONSENSUS_VERSION);
         let mut rng = TestRng::default();
         let ledger = Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
         let message = sample_vote_message(0);
         ledger.set_vote_passes(message, true);
-        ledger.set_consensus_version(ConsensusVersion::V25);
+        ledger.set_consensus_version(ConsensusVersion::V24);
 
         // A full queue refuses the vote before its check, as any other built-in without a priority fee.
         let vote = sample_vote_transaction(&mut rng, message, 0);
@@ -2969,14 +2970,17 @@ mod tests {
         // With room in the queue, the check refuses the vote.
         consensus.transactions_queue.write().executions.clear();
         let error = consensus.admit_unconfirmed_transaction(vote.clone(), noop()).await.unwrap_err();
-        assert!(error.to_string().contains("Built-in 'protocol_vote' transactions are inactive at V25"), "{error}");
+        assert!(error.to_string().contains("Built-in 'protocol_vote' transactions are inactive at V24"), "{error}");
         assert!(!consensus.contains_transaction(&vote.id()));
         assert!(!consensus.transactions_queue.read().holds_vote(&message));
-        // A built-in transfer is admitted at the same version.
+        // A built-in transfer is refused at the same version.
+        let error = consensus.admit_unconfirmed_transaction(sample_builtin_transaction(&mut rng), noop()).await;
+        assert!(error.unwrap_err().to_string().contains("transactions are inactive at V24"));
+
+        // From `V25`, a built-in transfer and the vote are admitted.
+        ledger.set_consensus_version(ConsensusVersion::V25);
         let transfer = sample_builtin_transaction(&mut rng);
         assert!(consensus.admit_unconfirmed_transaction(transfer.clone(), noop()).await.unwrap());
-
-        ledger.set_consensus_version(ConsensusVersion::V26);
         let vote = sample_vote_transaction(&mut rng, message, 0);
         // The check of the vote holds nothing.
         assert_eq!(consensus.check_vote(vote.clone(), Via::Gossip).await.unwrap().1.exempt, Some(message));
