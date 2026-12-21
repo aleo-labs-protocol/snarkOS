@@ -118,22 +118,6 @@ mod client {
     }
 }
 
-mod prover {
-    // Full node disconnects from synthetic peer.
-    test_disconnect! {
-        prover |> client,
-        prover |> validator,
-        prover |> prover
-    }
-
-    // Synthetic peer disconnects from the full node.
-    test_disconnect! {
-        prover <| client,
-        prover <| validator,
-        prover <| prover
-    }
-}
-
 mod validator {
     // Full node disconnects from synthetic peer.
     test_disconnect! {

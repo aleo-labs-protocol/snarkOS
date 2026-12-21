@@ -967,9 +967,6 @@ impl<N: Network> Sync<N> {
                 info!("BlockSync cannot advance the ledger any more. The node is shutting down.");
                 return Ok(true);
             }
-            Err(err) => {
-                return Err(anyhow!("Unexpected error when beginning ledger update: {err}"));
-            }
         };
 
         let start_height = ledger_block_height + 1;

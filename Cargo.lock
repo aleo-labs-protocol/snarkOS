@@ -5819,7 +5819,6 @@ dependencies = [
  "http",
  "indexmap 2.14.2",
  "lru 0.19.0",
- "num_cpus",
  "paste",
  "pea2pea",
  "rand 0.10.3",
