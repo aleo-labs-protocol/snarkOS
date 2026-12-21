@@ -21,6 +21,9 @@ extern crate tracing;
 #[cfg(feature = "metrics")]
 extern crate snarkos_node_metrics as metrics;
 
+mod checkpoint;
+pub use checkpoint::checkpoint_ledger;
+
 mod helpers;
 // Imports custom `Path` type, to be used instead of `axum`'s.
 pub use helpers::*;
