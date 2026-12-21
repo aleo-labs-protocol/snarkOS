@@ -417,6 +417,12 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                     break;
                 }
 
+                // From the solution cutoff before V25, which retires the prover puzzle, solutions are
+                // neither verified nor relayed, so discard the queued solutions.
+                if node.router.ledger().is_solution_cutoff_reached() {
+                    node.solution_queue.lock().clear();
+                }
+
                 // Determine if the queue contains txs to verify.
                 let queue_is_empty = node.solution_queue.lock().is_empty();
                 // Determine if our verification counter has space to verify new solutions.
