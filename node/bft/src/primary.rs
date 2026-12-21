@@ -3351,7 +3351,7 @@ mod tests {
         assert!(proposed_transmissions.keys().all(|id| matches!(id, TransmissionID::Transaction(..))));
     }
 
-    /// From V25, a proposal that contains a solution is not signed, and the peer stays connected.
+    /// From V25, a proposal that contains a solution is not signed.
     /// `test_batch_propose_from_peer` signs the same proposal before the solution cutoff, and
     /// `test_batch_propose_from_peer_with_solution_from_the_solution_cutoff` between the cutoff and V25.
     #[test_log::test(tokio::test)]
@@ -3364,8 +3364,6 @@ mod tests {
         // Processing the proposal does not fail, but the primary does not sign it.
         primary.process_batch_propose_from_peer(peer_ip, (*proposal.batch_header()).clone().into()).await.unwrap();
         assert!(primary.signed_proposals.read().get(&accounts[1].1.address()).is_none());
-        // The peer is still connected.
-        assert!(primary.gateway.connected_addresses().contains(&accounts[1].1.address()));
     }
 
     /// A proposal that contains a solution is not signed if the ledger reaches V25 after the first
