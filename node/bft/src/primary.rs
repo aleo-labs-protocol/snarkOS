@@ -1130,14 +1130,7 @@ impl<N: Network> Primary<N> {
         // so declining from the height at which proposers stop could stall the round of a proposer
         // that is a block behind.
         // The peer is not disconnected, as a peer that lags behind this node's tip may still propose them.
-        if self.ledger.is_puzzle_retired()
-            && batch_header.transmission_ids().iter().any(|id| matches!(id, TransmissionID::Solution(..)))
-        {
-            debug!(
-                "Primary is not signing a batch for round {batch_round} from '{peer_ip}' - it contains solutions, \
-                 which are retired from {}",
-                ConsensusVersion::V25
-            );
+        if self.declines_batch_with_solutions(peer_ip, &batch_header) {
             return Ok(());
         }
 
@@ -1202,6 +1195,14 @@ impl<N: Network> Primary<N> {
         let account = self.gateway.account().clone();
         let signature = spawn_blocking!(account.sign(&[batch_id], &mut rand::rng()))?;
 
+        // Check for solutions again, as the ledger may have reached V25 while this handler awaited the
+        // sync, the header check and the signature. Nothing is recorded as signed before this point. The
+        // transmissions inserted above stay in the workers, as they do for any proposal that is not
+        // signed, and the solutions among them are not proposed, as the solution cutoff is reached.
+        if self.declines_batch_with_solutions(peer_ip, &batch_header) {
+            return Ok(());
+        }
+
         // Ensure the proposal has not already been signed.
         //
         // Note: Due to the need to sync the batch header with the peer, it is possible
@@ -1226,6 +1227,22 @@ impl<N: Network> Primary<N> {
         });
 
         Ok(())
+    }
+
+    /// Returns `true` if this primary declines to sign the given batch of a peer, because the batch
+    /// contains solutions and the prover puzzle is retired for the next block, which is from V25.
+    fn declines_batch_with_solutions(&self, peer_ip: SocketAddr, batch_header: &BatchHeader<N>) -> bool {
+        let declines = self.ledger.is_puzzle_retired()
+            && batch_header.transmission_ids().iter().any(|id| matches!(id, TransmissionID::Solution(..)));
+        if declines {
+            debug!(
+                "Primary is not signing a batch for round {} from '{peer_ip}' - it contains solutions, \
+                 which are retired from {}",
+                batch_header.round(),
+                ConsensusVersion::V25
+            );
+        }
+        declines
     }
 
     /// Records that this primary signed `batch_id` at `batch_round`, on behalf of `batch_author`,
@@ -3349,6 +3366,22 @@ mod tests {
         assert!(primary.signed_proposals.read().get(&accounts[1].1.address()).is_none());
         // The peer is still connected.
         assert!(primary.gateway.connected_addresses().contains(&accounts[1].1.address()));
+    }
+
+    /// A proposal that contains a solution is not signed if the ledger reaches V25 after the first
+    /// check, while the primary syncs with and checks the proposal: the primary checks again just
+    /// before it signs.
+    #[test_log::test(tokio::test)]
+    async fn test_batch_propose_from_peer_with_solution_when_v25_is_reached_before_signing() {
+        let mut rng = TestRng::default();
+        let (accounts, committee) = sample_committee(&mut rng);
+        // The first check finds the puzzle not yet retired, and the second finds it retired.
+        let ledger = MockLedgerService::new(committee).with_puzzle_retired_from_check(1);
+        let (primary, proposal, peer_ip) = primary_and_peer_proposal(&accounts, ledger, true, &mut rng);
+
+        // Processing the proposal does not fail, but the primary does not sign it.
+        primary.process_batch_propose_from_peer(peer_ip, (*proposal.batch_header()).clone().into()).await.unwrap();
+        assert!(primary.signed_proposals.read().get(&accounts[1].1.address()).is_none());
     }
 
     /// From V25, a proposal without a solution is signed as before.
