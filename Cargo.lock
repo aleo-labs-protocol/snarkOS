@@ -3706,6 +3706,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "p521"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e6634cd83c1e13e476d1ffefb06c9c070ec60c3f556cd6f5191fe495759dc08"
+dependencies = [
+ "base16ct",
+ "ecdsa",
+ "elliptic-curve",
+ "primefield",
+ "primeorder",
+ "sha2 0.11.0",
+]
+
+[[package]]
 name = "page_size"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6489,7 +6503,9 @@ dependencies = [
  "blake2s_simd",
  "hex",
  "k256",
+ "p521",
  "serde",
+ "sha2 0.11.0",
  "smallvec",
  "snarkvm-console-types",
  "snarkvm-fields",
