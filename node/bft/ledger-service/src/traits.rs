@@ -82,6 +82,9 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     /// Returns the latest block height in the ledger.
     fn latest_block_height(&self) -> u32;
 
+    /// Returns the hash of the latest block in the ledger.
+    fn latest_block_hash(&self) -> N::BlockHash;
+
     /// Returns the latest block in the ledger.
     fn latest_block(&self) -> Block<N>;
 

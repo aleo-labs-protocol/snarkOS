@@ -18,7 +18,7 @@
 mod seen_transactions;
 mod transactions_queue;
 use seen_transactions::SeenTransactions;
-use transactions_queue::{OnVerified, QueueInsertion, Queued, TransactionsQueue};
+use transactions_queue::{HeldVote, OnVerified, QueueInsertion, Queued, TransactionsQueue};
 
 #[macro_use]
 extern crate tracing;
@@ -126,9 +126,10 @@ enum Via {
 
 /// What the checks of a proof switch vote found about the transaction that carries it (see
 /// `Consensus::check_vote`).
-struct VoteCheck {
-    /// The vote message, if the vote passes, so that the memory pool exempts the transaction from its limits.
-    exempt: Option<ProofSwitchVote>,
+struct VoteCheck<N: Network> {
+    /// The vote message, if the vote passes, so that the memory pool exempts the transaction from its limits, and
+    /// the hash of the latest block, read before the tally (see [`HeldVote::tallied_on`]).
+    exempt: Option<(ProofSwitchVote, N::BlockHash)>,
     /// Whether the fee of the transaction passed its check.
     is_fee_checked: bool,
     /// Whether this node knew the global state roots of the transaction during the checks, if they looked.
@@ -150,10 +151,11 @@ struct AwaitingStateRoot<N: Network> {
     /// The block height at which the entries were last checked, or `None` if the next pass must check them.
     checked_height: Option<u32>,
     /// The proof switch votes that passed when they were held back, at most one per vote message, with the
-    /// block height at which each was held back. They are not in the lists above, and the count and byte limits
-    /// do not apply to them. They are built-ins, which the admission policy never refuses, so
+    /// block height at which each was held back, and the hash of the latest block read before its tally (see
+    /// [`HeldVote::tallied_on`]). Their fees are not checked. They are not in the lists above, and the count and
+    /// byte limits do not apply to them. They are built-ins, which the admission policy never refuses, so
     /// [`Self::drop_where`] does not look at them.
-    votes: IndexMap<ProofSwitchVote, (Queued<N>, u32)>,
+    votes: IndexMap<ProofSwitchVote, (Queued<N>, u32, N::BlockHash)>,
 }
 
 impl<N: Network> Default for AwaitingStateRoot<N> {
@@ -739,7 +741,8 @@ impl<N: Network> Consensus<N> {
                 if !vote.knows_state_roots.unwrap_or_else(|| self.knows_state_roots(&transaction)) {
                     #[cfg(feature = "metrics")]
                     metrics::record_mempool_transaction(kind, "awaiting_state_root");
-                    self.await_state_root(Queued { transaction, on_verified }, size, vote.exempt.is_some());
+                    let tallied_on = vote.exempt.map(|(_, tallied_on)| tallied_on);
+                    self.await_state_root(Queued { transaction, on_verified }, size, tallied_on);
                     return Ok(None);
                 }
                 if vote.is_fee_checked {
@@ -779,7 +782,9 @@ impl<N: Network> Consensus<N> {
             let mut tx_queue = self.transactions_queue.write();
             let queued = Queued { transaction, on_verified };
             let held = match vote.exempt {
-                Some(message) => tx_queue.try_insert_vote(message, transaction_id, queued),
+                Some((message, tallied_on)) => {
+                    tx_queue.try_insert_vote(message, HeldVote { transaction_id, queued, tallied_on })
+                }
                 None => Err(queued),
             };
             match held {
@@ -831,23 +836,27 @@ impl<N: Network> Consensus<N> {
 
     /// Takes the transactions to send to the BFT in one interval. The proof switch votes that still pass
     /// come first, whatever their priority fee and however full the BFT workers are: the held ones, then
-    /// the held-back ones whose global state root this node now knows. The other held-back transactions
-    /// whose root this node now knows follow, then the queued ones, if the workers, which hold
-    /// `num_unconfirmed_transmissions` transmissions, have room. If the tally of the votes fails, the votes
-    /// are dropped and forgotten in the seen cache, and the error is returned.
+    /// the held-back ones whose global state root this node now knows and whose fee passes its check. The other
+    /// held-back transactions whose root this node now knows follow, then the queued ones, if the workers, which
+    /// hold `num_unconfirmed_transmissions` transmissions, have room. A vote is tallied again only if the latest
+    /// block changed since its last tally. If the tally of the votes fails, the votes are dropped and forgotten in
+    /// the seen cache, and the error is returned.
     async fn take_interval(&self, num_unconfirmed_transmissions: usize) -> Result<Vec<Queued<N>>> {
         // Drop the transactions that the admission policy refuses, even when the memory pool is full.
         self.drop_refused_transactions();
         // Take the votes, and tally them on a blocking thread, without the lock on the queue. A vote that no
         // longer passes on the committed state is dropped.
         let mut votes = self.transactions_queue.write().take_votes();
-        votes.extend(self.take_awaited_votes());
-        let (mut sending, stale_votes) = match votes.is_empty() {
-            true => Default::default(),
+        votes.extend(self.take_awaited_votes().await);
+        // A vote last tallied on the latest block passes without a tally: on the same state, a tally decides the
+        // same.
+        let tip = self.ledger.latest_block_hash();
+        let (mut sending, stale_votes) = match votes.iter().all(|vote| vote.tallied_on == tip) {
+            true => (votes.into_iter().map(|vote| vote.queued).collect(), Vec::new()),
             false => {
-                let vote_ids = votes.iter().map(|(transaction_id, _)| *transaction_id).collect::<Vec<_>>();
+                let vote_ids = votes.iter().map(|vote| vote.transaction_id).collect::<Vec<_>>();
                 let ledger = self.ledger.clone();
-                let tally = spawn_blocking!(Ok(TransactionsQueue::split_votes(votes, |vote| {
+                let tally = spawn_blocking!(Ok(TransactionsQueue::split_votes(votes, tip, |vote| {
                     ledger.check_protocol_vote(vote).unwrap_or(false)
                 })));
                 match tally {
@@ -914,7 +923,7 @@ impl<N: Network> Consensus<N> {
             if !self.knows_state_roots(&queued.transaction) {
                 // A transaction that cannot be serialized counts as too large to hold back.
                 let size = queued.transaction.to_bytes_le().map_or(usize::MAX, |bytes| bytes.len());
-                self.await_state_root(queued, size, false);
+                self.await_state_root(queued, size, None);
                 continue;
             }
             let Queued { transaction, on_verified } = queued;
@@ -974,13 +983,13 @@ impl<N: Network> Consensus<N> {
     /// signers (see [`Self::has_quorum_of_signers`]). A vote that passes them takes one of
     /// `MAX_PARALLEL_VOTE_TALLIES` tally slots, or gets no exemption if every slot is taken. With the slot, a task
     /// of its own checks the transaction's fee, if the transaction came by gossip and this node knows its global
-    /// state root. Then, on a blocking thread, it verifies the signatures of the vote one at a time, and tallies
-    /// a vote whose signatures all verify. The tally checks the signers and signatures again, against the
-    /// committee of the committed state, and decides. The slot is released when the task ends, even if the
-    /// admission is dropped before.
+    /// state root. Then it reads the hash of the latest block, and, on a blocking thread, it verifies the
+    /// signatures of the vote one at a time, and tallies a vote whose signatures all verify. The tally checks the
+    /// signers and signatures again, against the committee of the committed state, and decides. The slot is
+    /// released when the task ends, even if the admission is dropped before.
     ///
     /// Returns an error if the fee check fails. The fee check of a vote takes no fee check slot.
-    async fn check_vote(&self, transaction: Transaction<N>, via: Via) -> Result<(Transaction<N>, VoteCheck)> {
+    async fn check_vote(&self, transaction: Transaction<N>, via: Via) -> Result<(Transaction<N>, VoteCheck<N>)> {
         let unchecked = VoteCheck { exempt: None, is_fee_checked: false, knows_state_roots: None };
         let Some(vote) = transaction.protocol_vote() else {
             return Ok((transaction, unchecked));
@@ -1017,13 +1026,17 @@ impl<N: Network> Consensus<N> {
                 true => ledger.check_fee(transaction).await?,
                 false => transaction,
             };
+            // The tip is read before the tally, so that the tally reads its state or a later one. Read after the
+            // tally, a block committed during the tally would let the send loop skip a tally that the vote needs.
+            let tip = ledger.latest_block_hash();
             // A vote that this node cannot tally gets no exemption.
             let passes = spawn_blocking!(match verify_vote_signatures(&vote) {
                 true => ledger.check_protocol_vote(&vote),
                 false => Ok(false),
             })
             .unwrap_or(false);
-            Ok((transaction, VoteCheck { exempt: passes.then_some(message), is_fee_checked, knows_state_roots }))
+            let exempt = passes.then_some((message, tip));
+            Ok((transaction, VoteCheck { exempt, is_fee_checked, knows_state_roots }))
         })
         .await?
     }
@@ -1146,18 +1159,18 @@ impl<N: Network> Consensus<N> {
 
     /// Holds back a transaction of the given serialized size until this node learns its global state root. If
     /// too many transactions or bytes are held back already, drops it instead, and forgets it in the seen cache
-    /// so that it can be resubmitted. A proof switch vote that passed when it was admitted (`is_passing_vote`)
-    /// is held back apart, whatever those limits, unless another vote with its message is held back apart:
-    /// then it is held back as any other transaction.
-    fn await_state_root(&self, queued: Queued<N>, size: usize, is_passing_vote: bool) {
+    /// so that it can be resubmitted. A proof switch vote that passed its tally when it was admitted, with the
+    /// hash of the latest block read before that tally (`tallied_on`), is held back apart, whatever those limits,
+    /// unless another vote with its message is held back apart: then it is held back as any other transaction.
+    fn await_state_root(&self, queued: Queued<N>, size: usize, tallied_on: Option<N::BlockHash>) {
         let transaction_id = queued.transaction.id();
         let height = self.ledger.latest_block_height();
-        let message = queued.transaction.protocol_vote().filter(|_| is_passing_vote).map(|vote| vote.vote);
+        let passing_vote = tallied_on.and_then(|tip| Some((queued.transaction.protocol_vote()?.vote, tip)));
         let is_held = {
             let mut awaiting = self.awaiting_state_root.lock();
-            match message.filter(|message| !awaiting.votes.contains_key(message)) {
-                Some(message) => {
-                    awaiting.votes.insert(message, (queued, height));
+            match passing_vote.filter(|(message, _)| !awaiting.votes.contains_key(message)) {
+                Some((message, tallied_on)) => {
+                    awaiting.votes.insert(message, (queued, height, tallied_on));
                     true
                 }
                 None => awaiting.push(queued, height, size),
@@ -1247,30 +1260,50 @@ impl<N: Network> Consensus<N> {
         ready
     }
 
-    /// Takes the proof switch votes held back apart whose global state root this node now knows, with their
-    /// IDs. Drops a vote whose root is still unknown after `MAX_STATE_ROOT_WAIT_BLOCKS`, and forgets it in the
-    /// seen cache so that it can be resubmitted. The roots are checked at every call, under the lock: at most
-    /// one vote per vote message is held back apart.
-    fn take_awaited_votes(&self) -> Vec<(N::TransactionID, Queued<N>)> {
+    /// Takes the proof switch votes held back apart whose global state root this node now knows, and whose fee
+    /// passes its check. Drops a vote whose fee check fails, or whose root is still unknown after
+    /// `MAX_STATE_ROOT_WAIT_BLOCKS`, and forgets it in the seen cache so that it can be resubmitted. The roots are
+    /// checked at every call, under the lock: at most one vote per vote message is held back apart. A vote taken
+    /// out frees the waiting place of its message. The fee checks run after the lock is released, one at a time.
+    async fn take_awaited_votes(&self) -> Vec<HeldVote<N>> {
         let height = self.ledger.latest_block_height();
-        let mut ready = Vec::new();
-        let expired = {
+        let (resolved, expired) = {
             let mut awaiting = self.awaiting_state_root.lock();
-            let mut expired = Vec::new();
-            for (message, (queued, since)) in std::mem::take(&mut awaiting.votes) {
+            let (mut resolved, mut expired) = (Vec::new(), Vec::new());
+            for (message, (queued, since, tallied_on)) in std::mem::take(&mut awaiting.votes) {
                 if self.knows_state_roots(&queued.transaction) {
-                    ready.push((queued.transaction.id(), queued));
+                    resolved.push((queued, tallied_on));
                 } else if height.saturating_sub(since) < MAX_STATE_ROOT_WAIT_BLOCKS {
-                    awaiting.votes.insert(message, (queued, since));
+                    awaiting.votes.insert(message, (queued, since, tallied_on));
                 } else {
                     expired.push(queued.transaction.id());
                 }
             }
-            expired
+            (resolved, expired)
         };
         for transaction_id in expired {
             self.forget_unchecked_transaction(transaction_id);
             debug!("Dropping vote transaction '{}': its global state root is still unknown", fmt_id(transaction_id));
+        }
+        // The admission of these votes ran no fee check: it needs the root. This is the same check, which the
+        // ledger runs on a blocking thread. A built-in has no fee record. The check takes no fee check slot: at
+        // most one vote per vote message waits, and each passed a tally when it was admitted.
+        let mut ready = Vec::with_capacity(resolved.len());
+        for (Queued { transaction, on_verified }, tallied_on) in resolved {
+            let transaction_id = transaction.id();
+            match self.ledger.check_fee(transaction).await {
+                Ok(transaction) => {
+                    ready.push(HeldVote { transaction_id, queued: Queued { transaction, on_verified }, tallied_on })
+                }
+                Err(err) => {
+                    self.forget_unchecked_transaction(transaction_id);
+                    debug!(
+                        "Dropping vote transaction '{}': its fee check failed - {}",
+                        fmt_id(transaction_id),
+                        flatten_error(err)
+                    );
+                }
+            }
         }
         ready
     }
@@ -2899,8 +2932,9 @@ mod tests {
         }
         assert_eq!(consensus.transactions_queue.read().num_votes(), 2);
 
-        // The nonce of the first message passes by, for example.
+        // The nonce of the first message passes by in a new block, for example.
         // The BFT workers are full, so no other transaction is taken.
+        ledger.advance_height();
         ledger.set_vote_passes(stale_message, false);
         assert!(consensus.admit_unconfirmed_transaction(sample_builtin_transaction(&mut rng), noop()).await.unwrap());
         let sending = consensus.take_interval(Primary::<CurrentNetwork>::MAX_TRANSMISSIONS_TOLERANCE).await.unwrap();
@@ -2983,7 +3017,8 @@ mod tests {
         assert!(consensus.admit_unconfirmed_transaction(transfer.clone(), noop()).await.unwrap());
         let vote = sample_vote_transaction(&mut rng, message, 0);
         // The check of the vote holds nothing.
-        assert_eq!(consensus.check_vote(vote.clone(), Via::Gossip).await.unwrap().1.exempt, Some(message));
+        let exempt = consensus.check_vote(vote.clone(), Via::Gossip).await.unwrap().1.exempt;
+        assert_eq!(exempt, Some((message, ledger.latest_block_hash())));
         assert!(!consensus.transactions_queue.read().holds_vote(&message));
         assert!(consensus.admit_unconfirmed_transaction(vote.clone(), noop()).await.unwrap());
         assert!(consensus.transactions_queue.read().holds_vote(&message));
@@ -3115,7 +3150,7 @@ mod tests {
         assert_eq!(consensus.vote_tally_slots.available_permits(), MAX_PARALLEL_VOTE_TALLIES);
     }
 
-    /// The memory pool tallies a vote on a thread other than the one that admits it or takes it.
+    /// The memory pool tallies a vote on a thread other than the one that admits it or takes it after a block.
     #[tokio::test]
     async fn votes_are_tallied_off_the_async_thread() {
         let mut rng = TestRng::default();
@@ -3127,6 +3162,7 @@ mod tests {
 
         assert!(consensus.admit_unconfirmed_transaction(vote.clone(), noop()).await.unwrap());
         assert!(consensus.transactions_queue.read().holds_vote(&message));
+        ledger.advance_height();
         assert_eq!(consensus.take_interval(0).await.unwrap()[0].transaction.id(), vote.id());
         let threads = ledger.vote_tally_threads();
         assert_eq!(threads.len(), 2);
@@ -3186,8 +3222,9 @@ mod tests {
     }
 
     /// A passing vote whose global state root this node does not know is held back, even while the hold-back is
-    /// full. Once this node knows the root, the vote is sent first, even while the BFT workers are full, and
-    /// without waiting for a block.
+    /// full, and its fee is not checked. Once this node knows the root, the fee of the vote is checked, and the
+    /// vote is sent first, even while the BFT workers are full, and without waiting for a block. On the block of
+    /// its admission, the vote is not tallied again.
     #[tokio::test]
     async fn a_held_back_passing_vote_is_sent_once_its_root_is_known_while_the_workers_are_full() {
         let mut rng = TestRng::default();
@@ -3198,19 +3235,24 @@ mod tests {
             Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
         ledger.set_vote_passes(message, true);
+        // The hash of the latest block is then not the default hash.
+        ledger.advance_height();
         fill_executions_queue(&consensus, 10, &mut rng).await;
         consensus.awaiting_state_root.lock().num_entries = MAX_AWAITING_STATE_ROOT;
         let full = Primary::<CurrentNetwork>::MAX_TRANSMISSIONS_TOLERANCE;
 
+        let num_fee_checks = ledger.num_fee_checks();
         assert!(!consensus.admit_unconfirmed_transaction(vote.clone(), noop()).await.unwrap());
         assert!(is_seen(&consensus, &vote.id()));
         assert!(consensus.take_interval(full).await.unwrap().is_empty());
+        assert_eq!(ledger.num_fee_checks(), num_fee_checks);
         ledger.learn_state_root(&state_root);
         let sending = consensus.take_interval(full).await.unwrap();
         assert_eq!(sending.iter().map(|queued| queued.transaction.id()).collect_vec(), vec![vote.id()]);
         assert!(is_seen(&consensus, &vote.id()));
-        // The vote is tallied when it is admitted, and again when it is taken.
-        assert_eq!(ledger.vote_tally_threads().len(), 2);
+        assert_eq!(ledger.num_fee_checks(), num_fee_checks + 1);
+        // The vote is tallied when it is admitted only.
+        assert_eq!(ledger.vote_tally_threads().len(), 1);
     }
 
     /// While a passing vote waits for its global state root, a copy whose root is also unknown is not tallied and
@@ -3285,8 +3327,8 @@ mod tests {
         assert_eq!((awaiting.entries.len(), awaiting.num_entries, awaiting.num_bytes), (0, 0, 0));
     }
 
-    /// If the tally of the held votes fails, the interval fails, and the votes are forgotten in the seen cache,
-    /// so that they can be sent again.
+    /// If the tally of the held votes after a block fails, the interval fails, and the votes are forgotten in the
+    /// seen cache, so that they can be sent again.
     #[tokio::test]
     async fn held_votes_whose_tally_fails_are_forgotten() {
         let mut rng = TestRng::default();
@@ -3297,6 +3339,7 @@ mod tests {
         let vote = sample_vote_transaction(&mut rng, message, 0);
         assert!(consensus.admit_unconfirmed_transaction(vote.clone(), noop()).await.unwrap());
 
+        ledger.advance_height();
         ledger.set_vote_panics(message);
         assert!(consensus.take_interval(0).await.is_err());
         assert!(!is_seen(&consensus, &vote.id()));
@@ -3416,6 +3459,83 @@ mod tests {
         assert_eq!(num_free_slots, MAX_PARALLEL_VOTE_TALLIES - 1);
         wait_until(|| consensus.vote_tally_slots.available_permits() == MAX_PARALLEL_VOTE_TALLIES).await;
         assert!(!consensus.contains_transaction(&vote.id()));
+    }
+
+    /// A passing vote that waits for its global state root, and whose signer cannot pay, is dropped once this node
+    /// knows the root: its fee check fails then. It is forgotten in the seen cache, and its message has a free
+    /// waiting place again.
+    #[tokio::test]
+    async fn a_waiting_vote_whose_fee_check_fails_once_its_root_is_known_is_dropped_and_forgotten() {
+        let mut rng = TestRng::default();
+        let message = sample_vote_message(0);
+        let [unfunded, copy] = std::array::from_fn(|_| sample_vote_transaction(&mut rng, message, 0));
+        let state_roots = [&unfunded, &copy].map(|vote| vote.builtin().unwrap().body.state_root);
+        let ledger = Arc::new(
+            MockLedgerService::new(sample_vote_committee().0.clone())
+                .with_unknown_state_roots(state_roots)
+                .with_invalid_fees([unfunded.id()]),
+        );
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+        ledger.set_vote_passes(message, true);
+        let full = Primary::<CurrentNetwork>::MAX_TRANSMISSIONS_TOLERANCE;
+        let waiting = || {
+            consensus
+                .awaiting_state_root
+                .lock()
+                .votes
+                .values()
+                .map(|(queued, ..)| queued.transaction.id())
+                .collect_vec()
+        };
+
+        assert!(!consensus.admit_unconfirmed_transaction(unfunded.clone(), noop()).await.unwrap());
+        assert_eq!(waiting(), vec![unfunded.id()]);
+        assert_eq!(ledger.num_fee_checks(), 0);
+        ledger.learn_state_root(&state_roots[0]);
+        assert!(consensus.take_interval(full).await.unwrap().is_empty());
+        assert_eq!(ledger.num_fee_checks(), 1);
+        assert!(!is_seen(&consensus, &unfunded.id()));
+        assert!(waiting().is_empty());
+
+        // A copy whose root is unknown takes the waiting place.
+        assert!(!consensus.admit_unconfirmed_transaction(copy.clone(), noop()).await.unwrap());
+        assert_eq!(waiting(), vec![copy.id()]);
+        assert!(consensus.awaiting_state_root.lock().entries.is_empty());
+    }
+
+    /// The send loop tallies a held vote or a waiting vote again only on a block after the one of its last tally:
+    /// on the same block, the tally would decide the same.
+    #[tokio::test]
+    async fn the_send_loop_tallies_a_vote_again_only_after_a_block() {
+        let mut rng = TestRng::default();
+        let messages = [0, 1, 2].map(sample_vote_message);
+        let [first, second, waiting] = messages.map(|message| sample_vote_transaction(&mut rng, message, 0));
+        let state_root = waiting.builtin().unwrap().body.state_root;
+        let ledger =
+            Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()).with_unknown_state_roots([state_root]));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+        for message in messages {
+            ledger.set_vote_passes(message, true);
+        }
+        // The hash of the latest block is then not the default hash.
+        ledger.advance_height();
+        let ids =
+            |sending: Vec<Queued<CurrentNetwork>>| sending.iter().map(|queued| queued.transaction.id()).collect_vec();
+
+        // On the block of its admission, a held vote is sent without a tally.
+        assert!(consensus.admit_unconfirmed_transaction(first.clone(), noop()).await.unwrap());
+        assert_eq!(ledger.vote_tally_threads().len(), 1);
+        assert_eq!(ids(consensus.take_interval(0).await.unwrap()), vec![first.id()]);
+        assert_eq!(ledger.vote_tally_threads().len(), 1);
+
+        // After a block, a held vote and a waiting vote are tallied again.
+        assert!(consensus.admit_unconfirmed_transaction(second.clone(), noop()).await.unwrap());
+        assert!(!consensus.admit_unconfirmed_transaction(waiting.clone(), noop()).await.unwrap());
+        assert_eq!(ledger.vote_tally_threads().len(), 3);
+        ledger.advance_height();
+        ledger.learn_state_root(&state_root);
+        assert_eq!(ids(consensus.take_interval(0).await.unwrap()), vec![second.id(), waiting.id()]);
+        assert_eq!(ledger.vote_tally_threads().len(), 5);
     }
 
     fn queued(transaction: &Transaction<CurrentNetwork>) -> Queued<CurrentNetwork> {

@@ -329,6 +329,11 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         self.height_to_round_and_hash.lock().last_key_value().map(|(height, _)| *height).unwrap_or(0)
     }
 
+    /// Returns the hash of the latest block in the canonical ledger.
+    fn latest_block_hash(&self) -> N::BlockHash {
+        self.height_to_round_and_hash.lock().last_key_value().map(|(_, (_, hash))| *hash).unwrap_or_default()
+    }
+
     /// Returns the latest block in the ledger.
     fn latest_block(&self) -> Block<N> {
         unreachable!("MockLedgerService does not support latest_block")

@@ -54,6 +54,11 @@ impl<N: Network> LedgerService<N> for ProverLedgerService<N> {
         0u32
     }
 
+    /// Returns the hash of the latest block in the ledger.
+    fn latest_block_hash(&self) -> N::BlockHash {
+        N::BlockHash::default()
+    }
+
     /// Returns the latest block in the ledger.
     fn latest_block(&self) -> Block<N> {
         unreachable!("Latest block does not exist in prover")

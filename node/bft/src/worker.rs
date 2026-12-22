@@ -816,6 +816,7 @@ mod tests {
         impl<N: Network> LedgerService<N> for Ledger<N> {
             fn latest_round(&self) -> u64;
             fn latest_block_height(&self) -> u32;
+            fn latest_block_hash(&self) -> N::BlockHash;
             fn latest_block(&self) -> Block<N>;
             fn latest_restrictions_id(&self) -> Field<N>;
             fn latest_leader(&self) -> Option<(u64, Address<N>)>;

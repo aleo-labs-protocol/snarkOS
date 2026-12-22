@@ -51,6 +51,15 @@ pub struct Queued<N: Network> {
     pub on_verified: OnVerified,
 }
 
+/// A transaction that carries a proof switch vote that passed its tally.
+pub struct HeldVote<N: Network> {
+    pub transaction_id: N::TransactionID,
+    pub queued: Queued<N>,
+    /// The hash of the latest block, read before the last tally of the vote. The tally read the state of that
+    /// block or of a later one. While that block is the latest, a tally decides as the last one did.
+    pub tallied_on: N::BlockHash,
+}
+
 pub struct TransactionsQueue<N: Network> {
     pub deployments: TransactionsQueueInner<N>,
     /// The executions and the built-in transactions, which compete by priority fee alone.
@@ -59,7 +68,7 @@ pub struct TransactionsQueue<N: Network> {
     /// message names the proof system, so votes on two systems do not share a place. They are
     /// outside the queues: no priority fee evicts them, a full queue does not refuse them, and
     /// [`Self::take_votes`] gives them before any other transaction.
-    votes: IndexMap<ProofSwitchVote, (N::TransactionID, Queued<N>)>,
+    votes: IndexMap<ProofSwitchVote, HeldVote<N>>,
 }
 
 impl<N: Network> Default for TransactionsQueue<N> {
@@ -76,7 +85,7 @@ impl<N: Network> TransactionsQueue<N> {
     pub fn contains(&self, transaction_id: &N::TransactionID) -> bool {
         self.executions.contains(transaction_id)
             || self.deployments.contains(transaction_id)
-            || self.votes.values().any(|(id, _)| id == transaction_id)
+            || self.votes.values().any(|vote| vote.transaction_id == *transaction_id)
     }
 
     /// Returns `true` if a vote with the given message is held outside the queues.
@@ -96,36 +105,37 @@ impl<N: Network> TransactionsQueue<N> {
     pub fn try_insert_vote(
         &mut self,
         message: ProofSwitchVote,
-        transaction_id: N::TransactionID,
-        queued: Queued<N>,
+        vote: HeldVote<N>,
     ) -> Result<QueueInsertion<N::TransactionID>, Queued<N>> {
-        if self.contains(&transaction_id) {
+        if self.contains(&vote.transaction_id) {
             return Ok(QueueInsertion::Duplicate);
         }
         match self.votes.entry(message) {
             indexmap::map::Entry::Vacant(entry) => {
-                entry.insert((transaction_id, queued));
+                entry.insert(vote);
                 Ok(QueueInsertion::Inserted)
             }
-            indexmap::map::Entry::Occupied(_) => Err(queued),
+            indexmap::map::Entry::Occupied(_) => Err(vote.queued),
         }
     }
 
     /// Takes every held vote, in the order of arrival.
-    pub fn take_votes(&mut self) -> Vec<(N::TransactionID, Queued<N>)> {
+    pub fn take_votes(&mut self) -> Vec<HeldVote<N>> {
         self.votes.drain(..).map(|(_, vote)| vote).collect()
     }
 
-    /// Splits the votes taken by [`Self::take_votes`]: returns the ones that `passes` still accepts, in their
-    /// order, and the IDs of the others, which are dropped with their callbacks.
+    /// Splits the votes taken by [`Self::take_votes`]: returns the ones that still pass, in their order, and the
+    /// IDs of the others, which are dropped with their callbacks. A vote last tallied on `tip`, the latest block,
+    /// passes. Any other vote passes if `passes` accepts it.
     pub fn split_votes(
-        votes: Vec<(N::TransactionID, Queued<N>)>,
+        votes: Vec<HeldVote<N>>,
+        tip: N::BlockHash,
         passes: impl Fn(&ProtocolVote<N>) -> bool,
     ) -> (Vec<Queued<N>>, Vec<N::TransactionID>) {
         let mut passing = Vec::with_capacity(votes.len());
         let mut dropped = Vec::new();
-        for (transaction_id, queued) in votes {
-            match queued.transaction.protocol_vote().is_some_and(&passes) {
+        for HeldVote { transaction_id, queued, tallied_on } in votes {
+            match tallied_on == tip || queued.transaction.protocol_vote().is_some_and(&passes) {
                 true => passing.push(queued),
                 false => dropped.push(transaction_id),
             }
@@ -198,7 +208,7 @@ impl<N: Network> TransactionsQueue<N> {
     pub fn transactions(&self) -> impl Iterator<Item = (N::TransactionID, Transaction<N>)> + use<N> {
         self.votes
             .values()
-            .map(|(id, queued)| (*id, queued.transaction.clone()))
+            .map(|vote| (vote.transaction_id, vote.queued.transaction.clone()))
             .chain(self.deployments.transactions())
             .chain(self.executions.transactions())
             .collect::<Vec<_>>()
@@ -1081,55 +1091,58 @@ pub(crate) mod tests {
 
     /// A vote is held outside the queues, one per vote message. A second vote with a held message is given back.
     /// `take_votes` and `split_votes` give the votes that still pass, in the order of arrival, and the IDs of the
-    /// others.
+    /// others. A vote last tallied on the latest block passes without a tally.
     #[test]
     fn votes_are_held_once_per_message_and_taken_if_they_still_pass() {
         let mut rng = TestRng::default();
         let mut queue = TransactionsQueue::<CurrentNetwork>::default();
-        let queued = |transaction: &Transaction<CurrentNetwork>| Queued {
-            transaction: transaction.clone(),
-            on_verified: noop(),
+        let [old_tip, tip]: [<CurrentNetwork as Network>::BlockHash; 2] =
+            [1, 2].map(|i| Field::<CurrentNetwork>::from_u32(i).into());
+        let held = |transaction: &Transaction<CurrentNetwork>, tallied_on| HeldVote {
+            transaction_id: transaction.id(),
+            queued: Queued { transaction: transaction.clone(), on_verified: noop() },
+            tallied_on,
         };
-        let (first_message, second_message) = (sample_vote_message(0), sample_vote_message(1));
+        let messages = [0, 1, 2].map(sample_vote_message);
+        let [first_message, second_message, third_message] = messages;
         let first = sample_vote_transaction(&mut rng, first_message, 0);
         let replay = sample_vote_transaction(&mut rng, first_message, 0);
         let second = sample_vote_transaction(&mut rng, second_message, 0);
+        let third = sample_vote_transaction(&mut rng, third_message, 0);
 
         // The held vote keeps the message: another vote with it is given back.
-        assert_eq!(
-            queue.try_insert_vote(first_message, first.id(), queued(&first)).ok(),
-            Some(QueueInsertion::Inserted)
-        );
+        assert_eq!(queue.try_insert_vote(first_message, held(&first, old_tip)).ok(), Some(QueueInsertion::Inserted));
         assert!(queue.holds_vote(&first_message) && !queue.holds_vote(&second_message));
-        let given_back = queue.try_insert_vote(first_message, replay.id(), queued(&replay)).err().unwrap();
+        let given_back = queue.try_insert_vote(first_message, held(&replay, old_tip)).err().unwrap();
         assert_eq!(given_back.transaction.id(), replay.id());
         // A transaction in the memory pool already is a duplicate, and holds no message.
-        assert_eq!(
-            queue.try_insert_vote(second_message, first.id(), queued(&first)).ok(),
-            Some(QueueInsertion::Duplicate)
-        );
+        assert_eq!(queue.try_insert_vote(second_message, held(&first, old_tip)).ok(), Some(QueueInsertion::Duplicate));
         assert!(!queue.holds_vote(&second_message));
-        assert_eq!(
-            queue.try_insert_vote(second_message, second.id(), queued(&second)).ok(),
-            Some(QueueInsertion::Inserted)
-        );
-        assert!(queue.holds_vote(&first_message) && queue.holds_vote(&second_message));
+        assert_eq!(queue.try_insert_vote(second_message, held(&second, old_tip)).ok(), Some(QueueInsertion::Inserted));
+        assert_eq!(queue.try_insert_vote(third_message, held(&third, tip)).ok(), Some(QueueInsertion::Inserted));
+        assert!(messages.iter().all(|message| queue.holds_vote(message)));
         assert!(queue.contains(&first.id()) && queue.contains(&second.id()) && !queue.contains(&replay.id()));
-        assert_eq!(queue.num_votes(), 2);
+        assert_eq!(queue.num_votes(), 3);
         assert_eq!((queue.deployments.len(), queue.executions.len()), (0, 0));
-        assert_eq!(queue.transactions().map(|(id, _)| id).collect::<Vec<_>>(), vec![first.id(), second.id()]);
+        let ids = queue.transactions().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids, vec![first.id(), second.id(), third.id()]);
         // The queues do not give the votes.
         assert!(queue.pop_interval(usize::MAX, usize::MAX).is_empty());
 
-        // Only the second vote still passes.
-        let (passing, dropped) = TransactionsQueue::split_votes(queue.take_votes(), |vote| vote.vote == second_message);
-        assert_eq!(passing.iter().map(|queued| queued.transaction.id()).collect::<Vec<_>>(), vec![second.id()]);
+        // Only the second vote still passes its tally. The third was tallied on the latest block, so it passes
+        // without a tally.
+        let (passing, dropped) = TransactionsQueue::split_votes(queue.take_votes(), tip, |vote| {
+            assert_ne!(vote.vote, third_message);
+            vote.vote == second_message
+        });
+        let passing = passing.iter().map(|queued| queued.transaction.id()).collect::<Vec<_>>();
+        assert_eq!(passing, vec![second.id(), third.id()]);
         assert_eq!(dropped, vec![first.id()]);
         assert_eq!(queue.num_votes(), 0);
         assert!(!queue.contains(&first.id()) && !queue.contains(&second.id()));
         // The message is free again.
-        assert!(queue.try_insert_vote(first_message, replay.id(), queued(&replay)).is_ok());
-        let (passing, dropped) = TransactionsQueue::split_votes(queue.take_votes(), |_| true);
+        assert!(queue.try_insert_vote(first_message, held(&replay, old_tip)).is_ok());
+        let (passing, dropped) = TransactionsQueue::split_votes(queue.take_votes(), tip, |_| true);
         assert_eq!((passing.len(), dropped.len()), (1, 0));
     }
 

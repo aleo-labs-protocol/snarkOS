@@ -66,6 +66,11 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for TranslucentLedgerS
         self.inner.latest_block_height()
     }
 
+    /// Returns the hash of the latest block in the ledger.
+    fn latest_block_hash(&self) -> N::BlockHash {
+        self.inner.latest_block_hash()
+    }
+
     /// Returns the authority-pruning watermark of the block store.
     fn authority_pruned_below(&self) -> Result<Option<u32>> {
         self.inner.authority_pruned_below()

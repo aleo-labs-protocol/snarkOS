@@ -283,6 +283,11 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
         self.ledger.latest_height()
     }
 
+    /// Returns the hash of the latest block in the ledger.
+    fn latest_block_hash(&self) -> N::BlockHash {
+        self.ledger.latest_hash()
+    }
+
     /// Returns the authority-pruning watermark of the block store.
     fn authority_pruned_below(&self) -> Result<Option<u32>> {
         self.ledger.vm().block_store().authority_pruned_below()
