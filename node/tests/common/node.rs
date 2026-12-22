@@ -16,7 +16,7 @@
 use crate::common::test_peer::sample_genesis_block;
 
 use snarkos_account::Account;
-use snarkos_node::{AuthorityRetention, Client, Prover, Validator, rest::RestVerificationLimits};
+use snarkos_node::{AuthorityRetention, Client, Validator, rest::RestVerificationLimits};
 use snarkos_utilities::{NodeDataDir, SignalHandler};
 
 use snarkvm::prelude::{
@@ -61,21 +61,6 @@ pub async fn client_with<C: ConsensusStorage<CurrentNetwork>>(
     )
     .await
     .expect("couldn't create client instance")
-}
-
-pub async fn prover() -> Prover<CurrentNetwork, ConsensusMemory<CurrentNetwork>> {
-    Prover::new(
-        "127.0.0.1:0".parse().unwrap(),
-        Account::<CurrentNetwork>::from_str("APrivateKey1zkp2oVPTci9kKcUprnbzMwq95Di1MQERpYBhEeqvkrDirK1").unwrap(),
-        &[],
-        sample_genesis_block(),
-        NodeDataDir::new_test(None),
-        false,
-        None,
-        SignalHandler::new(None),
-    )
-    .await
-    .expect("couldn't create prover instance")
 }
 
 pub async fn validator() -> Validator<CurrentNetwork, ConsensusMemory<CurrentNetwork>> {

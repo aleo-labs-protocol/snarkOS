@@ -18,8 +18,7 @@
 * [3. Run an Aleo Node](#3-run-an-aleo-node)
   * [3.1 Run an Aleo Client](#31-run-an-aleo-client)
   * [3.2 Run an Aleo Validator](#32-run-an-aleo-validator)
-  * [3.3 Run an Aleo Prover](#33-run-an-aleo-prover)
-  * [3.4 Prune Old Authority Data](#34-prune-old-authority-data)
+  * [3.3 Prune Old Authority Data](#33-prune-old-authority-data)
 * [4. FAQs](#4-faqs)
 * [5. Command Line Interface](#5-command-line-interface)
 * [6. Development Guide](#6-development-guide)
@@ -48,8 +47,7 @@ The following snarkOS node types exist in the Aleo network:
  - **Validator**: Validator nodes participate in consensus and must be started with an account that is bonded into the committee.
  - **Client**: Clients do not participate in consensus but maintain a ledger. They are capable of providing information about the network as well as accepting solutions and transactions and communicating them to their peers. All clients run the same software, however, for the purposes of configuration management, this document defines two types of clients:
     - Core Client: Client node connected directly to a validator node.
-    - Outer Client: Client node connected only to other clients or prover nodes.
- - **Prover**: Prover nodes are dedicated to solving the Aleo puzzle. They do not participate in consensus or maintain a copy of the ledger.
+    - Outer Client: Client node connected only to other clients.
 
 ### 2.2 Requirements
 
@@ -69,8 +67,6 @@ The following are the requirements to run an Aleo node:
  - **Network**: Symmetric, commercial, always-on
     - Clients: 250Mbps of upload **and** download bandwidth
     - Validators: 500Mbps of upload **and** download bandwidth
-
-No explicit recommendations are made for proving nodes as proving hardware may be highly variable. If interested in running Aleo Provers nodes, please refer to resources published by the Aleo community.
 
 ### 2.3 Installation
 
@@ -103,13 +99,13 @@ Lastly, install `snarkOS`:
 cargo install --locked --path .
 ```
 
-#### Optional: CUDA Acceleration for Provers
+#### Optional: CUDA Acceleration
 
-> This CUDA build is optional. The current snarkOS puzzle does not leverage CUDA acceleration—it is a leftover from a previous event, although CUDA may become relevant again with ARC-43.
+> This CUDA build is optional.
 >
 > The CUDA feature is considered unstable and experimental; expect breaking changes.
 
-For prover operators who want to experiment with GPU support:
+To experiment with GPU support:
 ```
 cargo install --locked --path . --features cuda
 ```
@@ -243,36 +239,7 @@ If you run a validator, start it with `--metrics`, and alert when `snarkos_conse
 
 A validator that exits with this error needs an upgrade, not a restart. It writes the requirement to `required-consensus-upgrade` in its node data directory, and a restart with the same build exits again. An upgraded build removes the file.
 
-## 3.3 Run an Aleo Prover
-
-Start by following the instructions in the [Build Guide](#2-build-guide).
-
-Next, generate an Aleo account address:
-```
-snarkos account new
-```
-This will output a new Aleo account in the terminal.
-
-**Please remember to save the account private key and view key.** The following is an example output:
-```
- Attention - Remember to store this account private key and view key.
-
-  Private Key  APrivateKey1xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  <-- Save Me And Use In The Next Step
-     View Key  AViewKey1xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  <-- Save Me
-      Address  aleo1xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  <-- Save Me
-```
-
-Next, to start a proving node, from the `snarkOS` directory, run:
-```
-./scripts/run-prover.sh
-```
-When prompted, enter your Aleo private key:
-```
-Enter the Aleo Prover account private key:
-APrivateKey1xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-```
-
-## 3.4 Prune Old Authority Data
+## 3.3 Prune Old Authority Data
 
 Start a client or validator with `--prune-authority-data` to keep the authority data (the certificates) of
 only the last 500,000 blocks, about two weeks. Older blocks keep their headers and transactions.
@@ -296,12 +263,12 @@ restore a ledger snapshot.
 
 - Ensure your machine has Rust installed, with at least [this version](rust-toolchain). Instructions to [install Rust can be found here.](https://www.rust-lang.org/tools/install)
 - If large errors appear during compilation, try running `cargo clean`.
-- Ensure `snarkOS` is started using `./scripts/run-client.sh` or `./scripts/run-prover.sh`.
+- Ensure `snarkOS` is started using `./scripts/run-client.sh`.
 
 ### 2. My node is unable to connect to peers on the network.
 
 - Ensure ports `4130/tcp` and `3030/tcp` are open on your router and OS firewall.
-- Ensure `snarkOS` is started using `./scripts/run-client.sh` or `./scripts/run-prover.sh`.
+- Ensure `snarkOS` is started using `./scripts/run-client.sh`.
 
 ### 3. I can't generate a new address ### 
 
@@ -361,9 +328,6 @@ The following are the options for the `snarkos start` command:
           Specify the network ID of this node [options: 0 = mainnet, 1 = testnet]
           
           [default: 0]
-
-      --prover
-          Start the node as a prover
 
       --client
           Start the node as a client (default).
@@ -525,7 +489,7 @@ In the fourth terminal, start the fourth validator by running:
 cargo run --release -- start --nodisplay --dev 3 --validator
 ```
 
-From here, this procedure can be used to further start-up provers and clients.
+From here, this procedure can be used to further start-up clients.
 
 ### 6.2 Operations
 
@@ -534,7 +498,6 @@ It is important to initialize the nodes starting from `0` and incrementing by `1
 The following is a list of options to initialize a node (replace `<NODE_ID>` with a number starting from `0`):
 ```
 cargo run --release -- start --nodisplay --dev <NODE_ID> --validator
-cargo run --release -- start --nodisplay --dev <NODE_ID> --prover
 cargo run --release -- start --nodisplay --dev <NODE_ID> --client
 cargo run --release -- start --nodisplay --dev <NODE_ID>
 ```
@@ -642,7 +605,7 @@ cargo run --release -- clean --dev <NODE_ID>
   Enabled by default. Adds the `--metrics` flag and the metrics exporter. It carries the validator
   telemetry described in [Validator Telemetry Metrics](#321-validator-telemetry-metrics).
 * **cuda** -
-  Allows some operations to run on the (NVidia) GPU, instead of on the CPU. See [CUDA acceleration for provers](#optional-cuda-acceleration-for-provers) for install tips and current puzzle status.
+  Allows some operations to run on the (NVidia) GPU, instead of on the CPU. See [CUDA acceleration](#optional-cuda-acceleration) for install tips.
 * **dev-network** -
   Builds a node for a local development network and allows the `--dev` flag. Never enable it to join
   a public network, including testnet. The feature's comment in `cli/Cargo.toml` says what it changes.

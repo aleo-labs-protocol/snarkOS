@@ -38,6 +38,11 @@ const WARNING_INTERVAL: Duration = Duration::from_secs(600);
 /// blocks, so that an error of a few blocks in the stop cannot reach the activation height.
 pub const REQUIRED_UPGRADE_SAFETY_MARGIN: u32 = 100;
 
+// The solution cutoff before `ConsensusVersion::V25` is this margin, so that every validator that
+// still builds blocks in the last blocks before V25 runs a build that follows the cutoff. The cutoff
+// is defined in the ledger service, as the router, which does not depend on this crate, uses it too.
+const _: () = assert!(snarkos_node_bft_ledger_service::SOLUTION_CUTOFF_MARGIN == REQUIRED_UPGRADE_SAFETY_MARGIN);
+
 /// A consensus version that validators holding the availability threshold of stake activate at a
 /// height where this build schedules an older one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

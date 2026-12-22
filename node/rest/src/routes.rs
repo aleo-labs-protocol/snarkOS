@@ -16,13 +16,9 @@
 use super::*;
 use snarkos_node_consensus::TransactionAdmission;
 use snarkos_node_network::PeerPoolHandling;
-use snarkos_node_router::messages::UnconfirmedSolution;
 use snarkos_node_sync::BftSyncMode;
 use snarkvm::{
-    ledger::{
-        puzzle::Solution,
-        store::{aleo_ledger_dir, min_authority_retention_blocks, oldest_retained_authority_height},
-    },
+    ledger::store::{aleo_ledger_dir, min_authority_retention_blocks, oldest_retained_authority_height},
     prelude::{
         Address,
         ConsensusVersion,
@@ -353,12 +349,6 @@ impl<N: Network> axum::response::IntoResponse for BroadcastResponse<N> {
 #[derive(Copy, Clone, Deserialize, Serialize)]
 pub(crate) struct CheckTransaction {
     check_transaction: Option<bool>,
-}
-
-/// The query object for `solution_broadcast`.
-#[derive(Copy, Clone, Deserialize, Serialize)]
-pub(crate) struct CheckSolution {
-    check_solution: Option<bool>,
 }
 
 /// The query object for `get_state_paths_for_commitments`.
@@ -1910,114 +1900,19 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     }
 
     /// POST /<network>/solution/broadcast
-    /// POST /<network>/solution/broadcast?check_solution={true}
+    /// GET /<network>/solution/limits/{prover_address}
     ///
-    /// Solution Broadcast Flow
+    /// Returns `410 Gone`. `ConsensusVersion::V25` retires the prover puzzle, and a release that
+    /// supports it retires these routes at once, at every height: checking a solution costs the node
+    /// a full puzzle attempt, which makes the broadcast route a way to exhaust it. Until the solution
+    /// cutoff before V25, solutions still reach validators over the peer network.
     ///
-    /// /solution/broadcast
-    ///         |
-    ///    +----+---------------------------+
-    ///    |                               |
-    ///    v                               v
-    /// Without Query Params        With Query Param
-    ///                                check_solution=true
-    ///    |                               |
-    ///    +---------+                     +---------+
-    ///    |         |                     |         |
-    ///    v         v                     v         v
-    /// Synced   Not Synced            Synced   Not Synced
-    ///    |         |                     |         |
-    ///    v         v                     v         v
-    ///   200       200        check_solution        check_solution
-    ///                           +---------+        +---------+
-    ///                           |         |        |         |
-    ///                           v         v        v         v
-    ///                          200       422      203       503
-    pub(crate) async fn solution_broadcast(
-        State(rest): State<Self>,
-        check_solution: Query<CheckSolution>,
-        Json(solution): Json<Solution<N>>,
-    ) -> Result<impl axum::response::IntoResponse, RestError> {
-        // Check if the node is within sync leniency.
-        let is_within_sync_leniency = rest.routing.is_within_sync_leniency();
-        // Determine if we need to check the solution.
-        let check_solution = check_solution.check_solution.unwrap_or(false);
-        // Check if the prover has reached their solution limit.
-        // While snarkVM will ultimately abort any excess solutions for safety, performing this check
-        // here prevents the to-be aborted solutions from propagating through the network.
-        let prover_address = solution.address();
-        if rest.ledger.is_solution_limit_reached(&prover_address, 0) {
-            return Err(RestError::unprocessable_entity(anyhow!(
-                "Invalid solution '{}' - Prover '{prover_address}' has reached their solution limit for the current epoch",
-                fmt_id(solution.id())
-            )));
-        }
-
-        if check_solution {
-            let verification_slot = rest.verification_slots.solutions.acquire().await?;
-
-            // Compute the current epoch hash.
-            let epoch_hash = rest.ledger.latest_epoch_hash()?;
-            // Retrieve the current proof target.
-            let proof_target = rest.ledger.latest_proof_target();
-            // Ensure that the solution is valid for the given epoch.
-            let puzzle = rest.ledger.puzzle().clone();
-            // Verify the solution in a blocking task.
-            let res: Result<(), anyhow::Error> = match tokio::task::spawn_blocking(move || {
-                // Hold the slot until verification finishes, even if the client disconnects.
-                let _verification_slot = verification_slot;
-                let result = puzzle.check_solution(&solution, epoch_hash, proof_target);
-                #[cfg(feature = "metrics")]
-                metrics::record_solution_check("rest", result.is_ok());
-                result
-            })
-            .await
-            {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(err)) => {
-                    return match is_within_sync_leniency {
-                        // The solution failed to verify.
-                        true => Err(RestError::unprocessable_entity(
-                            err.context(format!("Invalid solution '{}'", fmt_id(solution.id()))),
-                        )),
-                        // The node is out of sync and may not be able to properly validate the solution.
-                        false => Err(RestError::service_unavailable(anyhow!(
-                            "Unable to validate solution '{}' (node is syncing)",
-                            fmt_id(solution.id())
-                        ))),
-                    };
-                }
-                Err(err) => {
-                    return Err(RestError::internal_server_error(anyhow!("Tokio error: {err}")));
-                }
-            };
-            // Propagate error if any.
-            res?;
-        }
-
-        // If the consensus module is enabled, add the unconfirmed solution to the memory pool.
-        if let Some(consensus) = rest.consensus {
-            // Add the unconfirmed solution to the memory pool.
-            let _ = consensus.add_unconfirmed_solution(solution).await;
-        }
-
-        let solution_id = solution.id();
-        // Prepare the unconfirmed solution message.
-        let message =
-            Message::UnconfirmedSolution(UnconfirmedSolution { solution_id, solution: Data::Object(solution) });
-
-        // Broadcast the unconfirmed solution message.
-        rest.routing.propagate(message, &[]);
-        #[cfg(feature = "metrics")]
-        metrics::increment_counter_1(metrics::router::UNCONFIRMED_SOLUTIONS_PROPAGATED, "site", "rest");
-
-        // Determine if the node is synced and if the solution was checked.
-        match !is_within_sync_leniency && check_solution {
-            // If the node is not synced and we validated the solution, return a 203.
-            true => Ok((StatusCode::NON_AUTHORITATIVE_INFORMATION, ErasedJson::new(solution_id))),
-            // Otherwise, return a 200.
-            false => Ok((StatusCode::OK, ErasedJson::new(solution_id))),
-        }
+    /// The handler takes no extractor, so that the request is answered without reading its body.
+    pub(crate) async fn solution_routes_gone() -> RestError {
+        RestError::gone(anyhow!(
+            "The solution routes are retired, as the prover puzzle is retired from {}",
+            ConsensusVersion::V25
+        ))
     }
 
     /// POST /{network}/db_backup?path=new_fs_path
@@ -2045,19 +1940,6 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         }
 
         Ok(ret)
-    }
-
-    /// GET /<network>/solution/limits/{prover_address}
-    pub(crate) async fn get_solution_limits_for_prover(
-        State(rest): State<Self>,
-        Path(prover_address): Path<Address<N>>,
-    ) -> Result<ErasedJson, RestError> {
-        Ok(ErasedJson::new(json!({
-            "is_limit_reached": rest.ledger.is_solution_limit_reached(&prover_address, 0),
-            "num_remaining_solutions": rest.ledger.num_remaining_solutions(&prover_address, 0),
-            "latest_epoch_hash": rest.ledger.latest_epoch_hash()?,
-            "blocks_until_next_epoch": N::NUM_BLOCKS_PER_EPOCH.saturating_sub(rest.ledger.latest_height() % N::NUM_BLOCKS_PER_EPOCH),
-        })))
     }
 
     /// POST /{network}/program/{id}/view/{functionName}
@@ -2387,7 +2269,14 @@ mod tests {
 #[cfg(test)]
 mod route_error_tests {
     use super::*;
-    use axum::http::StatusCode;
+    use axum::{http::StatusCode, response::IntoResponse};
+
+    #[test]
+    fn gone_errors_map_to_gone() {
+        let err = RestError::gone(anyhow::anyhow!("retired"));
+        assert_eq!(err, StatusCode::GONE);
+        assert_eq!(err.into_response().status(), StatusCode::GONE);
+    }
 
     #[test]
     fn missing_resource_errors_map_to_not_found() {

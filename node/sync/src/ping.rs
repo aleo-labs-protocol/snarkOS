@@ -126,8 +126,7 @@ impl<N: Network> Ping<N> {
         Self::start(router, Some(block_locators), Self::MAX_PING_INTERVAL)
     }
 
-    /// Same as [`Self::new`] but for nodes that peers cannot sync from
-    /// such as provers.
+    /// Same as [`Self::new`] but for nodes that peers cannot sync from.
     pub fn new_nosync(router: Router<N>) -> Self {
         Self::start(router, None, Self::MAX_PING_INTERVAL)
     }
