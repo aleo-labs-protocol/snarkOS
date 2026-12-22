@@ -367,7 +367,30 @@ The block interval here is over the blocks from the first to the last that carri
 
 **Disturbed**: during the first run with the fix at 20 TPS and the run with BFT blob files and the fix, the disk took 37% and 25% more than the six nodes wrote (other runs: 1 to 5%); something else on the host was writing. Their per-process figures stand. The first one's block interval (25.9 s mean, 3,092 of 3,600 accepted in the drain) is not used; the row shown is its rerun, during which the disk took 2.7% more.
 
-**Not done**: more than 4 validators, runs longer than 10 minutes, the proposal cache (a design question: what must be on disk before a signature is sent), and a design with one column family that frees the BFT copies' space without blob garbage collection. With `PQ_BFT_SPLIT_CERTIFICATE_IDS` the two maps are written by separate writes, so a crash between them can leave a transmission without its certificate IDs; the prototype does not handle that.
+**Not done**: more than 4 validators, runs longer than 10 minutes, and the proposal cache (a design question: what must be on disk before a signature is sent). The runs of 2026-12-21 below cover blob files without garbage collection. With `PQ_BFT_SPLIT_CERTIFICATE_IDS` the two maps are written by separate writes, so a crash between them can leave a transmission without its certificate IDs; the prototype does not handle that.
+
+### Blob files without garbage collection (2026-12-21)
+
+Two more questions: can one column family free the BFT copies, and does the `bft` column family need blob garbage collection at all? Same harness, binary and drain as above (snarkOS `d1b36010d`, snarkVM `9b4eae98f8`); "fix" as above; mean of the 4 validators, multiples of the transaction bytes.
+
+| Run | TPS, seconds | Column families | Blob GC | Fix | Write-ahead log | Flush | Compaction | of which blob GC | Proposal cache | Reaching the disk | Ledger directory after | Block interval under load, mean / max |
+|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| One family, GC | 20, 180 | one | default | no | (deleted) | 1.99 | 3.47 | 3.45 | 1.37 | 6.93 | 2.00 | 5.22 / 13 s |
+| One family, GC, fix ³ | 20, 180 | one | default | yes | (deleted) | 2.00 | 5.24 | 5.21 | 1.42 | 8.69 | 1.09 | not used |
+| One family, GC ³ | 20, 360 | one | default | no | (deleted) | 2.00 | 5.55 | 5.51 | 1.34 | 8.91 | 1.89 | not used |
+| One family, GC, fix ³ | 20, 360 | one | default | yes | (deleted) | 2.00 | 5.56 | 5.51 | 1.29 | 8.91 | 1.10 | not used |
+| **`bft` blob files, no GC, fix** | 20, 180 | two | none | yes | 2.00 | 1.98 | 0.02 | 0.00 | 1.65 | **5.66** | 1.00 | 4.07 / 5 s |
+| **`bft` blob files, no GC, fix** | 20, 360 | two | none | yes | 2.01 | 1.99 | 0.04 | 0.00 | 1.54 | **5.57** | 1.00 | 4.13 / 6 s |
+
+All four one-family runs also set `PQ_ROCKSDB_BLOB_GC=1`. With one family, the write-ahead log is deleted before it reaches the disk, as in "Both". ³ Builds and tests from another session ran on the host during these runs, so their block intervals are not used; their per-process figures stand. Every run accepted every transaction, except the one-family 360 s run without the fix and the 360 s run with `bft` blob files, which accepted 7,189 of 7,200 each (not investigated).
+
+**What they show** *(measured)*:
+
+1. **In one column family, freeing the BFT copies costs blob garbage collection on the ledger's proofs.** The two share blob files, so the collector rewrites the ledger's live proofs to drop the BFT copies' garbage: 3.5 to 5.5 times the transaction bytes, growing with what has been written. With the fix the space comes back (1.1), but the disk takes 8.7 to 8.9.
+2. **The `bft` column family needs no garbage collection.** RocksDB deletes a blob file once no table file points into it, and with the fix the BFT copies' table entries are compacted away, so the `bft` blob files go whole: the `bft` column family was empty at the end of both runs, and compaction was 0.02 to 0.04. The disk takes 5.6, the same at 180 s and 360 s, and the ledger ends at 1.00. This is the best of the settings that free the space.
+3. **What is left**: the write-ahead log, 2.0, synced because there are two column families (finding 3 above); the flush, 2.0, one copy for the ledger and one for the BFT maps; and the proposal cache, about 1.5.
+4. **A restart on this ledger works**: validator 3 answered REST after 1.3 s, was at the tip after 3.4 s and certified 9 batches in the next 30 s. The late client synced in both runs (largest blocks 113 and 118 MB).
+5. **One late-client failure, not tied to the storage settings**: in the one-family 360 s run without the fix, the late client stopped at height 50 of 248; validator 0 closed the connection 67 times while writing block responses to it (blocks up to 339 MB). It did not recur in the other 360 s runs (largest blocks 118 to 435 MB).
 
 ## Deviations from the plan and the brief
 
