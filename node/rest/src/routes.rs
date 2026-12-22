@@ -21,7 +21,14 @@ use snarkos_node_sync::BftSyncMode;
 use snarkvm::{
     ledger::{
         puzzle::Solution,
-        store::{aleo_ledger_dir, min_authority_retention_blocks, oldest_retained_authority_height},
+        query::Query as LedgerQuery,
+        store::{
+            BlockStorage,
+            BlockStore,
+            aleo_ledger_dir,
+            min_authority_retention_blocks,
+            oldest_retained_authority_height,
+        },
     },
     prelude::{
         Address,
@@ -131,6 +138,53 @@ fn map_missing_resource_error(err: anyhow::Error) -> RestError {
     });
 
     if is_missing_resource { RestError::not_found(err) } else { RestError::from(err) }
+}
+
+/// Maps a failure of `BlockStore::get_commitment_paths` for `commitments` to a response, by the state
+/// of `block_store`:
+/// - `503 Service Unavailable` while the record commitments tree is still being built, and while its
+///   root is not an anchor;
+/// - `404 Not Found` if no block holds one of the commitments.
+///
+/// The state is read after the failure. A store that changed in between gets the status of its new
+/// state, with the message of the failure.
+fn commitment_paths_error<N: Network, B: BlockStorage<N>>(
+    block_store: &BlockStore<N, B>,
+    commitments: &[Field<N>],
+    err: anyhow::Error,
+) -> RestError {
+    // The root is absent only while the tree is still being built.
+    let Ok(root) = block_store.current_commitments_root() else {
+        return RestError::service_unavailable(err);
+    };
+    if let Ok(false) = block_store.contains_commitments_root(&root) {
+        return RestError::service_unavailable(err);
+    }
+    let is_unknown = |commitment| matches!(block_store.find_commitment_leaf_index(commitment), Ok(None));
+    match commitments.iter().any(is_unknown) {
+        true => RestError::not_found(err),
+        false => RestError::from(err),
+    }
+}
+
+/// Maps a failure of `Query::upgrade_leaf_index_from_block_store` to a response, by the state of
+/// `block_store`:
+/// - `503 Service Unavailable` while the record commitments tree is still being built;
+/// - `404 Not Found` if the store holds no block at the inclusion upgrade height.
+///
+/// The state is read after the failure, as in `commitment_paths_error`.
+fn upgrade_leaf_index_error<N: Network, B: BlockStorage<N>>(
+    block_store: &BlockStore<N, B>,
+    err: anyhow::Error,
+) -> RestError {
+    if block_store.current_commitments_root().is_err() {
+        return RestError::service_unavailable(err);
+    }
+    let has_no_count = |height| matches!(block_store.get_commitment_count(height), Ok(None));
+    match N::INCLUSION_UPGRADE_HEIGHT().is_ok_and(has_no_count) {
+        true => RestError::not_found(err),
+        false => RestError::from(err),
+    }
 }
 
 /// Whether the store has pruned a range of blocks, by its authority-pruning watermark.
@@ -1321,6 +1375,82 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             Err(err) => {
                 let err: anyhow::Error = err.into();
                 Err(RestError::internal_server_error(err.context("Failed to get state paths for commitments")))
+            }
+        }
+    }
+
+    /// GET /<network>/commitmentPaths?commitments=cm1,cm2,...
+    ///
+    /// Answers with the pair of the current record commitments root and the path of each commitment to it.
+    pub(crate) async fn get_commitment_paths(
+        State(rest): State<Self>,
+        Query(commitments): Query<Commitments>,
+    ) -> Result<ErasedJson, RestError> {
+        // Retrieve the number of commitments.
+        let num_commitments = commitments.commitments.len();
+        // Return an error if no commitments are provided.
+        if num_commitments == 0 {
+            return Err(RestError::unprocessable_entity(anyhow!("No commitments provided")));
+        }
+        // Return an error if the number of commitments exceeds the maximum allowed.
+        let max_commitments = BlockStore::<N, C::BlockStorage>::MAX_COMMITMENT_PATHS;
+        if num_commitments > max_commitments {
+            return Err(RestError::unprocessable_entity(anyhow!(
+                "Too many commitments provided (max: {max_commitments}, got: {num_commitments})"
+            )));
+        }
+
+        // Parse the commitments and retrieve their paths in a blocking task.
+        let get_json_commitment_paths = move || -> Result<ErasedJson, RestError> {
+            let commitments = commitments
+                .commitments
+                .iter()
+                .map(|s| {
+                    s.parse::<Field<N>>()
+                        .map_err(|err| RestError::unprocessable_entity(err.context(format!("Invalid commitment: {s}"))))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let block_store = rest.ledger.vm().block_store();
+            match block_store.get_commitment_paths(&commitments) {
+                Ok(root_and_paths) => Ok(ErasedJson::new(root_and_paths)),
+                Err(err) => Err(commitment_paths_error(block_store, &commitments, err)),
+            }
+        };
+
+        match tokio::task::spawn_blocking(get_json_commitment_paths).await {
+            Ok(json) => json,
+            Err(err) => {
+                let err: anyhow::Error = err.into();
+                Err(RestError::internal_server_error(err.context("Failed to get commitment paths")))
+            }
+        }
+    }
+
+    /// GET /<network>/commitmentsRoot/latest
+    pub(crate) async fn get_commitments_root_latest(State(rest): State<Self>) -> Result<ErasedJson, RestError> {
+        // This read fails only while the record commitments tree is still being built.
+        let root = rest.ledger.vm().block_store().current_commitments_root().map_err(RestError::service_unavailable)?;
+        Ok(ErasedJson::new(root))
+    }
+
+    /// GET /<network>/commitmentsUpgradeLeafIndex
+    ///
+    /// Answers with the number of record commitments in the blocks up to the inclusion upgrade height.
+    pub(crate) async fn get_commitments_upgrade_leaf_index(State(rest): State<Self>) -> Result<ErasedJson, RestError> {
+        let get_json_leaf_index = move || -> Result<ErasedJson, RestError> {
+            let block_store = rest.ledger.vm().block_store();
+            match LedgerQuery::upgrade_leaf_index_from_block_store(block_store) {
+                Ok(leaf_index) => Ok(ErasedJson::new(leaf_index)),
+                Err(err) => Err(upgrade_leaf_index_error(block_store, err)),
+            }
+        };
+
+        match tokio::task::spawn_blocking(get_json_leaf_index).await {
+            Ok(json) => json,
+            Err(err) => {
+                let err: anyhow::Error = err.into();
+                Err(RestError::internal_server_error(err.context("Failed to get the upgrade leaf index")))
             }
         }
     }
