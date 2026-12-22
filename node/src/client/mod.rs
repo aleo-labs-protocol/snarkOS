@@ -457,6 +457,14 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                             snarkos_node_metrics::record_solution_check("client_relay", is_valid.is_ok());
 
                             match is_valid {
+                                // The solution cutoff can be reached while the check runs, and from it
+                                // solutions are not relayed.
+                                Ok(()) if _node.router.ledger().is_solution_cutoff_reached() => {
+                                    trace!(
+                                        "Dropping solution '{}' - past the solution cutoff of the prover puzzle",
+                                        fmt_id(solution.id())
+                                    );
+                                }
                                 // If the solution is valid, propagate the `UnconfirmedSolution`.
                                 Ok(()) => {
                                     let message = Message::UnconfirmedSolution(serialized);
