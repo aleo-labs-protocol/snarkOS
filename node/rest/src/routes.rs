@@ -33,7 +33,7 @@ use snarkvm::{
         Program,
         ToBytes,
         Value,
-        block::Transaction,
+        block::{ConfirmedTransaction, Transaction},
     },
     synthesizer::{
         process::aleo_protocol_controls::is_built_in_program,
@@ -1700,7 +1700,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
 
         // A transaction in the ledger cannot be verified again, since its inputs are spent, so
         // answer from the ledger first.
-        if let Some(admission) = rest.transaction_in_ledger(&tx_id)? {
+        if let Some(admission) = rest.transaction_in_ledger(&tx_id, tx.is_builtin())? {
             return Ok(admission);
         }
 
@@ -1729,6 +1729,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         check_transaction: bool,
         queued: QueuedVerification,
     ) -> Result<BroadcastResponse<N>, RestError> {
+        let is_builtin = tx.is_builtin();
         // Wait a little for a global state root this node does not know yet; the check fails without it.
         let knows_state_roots = || -> anyhow::Result<bool> {
             for root in tx.global_state_roots() {
@@ -1798,7 +1799,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             Err(err) => {
                 // A block may have taken the transaction while it waited; its inputs are then spent, and the check
                 // fails for that reason alone.
-                if let Some(response) = self.transaction_in_ledger(&tx_id)? {
+                if let Some(response) = self.transaction_in_ledger(&tx_id, is_builtin)? {
                     return Ok(response);
                 }
                 return match is_within_sync_leniency {
@@ -1841,7 +1842,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                     TransactionAdmission::InLedger => {
                         // The transaction reached the ledger after the check above.
                         return self
-                            .transaction_in_ledger(&tx_id)?
+                            .transaction_in_ledger(&tx_id, is_builtin)?
                             .ok_or_else(|| anyhow!("Transaction '{tx_id}' left the ledger").into());
                     }
                     TransactionAdmission::PoolFull => {
@@ -1878,14 +1879,21 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
 
     /// Returns the broadcast response for a transaction that is already in the ledger: a 200 if it
     /// was accepted, or a 409 if it was rejected or aborted. Returns `None` if it is not in the ledger.
-    fn transaction_in_ledger(&self, tx_id: &N::TransactionID) -> Result<Option<BroadcastResponse<N>>, RestError> {
+    /// `is_builtin` is whether the transaction is a built-in transaction.
+    fn transaction_in_ledger(
+        &self,
+        tx_id: &N::TransactionID,
+        is_builtin: bool,
+    ) -> Result<Option<BroadcastResponse<N>>, RestError> {
         // Look the ID up first, then classify it: the ID index also holds rejected and aborted IDs, so a block that
-        // commits between the two lookups cannot turn a rejection into an acceptance.
+        // commits between the lookups cannot turn a rejection into an acceptance. Once the ID is in the ledger, its
+        // confirmed transaction does not change.
         if !self.ledger.contains_transaction_id(tx_id)? {
             return Ok(None);
         }
         let block_store = self.ledger.vm().block_store();
-        if block_store.contains_rejected_or_aborted_transaction_id(tx_id)? {
+        let is_in_index = block_store.contains_rejected_or_aborted_transaction_id(tx_id)?;
+        if is_rejected_or_aborted(is_in_index, is_builtin, || block_store.get_confirmed_transaction(tx_id))? {
             let block_hash = block_store
                 .find_block_hash(tx_id)?
                 .ok_or_else(|| anyhow!("The block of transaction '{tx_id}' is missing"))?;
@@ -2320,10 +2328,53 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     }
 }
 
+/// Returns `true` if the ledger, which holds the transaction, rejected or aborted it. `is_in_index` is whether the
+/// index of rejected and aborted IDs holds the ID of the transaction. That index holds each aborted transaction, and
+/// the ID of each rejected deployment or execution, whose confirmed transaction is a fee transaction of another ID.
+/// A rejected built-in keeps its ID, so the index does not hold it: for a built-in (`is_builtin`) that the index does
+/// not hold, `read_confirmed` reads its confirmed transaction, which tells. No other transaction is read.
+fn is_rejected_or_aborted<N: Network>(
+    is_in_index: bool,
+    is_builtin: bool,
+    read_confirmed: impl FnOnce() -> anyhow::Result<Option<ConfirmedTransaction<N>>>,
+) -> anyhow::Result<bool> {
+    if is_in_index || !is_builtin {
+        return Ok(is_in_index);
+    }
+    match read_confirmed()? {
+        Some(confirmed) => Ok(confirmed.is_rejected()),
+        None => Err(anyhow!("The confirmed transaction of a built-in in the ledger is missing")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use snarkvm::prelude::MainnetV0;
+
+    /// A built-in that a block rejected keeps its ID, so the index of rejected and aborted IDs does not hold it. Its
+    /// confirmed transaction tells that it was rejected. The confirmed transaction of a transaction that the index
+    /// holds, or of one that is not a built-in, is not read.
+    #[test]
+    fn a_rejected_builtin_is_told_from_its_confirmed_transaction() {
+        let rng = &mut snarkvm::prelude::TestRng::default();
+        let builtin = snarkvm::ledger::test_helpers::sample_builtin_transaction(rng);
+        let rejected = || Ok(Some(ConfirmedTransaction::<MainnetV0>::RejectedBuiltin(0, builtin.clone(), vec![])));
+        let accepted = || Ok(Some(ConfirmedTransaction::<MainnetV0>::AcceptedBuiltin(0, builtin.clone(), vec![])));
+        let unread = || -> anyhow::Result<Option<ConfirmedTransaction<MainnetV0>>> {
+            panic!("the confirmed transaction is read")
+        };
+
+        assert!(is_rejected_or_aborted(false, true, rejected).unwrap());
+        assert!(!is_rejected_or_aborted(false, true, accepted).unwrap());
+        // A rejected deployment or execution, or an aborted transaction, is in the index.
+        assert!(is_rejected_or_aborted(true, true, unread).unwrap());
+        assert!(is_rejected_or_aborted(true, false, unread).unwrap());
+        // An accepted deployment or execution is not in the index.
+        assert!(!is_rejected_or_aborted(false, false, unread).unwrap());
+        // A built-in in the ledger has a confirmed transaction.
+        assert!(is_rejected_or_aborted::<MainnetV0>(false, true, || Ok(None)).is_err());
+    }
 
     #[test]
     fn history_compat_mapping_accepts_only_the_upstream_snapshots() {

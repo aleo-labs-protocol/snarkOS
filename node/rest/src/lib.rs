@@ -1909,6 +1909,57 @@ mod route_tests {
         assert_eq!(headers.get(routes::ADMISSION).unwrap(), "in_ledger");
     }
 
+    /// A resend of a transaction that a block rejected or aborted is a conflict: a rejected execution gets
+    /// `already_rejected`, and an aborted one `already_aborted`. A resend of an accepted one is answered from the
+    /// ledger.
+    #[tokio::test]
+    async fn broadcasting_a_rejected_or_aborted_transaction_is_a_conflict() {
+        use snarkvm::prelude::{Address, Identifier, Literal, Plaintext, ProgramID, U64, Value};
+
+        let (ledger, private_key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        let [accepted, rejected, aborted] = {
+            let ledger = ledger.clone();
+            tokio::task::spawn_blocking(move || {
+                let rng = &mut TestRng::default();
+                let payer = Address::try_from(&private_key).unwrap();
+                let recipient = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap();
+                let credits = ProgramID::<CurrentNetwork>::from_str("credits.aleo").unwrap();
+                let account = Identifier::<CurrentNetwork>::from_str("account").unwrap();
+                let key = Plaintext::<CurrentNetwork>::from_str(&payer.to_string()).unwrap();
+                let balance = match ledger.vm().finalize_store().get_value_confirmed(credits, account, &key).unwrap() {
+                    Some(Value::Plaintext(Plaintext::Literal(Literal::U64(balance), _))) => *balance,
+                    other => panic!("the payer has no public balance: {other:?}"),
+                };
+                let mut transfer = |amount: u64, priority_fee: u64| {
+                    let inputs =
+                        [Value::from(Literal::Address(recipient)), Value::from(Literal::U64(U64::new(amount)))];
+                    let locator = ("credits.aleo", "transfer_public");
+                    ledger
+                        .vm()
+                        .execute(&private_key, locator, inputs.into_iter(), None, priority_fee, None, rng)
+                        .unwrap()
+                };
+                // A transfer of more than the balance fails in its finalize, so the block rejects it and charges its
+                // fee. A fee of more than the balance cannot be paid, so the block aborts its transaction.
+                [transfer(1, 0), transfer(balance + 1, 0), transfer(1, balance + 1)]
+            })
+            .await
+            .expect("the ledger task panicked")
+        };
+        advance(&ledger, &private_key, vec![accepted.clone(), rejected.clone(), aborted.clone()]).await;
+
+        let (status, headers, body) = broadcast(&rest, "", serde_json::to_string(&accepted).unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(headers.get(routes::ADMISSION).unwrap(), "in_ledger");
+        for (transaction, code) in [(&rejected, codes::ALREADY_REJECTED), (&aborted, codes::ALREADY_ABORTED)] {
+            let (status, headers, body) = broadcast(&rest, "", serde_json::to_string(transaction).unwrap()).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(error_code(&body).as_deref(), Some(code), "{body}");
+            assert!(headers.get(routes::ADMISSION).is_none());
+        }
+    }
+
     #[tokio::test]
     async fn a_broadcast_runs_to_the_end_after_its_client_disconnects() {
         let rest = sample_rest().await;
