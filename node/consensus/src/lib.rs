@@ -1790,6 +1790,34 @@ mod tests {
         assert_eq!(ready[0].transaction.id(), waiting.id());
     }
 
+    /// Held-back deployments count against the deployment budget of the interval: a pass takes at most
+    /// `MAX_DEPLOYMENTS_PER_INTERVAL` of them, and the next pass takes the rest without waiting for a block.
+    #[tokio::test]
+    async fn held_back_deployments_count_against_the_deployment_budget() {
+        let mut rng = TestRng::default();
+        let deployment = sample_deployment_transaction(&mut rng);
+        let size = deployment.to_bytes_le().unwrap().len();
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        {
+            let mut awaiting = consensus.awaiting_state_root.lock();
+            for _ in 0..=MAX_DEPLOYMENTS_PER_INTERVAL {
+                assert!(awaiting.push(Queued { transaction: deployment.clone(), on_verified: noop() }, 0, size));
+            }
+        }
+        ledger.advance_height();
+        assert_eq!(consensus.take_awaited_transactions(10).len(), MAX_DEPLOYMENTS_PER_INTERVAL);
+        {
+            let awaiting = consensus.awaiting_state_root.lock();
+            assert_eq!((awaiting.entries.len(), awaiting.resolved.len(), awaiting.num_entries), (0, 1, 1));
+        }
+        // The next pass takes the remaining deployment without waiting for another block.
+        assert_eq!(consensus.take_awaited_transactions(10).len(), 1);
+        let awaiting = consensus.awaiting_state_root.lock();
+        assert_eq!((awaiting.resolved.len(), awaiting.num_entries, awaiting.num_bytes), (0, 0, 0));
+    }
+
     /// Held-back built-ins have no budget of their own: as many as fit are taken at once.
     #[tokio::test]
     async fn held_back_builtins_are_taken_up_to_the_capacity() {
