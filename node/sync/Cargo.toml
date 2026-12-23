@@ -25,6 +25,9 @@ test-helpers = [ "snarkos-node-sync-locators/test-helpers" ]
 [dependencies.anyhow]
 workspace = true
 
+[dependencies.bytes]
+workspace = true
+
 [dependencies.indexmap]
 workspace = true
 features = [ "serde", "rayon" ]
@@ -70,6 +73,9 @@ workspace = true
 workspace = true
 
 [dependencies.snarkos-node-sync-locators]
+workspace = true
+
+[dependencies.snarkos-node-transport]
 workspace = true
 
 [dependencies.snarkos-utilities]

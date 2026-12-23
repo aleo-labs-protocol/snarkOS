@@ -169,7 +169,7 @@ impl<N: Network> Sync<N> {
         self.spawn(async move {
             let mut next_request_slot = None;
             loop {
-                // Wait for peer updates, a peer's block request limit to allow a request, or timeout.
+                // Wait for peer updates, the time when a peer that gets no block request now gets one, or timeout.
                 let deadline = Instant::now() + Self::MAX_SYNC_INTERVAL;
                 let deadline = next_request_slot.map_or(deadline, |slot: Instant| slot.min(deadline));
                 let _ = tokio::time::timeout_at(deadline.into(), self_.block_sync.wait_for_peer_update()).await;

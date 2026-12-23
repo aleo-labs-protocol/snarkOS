@@ -6204,6 +6204,7 @@ version = "5.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bytes",
  "futures",
  "indexmap 2.14.2",
  "itertools 0.15.0",
@@ -6217,6 +6218,7 @@ dependencies = [
  "snarkos-node-sync-communication-service",
  "snarkos-node-sync-locators",
  "snarkos-node-tcp",
+ "snarkos-node-transport",
  "snarkos-utilities",
  "snarkvm",
  "thiserror 2.0.20",
