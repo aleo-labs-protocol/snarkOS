@@ -50,7 +50,7 @@ use ureq::http::Uri;
 use zeroize::Zeroize;
 
 /// The default number of blocks, from the latest block, before the transaction expires (about 15 minutes).
-const DEFAULT_EXPIRES_IN: u32 = 300;
+pub(super) const DEFAULT_TRANSACTION_EXPIRES_IN: u32 = 300;
 /// The smallest expiry of a proof-less transaction, in blocks from the latest block (`--expires-in`, and
 /// `--transaction-expires-in` of a vote submission): the transaction can enter the block after the latest
 /// one only if it expires later than that block.
@@ -94,7 +94,7 @@ impl TransferPublic {
 )]
 pub(super) struct ProoflessOptions {
     /// The number of blocks, from the latest block, after which the transaction can no longer be included.
-    #[clap(long, default_value_t = DEFAULT_EXPIRES_IN)]
+    #[clap(long, default_value_t = DEFAULT_TRANSACTION_EXPIRES_IN)]
     pub(super) expires_in: u32,
     /// The private key that signs the transaction and pays its fee.
     #[clap(short = 'p', long, group = "key", value_parser=NonEmptyStringValueParser::default())]
@@ -571,7 +571,10 @@ mod tests {
         let DeveloperCommand::TransferPublic(command) = developer.command else { panic!("expected transfer-public") };
         assert_eq!(command.recipient, RECIPIENT);
         let options = &command.options;
-        assert_eq!((command.amount, options.priority_fee, options.expires_in), (1_000_000, 0, DEFAULT_EXPIRES_IN));
+        assert_eq!(
+            (command.amount, options.priority_fee, options.expires_in),
+            (1_000_000, 0, DEFAULT_TRANSACTION_EXPIRES_IN)
+        );
         assert_eq!(options.private_key_file.as_deref(), Some("key"));
         assert_eq!(options.broadcast, Some(None));
         assert!(options.wait);
