@@ -24,6 +24,10 @@ use crate::{
     Established,
     Handler,
     Identity,
+    LinkConfig,
+    LinkEvent,
+    Links,
+    Observer,
     Peer,
     Place,
     Refusal,
@@ -37,6 +41,7 @@ use crate::{
     StartError,
     TlsConfigs,
     conn::CLIENT_PREFACE,
+    link::Connector,
     setup::{accept, dial},
     start_requester,
     start_server,
@@ -853,6 +858,162 @@ impl AsyncWrite for Wire {
     }
 }
 
+/// The links of a test node.
+pub(crate) type TestLinks = Links<FakeIdentity, Arc<Pipes>>;
+
+/// Where the dials of a test node to an address go.
+#[derive(Clone)]
+pub(crate) enum Target {
+    /// To the hand-over of these links, as a connection from this address.
+    Node(TestLinks, SocketAddr),
+    /// To the test.
+    Hand(mpsc::UnboundedSender<Wire>),
+    /// Nowhere: the connect stays pending.
+    Pending,
+}
+
+/// The connector of a test node: it makes a wire for each dial, and counts the dials. A dial to
+/// an address without a target is refused.
+#[derive(Default)]
+pub(crate) struct Pipes {
+    targets: Mutex<HashMap<SocketAddr, Target>>,
+    dials: AtomicUsize,
+    /// Set to make the next dial panic.
+    pub panics: AtomicBool,
+    /// The peer and the local IP of each dial.
+    pub asked: Mutex<Vec<(SocketAddr, Option<IpAddr>)>>,
+    /// When each dial was made.
+    pub times: Mutex<Vec<tokio::time::Instant>>,
+    wires: Mutex<Vec<Arc<WireState>>>,
+}
+
+impl Pipes {
+    pub(crate) fn route(&self, addr: SocketAddr, target: Target) {
+        self.targets.lock().unwrap().insert(addr, target);
+    }
+
+    /// The wires of the dials that reached a target, in their order.
+    pub(crate) fn wires(&self) -> Vec<Arc<WireState>> {
+        self.wires.lock().unwrap().clone()
+    }
+
+    pub(crate) fn dials(&self) -> usize {
+        self.dials.load(Ordering::Relaxed)
+    }
+
+    /// Whether both ends of every wire have been dropped.
+    pub(crate) fn all_dropped(&self) -> bool {
+        self.wires.lock().unwrap().iter().all(|wire| wire.is_dropped(DIALER) && wire.is_dropped(ACCEPTOR))
+    }
+}
+
+impl Connector for Arc<Pipes> {
+    type Stream = Wire;
+
+    async fn connect(&self, peer: SocketAddr, local_ip: Option<IpAddr>) -> io::Result<Wire> {
+        self.dials.fetch_add(1, Ordering::Relaxed);
+        self.asked.lock().unwrap().push((peer, local_ip));
+        self.times.lock().unwrap().push(tokio::time::Instant::now());
+        if self.panics.swap(false, Ordering::Relaxed) {
+            std::panic::resume_unwind(Box::new("the connector panics"));
+        }
+        let target = self.targets.lock().unwrap().get(&peer).cloned();
+        let Some(target) = target else { return Err(io::ErrorKind::ConnectionRefused.into()) };
+        if matches!(target, Target::Pending) {
+            std::future::pending::<()>().await;
+        }
+        let (dialer, acceptor, state) = wire();
+        self.wires.lock().unwrap().push(state);
+        match target {
+            Target::Node(links, from) => links.hand_over(acceptor, from),
+            Target::Hand(wires) => wires.send(acceptor).map_err(|_| io::ErrorKind::ConnectionRefused)?,
+            Target::Pending => {}
+        }
+        Ok(dialer)
+    }
+}
+
+/// What a test has `Seen` call with each event.
+type CallBack = Box<dyn Fn(&LinkEvent<FakeIdentity>) + Send + Sync>;
+
+/// Records the events of a test node.
+pub(crate) struct Seen {
+    events: Mutex<Vec<LinkEvent<FakeIdentity>>>,
+    /// Counts the events, to wake `wait`.
+    told: watch::Sender<usize>,
+    /// Called with each event before it is recorded.
+    pub first: OnceLock<CallBack>,
+}
+
+impl Default for Seen {
+    fn default() -> Self {
+        Self { events: Mutex::default(), told: watch::channel(0).0, first: OnceLock::new() }
+    }
+}
+
+impl Observer<FakeIdentity> for Seen {
+    fn event(&self, event: LinkEvent<FakeIdentity>) {
+        if let Some(first) = self.first.get() {
+            first(&event);
+        }
+        self.events.lock().unwrap().push(event);
+        self.told.send_modify(|told| *told += 1);
+    }
+}
+
+impl Seen {
+    /// How many of the events are `wanted`.
+    pub(crate) fn count(&self, wanted: impl Fn(&LinkEvent<FakeIdentity>) -> bool) -> usize {
+        self.events.lock().unwrap().iter().filter(|event| wanted(event)).count()
+    }
+
+    /// What `of` gives for the events, in their order.
+    pub(crate) fn collect<T>(&self, of: impl Fn(&LinkEvent<FakeIdentity>) -> Option<T>) -> Vec<T> {
+        self.events.lock().unwrap().iter().filter_map(of).collect()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.events.lock().unwrap().len()
+    }
+
+    /// Whether `Up` and `Down` took turns in the events, from an `Up`.
+    pub(crate) fn alternates(&self) -> bool {
+        let events = self.events.lock().unwrap();
+        let ups = events.iter().filter_map(|event| match event {
+            LinkEvent::Up { .. } => Some(true),
+            LinkEvent::Down { .. } => Some(false),
+            _ => None,
+        });
+        ups.enumerate().all(|(nth, is_up)| is_up == (nth % 2 == 0))
+    }
+
+    /// The events, for the text of a failed assertion.
+    pub(crate) fn text(&self) -> String {
+        format!("{:?}", self.events.lock().unwrap())
+    }
+
+    /// Waits until `count` of the events are `wanted`.
+    pub(crate) async fn wait(&self, count: usize, wanted: impl Fn(&LinkEvent<FakeIdentity>) -> bool) {
+        let mut told = self.told.subscribe();
+        let seen = async {
+            while self.count(&wanted) < count {
+                let _ = told.changed().await;
+            }
+        };
+        if tokio::time::timeout(WAIT, seen).await.is_err() {
+            panic!("the events did not come: {}", self.text());
+        }
+    }
+}
+
+pub(crate) fn is_up(event: &LinkEvent<FakeIdentity>) -> bool {
+    matches!(event, LinkEvent::Up { .. })
+}
+
+pub(crate) fn is_down(event: &LinkEvent<FakeIdentity>) -> bool {
+    matches!(event, LinkEvent::Down { .. })
+}
+
 /// A route of the link tests. Its requests wait for a slot for longer than a test runs.
 pub(crate) const fn link_route(path: &'static str, class: Class) -> Route {
     Route {
@@ -867,9 +1028,164 @@ pub(crate) const fn link_route(path: &'static str, class: Class) -> Route {
     }
 }
 
+/// Answered with the body of the request as one item.
+pub(crate) static LINK_ECHO: Route = link_route("/echo", Class::Control);
+/// Answered with one item of 1,000 bytes; the reply never ends.
+pub(crate) static LINK_HOLD: Route = link_route("/hold", Class::Control);
+/// Never answered.
+pub(crate) static LINK_NEVER: Route = link_route("/never", Class::Control);
+/// Answered with one item of `BULK_ITEM_BYTES`.
+pub(crate) static LINK_BULK: Route =
+    Route { max_item_bytes: BULK_ITEM_BYTES as u64, ..link_route("/bulk", Class::Bulk) };
+pub(crate) const BULK_ITEM_BYTES: usize = 16 * 1024 * 1024;
 /// Answered with one item of 1,000 bytes; the producer of the reply works until the handler's
 /// `finish` is set, whoever reads the reply.
 pub(crate) static LINK_BULK_WORK: Route = Route { max_item_bytes: 1000, ..link_route("/bulk-work", Class::Bulk) };
+/// Never answered: the handler starts a producer as that of `LINK_BULK_WORK` and does not return
+/// the reply.
+pub(crate) static LINK_BULK_LATE: Route = Route { max_item_bytes: 1000, ..link_route("/bulk-late", Class::Bulk) };
+/// Answered with the refusal of `REFUSALS` that the first byte of the body names.
+pub(crate) static LINK_REFUSE: Route = link_route("/refuse", Class::Control);
+/// As `LINK_REFUSE`, of the bulk class.
+pub(crate) static LINK_BULK_REFUSE: Route = Route { max_item_bytes: 1000, ..link_route("/bulk-refuse", Class::Bulk) };
+pub(crate) const REFUSALS: [Refusal; 7] = [
+    Refusal::BadRequest,
+    Refusal::UnknownRoute,
+    Refusal::TooLarge,
+    Refusal::RateLimited,
+    Refusal::CannotServe,
+    Refusal::NoPlace,
+    Refusal::Other(418),
+];
+/// Answered with one item of 101 bytes, one more than the route allows.
+pub(crate) static LINK_BIG_ITEM: Route = Route { max_item_bytes: 100, ..link_route("/big-item", Class::Control) };
+/// As `LINK_BIG_ITEM`, of the bulk class.
+pub(crate) static LINK_BULK_BIG_ITEM: Route =
+    Route { max_item_bytes: 100, ..link_route("/bulk-big-item", Class::Bulk) };
+/// Answered with items of 64 KiB without end. The serving end waits 300 ms for a part of the
+/// request body, and for a chunk of the reply to be taken.
+pub(crate) static LINK_FLOW: Route =
+    Route { progress: Duration::from_millis(300), max_response_bytes: 1 << 40, ..link_route("/flow", Class::Control) };
+/// As `LINK_FLOW`, of the bulk class.
+pub(crate) static LINK_BULK_FLOW: Route = Route {
+    progress: Duration::from_millis(300),
+    max_response_bytes: 1 << 40,
+    max_item_bytes: 64 * 1024,
+    ..link_route("/bulk-flow", Class::Bulk)
+};
+/// Answered with three items of one byte, 50 ms apart.
+pub(crate) static LINK_SLOW: Route = link_route("/slow", Class::Control);
+/// Never answered. The requester gives up after 300 ms.
+pub(crate) static LINK_HASTY: Route =
+    Route { deadline: Some(Duration::from_millis(300)), ..link_route("/hasty", Class::Control) };
+pub(crate) static LINK_ROUTES: &[&Route] = &[
+    &LINK_ECHO,
+    &LINK_HOLD,
+    &LINK_NEVER,
+    &LINK_BULK,
+    &LINK_BULK_WORK,
+    &LINK_BULK_LATE,
+    &LINK_REFUSE,
+    &LINK_BULK_REFUSE,
+    &LINK_BIG_ITEM,
+    &LINK_BULK_BIG_ITEM,
+    &LINK_FLOW,
+    &LINK_BULK_FLOW,
+    &LINK_SLOW,
+    &LINK_HASTY,
+];
+
+/// The handler of a test node.
+pub(crate) struct LinkHandler {
+    /// The peer and the path of each call.
+    pub calls: Mutex<Vec<(SocketAddr, [u8; 32], &'static str)>>,
+    /// How many futures of `LINK_NEVER` and of `LINK_BULK_LATE` have been dropped.
+    pub dropped: Arc<AtomicUsize>,
+    /// Set to end the producers of `LINK_BULK_WORK` and of `LINK_BULK_LATE`.
+    pub finish: watch::Sender<bool>,
+}
+
+impl Default for LinkHandler {
+    fn default() -> Self {
+        Self { calls: Mutex::default(), dropped: Arc::default(), finish: watch::channel(false).0 }
+    }
+}
+
+/// Counts itself when it is dropped.
+struct CountDrop(Arc<AtomicUsize>);
+
+impl Drop for CountDrop {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Handler<FakeIdentity> for LinkHandler {
+    async fn handle(&self, peer: &Peer<FakeIdentity>, route: &'static Route, body: Bytes, place: Place) -> Reply {
+        self.calls.lock().unwrap().push((peer.listener_addr, peer.address, route.path));
+        match route.path {
+            "/echo" => Reply::items(vec![body]),
+            "/hold" => {
+                let (sender, reply) = Reply::stream(place);
+                tokio::spawn(async move {
+                    let _ = sender.send(Bytes::from_static(&[7; 1000])).await;
+                    // A second item is taken only when the reply is being read; it is never sent.
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    drop(sender);
+                });
+                reply
+            }
+            "/bulk" => Reply::items(vec![Bytes::from(vec![7; BULK_ITEM_BYTES])]),
+            "/bulk-work" | "/bulk-late" => {
+                let (sender, reply) = Reply::stream(place);
+                let mut finish = self.finish.subscribe();
+                tokio::spawn(async move {
+                    let _ = sender.send(Bytes::from_static(&[7; 1000])).await;
+                    let _ = finish.wait_for(|finish| *finish).await;
+                });
+                if route.path == "/bulk-late" {
+                    let _dropped = CountDrop(self.dropped.clone());
+                    std::future::pending::<()>().await;
+                }
+                reply
+            }
+            "/refuse" | "/bulk-refuse" => Reply::refused(REFUSALS[usize::from(body[0])]),
+            "/big-item" | "/bulk-big-item" => Reply::items(vec![Bytes::from_static(&[7; 101])]),
+            "/flow" | "/bulk-flow" => {
+                let (sender, reply) = Reply::stream(place);
+                let item = Bytes::from(vec![7; 64 * 1024]);
+                tokio::spawn(async move { while sender.send(item.clone()).await.is_ok() {} });
+                reply
+            }
+            "/slow" => {
+                let (sender, reply) = Reply::stream(place);
+                tokio::spawn(async move {
+                    for _ in 0..3 {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        if sender.send(Bytes::from_static(b"x")).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+                reply
+            }
+            _ => {
+                let _dropped = CountDrop(self.dropped.clone());
+                std::future::pending().await
+            }
+        }
+    }
+}
+
+/// The IP of the test node `n`.
+pub(crate) fn ip_of(n: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(192, 0, 2, n))
+}
+
+/// The listener address of the test node `n`: the key of its links on its peers.
+pub(crate) fn addr_of(n: u8) -> SocketAddr {
+    SocketAddr::new(ip_of(n), 4000 + u16::from(n))
+}
 
 /// The TRACE lines of this crate that name `peer`, of every test since the first call: a test
 /// reads the lines of a peer that no other test has.
@@ -932,4 +1248,137 @@ impl tracing::Subscriber for Lines {
     fn enter(&self, _: &tracing::span::Id) {}
 
     fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The address that the connections of the test node `n` come from.
+pub(crate) fn source_of(n: u8) -> SocketAddr {
+    SocketAddr::new(ip_of(n), 50_000)
+}
+
+/// The default settings of the test node `n`, with `setup_deadline`, with a wait before a redial
+/// that no test lasts, and with no rate of attempts: an `open` is one attempt, and an IP may
+/// come as often as it likes, unless a test sets these.
+pub(crate) fn link_config(n: u8, setup_deadline: Duration) -> LinkConfig {
+    let never = Duration::from_secs(3600);
+    LinkConfig {
+        setup_deadline,
+        redial_min: never,
+        redial_max: never,
+        max_attempts_per_ip: u32::MAX,
+        ..LinkConfig::new(addr_of(n).port(), 21)
+    }
+}
+
+/// A node of the link tests, with the identity `fake(n)`.
+pub(crate) struct Node {
+    pub n: u8,
+    pub links: TestLinks,
+    pub pipes: Arc<Pipes>,
+    pub seen: Arc<Seen>,
+    pub handler: Arc<LinkHandler>,
+    pub addr: SocketAddr,
+}
+
+/// A node that admits every IP and the peers `fake(1)` to `fake(9)`, with the default settings.
+pub(crate) fn node(n: u8) -> Node {
+    node_with(n, link_config(n, WAIT))
+}
+
+pub(crate) fn node_with(n: u8, config: LinkConfig) -> Node {
+    node_admitting(n, config, Arc::new(AdmitOnly((1..=9).map(|n| [n; 32]).collect())))
+}
+
+/// A node with the admission `admission`, a budget of its own and the routes of the link tests.
+pub(crate) fn node_admitting<A: Admission<FakeIdentity>>(n: u8, config: LinkConfig, admission: Arc<A>) -> Node {
+    node_of(n, config, admission, Budget::default(), LINK_ROUTES).unwrap()
+}
+
+pub(crate) fn node_of<A: Admission<FakeIdentity>>(
+    n: u8,
+    config: LinkConfig,
+    admission: Arc<A>,
+    budget: Budget,
+    routes: &'static [&'static Route],
+) -> Result<Node, StartError> {
+    let (pipes, handler, seen) = (Arc::default(), Arc::new(LinkHandler::default()), Arc::new(Seen::default()));
+    let pipes: Arc<Pipes> = pipes;
+    let links = Links::with_connector(
+        fake(n),
+        admission,
+        handler.clone(),
+        routes,
+        seen.clone(),
+        budget,
+        config,
+        pipes.clone(),
+    )?;
+    Ok(Node { n, links, pipes, seen, handler, addr: addr_of(n) })
+}
+
+/// Sends the dials of `from` to `to` to the hand-over of `to`.
+pub(crate) fn join(from: &Node, to: &Node) {
+    from.pipes.route(to.addr, Target::Node(to.links.clone(), source_of(from.n)));
+}
+
+/// Two joined nodes, `fake(1)` and `fake(2)`, with a link that the first dialed.
+pub(crate) async fn linked() -> (Node, Node) {
+    let (a, b) = (node(1), node(2));
+    join(&a, &b);
+    a.links.open(b.addr, [2; 32], None);
+    a.seen.wait(1, is_up).await;
+    b.seen.wait(1, is_up).await;
+    (a, b)
+}
+
+/// `fake(n)` sets up one connection to `node` by hand, as from `from`: what the test keeps of its
+/// wire, and the dialing end.
+pub(crate) async fn dial_by_hand(
+    node: &Node,
+    n: u8,
+    from: SocketAddr,
+    role: Role,
+    link_id: [u8; 16],
+) -> (Arc<WireState>, Result<Established<Wire, FakeIdentity>, SetupError>) {
+    let (dialer, acceptor, state) = wire();
+    node.links.hand_over(acceptor, from);
+    let dialed = dial(&setup(n), dialer, role, link_id, &[node.n; 32]).await;
+    (state, dialed)
+}
+
+/// The dialing end of a link by hand.
+pub(crate) struct HandLink {
+    pub forward: Arc<WireState>,
+    pub reverse: Arc<WireState>,
+    pub requester: Requester,
+    pub server: Server,
+    pub handler: Arc<LinkHandler>,
+}
+
+/// Starts HTTP/2 on the two connections that a dialer by hand has set up to `node`.
+pub(crate) async fn start_by_hand(
+    node: &Node,
+    forward: Established<Wire, FakeIdentity>,
+    reverse: Established<Wire, FakeIdentity>,
+) -> (Requester, Server, Arc<LinkHandler>) {
+    try_start_by_hand(node, forward, reverse).await.unwrap()
+}
+
+/// As `start_by_hand`, for connections that `node` may end: the error of the first that fails.
+pub(crate) async fn try_start_by_hand(
+    node: &Node,
+    forward: Established<Wire, FakeIdentity>,
+    reverse: Established<Wire, FakeIdentity>,
+) -> Result<(Requester, Server, Arc<LinkHandler>), StartError> {
+    let (handler, config, budget) = (Arc::new(LinkHandler::default()), Config::default(), Budget::default());
+    let serve = start_server(reverse, node.addr.ip(), handler.clone(), LINK_ROUTES, &config);
+    let (requester, server) = tokio::try_join!(start_requester(forward, &config, &budget, Arc::default()), serve)?;
+    Ok((requester, server, handler))
+}
+
+/// `fake(n)` dials a link to `node` by hand, as from `from`, and brings it up.
+pub(crate) async fn link_by_hand(node: &Node, n: u8, from: SocketAddr, link_id: [u8; 16]) -> HandLink {
+    let (forward, dialed_forward) = dial_by_hand(node, n, from, Role::Forward, link_id).await;
+    let (reverse, dialed_reverse) = dial_by_hand(node, n, from, Role::Reverse, link_id).await;
+    let (requester, server, handler) = start_by_hand(node, dialed_forward.unwrap(), dialed_reverse.unwrap()).await;
+    HandLink { forward, reverse, requester, server, handler }
 }

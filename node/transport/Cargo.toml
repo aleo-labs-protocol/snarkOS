@@ -40,6 +40,10 @@ features = [ "tokio" ]
 workspace = true
 features = [ "aws_lc_rs", "std" ]
 
+[dependencies.socket2]
+version = "0.6.2"
+features = [ "all" ]
+
 [dependencies.thiserror]
 workspace = true
 
