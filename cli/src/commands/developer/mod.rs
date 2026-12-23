@@ -95,6 +95,10 @@ struct ParsedQuery<N: Network> {
 /// Commands to deploy and execute transactions
 #[derive(Debug, Parser)]
 pub enum DeveloperCommand {
+    /// Derive the public address for an account key file.
+    DerivePublicAddress(DerivePublicAddress),
+    /// Manage public stake for legacy accounts and short identities.
+    StakePublic(StakePublic),
     /// Bond credits to a validator with a signed execution: one signature, no proof. Runs the finalize of
     /// `credits.aleo/bond_public`.
     BondPublic(BondPublic),
@@ -267,6 +271,8 @@ impl Developer {
         use DeveloperCommand::*;
 
         match self.command {
+            DerivePublicAddress(derive_address) => derive_address.parse::<N>(),
+            StakePublic(command) => command.parse::<N>(),
             BondPublic(bond_public) => bond_public.parse::<N>(),
             BondValidator(bond_validator) => bond_validator.parse::<N>(),
             ClaimUnbondPublic(claim_unbond_public) => claim_unbond_public.parse::<N>(),
@@ -567,7 +573,7 @@ impl Developer {
     }
 
     /// Gets the public account balance of an Aleo Address (in microcredits).
-    fn get_public_balance<N: Network>(endpoint: &Uri, address: &Address<N>) -> Result<Option<u64>> {
+    fn get_public_balance<N: Network>(endpoint: &Uri, address: &impl std::fmt::Display) -> Result<Option<u64>> {
         // Request the balance from the endpoint.
         let result = Self::get_mapping_value::<N>(endpoint, "credits.aleo", "account", address)?;
 
