@@ -120,6 +120,28 @@ impl<N: Network> Proposal<N> {
         self.transmissions
     }
 
+    /// Returns the endorsing signatures accumulated so far.
+    pub(crate) const fn signatures(&self) -> &IndexSet<Signature<N>> {
+        &self.signatures
+    }
+
+    /// Returns this proposal with the given endorsing signatures in place of its own.
+    pub(crate) fn with_signatures(self, signatures: IndexSet<Signature<N>>) -> Self {
+        Self::from_parts(self.batch_header, self.transmissions, signatures)
+    }
+
+    /// Writes the proposal as [`ToBytes`] does, but with no endorsing signatures: the form in which a split
+    /// proposal cache keeps the transmissions in a file of their own (see `ProposalCache::store`).
+    pub(crate) fn write_le_without_signatures<W: Write>(&self, mut writer: W) -> IoResult<()> {
+        self.batch_header.write_le(&mut writer)?;
+        u32::try_from(self.transmissions.len()).map_err(error)?.write_le(&mut writer)?;
+        for (transmission_id, transmission) in &self.transmissions {
+            transmission_id.write_le(&mut writer)?;
+            transmission.write_le(&mut writer)?;
+        }
+        0u32.write_le(&mut writer)
+    }
+
     /// Returns all the signers, including author and endorsers.
     pub const fn signers(&self) -> &HashSet<Address<N>> {
         &self.signers
