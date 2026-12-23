@@ -1,0 +1,56 @@
+[package]
+name = "snarkos-node-transport"
+version = "5.1.1"
+authors = [ "The Aleo Team <hello@aleo.org>" ]
+description = "Authenticated connections between snarkOS nodes"
+homepage = "https://aleo.org"
+repository = "https://github.com/aleo-labs-protocol/snarkOS"
+keywords = [
+  "aleo",
+  "cryptography",
+  "blockchain",
+  "decentralized",
+  "zero-knowledge"
+]
+categories = [ "cryptography", "cryptography::cryptocurrencies", "os" ]
+license = "Apache-2.0"
+edition = "2024"
+
+[dependencies.aws-lc-rs]
+workspace = true
+
+[dependencies.hyper]
+workspace = true
+features = [ "client", "http2", "server" ]
+
+[dependencies.rustls]
+workspace = true
+features = [ "aws_lc_rs", "std" ]
+
+[dependencies.thiserror]
+workspace = true
+
+[target.'cfg(not(shuttle))'.dependencies.tokio]
+workspace = true
+features = [ "io-util", "net", "rt", "sync", "time" ]
+
+[target.'cfg(shuttle)'.dependencies.tokio]
+package = "shuttle-tokio-impl"
+version = "0.1.2"
+features = [ "io-util", "net", "rt", "sync", "time" ]
+
+[dependencies.tokio-rustls]
+workspace = true
+features = [ "aws_lc_rs" ]
+
+[target.'cfg(not(shuttle))'.dev-dependencies.tokio]
+workspace = true
+features = [ "macros", "rt-multi-thread" ]
+
+[target.'cfg(shuttle)'.dev-dependencies.tokio]
+package = "shuttle-tokio-impl"
+version = "0.1.2"
+features = [ "macros" ]
+
+[lints]
+workspace = true
