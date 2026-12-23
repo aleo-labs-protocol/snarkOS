@@ -35,6 +35,8 @@ pub use block_sync::*;
 mod helpers;
 pub use helpers::*;
 
+// The commits that follow use these items.
+#[allow(dead_code)]
 pub mod links;
 
 mod serving;
