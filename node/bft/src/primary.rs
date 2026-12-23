@@ -59,6 +59,7 @@ use snarkos_node_bft_ledger_service::{
     AdmissionClass,
     CommitteeNotFound,
     LedgerService,
+    UnreservedPublicFee,
     deserialize_transaction_strict,
     signature_fee_payer,
 };
@@ -838,7 +839,7 @@ impl<N: Network> Primary<N> {
 
         // Fetch the current block height and consensus version.
         let current_block_height = self.ledger.latest_block_height();
-        let consensus_version = N::CONSENSUS_VERSION(current_block_height)?;
+        let consensus_version = N::transaction_fee_version(current_block_height)?;
         // Compute the batch proposal spend limit.
         let proposal_spend_limit = BatchHeader::<N>::batch_spend_limit(current_block_height)
             .saturating_mul(self.proposal_spent_limit_multiplier);
@@ -853,6 +854,7 @@ impl<N: Network> Primary<N> {
         });
         // The transactions left for a later batch, as their payer has another one proposed.
         let mut deferred = Vec::new();
+        let mut reservations = Vec::new();
         // Note: worker draining and transaction inclusion needs to be thought
         // through carefully when there is more than one worker. The fairness
         // provided by one worker (FIFO) is no longer guaranteed with multiple workers.
@@ -1010,6 +1012,14 @@ impl<N: Network> Primary<N> {
                         // Check if the transaction is still valid.
                         #[cfg(feature = "metrics")]
                         let timer = metrics::TransactionCheckTimer::start("propose_batch", &transaction);
+                        let public = match &transaction {
+                            Transaction::Builtin(..) | Transaction::SignedExecution(..) => true,
+                            Transaction::Deploy(_, _, _, _, fee) | Transaction::Execute(_, _, _, Some(fee)) => {
+                                fee.is_fee_public()
+                            }
+                            _ => false,
+                        };
+                        let reserve = (public && consensus_version.prices_identities()).then(|| transaction.clone());
                         let result = self.ledger.check_transaction_basic(transaction_id, transaction).await;
                         #[cfg(feature = "metrics")]
                         timer.finish(&result);
@@ -1040,6 +1050,22 @@ impl<N: Network> Primary<N> {
                             // Reinsert the transmission into the worker.
                             worker.insert_front(id, transmission);
                             break 'outer;
+                        }
+
+                        if let Some(tx) = reserve {
+                            let ledger = self.ledger.clone();
+                            let gc_round = self.storage.gc_round();
+                            match spawn_blocking!(ledger.reserve_public_fees(&[&tx], round, gc_round, false)) {
+                                Ok(hold) => reservations.push(hold),
+                                Err(err) => {
+                                    debug!("Proposing - Skipping transaction '{transaction_id}' - {err}");
+                                    // Another live copy of the transaction keeps its payer.
+                                    if err.is::<UnreservedPublicFee>() {
+                                        self.discarded_transactions.lock().push(id);
+                                    }
+                                    continue;
+                                }
+                            }
                         }
 
                         // Update the proposal cost.
@@ -1119,6 +1145,9 @@ impl<N: Network> Primary<N> {
                 }
             }
             return Err(err);
+        }
+        for hold in reservations {
+            hold.publish();
         }
         // Broadcast the batch to all validators for signing, until the round is over.
         // Note: `round` may be stale by now, as proposing awaits; peers still sign for the previous round,
@@ -1342,8 +1371,33 @@ impl<N: Network> Primary<N> {
         let (storage, header) = (self.storage.clone(), batch_header.clone());
 
         // Check the batch header, and return early if it already exists in storage.
-        let Some(missing_transmissions) =
-            spawn_blocking!(storage.check_batch_header(&header, missing_transmissions, Default::default()))?
+        let ledger = self.ledger.clone();
+        let Some((missing_transmissions, reservation)) = spawn_blocking!({
+            let Some(missing) = storage.check_batch_header(&header, missing_transmissions, Default::default())? else {
+                return Ok(None);
+            };
+            if !N::identities_active(ledger.latest_block_height().saturating_add(1)) {
+                return Ok(Some((missing, Default::default())));
+            }
+            // Transmissions already in a certificate do not consume another fee. A fresh
+            // transaction must fit alongside all other fees before we endorse the batch.
+            let mut transactions = Vec::new();
+            for transmission in missing.values() {
+                if let Transmission::Transaction(data) = transmission {
+                    let Data::Object(transaction) = data else {
+                        bail!("Expected a validated transaction in a peer proposal");
+                    };
+                    transactions.push(transaction);
+                }
+            }
+            match ledger.reserve_public_fees(&transactions, batch_round, storage.gc_round(), true) {
+                Ok(hold) => Ok(Some((missing, hold))),
+                Err(err) => {
+                    debug!("Skipping endorsement for round {batch_round} - {err}");
+                    Ok(None)
+                }
+            }
+        })?
         else {
             return Ok(());
         };
@@ -1376,6 +1430,7 @@ impl<N: Network> Primary<N> {
         if !self.cache_signed_proposal(batch_author, batch_round, batch_id, vote) {
             return Ok(());
         }
+        reservation.publish();
         // Read after caching, so this covers the change that cached the signature.
         let generation = self.proposal_cache_generation.load(Ordering::SeqCst);
         // Persist the proposal cache before sending the signature.
@@ -3571,6 +3626,30 @@ mod tests {
         let transaction = Data::Buffer(transaction.to_bytes_le().unwrap().into());
         let checksum = transaction.to_checksum::<CurrentNetwork>().unwrap();
         (TransmissionID::Transaction(transaction_id, checksum), Transmission::Transaction(transaction))
+    }
+
+    #[cfg(feature = "dev-network")]
+    #[test_log::test(tokio::test)]
+    async fn test_proposal_discards_only_the_payment_that_cannot_reserve_its_fee() {
+        let mut rng = TestRng::default();
+        let (accounts, committee) = sample_committee(&mut rng);
+        let key = PrivateKey::new(&mut rng).unwrap();
+        let (skipped, first) = sample_signed_execution_from(&key, &mut rng);
+        let (accepted, second) = sample_signed_execution_from(&key, &mut rng);
+        let (deferred, third) = sample_signed_execution_from(&key, &mut rng);
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap() - 1;
+        let ledger =
+            MockLedgerService::new_at_height(committee, height).with_unreserved_fees([skipped.transaction().unwrap()]);
+        let primary = primary_with_ledger(0, &accounts, ledger);
+        let worker = &primary.workers()[0];
+        for (id, tx) in [(skipped, first), (accepted, second), (deferred, third)] {
+            worker.process_transmission_from_peer(accounts[1].0, id, tx);
+        }
+        assert!(primary.propose_batch().await.unwrap());
+        assert_eq!(primary.take_discarded_transactions(|_| false), [skipped]);
+        let proposed = primary.proposed_batch.read();
+        assert_eq!(proposed.as_proposal().unwrap().transmissions().keys().copied().collect::<Vec<_>>(), [accepted]);
+        assert_eq!(worker.transmissions().into_keys().collect::<Vec<_>>(), [deferred]);
     }
 
     /// A batch has at most one transaction per payer of a signature-authorized fee. The others stay in the ready
