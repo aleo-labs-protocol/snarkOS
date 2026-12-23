@@ -166,10 +166,20 @@ jobs:
     needs: schedule-due
     if: *hosted-if
     runs-on: ubuntu-latest
+    outputs:
+      public_cdn: ${{ steps.network.outputs.public_cdn }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - run: scripts/check_sources.py
+      - id: network
+        name: Select CDN tests for the locked VM
+        run: |
+          if grep -Eiq '^source = "git\+https://github\.com/(snarkworld/snarkVM|aleo-labs-protocol/aleo-t-address)(\.git)?[?#]' Cargo.lock; then
+            echo 'public_cdn=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'public_cdn=true' >> "$GITHUB_OUTPUT"
+          fi
 
   # The shallow checkout lacks the history the replays of real merges need, so
   # those are skipped here and run locally.
@@ -273,8 +283,8 @@ jobs:
             runs: >-
               nextest run -p snarkos-account -p snarkos-utilities -p snarkos-node-tcp
               -p snarkos-node-sync-locators -p snarkos-node-network
-          - name: cdn
-            runs: nextest run -p snarkos-node-cdn
+          - name: cdn-local
+            runs: nextest run -p snarkos-node-cdn -E !test(/::test_load_blocks_|::test_cdn_height$/) --no-tests=fail
           - name: messages
             runs: >-
               nextest run -p snarkos-node-bft-events -p snarkos-node-router-messages
@@ -342,6 +352,24 @@ jobs:
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: runner.environment == 'github-hosted' && github.ref == 'refs/heads/staging'
         with: *aleo-resources
+
+  # These cases read the public mainnet CDN. The t-address devnet uses its own genesis.
+  test-public-cdn:
+    name: test (public CDN)
+    needs: [schedule-due, source-checks]
+    permissions: { contents: read, actions: write }
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    if: >-
+      !cancelled() &&
+      (github.event_name != 'schedule' || needs.schedule-due.outputs.due == 'true') &&
+      needs.source-checks.outputs.public_cdn == 'true'
+    strategy:
+      matrix:
+        include:
+          - name: cdn-public
+            runs: nextest run -p snarkos-node-cdn -E test(/::test_load_blocks_|::test_cdn_height$/) --no-tests=fail
+    steps: *test-steps
 
   test:
     needs: schedule-due
@@ -666,7 +694,7 @@ jobs:
   # green again. `checked` is false for a run that was not due.
   notify:
     if: always() && github.event_name == 'schedule' && github.repository == 'aleo-labs-protocol/snarkOS'
-    needs: [schedule-due, check-shared-refs, fmt, deny, shellcheck, source-checks, merge-fixup, machete, release-graph, lint, lint-locktick, test-hosted, test, test-shuttle, build-snarkos, devnet, devnet-debug, devnet-merge, devnet-release, windows, each-feature]
+    needs: [schedule-due, check-shared-refs, fmt, deny, shellcheck, source-checks, merge-fixup, machete, release-graph, lint, lint-locktick, test-hosted, test-public-cdn, test, test-shuttle, build-snarkos, devnet, devnet-debug, devnet-merge, devnet-release, windows, each-feature]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: { actions: read }
