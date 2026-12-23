@@ -1957,7 +1957,7 @@ mod route_tests {
 
     /// A resend of a transaction that a block rejected or aborted is a conflict: a rejected execution gets
     /// `already_rejected`, and an aborted one `already_aborted`. A resend of an accepted one is answered from the
-    /// ledger.
+    /// ledger. A later block that aborts the ID of any of the three changes none of the answers.
     #[tokio::test]
     async fn broadcasting_a_rejected_or_aborted_transaction_is_a_conflict() {
         use snarkvm::prelude::{Address, Identifier, Literal, Plaintext, ProgramID, U64, Value};
@@ -1993,16 +1993,27 @@ mod route_tests {
             .await
             .expect("the ledger task panicked")
         };
-        advance(&ledger, &private_key, vec![accepted.clone(), rejected.clone(), aborted.clone()]).await;
+        // Block 1 accepts, rejects and aborts. Block 2 gets the same transactions and aborts each of them, as the
+        // ledger holds their IDs.
+        for height in 1..=2 {
+            advance(&ledger, &private_key, vec![accepted.clone(), rejected.clone(), aborted.clone()]).await;
+            if height == 2 {
+                let block = ledger.get_block(height).unwrap();
+                for transaction in [&accepted, &rejected, &aborted] {
+                    assert!(block.aborted_transaction_ids().contains(&transaction.id()));
+                }
+            }
 
-        let (status, headers, body) = broadcast(&rest, "", serde_json::to_string(&accepted).unwrap()).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(headers.get(routes::ADMISSION).unwrap(), "in_ledger");
-        for (transaction, code) in [(&rejected, codes::ALREADY_REJECTED), (&aborted, codes::ALREADY_ABORTED)] {
-            let (status, headers, body) = broadcast(&rest, "", serde_json::to_string(transaction).unwrap()).await;
-            assert_eq!(status, StatusCode::CONFLICT, "{body}");
-            assert_eq!(error_code(&body).as_deref(), Some(code), "{body}");
-            assert!(headers.get(routes::ADMISSION).is_none());
+            let (status, headers, body) = broadcast(&rest, "", serde_json::to_string(&accepted).unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(headers.get(routes::ADMISSION).unwrap(), "in_ledger");
+            for (transaction, code) in [(&rejected, codes::ALREADY_REJECTED), (&aborted, codes::ALREADY_ABORTED)] {
+                let (status, headers, body) = broadcast(&rest, "", serde_json::to_string(transaction).unwrap()).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                assert_eq!(error_code(&body).as_deref(), Some(code), "{body}");
+                assert!(body.contains(" in block 1 "), "{body}");
+                assert!(headers.get(routes::ADMISSION).is_none());
+            }
         }
     }
 
