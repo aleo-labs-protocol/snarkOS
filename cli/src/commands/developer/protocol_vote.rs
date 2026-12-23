@@ -86,9 +86,9 @@ const fn nonce_and_expiry(message: &ProtocolVoteMessage) -> (u64, u32) {
 pub(super) struct Tally<N: Network> {
     pub(super) vote: ProtocolVoteMessage,
     /// What the vote does, for the report.
-    pub(super) description: String,
+    description: String,
     /// The transaction that carries the submission. It decides which of the valid signatures count.
-    pub(super) form: SubmissionForm,
+    form: SubmissionForm,
     pub(super) committee: Committee<N>,
     /// The valid signatures from committee members, with each member's stake.
     pub(super) signed: SignedStake<N>,
@@ -118,7 +118,7 @@ impl<N: Network> Tally<N> {
     /// valid signature. A built-in transaction carries the entries that it counts, and at most
     /// `MAX_PROTOCOL_VOTE_ENTRIES` of them. The node rejects a built-in transaction in which one entry is
     /// a duplicate, not a member, or does not verify, so the signatures that do not count are left out.
-    pub(super) fn entries(&self) -> Vec<(Address<N>, Signature<N>, u64)> {
+    fn entries(&self) -> Vec<(Address<N>, Signature<N>, u64)> {
         let mut entries: Vec<_> =
             self.signed.iter().map(|(address, (signature, stake))| (*address, *signature, *stake)).collect();
         // The sort is stable, so members with equal stake keep the order of the signatures file.
@@ -198,7 +198,7 @@ pub(super) fn parse_signature_lines<N: Network>(text: &str) -> Result<Vec<(Addre
 }
 
 /// The valid signatures from committee members, with each member's stake.
-pub(super) type SignedStake<N> = IndexMap<Address<N>, (Signature<N>, u64)>;
+type SignedStake<N> = IndexMap<Address<N>, (Signature<N>, u64)>;
 
 /// Checks each signature over `fields` against `committee`: it must come from a committee member and
 /// verify; a member counts once. Returns the valid signatures, and one line per signature that does not
@@ -314,7 +314,8 @@ pub(super) mod tests {
     use super::{super::transfer_public::build_transaction, *};
     use snarkvm::{
         ledger::block::Transaction,
-        prelude::{MainnetV0, PrivateKey, TestRng},
+        prelude::{MainnetV0, PrivateKey, TestRng, Uniform},
+        synthesizer::process::aleo_protocol_controls::{ProofSwitchVote, ProofSystem, filler_signature},
     };
 
     use std::{
@@ -393,5 +394,49 @@ pub(super) mod tests {
             rng,
         )
         .unwrap()
+    }
+
+    /// A vote message for the tests of `Tally`.
+    fn sample_vote() -> ProtocolVoteMessage {
+        let (system, action) = (ProofSystem::Varuna, ProofSwitchVote::ACTION_DISABLE);
+        ProofSwitchVote { network_id: CurrentNetwork::ID, system, action, nonce: 3, expires: 1_000_000 }.into()
+    }
+
+    /// An execution counts every valid signature. A built-in transaction counts and carries the
+    /// `MAX_PROTOCOL_VOTE_ENTRIES` with the largest stake, and the report says so.
+    #[test]
+    fn test_tally_counts_as_the_form_of_the_submission() {
+        let rng = &mut TestRng::default();
+        let (_, _, committee) = sample_committee(3, rng);
+        // One signer more than a built-in transaction carries. Signer `i` holds `i + 1` microcredits. No
+        // committee of the network is that large, so the tally is put together here.
+        let num_signers = MAX_PROTOCOL_VOTE_ENTRIES + 1;
+        let signature = filler_signature::<CurrentNetwork>().unwrap();
+        let signed: SignedStake<CurrentNetwork> =
+            (1..=num_signers as u64).map(|stake| (Address::rand(rng), (signature, stake))).collect();
+        let total: u64 = (1..=num_signers as u64).sum();
+        let of_form = |form| Tally {
+            vote: sample_vote(),
+            description: "a sample vote".to_string(),
+            form,
+            committee: committee.clone(),
+            signed: signed.clone(),
+            problems: vec![],
+        };
+        let limit = "A submission carries at most 64 signatures: the 64 with the largest stake are counted";
+
+        let execution = of_form(SubmissionForm::Execution);
+        assert_eq!((execution.entries().len(), execution.signed_stake()), (num_signers, total));
+        assert!(!execution.report().contains(limit), "{}", execution.report());
+
+        let builtin = of_form(SubmissionForm::Builtin);
+        let entries = builtin.entries();
+        assert_eq!((entries.len(), builtin.signed_stake()), (MAX_PROTOCOL_VOTE_ENTRIES, total - 1));
+        assert!(entries.windows(2).all(|pair| pair[0].2 > pair[1].2));
+        assert!(builtin.report().contains(limit), "{}", builtin.report());
+        assert!(builtin.report().contains(&format!("Signed stake: {} of", total - 1)), "{}", builtin.report());
+        let BuiltinAction::ProtocolVote(protocol_vote) = builtin.action().unwrap();
+        let carried: Vec<_> = entries.iter().map(|(address, signature, _)| (*address, *signature)).collect();
+        assert_eq!(protocol_vote.entries, carried);
     }
 }
