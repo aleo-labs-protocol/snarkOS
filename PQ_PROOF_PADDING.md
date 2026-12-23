@@ -367,7 +367,7 @@ The block interval here is over the blocks from the first to the last that carri
 
 **Disturbed**: during the first run with the fix at 20 TPS and the run with BFT blob files and the fix, the disk took 37% and 25% more than the six nodes wrote (other runs: 1 to 5%); something else on the host was writing. Their per-process figures stand. The first one's block interval (25.9 s mean, 3,092 of 3,600 accepted in the drain) is not used; the row shown is its rerun, during which the disk took 2.7% more.
 
-**Not done**: more than 4 validators, runs longer than 10 minutes, and the proposal cache (a design question: what must be on disk before a signature is sent). The runs of 2026-12-21 below cover blob files without garbage collection. With `PQ_BFT_SPLIT_CERTIFICATE_IDS` the two maps are written by separate writes, so a crash between them can leave a transmission without its certificate IDs; the prototype does not handle that.
+**Not done**: more than 4 validators and runs longer than 10 minutes. The runs of 2026-12-21 below cover blob files without garbage collection, and those of 2026-12-23 the proposal cache. With `PQ_BFT_SPLIT_CERTIFICATE_IDS` the two maps are written by separate writes, so a crash between them can leave a transmission without its certificate IDs; the prototype does not handle that.
 
 ### Blob files without garbage collection (2026-12-21)
 
@@ -391,6 +391,31 @@ All four one-family runs also set `PQ_ROCKSDB_BLOB_GC=1`. With one family, the w
 3. **What is left**: the write-ahead log, 2.0, synced because there are two column families (finding 3 above); the flush, 2.0, one copy for the ledger and one for the BFT maps; and the proposal cache, about 1.5.
 4. **A restart on this ledger works**: validator 3 answered REST after 1.3 s, was at the tip after 3.4 s and certified 9 batches in the next 30 s. The late client synced in both runs (largest blocks 113 and 118 MB).
 5. **One late-client failure, not tied to the storage settings**: in the one-family 360 s run without the fix, the late client stopped at height 50 of 248; validator 0 closed the connection 67 times while writing block responses to it (blocks up to 339 MB). It did not recur in the other 360 s runs (largest blocks 118 to 435 MB).
+
+### The split proposal cache (2026-12-23)
+
+The proposal cache holds this validator's own proposal with its transmissions, and it is written and synced before every signature this validator sends, so the same transmissions went to disk six or seven times (validator 1 in the run with `bft` blob files: 3,228 writes, 1.65 times the transaction bytes). Only the record of what this validator signed must be on disk before a signature goes out; the transmissions must be on disk once, before the proposal is broadcast.
+
+| Variable | Effect |
+|---|---|
+| `PQ_PROPOSAL_CACHE_SPLIT=1` | The proposal's transmissions go to a file of their own beside the cache, named by batch ID, written and synced before the cache that names it. The cache then holds the batch ID and the signatures in place of the proposal. A transmissions file is removed once the cache no longer names it, so a crash at any point leaves a cache that loads. A cache written without the setting loads with it. |
+
+**Setup** *(measured)*: `bft` blob files without GC and the fix, as in the last rows of the table above, on a new pool of 7,400 transactions (the rerun without the split gives 5.56 against 5.66 on the old pool). Binary from snarkOS `82190f322`. Mean of the 4 validators, multiples of the transaction bytes.
+
+| Run | TPS, seconds | Split cache | Proposal cache | Reaching the disk | Ledger directory after | Block interval under load, mean / max |
+|---|---|---|---|---:|---:|---|
+| Rerun | 20, 180 | no | 1.55 | 5.56 | 1.01 | 3.81 / 5 s |
+| Rerun, validator 3 restarted | 20, 180 | no | 1.52 | 5.54 | 1.00 | 4.00 / 5 s |
+| Split, validator 3 restarted | 20, 180 | yes | 0.60 | **4.62** | 1.01 | 3.63 / 5 s |
+| Split, validator 3 restarted, repeat | 20, 180 | yes | 0.61 | **4.64** | 1.00 | 3.69 / 5 s |
+| Split | 20, 360 | yes | 0.61 | **4.65** | 1.00 | 4.04 / 6 s |
+
+**What they show** *(measured)*:
+
+1. **The split takes the proposal cache from about 1.55 to 0.61**, and what reaches the disk from 5.56 to 4.64, the same at 180 s and 360 s.
+2. **What is left is each own batch written once.** On validator 0, 796 transmissions files for 796 batches, 2,170 MB, against 20 MB for the 3,131 writes of the cache file itself. It is 0.6 and not the quarter one might expect with 4 validators because a validator's own batches hold about 60% of all transactions: the same transaction is often in the batches of more than one validator.
+3. **A restarted validator loads the split cache** and reaches the tip in 3 to 6 s. It is then slow to certify its own batches again, with or without the split (41 batches in 120 s without it; 2 in 30 s and 116 in 120 s with it): for a while its proposal comes about a second after the other three, the round advances on their certificates, and the signatures for its proposal arrive after it was cleared ("Unknown batch ID"). That is not from the split, and not studied further.
+4. **Where the 4.6 goes**: write-ahead log 2.0 (synced because there are two column families), flush 2.0 (the ledger's copy and the BFT maps' copy), proposal cache 0.6.
 
 ## Deviations from the plan and the brief
 

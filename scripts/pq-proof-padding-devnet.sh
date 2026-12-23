@@ -20,6 +20,7 @@
 #   SYNC_TIMEOUT       Seconds to wait for the second client to reach the tip (default 600).
 #   RESTART_VALIDATOR  A validator to stop and start again on its ledger at the end (default: none). The run
 #                      then reports how long it took to answer REST, to reach the tip and whether it certifies.
+#   RESTART_WATCH      Seconds to count the restarted validator's certified batches for (default 30).
 # The nodes inherit PQ_PROOF_PADDING_DECODE, PQ_VERIFY_EXTRA_US_EXECUTION, PQ_VERIFY_EXTRA_US_FEE,
 # PQ_ROUTER_BLOCK_RESPONSE_MAX_MIB, PQ_GATEWAY_MAX_FRAME_MIB, PQ_ROCKSDB_BLOB_MIN_SIZE, PQ_ROCKSDB_BLOB_GC,
 # PQ_ROCKSDB_STATS_SECS, PQ_BFT_SPLIT_CERTIFICATE_IDS, PQ_ROCKSDB_BFT_COLUMN_FAMILY, PQ_ROCKSDB_BFT_BLOB_MIN_SIZE,
@@ -41,6 +42,7 @@ set -euo pipefail
 : "${LATE_CLIENT_AFTER:=$((DURATION / 2))}"
 : "${DRAIN:=30}"
 : "${SYNC_TIMEOUT:=600}"
+: "${RESTART_WATCH:=30}"
 
 NUM_VALIDATORS=4
 CLIENT=4
@@ -187,7 +189,7 @@ if [[ -n "${RESTART_VALIDATOR:-}" ]]; then
   until (( $(height_of "$v") >= $(height_of 0) )) || (( $(date +%s) > deadline )); do sleep 1; done
   log "Validator $v at height $(height_of "$v") of $(height_of 0) after $(since "$mark") s."
   before=$(certified)
-  sleep 30
-  log "Validator $v certified $(( $(certified) - ${before:-0} )) batches in the next 30 s, and is at height $(height_of "$v") of $(height_of 0)."
+  sleep "$RESTART_WATCH"
+  log "Validator $v certified $(( $(certified) - ${before:-0} )) batches in the next $RESTART_WATCH s, and is at height $(height_of "$v") of $(height_of 0)."
 fi
 log "Done."
