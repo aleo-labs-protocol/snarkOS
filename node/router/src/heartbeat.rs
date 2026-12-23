@@ -31,7 +31,10 @@ use snarkvm::prelude::Network;
 use futures::future::join_all;
 use rand::{SeedableRng, prelude::IteratorRandom};
 use rand_chacha::ChaChaRng;
-use std::time::Duration;
+use std::{
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 use tokio::task::JoinError;
 
 /// A helper function to compute the maximum of two numbers.
@@ -114,12 +117,27 @@ pub trait Heartbeat<N: Network>: Outbound<N> {
         }
     }
 
+    /// Returns `true` if the node is syncing blocks with the given peer by other means than block
+    /// messages: such a peer is not removable (see [`Self::get_removable_peers`]).
+    /// `is_block_synced` is whether the node is synced.
+    fn is_syncing_with(&self, _peer_ip: SocketAddr, _is_block_synced: bool) -> bool {
+        false
+    }
+
+    /// Returns `true` if the node does not disconnect from a peer to make room for a time after it
+    /// connected, and a connection that was made at `connected_at` is within that time: such a
+    /// peer is not removable (see [`Self::get_removable_peers`]).
+    fn is_newly_connected(&self, _connected_at: Instant) -> bool {
+        false
+    }
+
     /// Returns a sorted vector of network addresses of all removable connected peers
     /// where the first entry has the lowest priority and the last one the highest.
     ///
     /// Rules:
     ///     - Trusted peers and bootstrap nodes are not removable.
     ///     - Peers that we are currently syncing with are not removable.
+    ///     - Peers that the node says are newly connected are not removable.
     ///     - Connections that have not been seen in a while are considered lower priority.
     fn get_removable_peers(&self) -> Vec<ConnectedPeer<N>> {
         // Are we synced already? (cache this here, so it does not need to be recomputed)
@@ -134,6 +152,8 @@ pub trait Heartbeat<N: Network>: Outbound<N> {
                 && peer.node_type != NodeType::BootstrapClient
                 && !self.router().cache.contains_inbound_block_request(&peer.listener_addr) // This peer is currently syncing from us.
                 && (is_block_synced || self.router().cache.num_outbound_block_requests(&peer.listener_addr) == 0) // We are currently syncing from this peer.
+                && !self.is_syncing_with(peer.listener_addr, is_block_synced)
+                && !self.is_newly_connected(peer.first_seen)
         });
         peers.sort_by_key(|peer| peer.last_seen);
 

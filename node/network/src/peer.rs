@@ -84,6 +84,8 @@ pub struct ConnectedPeer<N: Network> {
     pub version: u32,
     /// The snarkOS commit hash of the peer.
     pub snarkos_sha: Option<[u8; 40]>,
+    /// Whether the peer said in its handshake that it accepts links.
+    pub accepts_links: bool,
     /// The latest block height known to be associated with the peer.
     pub last_height_seen: Option<u32>,
     /// The timestamp of the first message received from the peer.
@@ -197,6 +199,7 @@ impl<N: Network> Peer<N> {
         node_version: u32,
         snarkos_sha: Option<[u8; 40]>,
         connection_mode: ConnectionMode,
+        accepts_links: bool,
     ) {
         let timestamp = Instant::now();
         let listener_addr = SocketAddr::from((connected_addr.ip(), listener_port));
@@ -220,6 +223,7 @@ impl<N: Network> Peer<N> {
             trusted: self.is_trusted(),
             version: node_version,
             snarkos_sha,
+            accepts_links,
             last_height_seen: None,
             first_seen: timestamp,
             last_seen: timestamp,

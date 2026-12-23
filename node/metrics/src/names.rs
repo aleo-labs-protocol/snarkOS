@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub(super) const COUNTER_NAMES: [&str; 7] = [
+pub(super) const COUNTER_NAMES: [&str; 11] = [
     bft::LEADERS_ELECTED,
     bft::PEER_PROPOSALS_MALFORMED,
     consensus::STALE_UNCONFIRMED_TRANSACTIONS,
@@ -21,6 +21,10 @@ pub(super) const COUNTER_NAMES: [&str; 7] = [
     consensus::DROPPED_TRANSACTIONS,
     consensus::UNCONFIRMED_SOLUTIONS,
     consensus::UNCONFIRMED_TRANSACTIONS,
+    link::BLOCK_REQUESTS,
+    link::BLOCKS,
+    link::SERVED_REQUESTS,
+    link::UNREAD_REQUESTS,
 ];
 
 pub(super) const GAUGE_NAMES: [&str; 36] = [
@@ -205,6 +209,31 @@ pub mod router {
     /// Calls that propagate an `UnconfirmedSolution`, labeled by `site` (`rest`, `client_verified` or
     /// `validator`). One per call, not per peer; per-peer sends are in [`EVENTS`].
     pub const UNCONFIRMED_SOLUTIONS_PROPAGATED: &str = "snarkos_router_unconfirmed_solutions_propagated_total";
+}
+
+pub mod link {
+    /// Replies that began to a block request sent over a link.
+    pub const BLOCK_REQUESTS: &str = "snarkos_link_block_requests_total";
+    /// Blocks that came over a link and that block sync took.
+    pub const BLOCKS: &str = "snarkos_link_blocks_total";
+    /// Requests over links that reached the handler of their route.
+    pub const SERVED_REQUESTS: &str = "snarkos_link_served_requests_total";
+    /// Requests over links that the transport refused, labeled by `why`: `place` (no place among the
+    /// requests for blocks of the peer or of its IP in service), `listener` (no place among those of all
+    /// peers of the listener) or `rate` (too many requests of the peer or of its IP were not read).
+    pub const REFUSED_REQUESTS: &str = "snarkos_link_refused_requests_total";
+    /// Requests for blocks over links whose reply the requester did not read to its end.
+    pub const UNREAD_REQUESTS: &str = "snarkos_link_unread_requests_total";
+    /// Requests for blocks over links that are in service, labeled by `listener`: a sample at each
+    /// report of the links.
+    pub const REQUESTS_IN_SERVICE: &str = "snarkos_link_requests_in_service";
+    /// The most requests for blocks over links that were in service at once between two reports of
+    /// the links, labeled by `listener`.
+    pub const MOST_REQUESTS_IN_SERVICE: &str = "snarkos_link_most_requests_in_service";
+    /// The time to read and encode a block for a reply over a link, labeled by `listener` and by
+    /// `first` (`true` for the first block of a reply, which the requester waits for before it
+    /// gets anything, or `false`).
+    pub const BLOCK_READ_SECS: &str = "snarkos_link_block_read_secs";
 }
 
 pub mod verification {

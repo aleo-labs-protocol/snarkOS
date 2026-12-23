@@ -126,6 +126,27 @@ async fn finish_cdn_sync<N: Network, C: ConsensusStorage<N>>(
     Ok(cdn_fallback)
 }
 
+/// Feeds the metrics of the links from a report of a listener's links.
+#[cfg(feature = "metrics")]
+fn record_link_serving(report: &snarkos_node_sync::links::ServingReport) {
+    snarkos_node_metrics::record_link_serving(snarkos_node_metrics::LinkServing {
+        listener: report.owner,
+        served: report.served,
+        refused_for_place: report.refused_for_place,
+        refused_for_listener: report.refused_for_listener,
+        rate_limited: report.rate_limited,
+        not_read: report.not_read,
+        in_service: report.in_service,
+        most_in_service: report.most_in_service,
+    });
+}
+
+/// Feeds the histogram of the block reads from a read for a reply over a listener's links.
+#[cfg(feature = "metrics")]
+fn record_link_block_read(read: &snarkos_node_sync::links::BlockRead) {
+    snarkos_node_metrics::record_link_block_read(read.owner, read.is_first, read.took.as_secs_f64());
+}
+
 /// Shuts the node down if its block sync stays stuck (see [`shut_down_if_stuck_sync`]).
 async fn monitor_stuck_sync<N: Network>(
     sync: Arc<BlockSync<N>>,

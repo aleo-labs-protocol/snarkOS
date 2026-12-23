@@ -395,7 +395,7 @@ impl<N: Network> Primary<N> {
         // Next, run the sync module.
         self.sync.run(ping, sync_receiver).await?;
         // Next, initialize the gateway.
-        self.gateway.run(primary_sender, worker_senders, Some(sync_sender)).await;
+        self.gateway.run(primary_sender, worker_senders, Some(sync_sender)).await?;
         // Lastly, start the primary handlers.
         self.start_handlers(primary_receiver);
 

@@ -59,6 +59,9 @@ workspace = true
 [dependencies.rayon]
 workspace = true
 
+[dependencies.snarkos-account]
+workspace = true
+
 [dependencies.snarkos-node-bft-ledger-service]
 workspace = true
 
@@ -76,6 +79,9 @@ workspace = true
 workspace = true
 
 [dependencies.snarkos-node-sync-locators]
+workspace = true
+
+[dependencies.snarkos-node-tcp]
 workspace = true
 
 [dependencies.snarkos-node-transport]
@@ -104,9 +110,6 @@ features = [ "test-helpers" ]
 [dev-dependencies.snarkos-node-sync-locators]
 workspace = true
 features = [ "test-helpers" ]
-
-[dev-dependencies.snarkos-node-tcp]
-workspace = true
 
 [dev-dependencies.snarkvm]
 workspace = true

@@ -140,6 +140,8 @@ pub struct InnerRouter<N: Network> {
     node_data_dir: NodeDataDir,
     /// The boolean flag for the development mode.
     is_dev: bool,
+    /// The message version that the node sends in its handshake.
+    message_version: u32,
 }
 
 impl<N: Network> Router<N> {
@@ -153,7 +155,8 @@ impl<N: Network> Router<N> {
 }
 
 impl<N: Network> Router<N> {
-    /// Initializes a new `Router` instance.
+    /// Initializes a new `Router` instance. `message_version` is the message version that it sends
+    /// in its handshake: `Message::latest_message_version()` of the build.
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
         node_ip: SocketAddr,
@@ -165,9 +168,15 @@ impl<N: Network> Router<N> {
         trusted_peers_only: bool,
         node_data_dir: NodeDataDir,
         is_dev: bool,
+        message_version: u32,
     ) -> Result<Self> {
         // Initialize the TCP stack.
-        let tcp = Tcp::new(Config::new(node_ip, max_peers));
+        let mut config = Config::new(node_ip, max_peers);
+        if is_dev {
+            // Every node of a local network has the loopback IP.
+            config.max_waiting_per_loopback_ip = Some(64);
+        }
+        let tcp = Tcp::new(config);
 
         // Prepare the collection of the initial peers.
         let mut initial_peers = HashMap::new();
@@ -197,6 +206,7 @@ impl<N: Network> Router<N> {
             trusted_peers_only,
             node_data_dir,
             is_dev,
+            message_version,
         })))
     }
 }
@@ -234,6 +244,11 @@ impl<N: Network> Router<N> {
     /// Returns the account address of the node.
     pub fn address(&self) -> Address<N> {
         self.account.address()
+    }
+
+    /// Returns the message version that the node sends in its handshake.
+    pub fn message_version(&self) -> u32 {
+        self.message_version
     }
 
     /// Returns a reference to the cache.
@@ -321,5 +336,24 @@ impl<N: Network> CommunicationService for Router<N> {
         message: Self::Message,
     ) -> Option<tokio::sync::oneshot::Receiver<io::Result<()>>> {
         self.send(peer_ip, message)
+    }
+}
+
+#[cfg(all(test, feature = "test-helpers"))]
+mod tests {
+    use crate::test_helpers::{client, non_dev_client};
+    use snarkos_node_tcp::{Config, P2P};
+    use snarkvm::utilities::TestRng;
+
+    /// Tests that a node in dev mode lets more connections of a loopback IP wait for their first
+    /// bytes and keeps the number of every node for another IP, and that a node outside dev mode
+    /// has no number of its own for loopback.
+    #[tokio::test]
+    async fn only_a_node_in_dev_mode_gives_loopback_a_raised_number() {
+        let rng = &mut TestRng::default();
+        let default = Config::default().max_waiting_per_ip;
+        let numbers = |config: &Config| (config.max_waiting_per_ip, config.max_waiting_per_loopback_ip);
+        assert_eq!(numbers(client(0, 2, rng).await.tcp().config()), (default, Some(64)));
+        assert_eq!(numbers(non_dev_client(0, 2, rng).await.tcp().config()), (default, None));
     }
 }

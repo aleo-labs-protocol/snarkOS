@@ -144,6 +144,10 @@ function start_node() {
   else
     heights_env="$CONSENSUS_VERSION_HEIGHTS_CURRENT"
     flags+=( --auto-migrate-node-data )
+    # Optional flags for this build only, such as LINK_FLAGS="--dial-links --sync-over-links": a
+    # release that predates a flag refuses it.
+    # shellcheck disable=SC2206
+    flags+=( ${LINK_FLAGS:-} )
   fi
 
   run_with_prefix "validator-$node_index" env CONSENSUS_VERSION_HEIGHTS="$heights_env" "$bin" start "${flags[@]}"

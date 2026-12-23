@@ -142,6 +142,10 @@ function start_node() {
     heights_env="$CONSENSUS_VERSION_HEIGHTS_RELEASE"
   else
     heights_env="$CONSENSUS_VERSION_HEIGHTS_CURRENT"
+    # Optional flags for this build only, such as LINK_FLAGS="--dial-links --sync-over-links": a
+    # release that predates a flag refuses it.
+    # shellcheck disable=SC2206
+    flags+=( ${LINK_FLAGS:-} )
   fi
 
   run_with_prefix "$role-$node_index" env CONSENSUS_VERSION_HEIGHTS="$heights_env" "$bin" start "${flags[@]}"

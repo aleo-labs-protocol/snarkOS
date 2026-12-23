@@ -74,6 +74,9 @@ where
             // Send the first `Ping` message to the peer.
             self.ping.on_peer_connected(listener_addr);
         }
+        if let Some(links) = &self.links {
+            links.on_connect(peer_addr).await;
+        }
     }
 }
 
@@ -85,6 +88,9 @@ impl<N: Network, C: ConsensusStorage<N>> Disconnect for Validator<N, C> {
 
         if let Some(peer_ip) = self.router.resolve_to_listener(peer_addr) {
             self.router.downgrade_peer_to_candidate(peer_ip);
+            if let Some(links) = &self.links {
+                links.on_disconnect(peer_ip);
+            }
 
             // Validators do not sync from clients in the current design, so do not remove the peer from sync here.
 
@@ -155,7 +161,17 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
 #[async_trait]
 impl<N: Network, C: ConsensusStorage<N>> Routing<N> for Validator<N, C> {}
 
-impl<N: Network, C: ConsensusStorage<N>> Heartbeat<N> for Validator<N, C> {}
+impl<N: Network, C: ConsensusStorage<N>> Heartbeat<N> for Validator<N, C> {
+    fn is_syncing_with(&self, peer_ip: SocketAddr, is_block_synced: bool) -> bool {
+        self.links.as_ref().is_some_and(|links| links.is_syncing_with(peer_ip, is_block_synced))
+    }
+
+    /// A node with links does not disconnect from a peer to make room for `NEW_PEER_GRACE` after
+    /// it connected.
+    fn is_newly_connected(&self, connected_at: Instant) -> bool {
+        self.links.is_some() && is_within_new_peer_grace(connected_at, Instant::now())
+    }
+}
 
 impl<N: Network, C: ConsensusStorage<N>> Outbound<N> for Validator<N, C> {
     /// Returns a reference to the router.

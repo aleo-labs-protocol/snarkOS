@@ -27,6 +27,7 @@ use snarkos_node::{
     network::{NodeType, bootstrap_peers},
     rest::{DEFAULT_REST_PORT, RestVerificationLimits},
     router::{DEFAULT_NODE_PORT, messages::Message},
+    sync::links::{LinkOptions, advertises_links},
 };
 use snarkos_utilities::{DevHotswapConfig, NodeDataDir, SignalHandler, jwt_secret_file, node_data};
 
@@ -320,6 +321,22 @@ pub struct Start {
     /// If the flag is set, the node will only connect to trusted peers and validators.
     #[clap(long)]
     pub trusted_peers_only: bool,
+
+    /// Open a link to each peer that the node connects to, if the peer accepts links.
+    ///
+    /// A link is a pair of HTTP/2 connections to a client or validator, beside the node's connection with it.
+    /// Clients and validators accept links, and serve blocks over them, without this flag.
+    /// Links are not active before the network schedules their consensus version: until then this flag does nothing.
+    /// This flag is only allowed for clients and validators.
+    #[clap(long, conflicts_with = "bootstrap_client", verbatim_doc_comment)]
+    pub dial_links: bool,
+
+    /// Sync blocks over the node's links, from the peers it has one with.
+    ///
+    /// Links are not active before the network schedules their consensus version: until then this flag does nothing.
+    /// This flag is only allowed for clients and validators.
+    #[clap(long, conflicts_with = "bootstrap_client", verbatim_doc_comment)]
+    pub sync_over_links: bool,
 
     /// Write log message to stdout instead of showing a terminal UI.
     ///
@@ -886,6 +903,17 @@ impl Start {
         }
     }
 
+    /// Returns what the node does with its links, as the link flags say.
+    const fn link_options(&self) -> LinkOptions {
+        LinkOptions::new(self.dial_links, self.sync_over_links)
+    }
+
+    /// Returns whether a link flag is set on a node that has no links: one whose router message
+    /// version, `message_version`, is older than `Message::LINK_MESSAGE_VERSION`.
+    fn has_idle_link_flags<N: Network>(&self, message_version: u32) -> bool {
+        self.link_options() != LinkOptions::default() && !advertises_links::<N>(message_version)
+    }
+
     /// Returns the node type specified in the command-line arguments.
     /// This will return `NodeType::Client` if no node type was specified by the user.
     const fn parse_node_type(&self) -> NodeType {
@@ -1098,6 +1126,10 @@ impl Start {
             println!("🪧 The terminal UI will not start until the node has finished syncing from the CDN. If this step takes too long, consider restarting with `--nodisplay`.");
         }
 
+        if self.has_idle_link_flags::<N>(Message::<N>::latest_message_version()) {
+            warn!("Links are not active on this network: their consensus version has no height. The flags do nothing");
+        }
+
         // Register the signal handler.
         let signal_handler = SignalHandler::new(Some(handle));
 
@@ -1109,9 +1141,9 @@ impl Start {
 
         // Initialize the node.
         let node = match node_type {
-            NodeType::Validator => Node::new_validator(node_ip, self.bft, rest_ip, self.rest_rps, rest_verification_limits, history_api_url.clone(), self.history_json, self.allow_history_change, authority_retention, account, &trusted_peers, &trusted_validators, genesis, cdn, storage_mode, node_data_dir, self.trusted_peers_only, self.auto_db_checkpoints.clone(), dev_txs, self.dev, dev_hotswap_config, self.proposal_spent_limit_multiplier, signal_handler.clone()).await,
+            NodeType::Validator => Node::new_validator(node_ip, self.bft, rest_ip, self.rest_rps, rest_verification_limits, history_api_url.clone(), self.history_json, self.allow_history_change, authority_retention, account, &trusted_peers, &trusted_validators, genesis, cdn, storage_mode, node_data_dir, self.trusted_peers_only, self.auto_db_checkpoints.clone(), dev_txs, self.dev, self.link_options(), dev_hotswap_config, self.proposal_spent_limit_multiplier, signal_handler.clone()).await,
             NodeType::Prover => bail!("Prover nodes are no longer supported"),
-            NodeType::Client => Node::new_client(node_ip, rest_ip, self.rest_rps, rest_verification_limits, history_api_url.clone(), self.history_json, history_programs, self.archival, self.allow_history_change, authority_retention, account, &trusted_peers, genesis, cdn, storage_mode, node_data_dir, self.trusted_peers_only, self.auto_db_checkpoints.clone(), self.dev, signal_handler.clone()).await,
+            NodeType::Client => Node::new_client(node_ip, rest_ip, self.rest_rps, rest_verification_limits, history_api_url.clone(), self.history_json, history_programs, self.archival, self.allow_history_change, authority_retention, account, &trusted_peers, genesis, cdn, storage_mode, node_data_dir, self.trusted_peers_only, self.auto_db_checkpoints.clone(), self.dev, self.link_options(), signal_handler.clone()).await,
             NodeType::BootstrapClient => Node::new_bootstrap_client(node_ip, account, *genesis.header(), genesis.hash(), self.dev).await,
         }?;
 
@@ -1874,6 +1906,45 @@ mod tests {
         let config =
             Start::try_parse_from(["snarkos", "--validator", "--proposal-spent-limit-multiplier", "5"]).unwrap();
         assert_eq!(config.proposal_spent_limit_multiplier, 5);
+    }
+
+    #[test]
+    fn link_flags_are_off_by_default() {
+        for node_type in ["--client", "--validator"] {
+            let config = Start::try_parse_from(["snarkos", node_type]).unwrap();
+            assert_eq!(config.link_options(), LinkOptions::default());
+            assert_eq!(config.link_options(), LinkOptions::new(false, false));
+
+            let config = Start::try_parse_from(["snarkos", node_type, "--dial-links"]).unwrap();
+            assert_eq!(config.link_options(), LinkOptions::new(true, false));
+            let config = Start::try_parse_from(["snarkos", node_type, "--sync-over-links"]).unwrap();
+            assert_eq!(config.link_options(), LinkOptions::new(false, true));
+            let config = Start::try_parse_from(["snarkos", node_type, "--dial-links", "--sync-over-links"]).unwrap();
+            assert_eq!(config.link_options(), LinkOptions::new(true, true));
+        }
+        // A client is the default node type.
+        let config = Start::try_parse_from(["snarkos", "--dial-links"]).unwrap();
+        assert_eq!(config.link_options(), LinkOptions::new(true, false));
+    }
+
+    #[test]
+    fn link_flags_are_idle_below_the_link_version() {
+        let link_version = Message::<CurrentNetwork>::LINK_MESSAGE_VERSION;
+        for flag in ["--dial-links", "--sync-over-links"] {
+            let config = Start::try_parse_from(["snarkos", flag]).unwrap();
+            assert!(config.has_idle_link_flags::<CurrentNetwork>(link_version - 1));
+            assert!(!config.has_idle_link_flags::<CurrentNetwork>(link_version));
+        }
+        let config = Start::try_parse_from(["snarkos"]).unwrap();
+        assert!(!config.has_idle_link_flags::<CurrentNetwork>(link_version - 1));
+    }
+
+    #[test]
+    fn link_flags_on_a_bootstrap_client_fail() {
+        assert!(Start::try_parse_from(["snarkos", "--bootstrap-client"]).is_ok());
+        for flag in ["--dial-links", "--sync-over-links"] {
+            assert!(Start::try_parse_from(["snarkos", "--bootstrap-client", flag]).is_err(), "{flag}");
+        }
     }
 
     #[test]
