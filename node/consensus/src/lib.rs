@@ -725,8 +725,8 @@ impl<N: Network> Consensus<N> {
         }
         let priority_fee = transaction.priority_fee_amount()?;
         // A proof switch vote that passes is held outside the queues, unless a vote with its message is held
-        // already. The limits of the queue and of the fee checks do not apply to it. A transaction whose fee
-        // fails the checks of its vote stays seen.
+        // already or was sent on the latest block. The limits of the queue and of the fee checks do not apply to
+        // it. A transaction whose fee fails the checks of its vote stays seen.
         let (transaction, vote) = self.check_vote(transaction, via).await.inspect_err(|_err| {
             #[cfg(feature = "metrics")]
             metrics::record_mempool_transaction(kind, "rejected_invalid_fee");
@@ -785,8 +785,8 @@ impl<N: Network> Consensus<N> {
             }
         };
         // Add the transaction to the memory pool, with its callback. The queue decides capacity again. An exempt
-        // vote is held, unless a vote with its message is held already: then it is queued as any proof-less execution,
-        // without another fee check.
+        // vote is held, unless a vote with its message is held already or was sent on the block of this vote's
+        // tally: then it is queued as any proof-less execution, without another fee check.
         let insertion = {
             let mut tx_queue = self.transactions_queue.write();
             let queued = Queued { transaction, on_verified };
@@ -845,7 +845,8 @@ impl<N: Network> Consensus<N> {
 
     /// Takes the transactions to send to the BFT in one interval. The proof switch votes that still pass
     /// come first, whatever their priority fee and however full the BFT workers are: the held ones, then
-    /// the held-back ones whose global state root this node now knows and whose fee passes its check. The other
+    /// the held-back ones whose global state root this node now knows and whose fee passes its check. Of these
+    /// votes, one per vote message is sent on one latest block (see [`Self::take_first_votes`]). The other
     /// held-back transactions whose root this node now knows follow, then the queued ones, if the workers, which
     /// hold `num_unconfirmed_transmissions` transmissions, have room. A vote is tallied again only if the latest
     /// block changed since its last tally. If the tally of the votes fails, the votes are dropped and forgotten in
@@ -860,7 +861,7 @@ impl<N: Network> Consensus<N> {
         // A vote last tallied on the latest block passes without a tally: on the same state, a tally decides the
         // same.
         let tip = self.ledger.latest_block_hash();
-        let (mut sending, stale_votes) = match votes.iter().all(|vote| vote.tallied_on == tip) {
+        let (passing, stale_votes) = match votes.iter().all(|vote| vote.tallied_on == tip) {
             true => (votes.into_iter().map(|vote| vote.queued).collect(), Vec::new()),
             false => {
                 let vote_ids = votes.iter().map(|vote| vote.transaction_id).collect::<Vec<_>>();
@@ -880,6 +881,7 @@ impl<N: Network> Consensus<N> {
             }
         };
         self.forget_dropped(&stale_votes, "votes that no longer pass");
+        let mut sending = self.take_first_votes(tip, passing);
         // If the memory pool of this node is full, send the votes only.
         if num_unconfirmed_transmissions >= Primary::<N>::MAX_TRANSMISSIONS_TOLERANCE {
             return Ok(sending);
@@ -922,6 +924,33 @@ impl<N: Network> Consensus<N> {
         self.forget_dropped(&late_executions, "executions - proofs are disabled");
         sending.extend(transactions);
         Ok(sending)
+    }
+
+    /// Returns the votes to send on `tip`, the latest block, out of the votes that pass: one per vote message (see
+    /// [`TransactionsQueue::first_votes_on`]). It queues every other vote as any proof-less execution: the vote
+    /// competes by priority fee, and a full queue refuses it. A transaction that the queue refuses or evicts is
+    /// forgotten in the seen cache.
+    fn take_first_votes(&self, tip: N::BlockHash, passing: Vec<Queued<N>>) -> Vec<Queued<N>> {
+        let mut dropped = Vec::new();
+        let sending = {
+            let mut tx_queue = self.transactions_queue.write();
+            let (sending, others) = tx_queue.first_votes_on(tip, passing);
+            for Queued { transaction, on_verified } in others {
+                let transaction_id = transaction.id();
+                // A vote whose priority fee cannot be read is dropped.
+                let insertion = transaction
+                    .priority_fee_amount()
+                    .and_then(|priority_fee| tx_queue.insert(transaction_id, transaction, priority_fee, on_verified));
+                match insertion {
+                    Ok(QueueInsertion::Inserted | QueueInsertion::Duplicate) => {}
+                    Ok(QueueInsertion::InsertedWithEviction(evicted_id)) => dropped.push(evicted_id),
+                    Err(_) => dropped.push(transaction_id),
+                }
+            }
+            sending
+        };
+        self.forget_dropped(&dropped, "transactions - a vote whose message was sent on the latest block was queued");
+        sending
     }
 
     /// Processes unconfirmed transactions in the mempool, and passes them to the BFT layer
@@ -990,9 +1019,10 @@ impl<N: Network> Consensus<N> {
     /// its queues, and returns the transaction with what the checks found. Any other transaction is not checked.
     ///
     /// The cheap checks run first, on this thread: the vote can pass in the next block (see
-    /// [`AdmissionPolicy::may_pass_vote`]), no vote with its message is held, no vote with its message is held
-    /// back apart while this node does not know the global state root of this one, and the vote lists a quorum of
-    /// signers (see [`Self::has_quorum_of_signers`]). A vote that passes them takes one of
+    /// [`AdmissionPolicy::may_pass_vote`]), no vote with its message is held or was sent on the latest block (see
+    /// [`TransactionsQueue::first_votes_on`]), no vote with its message is held back apart while this node does
+    /// not know the global state root of this one, and the vote lists a quorum of signers (see
+    /// [`Self::has_quorum_of_signers`]). A vote that passes them takes one of
     /// `MAX_PARALLEL_VOTE_TALLIES` tally slots, or gets no exemption if every slot is taken. With the slot, a task
     /// of its own checks the transaction's fee, if the transaction came by gossip and this node knows its global
     /// state root. Then it reads the hash of the latest block, and, on a blocking thread, it verifies the
@@ -1007,9 +1037,15 @@ impl<N: Network> Consensus<N> {
             return Ok((transaction, unchecked));
         };
         let message = vote.vote;
-        if !self.ledger.admission_policy().may_pass_vote::<N>(&message)
-            || self.transactions_queue.read().holds_vote(&message)
-        {
+        if !self.ledger.admission_policy().may_pass_vote::<N>(&message) {
+            return Ok((transaction, unchecked));
+        }
+        let tip = self.ledger.latest_block_hash();
+        let has_place = {
+            let tx_queue = self.transactions_queue.read();
+            !tx_queue.holds_vote(&message) && !tx_queue.sent_vote_on(&message, tip)
+        };
+        if !has_place {
             return Ok((transaction, unchecked));
         }
         let knows_state_roots = match via {
@@ -2955,10 +2991,67 @@ mod tests {
         assert!(consensus.admit_unconfirmed_transaction(third.clone(), noop()).await.is_err());
         assert!(consensus.contains_transaction(&held.id()) && !consensus.contains_transaction(&third.id()));
 
-        // Once the held vote is taken, the message has a free place again.
-        assert_eq!(consensus.take_interval(0).await.unwrap()[0].transaction.id(), held.id());
+        // Once the held vote is taken, the message keeps its place while the latest block stays, and has a free
+        // place again after a block.
+        let full = Primary::<CurrentNetwork>::MAX_TRANSMISSIONS_TOLERANCE;
+        assert_eq!(consensus.take_interval(full).await.unwrap()[0].transaction.id(), held.id());
+        assert!(consensus.admit_unconfirmed_transaction(third.clone(), noop()).await.is_err());
+        assert!(!consensus.transactions_queue.read().holds_vote(&message));
+        ledger.advance_height();
         assert!(consensus.admit_unconfirmed_transaction(third.clone(), noop()).await.unwrap());
         assert!(consensus.transactions_queue.read().holds_vote(&message));
+    }
+
+    /// On one latest block, the memory pool sends one vote per vote message ahead of the other transactions and
+    /// while the BFT workers are full. A copy that arrives after that vote was sent is not tallied: it is queued
+    /// as any proof-less execution, and a full queue refuses it. A vote with another message is sent. After a
+    /// block, one copy is sent again.
+    #[tokio::test]
+    async fn one_vote_per_message_is_sent_ahead_on_one_block() {
+        let mut rng = TestRng::default();
+        let ledger = Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+        let (message, other_message) = (sample_vote_message(0), sample_vote_message(1));
+        ledger.set_vote_passes(message, true);
+        ledger.set_vote_passes(other_message, true);
+        let [first, copy, refused, later, last] =
+            std::array::from_fn(|_| sample_vote_transaction(&mut rng, message, 0));
+        let other = sample_vote_transaction(&mut rng, other_message, 0);
+        let full = Primary::<CurrentNetwork>::MAX_TRANSMISSIONS_TOLERANCE;
+        let ids =
+            |sending: Vec<Queued<CurrentNetwork>>| sending.iter().map(|queued| queued.transaction.id()).collect_vec();
+        let num_votes_and_executions = || {
+            let queue = consensus.transactions_queue.read();
+            (queue.num_votes(), queue.executions.len())
+        };
+
+        assert!(consensus.admit_unconfirmed_transaction(first.clone(), noop()).await.unwrap());
+        assert_eq!(ids(consensus.take_interval(full).await.unwrap()), vec![first.id()]);
+        assert_eq!(ledger.vote_tally_threads().len(), 1);
+
+        // On the same block, a copy is queued with the executions, and it is not sent while the workers are full.
+        assert!(consensus.admit_unconfirmed_transaction(copy.clone(), noop()).await.unwrap());
+        assert_eq!(ledger.vote_tally_threads().len(), 1);
+        assert_eq!(num_votes_and_executions(), (0, 1));
+        assert!(consensus.take_interval(full).await.unwrap().is_empty());
+        assert!(consensus.contains_transaction(&copy.id()));
+        // A full queue refuses a copy that pays no priority fee.
+        consensus.transactions_queue.write().executions.clear();
+        fill_executions_queue(&consensus, 10, &mut rng).await;
+        assert!(consensus.admit_unconfirmed_transaction(refused.clone(), noop()).await.is_err());
+        assert_eq!(ledger.vote_tally_threads().len(), 1);
+        // A vote with another message is held, and sent.
+        assert!(consensus.admit_unconfirmed_transaction(other.clone(), noop()).await.unwrap());
+        assert_eq!(num_votes_and_executions(), (1, CAPACITY_FOR_EXECUTIONS));
+        assert_eq!(ids(consensus.take_interval(full).await.unwrap()), vec![other.id()]);
+
+        // After a block, one copy is tallied, held and sent. The next copy is refused again.
+        ledger.advance_height();
+        assert!(consensus.admit_unconfirmed_transaction(later.clone(), noop()).await.unwrap());
+        assert_eq!(ledger.vote_tally_threads().len(), 3);
+        assert_eq!(ids(consensus.take_interval(full).await.unwrap()), vec![later.id()]);
+        assert!(consensus.admit_unconfirmed_transaction(last.clone(), noop()).await.is_err());
+        assert_eq!(ledger.vote_tally_threads().len(), 3);
     }
 
     /// A held vote that no longer passes when it is taken is dropped, and forgotten in the seen cache.
@@ -3312,7 +3405,8 @@ mod tests {
     /// While a passing vote waits for its global state root, a copy whose root is also unknown is not tallied and
     /// has no exemption: a full queue refuses it, and with room it is held back as any other transaction. A copy
     /// whose root is known is held in the memory pool. Once the roots are known, the BFT workers are full, and
-    /// the memory pool sends both passing votes, not the other copy.
+    /// the memory pool sends one of the two passing votes. It queues the other one as any proof-less execution,
+    /// and does not send the other copy.
     #[tokio::test]
     async fn copies_of_a_held_back_passing_vote_are_held_back_as_other_transactions_or_held() {
         let mut rng = TestRng::default();
@@ -3348,7 +3442,10 @@ mod tests {
             ledger.learn_state_root(state_root);
         }
         let sending = consensus.take_interval(Primary::<CurrentNetwork>::MAX_TRANSMISSIONS_TOLERANCE).await.unwrap();
-        assert_eq!(sending.iter().map(|queued| queued.transaction.id()).collect_vec(), vec![known.id(), vote.id()]);
+        assert_eq!(sending.iter().map(|queued| queued.transaction.id()).collect_vec(), vec![known.id()]);
+        let queue = consensus.transactions_queue.read();
+        assert_eq!((queue.num_votes(), queue.executions.len()), (0, 1));
+        assert!(queue.contains(&vote.id()) && is_seen(&consensus, &vote.id()));
     }
 
     /// A passing vote whose global state root stays unknown is dropped after `MAX_STATE_ROOT_WAIT_BLOCKS`, even

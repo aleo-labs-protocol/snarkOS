@@ -15,7 +15,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     num::NonZeroUsize,
 };
 
@@ -69,6 +69,10 @@ pub struct TransactionsQueue<N: Network> {
     /// outside the queues: no priority fee evicts them, a full queue does not refuse them, and
     /// [`Self::take_votes`] gives them before any other transaction.
     votes: IndexMap<ProofSwitchVote, HeldVote<N>>,
+    /// The hash of a latest block, and the messages of the votes that [`Self::first_votes_on`] gave on it, one vote
+    /// per message. Each of those votes passed a tally, so the set holds only messages that a quorum of the
+    /// committee signed and that pass on one state. The first call for another block empties it.
+    sent_votes: (N::BlockHash, HashSet<ProofSwitchVote>),
 }
 
 impl<N: Network> Default for TransactionsQueue<N> {
@@ -77,6 +81,7 @@ impl<N: Network> Default for TransactionsQueue<N> {
             deployments: TransactionsQueueInner::new(CAPACITY_FOR_DEPLOYMENTS),
             executions: TransactionsQueueInner::new(CAPACITY_FOR_EXECUTIONS),
             votes: Default::default(),
+            sent_votes: Default::default(),
         }
     }
 }
@@ -93,6 +98,11 @@ impl<N: Network> TransactionsQueue<N> {
         self.votes.contains_key(message)
     }
 
+    /// Returns `true` if [`Self::first_votes_on`] gave a vote with the given message on `tip`.
+    pub fn sent_vote_on(&self, message: &ProofSwitchVote, tip: N::BlockHash) -> bool {
+        self.sent_votes.0 == tip && self.sent_votes.1.contains(message)
+    }
+
     /// The number of votes held outside the queues.
     #[cfg(test)]
     pub fn num_votes(&self) -> usize {
@@ -100,8 +110,9 @@ impl<N: Network> TransactionsQueue<N> {
     }
 
     /// Holds the transaction, which carries a vote with the given message, outside the queues, unless the
-    /// transaction is in the memory pool already. If a vote with the message is held already, it gives the
-    /// transaction back, for the caller to queue it as any proof-less execution.
+    /// transaction is in the memory pool already. If a vote with the message is held already, or was sent on the
+    /// block of this vote's tally (see [`Self::sent_vote_on`]), it gives the transaction back, for the caller to
+    /// queue it as any proof-less execution.
     pub fn try_insert_vote(
         &mut self,
         message: ProofSwitchVote,
@@ -109,6 +120,9 @@ impl<N: Network> TransactionsQueue<N> {
     ) -> Result<QueueInsertion<N::TransactionID>, Queued<N>> {
         if self.contains(&vote.transaction_id) {
             return Ok(QueueInsertion::Duplicate);
+        }
+        if self.sent_vote_on(&message, vote.tallied_on) {
+            return Err(vote.queued);
         }
         match self.votes.entry(message) {
             indexmap::map::Entry::Vacant(entry) => {
@@ -141,6 +155,21 @@ impl<N: Network> TransactionsQueue<N> {
             }
         }
         (passing, dropped)
+    }
+
+    /// Splits the votes that pass, in their order: returns the ones to send on `tip`, the latest block, then the
+    /// others. On one latest block, one vote per vote message is sent: the signatures of a vote do not cover the
+    /// transaction that carries it, so any account can send copies of a vote that passes. A vote is not sent if
+    /// an earlier call with the same `tip` gave a vote with its message.
+    pub fn first_votes_on(&mut self, tip: N::BlockHash, passing: Vec<Queued<N>>) -> (Vec<Queued<N>>, Vec<Queued<N>>) {
+        if self.sent_votes.0 != tip {
+            self.sent_votes = (tip, HashSet::new());
+        }
+        let sent = &mut self.sent_votes.1;
+        passing.into_iter().partition(|queued| match queued.transaction.protocol_vote() {
+            Some(vote) => sent.insert(vote.vote),
+            None => true,
+        })
     }
 
     /// Returns `true` if [`Self::insert`] would now admit a new deployment, or a new execution or proof-less
@@ -1143,6 +1172,49 @@ pub(crate) mod tests {
         assert!(queue.try_insert_vote(first_message, held(&replay, old_tip)).is_ok());
         let (passing, dropped) = TransactionsQueue::split_votes(queue.take_votes(), tip, |_| true);
         assert_eq!((passing.len(), dropped.len()), (1, 0));
+    }
+
+    /// `first_votes_on` gives one vote per vote message on one latest block, over all its calls with that block,
+    /// and the other votes apart. A vote tallied on that block, whose message was given, is not held. A call
+    /// with another block forgets the messages.
+    #[test]
+    fn one_vote_per_message_is_given_on_one_block() {
+        let mut rng = TestRng::default();
+        let mut queue = TransactionsQueue::<CurrentNetwork>::default();
+        let [tip, next_tip]: [<CurrentNetwork as Network>::BlockHash; 2] =
+            [1, 2].map(|i| Field::<CurrentNetwork>::from_u32(i).into());
+        let queued = |transaction: &Transaction<CurrentNetwork>| Queued {
+            transaction: transaction.clone(),
+            on_verified: noop(),
+        };
+        let ids = |(first, others): (Vec<Queued<CurrentNetwork>>, Vec<Queued<CurrentNetwork>>)| {
+            [first, others].map(|votes| votes.iter().map(|queued| queued.transaction.id()).collect::<Vec<_>>())
+        };
+        let [message, other_message] = [0, 1].map(sample_vote_message);
+        let [first, second, third, fourth] = std::array::from_fn(|_| sample_vote_transaction(&mut rng, message, 0));
+        let other = sample_vote_transaction(&mut rng, other_message, 0);
+
+        assert!(!queue.sent_vote_on(&message, tip));
+        let split = queue.first_votes_on(tip, vec![queued(&first), queued(&second), queued(&other)]);
+        assert_eq!(ids(split), [vec![first.id(), other.id()], vec![second.id()]]);
+        assert!(queue.sent_vote_on(&message, tip) && queue.sent_vote_on(&other_message, tip));
+        assert!(!queue.sent_vote_on(&message, next_tip));
+        assert_eq!(ids(queue.first_votes_on(tip, vec![queued(&third)])), [vec![], vec![third.id()]]);
+
+        // A vote tallied on the block is given back. A vote tallied on another block is held.
+        let held = |transaction: &Transaction<CurrentNetwork>, tallied_on| HeldVote {
+            transaction_id: transaction.id(),
+            queued: queued(transaction),
+            tallied_on,
+        };
+        let given_back = queue.try_insert_vote(message, held(&third, tip)).err().unwrap();
+        assert_eq!(given_back.transaction.id(), third.id());
+        assert_eq!(queue.try_insert_vote(message, held(&third, next_tip)).ok(), Some(QueueInsertion::Inserted));
+
+        // A call with another block forgets the messages, even if it gives no vote.
+        assert!(ids(queue.first_votes_on(next_tip, Vec::new())).iter().all(Vec::is_empty));
+        assert!(!queue.sent_vote_on(&message, tip) && !queue.sent_vote_on(&message, next_tip));
+        assert_eq!(ids(queue.first_votes_on(tip, vec![queued(&fourth)])), [vec![fourth.id()], vec![]]);
     }
 
     /// `remove_where` removes the selected transactions from both the priority and the zero-fee queue, and
