@@ -49,7 +49,7 @@ use snarkvm::{
             helpers::memory::ConsensusMemory,
         },
     },
-    prelude::{FromBytes, Itertools, ProgramID, ToBits, ToBytes},
+    prelude::{FromBytes, ProgramID, ToBits, ToBytes},
     synthesizer::VM,
     utilities::to_bytes_le,
 };
@@ -164,10 +164,6 @@ pub struct Start {
     #[clap(long, default_value_t=MainnetV0::ID, long, value_parser = network_id_parser())]
     pub network: u16,
 
-    /// Start the node as a prover.
-    #[clap(long, group = "node_type")]
-    pub prover: bool,
-
     /// Start the node as a client (default).
     ///
     /// Client are "full nodes", i.e, validate and execute all blocks they receive, but they do not participate in AleoBFT consensus.
@@ -208,7 +204,7 @@ pub struct Start {
     #[clap(
         long,
         requires = "validator",
-        conflicts_with_all = ["client", "prover", "bootstrap_client"],
+        conflicts_with_all = ["client", "bootstrap_client"],
         default_value_t = 1,
         value_parser = proposal_spent_limit_multiplier_parser()
     )]
@@ -228,7 +224,7 @@ pub struct Start {
 
     /// [DEPRECATED] [NO-OP] Allow untrusted peers (not listed in `--peers`) to connect.
     ///
-    /// The flag will be ignored by client and prover nodes, as this behavior is always enabled for these types of nodes.
+    /// The flag will be ignored by client nodes, as this behavior is always enabled for them.
     #[clap(long, verbatim_doc_comment)]
     pub allow_external_peers: bool,
 
@@ -604,13 +600,9 @@ impl Start {
 
     /// Returns the CDN to prefetch initial blocks from, or `None` if fetching from the CDN is disabled.
     fn parse_cdn<N: Network>(&self) -> Result<Option<http::Uri>> {
-        // Disable CDN if the user has explicitly disabled it, or the node is a prover (no need to sync).
-        let no_cdn_reasons = [("--nocdn", self.nocdn), ("--prover", self.prover)]
-            .into_iter()
-            .filter_map(|(reason, flag_set)| flag_set.then_some(reason))
-            .join(" and ");
-        if !no_cdn_reasons.is_empty() {
-            info!("CDN disabled because the following flags are set: {no_cdn_reasons}.");
+        // Disable CDN if the user has explicitly disabled it.
+        if self.nocdn {
+            info!("CDN disabled because the following flags are set: --nocdn.");
             return Ok(None);
         }
         match &self.cdn {
@@ -697,7 +689,7 @@ impl Start {
                 "Development validator index is too high (dev={dev}, dev_num_validators={num_validators})",
             );
         }
-        // A dev client or prover is allowed to have an index lower than
+        // A dev client is allowed to have an index lower than
         // `dev_num_validators` in order to have a balance at startup.
 
         // Add the dev nodes to the trusted validators, unless `--validators` lists any.
@@ -730,7 +722,7 @@ impl Start {
                     );
                 }
             } else {
-                // Clients/provers add two validators to connect to.
+                // Clients add two validators to connect to.
                 for validator_idx in get_devnet_validators_for_client(dev, num_validators) {
                     trusted_peers.push(get_devnet_router_address_for_node(validator_idx));
                 }
@@ -899,8 +891,6 @@ impl Start {
     const fn parse_node_type(&self) -> NodeType {
         if self.validator {
             NodeType::Validator
-        } else if self.prover {
-            NodeType::Prover
         } else if self.bootstrap_client {
             NodeType::BootstrapClient
         } else {
@@ -1120,7 +1110,7 @@ impl Start {
         // Initialize the node.
         let node = match node_type {
             NodeType::Validator => Node::new_validator(node_ip, self.bft, rest_ip, self.rest_rps, rest_verification_limits, history_api_url.clone(), self.history_json, self.allow_history_change, authority_retention, account, &trusted_peers, &trusted_validators, genesis, cdn, storage_mode, node_data_dir, self.trusted_peers_only, self.auto_db_checkpoints.clone(), dev_txs, self.dev, dev_hotswap_config, self.proposal_spent_limit_multiplier, signal_handler.clone()).await,
-            NodeType::Prover => Node::new_prover(node_ip, account, &trusted_peers, genesis, node_data_dir, self.trusted_peers_only, self.dev, signal_handler.clone()).await,
+            NodeType::Prover => bail!("Prover nodes are no longer supported"),
             NodeType::Client => Node::new_client(node_ip, rest_ip, self.rest_rps, rest_verification_limits, history_api_url.clone(), self.history_json, history_programs, self.archival, self.allow_history_change, authority_retention, account, &trusted_peers, genesis, cdn, storage_mode, node_data_dir, self.trusted_peers_only, self.auto_db_checkpoints.clone(), self.dev, signal_handler.clone()).await,
             NodeType::BootstrapClient => Node::new_bootstrap_client(node_ip, account, *genesis.header(), genesis.hash(), self.dev).await,
         }?;
@@ -1606,7 +1596,6 @@ mod tests {
         assert_eq!(parse(&["--prune-authority-data"]).unwrap(), standard);
         assert_eq!(parse(&["--validator", "--prune-authority-data"]).unwrap(), standard);
         // Only clients and validators prune.
-        assert!(parse(&["--prover", "--prune-authority-data"]).is_err());
         assert!(parse(&["--bootstrap-client", "--prune-authority-data"]).is_err());
 
         // A devnet window sets what this node keeps, down to snarkVM's minimum.
@@ -1658,28 +1647,6 @@ mod tests {
         let config = Start::try_parse_from(
             ["snarkos", "--dev", "0", "--validator", "--private-key", "aleo1xx", "--nocdn"].iter(),
         )?;
-        assert!(config.parse_cdn::<CurrentNetwork>()?.is_none());
-
-        // Prover (Prod)
-        let config = Start::try_parse_from(["snarkos", "--prover", "--private-key", "aleo1xx"].iter())?;
-        assert!(config.parse_cdn::<CurrentNetwork>()?.is_none());
-        let config = Start::try_parse_from(["snarkos", "--prover", "--private-key", "aleo1xx", "--cdn", "url"].iter())?;
-        assert!(config.parse_cdn::<CurrentNetwork>()?.is_none());
-        let config = Start::try_parse_from(["snarkos", "--prover", "--private-key", "aleo1xx", "--nocdn"].iter())?;
-        assert!(config.parse_cdn::<CurrentNetwork>()?.is_none());
-
-        // Prover (Dev)
-        let config =
-            Start::try_parse_from(["snarkos", "--dev", "0", "--prover", "--private-key", "aleo1xx"].iter()).unwrap();
-        assert!(config.parse_cdn::<CurrentNetwork>()?.is_none());
-        let config = Start::try_parse_from(
-            ["snarkos", "--dev", "0", "--prover", "--private-key", "aleo1xx", "--cdn", "url"].iter(),
-        )
-        .unwrap();
-        assert!(config.parse_cdn::<CurrentNetwork>()?.is_none());
-        let config =
-            Start::try_parse_from(["snarkos", "--dev", "0", "--prover", "--private-key", "aleo1xx", "--nocdn"].iter())
-                .unwrap();
         assert!(config.parse_cdn::<CurrentNetwork>()?.is_none());
 
         // Client (Prod)
@@ -1778,7 +1745,6 @@ mod tests {
         assert_eq!(trusted_peers.len(), 2);
         assert_eq!(trusted_validators.len(), 0);
         assert!(!config.validator);
-        assert!(!config.prover);
         assert!(!config.client);
         assert_ne!(expected_genesis, prod_genesis);
 
@@ -1794,23 +1760,6 @@ mod tests {
         assert_eq!(trusted_peers.len(), 0);
         assert_eq!(trusted_validators.len(), 3);
         assert!(config.validator);
-        assert!(!config.prover);
-        assert!(!config.client);
-        assert_eq!(genesis, expected_genesis);
-
-        // Prover dev node with `--private-key` flag.
-        let mut trusted_peers = vec![];
-        let mut trusted_validators = vec![];
-        let mut config =
-            Start::try_parse_from(["snarkos", "--dev", "6", "--prover", "--private-key", ""].iter()).unwrap();
-        config.parse_development(&mut trusted_peers, &mut trusted_validators).unwrap();
-        let genesis = config.parse_genesis::<CurrentNetwork>().unwrap();
-        assert_eq!(config.node, Some(SocketAddr::from_str("0.0.0.0:4136").unwrap()));
-        assert_eq!(config.rest, Some(SocketAddr::from_str("0.0.0.0:3036").unwrap()));
-        assert_eq!(trusted_peers.len(), 2);
-        assert_eq!(trusted_validators.len(), 0);
-        assert!(!config.validator);
-        assert!(config.prover);
         assert!(!config.client);
         assert_eq!(genesis, expected_genesis);
 
@@ -1826,7 +1775,6 @@ mod tests {
         assert_eq!(trusted_peers.len(), 2);
         assert_eq!(trusted_validators.len(), 0);
         assert!(!config.validator);
-        assert!(!config.prover);
         assert!(config.client);
         assert_eq!(genesis, expected_genesis);
     }
@@ -1901,11 +1849,17 @@ mod tests {
         assert!(Start::try_parse_from(["snarkos", "--norest", "--history-compat-mode"].iter()).is_err());
     }
 
+    /// The prover node mode is removed, so `--prover` is an unknown argument.
+    #[test]
+    fn prover_flag_is_rejected() {
+        let err = Start::try_parse_from(["snarkos", "--prover"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+
     #[test]
     fn proposal_spent_limit_multiplier_requires_validator() {
         assert!(Start::try_parse_from(["snarkos", "--proposal-spent-limit-multiplier", "5"]).is_err());
         assert!(Start::try_parse_from(["snarkos", "--client", "--proposal-spent-limit-multiplier", "5"]).is_err());
-        assert!(Start::try_parse_from(["snarkos", "--prover", "--proposal-spent-limit-multiplier", "5"]).is_err());
         assert!(
             Start::try_parse_from(["snarkos", "--bootstrap-client", "--proposal-spent-limit-multiplier", "5"]).is_err()
         );
@@ -1939,8 +1893,9 @@ mod tests {
         assert!(client.allow_history_change);
         let validator = Start::try_parse_from(["snarkos", "--validator", "--allow-history-change"]).unwrap();
         assert!(validator.parse_history_programs::<MainnetV0>(NodeType::Validator).is_ok());
-        let prover = Start::try_parse_from(["snarkos", "--prover", "--allow-history-change"]).unwrap();
-        assert!(prover.parse_history_programs::<MainnetV0>(NodeType::Prover).is_err());
+        let bootstrap_client =
+            Start::try_parse_from(["snarkos", "--bootstrap-client", "--allow-history-change"]).unwrap();
+        assert!(bootstrap_client.parse_history_programs::<MainnetV0>(NodeType::BootstrapClient).is_err());
     }
 
     #[test]

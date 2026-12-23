@@ -70,6 +70,13 @@ pub struct MockLedgerService<N: Network> {
     num_fee_checks: AtomicUsize,
     /// The deployment freeze the ledger reports for the next block.
     deployment_freeze: Mutex<Option<FreezeWindow>>,
+    /// Whether the ledger reports the solution cutoff as reached, regardless of its height.
+    is_solution_cutoff_reached: bool,
+    /// The call of `is_puzzle_retired`, counting from 0, from which the ledger reports the prover puzzle
+    /// as retired, regardless of its height, or `None` if it never does.
+    puzzle_retired_from_check: Option<usize>,
+    /// The number of calls of `is_puzzle_retired`.
+    num_puzzle_retired_checks: AtomicUsize,
 }
 
 impl<N: Network> MockLedgerService<N> {
@@ -89,6 +96,9 @@ impl<N: Network> MockLedgerService<N> {
             paused_state_root: Default::default(),
             num_fee_checks: Default::default(),
             deployment_freeze: Default::default(),
+            is_solution_cutoff_reached: false,
+            puzzle_retired_from_check: None,
+            num_puzzle_retired_checks: Default::default(),
         }
     }
 
@@ -108,6 +118,28 @@ impl<N: Network> MockLedgerService<N> {
         known_transmission_ids: HashSet<TransmissionID<N>>,
     ) -> Self {
         Self { known_transmission_ids, ..Self::new(committee) }
+    }
+
+    /// Makes the mock report the solution cutoff as reached and the prover puzzle as not yet
+    /// retired, as a ledger in the last blocks before the V25 height does.
+    pub fn with_solution_cutoff_reached(mut self) -> Self {
+        self.is_solution_cutoff_reached = true;
+        self
+    }
+
+    /// Makes the mock report the prover puzzle as retired, and with it the solution cutoff as
+    /// reached, without a ledger at the V25 height.
+    pub fn with_retired_puzzle(self) -> Self {
+        self.with_puzzle_retired_from_check(0)
+    }
+
+    /// Makes the mock report the solution cutoff as reached, and the prover puzzle as retired from the
+    /// given call of `is_puzzle_retired` on, counting from 0, as a ledger that reaches the V25 height
+    /// between the calls does.
+    pub fn with_puzzle_retired_from_check(mut self, check: usize) -> Self {
+        self.is_solution_cutoff_reached = true;
+        self.puzzle_retired_from_check = Some(check);
+        self
     }
 
     /// Makes `check_next_block` accept the blocks with the given hashes.
@@ -199,6 +231,17 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
     /// Returns the latest block height in the canonical ledger.
     fn latest_block_height(&self) -> u32 {
         self.height_to_round_and_hash.lock().last_key_value().map(|(height, _)| *height).unwrap_or(0)
+    }
+
+    /// Returns `true` if the mock was made to report the prover puzzle as retired from this call on.
+    fn is_puzzle_retired(&self) -> bool {
+        let check = self.num_puzzle_retired_checks.fetch_add(1, Ordering::SeqCst);
+        self.puzzle_retired_from_check.is_some_and(|from| check >= from)
+    }
+
+    /// Returns `true` if the mock was made to report the solution cutoff as reached.
+    fn is_solution_cutoff_reached(&self) -> bool {
+        self.is_solution_cutoff_reached
     }
 
     /// Returns the latest block in the ledger.
