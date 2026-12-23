@@ -383,6 +383,10 @@ jobs:
             runs: |
               nextest run -p snarkos-node-router
               nextest run -p snarkos-node-sync
+          # Does not build snarkVM. Many of its tests bound a wait in wall
+          # time, so it is not among the hosted entries.
+          - name: transport
+            runs: nextest run -p snarkos-node-transport
     name: test (${{ matrix.name }})
     steps: *test-steps
 
