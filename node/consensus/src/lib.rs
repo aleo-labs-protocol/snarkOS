@@ -2860,7 +2860,7 @@ mod tests {
         let mut rng = TestRng::default();
         let ledger = Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
-        let (first_message, second_message) = (sample_vote_message(0), sample_freeze_vote_message(0));
+        let (first_message, second_message) = (sample_vote_message(0), sample_freeze_vote_message());
         let first_vote = sample_vote_transaction(&mut rng, first_message, 0);
         let second_vote = sample_vote_transaction(&mut rng, second_message, 0);
         ledger.set_vote_passes(first_message, true);
@@ -3051,7 +3051,7 @@ mod tests {
         assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, PROOFLESS_EXECUTION_CONSENSUS_VERSION);
         assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION);
         let mut rng = TestRng::default();
-        for message in [ProtocolVoteMessage::from(sample_vote_message(0)), sample_freeze_vote_message(0).into()] {
+        for message in [ProtocolVoteMessage::from(sample_vote_message(0)), sample_freeze_vote_message().into()] {
             let ledger = Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()));
             let consensus = sample_consensus(ledger.clone(), &mut rng).await;
             ledger.set_vote_passes(message, true);
@@ -3298,7 +3298,7 @@ mod tests {
     #[tokio::test]
     async fn a_held_back_passing_vote_is_sent_once_its_root_is_known_while_the_workers_are_full() {
         let mut rng = TestRng::default();
-        for message in [ProtocolVoteMessage::from(sample_vote_message(0)), sample_freeze_vote_message(0).into()] {
+        for message in [ProtocolVoteMessage::from(sample_vote_message(0)), sample_freeze_vote_message().into()] {
             let vote = sample_vote_transaction(&mut rng, message, 0);
             let state_root = vote.builtin().unwrap().body.header.state_root;
             let ledger = Arc::new(
@@ -3431,7 +3431,7 @@ mod tests {
         let message = sample_vote_message(0);
         let expired = ProofSwitchVote { expires: ledger.latest_block_height() + 1, ..message };
         let enable = ProofSwitchVote { action: ProofSwitchVote::ACTION_ENABLE, ..message };
-        let freeze = sample_freeze_vote_message(0);
+        let freeze = sample_freeze_vote_message();
         let expired_freeze = FreezeVote { expires: ledger.latest_block_height() + 1, ..freeze };
         let short_freeze = FreezeVote { duration: FREEZE_DELAY, ..freeze };
         // Each case is a message, signed by every member, with the committed nonce of its control and the switch

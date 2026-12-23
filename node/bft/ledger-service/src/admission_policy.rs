@@ -32,17 +32,17 @@
 
 use snarkvm::{
     ledger::{Transaction, narwhal::Data},
-    prelude::{Identifier, Literal, Network, Plaintext, Result, Value, bail},
+    prelude::{ConsensusVersion, Identifier, Literal, Network, Plaintext, Result, Value, bail},
     synthesizer::process::aleo_protocol_controls::{
         DEPLOYMENT_FREEZE_KEY,
         DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION,
         FreezeWindow,
         NONCE_MAPPING,
+        PROOF_SWITCH_CONSENSUS_VERSION,
         ProofSystem,
         ProtocolVoteMessage,
         apply_freeze_vote,
         control_key,
-        is_proof_switch_enforced,
         protocol_controls_program_id,
     },
 };
@@ -179,7 +179,7 @@ pub struct AdmissionPolicy {
     pub proofs: Option<FreezeWindow>,
     /// The state of the switch of `varuna` for the votes on it, or `None` if no vote passes in the next block:
     /// the proof switch is not enforced in it, or this node could not read the state.
-    pub votes: Option<VoteState>,
+    pub switch_votes: Option<VoteState>,
     /// The state of the deployment freeze for the votes on it that a built-in transaction carries, or `None` if
     /// no such vote passes in the next block: the block is before
     /// `DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION`, or this node could not read the state.
@@ -189,12 +189,12 @@ pub struct AdmissionPolicy {
 impl AdmissionPolicy {
     /// Returns the policy of a deployment freeze with proofs enabled.
     pub const fn deployments_frozen(freeze: FreezeWindow) -> Self {
-        Self { deployments: Some(freeze), proofs: None, votes: None, freeze_votes: None }
+        Self { deployments: Some(freeze), proofs: None, switch_votes: None, freeze_votes: None }
     }
 
     /// Returns the policy of disabled proofs without a deployment freeze.
     pub const fn proofs_disabled(window: FreezeWindow) -> Self {
-        Self { deployments: None, proofs: Some(window), votes: None, freeze_votes: None }
+        Self { deployments: None, proofs: Some(window), switch_votes: None, freeze_votes: None }
     }
 
     /// Returns `false` if a protocol vote with the given message fails in the next block whatever its entries,
@@ -217,9 +217,10 @@ impl AdmissionPolicy {
                 apply_freeze_vote::<N>(message, state.height, state.nonce, window).is_some()
             }),
             ProtocolVoteMessage::ProofSwitch(message) => {
-                // `votes` and `proofs` are the state of `varuna`. A second proof system needs a state of its own.
+                // `switch_votes` and `proofs` are the state of `varuna`. A second proof system needs a state of its
+                // own.
                 let ProofSystem::Varuna = message.system;
-                let Some(state) = self.votes else {
+                let Some(state) = self.switch_votes else {
                     return false;
                 };
                 message.validate().is_ok()
@@ -333,20 +334,19 @@ impl<N: Network> AdmissionPolicyCache<N> {
         let (tip, height) = ledger.latest_hash_and_height();
         self.policy_at(tip, || {
             let next_height = height.saturating_add(1);
-            // Reads the vote state of the control under `key`, if votes on it pass in the next block.
-            let vote_state = |key: u8, is_tallied: bool| -> Result<Option<VoteState>> {
-                match is_tallied {
+            // Reads the vote state of the control under `key`, if the next block is at the consensus version
+            // from which votes on it pass.
+            let vote_state = |key: u8, from: ConsensusVersion| -> Result<Option<VoteState>> {
+                match N::CONSENSUS_VERSION(next_height).is_ok_and(|version| version >= from) {
                     true => Ok(Some(VoteState { height: next_height, nonce: read_nonce(ledger, key)? })),
                     false => Ok(None),
                 }
             };
-            let carries_freeze_votes = N::CONSENSUS_VERSION(next_height)
-                .is_ok_and(|version| version >= DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION);
             Ok(AdmissionPolicy {
                 deployments: ledger.vm().deployment_freeze_policy_at(next_height)?,
                 proofs: ledger.vm().proof_switch_policy_at(ProofSystem::Varuna, next_height)?,
-                votes: vote_state(ProofSystem::Varuna.control_key(), is_proof_switch_enforced::<N>(next_height))?,
-                freeze_votes: vote_state(DEPLOYMENT_FREEZE_KEY, carries_freeze_votes)?,
+                switch_votes: vote_state(ProofSystem::Varuna.control_key(), PROOF_SWITCH_CONSENSUS_VERSION)?,
+                freeze_votes: vote_state(DEPLOYMENT_FREEZE_KEY, DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION)?,
             })
         })
     }
@@ -517,8 +517,8 @@ mod tests {
     #[test]
     fn test_may_pass_vote() {
         let state = VoteState { height: 100, nonce: 3 };
-        let enabled = AdmissionPolicy { votes: Some(state), ..Default::default() };
-        let disabled = AdmissionPolicy { votes: Some(state), ..AdmissionPolicy::proofs_disabled(DISABLED) };
+        let enabled = AdmissionPolicy { switch_votes: Some(state), ..Default::default() };
+        let disabled = AdmissionPolicy { switch_votes: Some(state), ..AdmissionPolicy::proofs_disabled(DISABLED) };
         let disable = ProofSwitchVote {
             network_id: CurrentNetwork::ID,
             system: ProofSystem::Varuna,
@@ -543,7 +543,7 @@ mod tests {
             assert!(!may_pass(enabled, message), "{message:?}");
         }
         assert!(!may_pass(AdmissionPolicy::default(), disable));
-        assert!(!may_pass(AdmissionPolicy { votes: None, ..disabled }, enable));
+        assert!(!may_pass(AdmissionPolicy { switch_votes: None, ..disabled }, enable));
         // The vote state of the deployment freeze does not serve a proof switch vote.
         assert!(!may_pass(AdmissionPolicy { freeze_votes: Some(state), ..Default::default() }, disable));
     }
@@ -599,7 +599,7 @@ mod tests {
         assert!(!may_pass(AdmissionPolicy::default(), freeze));
         assert!(!may_pass(AdmissionPolicy::deployments_frozen(FREEZE), thaw));
         // The vote state of the proof switch does not serve a deployment freeze vote.
-        assert!(!may_pass(AdmissionPolicy { votes: Some(state), ..Default::default() }, freeze));
+        assert!(!may_pass(AdmissionPolicy { switch_votes: Some(state), ..Default::default() }, freeze));
     }
 
     #[test]

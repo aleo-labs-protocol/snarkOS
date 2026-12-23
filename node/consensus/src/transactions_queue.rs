@@ -645,14 +645,14 @@ pub(crate) mod tests {
     }
 
     /// Returns a vote message to freeze deployments, on nonce 0. It agrees with the message that
-    /// [`sample_vote_message`] returns for the index on every member that both messages have.
-    pub(crate) fn sample_freeze_vote_message(index: u32) -> FreezeVote {
+    /// [`sample_vote_message`] returns for index 0 on every member that both messages have.
+    pub(crate) fn sample_freeze_vote_message() -> FreezeVote {
         FreezeVote {
             network_id: CurrentNetwork::ID,
             action: ACTION_FREEZE,
             duration: FREEZE_DELAY + 1,
             nonce: 0,
-            expires: 1_000_000 + index,
+            expires: 1_000_000,
         }
     }
 
@@ -1123,7 +1123,7 @@ pub(crate) mod tests {
             tallied_on,
         };
         let messages: [ProtocolVoteMessage; 3] =
-            [sample_vote_message(0).into(), sample_vote_message(1).into(), sample_freeze_vote_message(0).into()];
+            [sample_vote_message(0).into(), sample_vote_message(1).into(), sample_freeze_vote_message().into()];
         let [first_message, second_message, third_message] = messages;
         let first = sample_vote_transaction(&mut rng, first_message, 0);
         let replay = sample_vote_transaction(&mut rng, first_message, 0);

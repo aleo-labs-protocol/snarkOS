@@ -127,7 +127,7 @@ pub struct MockLedgerService<N: Network> {
     panicking_votes: Mutex<HashSet<ProtocolVoteMessage>>,
     /// The consensus version of the next block. As the VM does, the checks refuse a proof-less execution
     /// before the consensus version of the function that it calls, and a built-in transaction before the
-    /// consensus version of its action. No vote passes before `PROOF_SWITCH_CONSENSUS_VERSION`.
+    /// consensus version of its action. No vote passes before the consensus version of its message.
     consensus_version: Mutex<ConsensusVersion>,
     /// The thread that each call of `check_protocol_vote` ran on, in order.
     vote_tally_threads: Mutex<Vec<ThreadId>>,
@@ -638,11 +638,14 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
     fn admission_policy(&self) -> AdmissionPolicy {
         let version = *self.consensus_version.lock();
         let height = self.latest_block_height() + 1;
-        let votes = (version >= PROOF_SWITCH_CONSENSUS_VERSION)
-            .then(|| VoteState { height, nonce: *self.proof_switch_nonce.lock() });
-        let freeze_votes = (version >= DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION)
-            .then(|| VoteState { height, nonce: *self.deployment_freeze_nonce.lock() });
-        AdmissionPolicy { votes, freeze_votes, ..*self.admission_policy.lock() }
+        let vote_state = |from: ConsensusVersion, nonce: &Mutex<u64>| {
+            (version >= from).then(|| VoteState { height, nonce: *nonce.lock() })
+        };
+        AdmissionPolicy {
+            switch_votes: vote_state(PROOF_SWITCH_CONSENSUS_VERSION, &self.proof_switch_nonce),
+            freeze_votes: vote_state(DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION, &self.deployment_freeze_nonce),
+            ..*self.admission_policy.lock()
+        }
     }
 
     /// Returns `true` if a test set the vote message as passing, from the consensus version of the message.
