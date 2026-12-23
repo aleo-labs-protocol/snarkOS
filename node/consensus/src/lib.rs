@@ -77,7 +77,7 @@ use tokio::{
 /// The capacity of the queue reserved for deployments.
 /// Note: This is an inbound queue capacity, not a Narwhal-enforced capacity.
 const CAPACITY_FOR_DEPLOYMENTS: usize = 1 << 10;
-/// The capacity of the queue reserved for executions and built-in transactions.
+/// The capacity of the queue reserved for executions and proof-less executions.
 /// Note: This is an inbound queue capacity, not a Narwhal-enforced capacity.
 const CAPACITY_FOR_EXECUTIONS: usize = 1 << 10;
 /// The capacity of the queue reserved for solutions.
@@ -820,7 +820,7 @@ impl<N: Network> Consensus<N> {
                 Transaction::Deploy(..) => "deployment",
                 Transaction::Execute(..) => "execution",
                 Transaction::Fee(..) => "fee",
-                Transaction::Builtin(..) => "built-in",
+                Transaction::ProoflessExecution(..) => "proof-less execution",
             };
             trace!("Adding unconfirmed {tx_type_str} transaction '{}' to the memory pool...", fmt_id(transaction_id));
             // Send the unconfirmed transaction to the primary, and run the callback once it is verified.
@@ -864,7 +864,7 @@ impl<N: Network> Consensus<N> {
     }
 
     /// Checks the fee of the given transaction, or the whole transaction if it has no fee transition (a
-    /// built-in, or an execution without a fee), and returns the transaction. The record a private fee
+    /// proof-less execution, or an execution without a fee), and returns the transaction. The record a private fee
     /// consumes must not be spent in the ledger; then the ledger checks the fee (see
     /// [`LedgerService::check_fee`]), at most `MAX_PARALLEL_FEE_CHECKS` at a time. The deployment or
     /// execution proof is left to the BFT worker.
@@ -1405,15 +1405,16 @@ mod tests {
     use snarkvm::{
         ledger::{
             Ledger,
-            block::{BUILTIN_CONSENSUS_VERSION, BuiltinAction, Execution, Fee},
+            block::{Execution, Fee, PROOFLESS_EXECUTION_CONSENSUS_VERSION},
             committee::test_helpers::sample_committee,
             puzzle::PartialSolution,
             store::helpers::memory::ConsensusMemory,
             test_helpers::{
-                sample_builtin_transaction,
-                sample_builtin_transaction_of,
                 sample_execution_transaction_with_fee,
                 sample_genesis_block,
+                sample_proofless_execution_transaction,
+                sample_proofless_execution_transaction_of,
+                sample_transfer_public_call,
             },
         },
         prelude::{MainnetV0, TestRng, Uniform},
@@ -1695,30 +1696,30 @@ mod tests {
         assert!(!is_seen(&consensus, &waiting.id()));
     }
 
-    /// A built-in transaction is admitted on the full check the ledger runs in place of a fee check, and
+    /// A proof-less execution is admitted on the full check the ledger runs in place of a fee check, and
     /// queued with the executions.
     #[tokio::test]
-    async fn a_builtin_is_admitted_and_queued_with_the_executions() {
+    async fn a_proofless_execution_is_admitted_and_queued_with_the_executions() {
         let mut rng = TestRng::default();
-        let builtin = sample_builtin_transaction(&mut rng);
+        let proofless = sample_proofless_execution_transaction(&mut rng);
         let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
 
-        assert!(consensus.admit_unconfirmed_transaction(builtin.clone(), noop()).await.unwrap());
+        assert!(consensus.admit_unconfirmed_transaction(proofless.clone(), noop()).await.unwrap());
         assert_eq!(ledger.num_fee_checks(), 1);
-        assert!(consensus.contains_transaction(&builtin.id()));
-        assert!(is_seen(&consensus, &builtin.id()));
+        assert!(consensus.contains_transaction(&proofless.id()));
+        assert!(is_seen(&consensus, &proofless.id()));
         let queue = consensus.transactions_queue.read();
-        assert!(queue.contains(&builtin.id()));
+        assert!(queue.contains(&proofless.id()));
         assert_eq!((queue.deployments.len(), queue.executions.len()), (0, 1));
     }
 
-    /// A built-in transaction whose check fails is rejected, and stays seen, as an execution with an
+    /// A proof-less execution whose check fails is rejected, and stays seen, as an execution with an
     /// invalid fee does.
     #[tokio::test]
-    async fn an_invalid_builtin_is_rejected_and_stays_seen() {
+    async fn an_invalid_proofless_execution_is_rejected_and_stays_seen() {
         let mut rng = TestRng::default();
-        let invalid = sample_builtin_transaction(&mut rng);
+        let invalid = sample_proofless_execution_transaction(&mut rng);
         let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_invalid_fees([invalid.id()]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
 
@@ -1728,34 +1729,34 @@ mod tests {
         assert!(is_seen(&consensus, &invalid.id()));
     }
 
-    /// From `V25`, a built-in transfer from a peer is admitted, and the send loop passes it to the BFT, which
-    /// relays it once its worker accepts it. Before `V25`, its check fails. The mock ledger refuses built-in
-    /// transactions before `BUILTIN_CONSENSUS_VERSION`, as the VM does.
+    /// From `V25`, a proof-less transfer from a peer is admitted, and the send loop passes it to the BFT,
+    /// which relays it once its worker accepts it. Before `V25`, its check fails. The mock ledger refuses
+    /// proof-less executions before `PROOFLESS_EXECUTION_CONSENSUS_VERSION`, as the VM does.
     #[tokio::test]
-    async fn a_builtin_transfer_is_admitted_from_v25() {
-        assert_eq!(BUILTIN_CONSENSUS_VERSION, ConsensusVersion::V25);
+    async fn a_proofless_transfer_is_admitted_from_v25() {
+        assert_eq!(PROOFLESS_EXECUTION_CONSENSUS_VERSION, ConsensusVersion::V25);
         let mut rng = TestRng::default();
         let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
 
         ledger.set_consensus_version(ConsensusVersion::V24);
-        let refused = sample_builtin_transaction(&mut rng);
+        let refused = sample_proofless_execution_transaction(&mut rng);
         let error = consensus.admit_unconfirmed_transaction(refused.clone(), noop()).await.unwrap_err();
-        assert!(error.to_string().contains("Built-in transactions are inactive at V24"), "{error}");
+        assert!(error.to_string().contains("Proof-less executions are inactive at V24"), "{error}");
         assert!(!consensus.contains_transaction(&refused.id()));
 
         ledger.set_consensus_version(ConsensusVersion::V25);
-        let builtin = sample_builtin_transaction(&mut rng);
-        assert!(consensus.admit_unconfirmed_transaction(builtin.clone(), noop()).await.unwrap());
+        let proofless = sample_proofless_execution_transaction(&mut rng);
+        assert!(consensus.admit_unconfirmed_transaction(proofless.clone(), noop()).await.unwrap());
         let capacity = Primary::<CurrentNetwork>::MAX_TRANSMISSIONS_TOLERANCE;
         let sending = consensus.transactions_queue.write().pop_interval(capacity, 0);
-        assert_eq!(sending.iter().map(|queued| queued.transaction.id()).collect_vec(), vec![builtin.id()]);
+        assert_eq!(sending.iter().map(|queued| queued.transaction.id()).collect_vec(), vec![proofless.id()]);
     }
 
-    /// Before `V25`, the VM refuses a built-in transaction, so the memory pool rejects it. The ledger
+    /// Before `V25`, the VM refuses a proof-less execution, so the memory pool rejects it. The ledger
     /// is at its genesis block, which is before `V25` on every network.
     #[tokio::test]
-    async fn a_builtin_is_refused_before_v25() {
+    async fn a_proofless_execution_is_refused_before_v25() {
         let mut rng = TestRng::default();
         let genesis = sample_genesis_block(&mut rng);
         let ledger = tokio::task::spawn_blocking(move || {
@@ -1767,22 +1768,23 @@ mod tests {
         assert!(
             <CurrentNetwork as Network>::CONSENSUS_VERSION(ledger.latest_height() + 1).unwrap() < ConsensusVersion::V25
         );
-        let action = BuiltinAction::TransferPublic { recipient: Uniform::rand(&mut rng), amount: rng.random() };
-        let builtin = sample_builtin_transaction_of(ledger.latest_hash(), ledger.latest_state_root(), action, &mut rng);
+        let call = sample_transfer_public_call(Uniform::rand(&mut rng), rng.random());
+        let proofless =
+            sample_proofless_execution_transaction_of(ledger.latest_hash(), ledger.latest_state_root(), call, &mut rng);
         let ledger = Arc::new(CoreLedgerService::new(ledger, SimpleStoppable::new()));
         let consensus = sample_consensus_at(ledger, None, &mut rng).await;
 
-        let error = consensus.admit_unconfirmed_transaction(builtin.clone(), noop()).await.unwrap_err();
-        assert!(error.to_string().contains("Built-in transactions are inactive at height 1"), "{error}");
-        assert!(!consensus.contains_transaction(&builtin.id()));
+        let error = consensus.admit_unconfirmed_transaction(proofless.clone(), noop()).await.unwrap_err();
+        assert!(error.to_string().contains("Proof-less executions are inactive at height 1"), "{error}");
+        assert!(!consensus.contains_transaction(&proofless.id()));
     }
 
-    /// A built-in transaction is held back until this node knows its global state root.
+    /// A proof-less execution is held back until this node knows its global state root.
     #[tokio::test]
-    async fn a_builtin_is_held_back_until_its_state_root_is_known() {
+    async fn a_proofless_execution_is_held_back_until_its_state_root_is_known() {
         let mut rng = TestRng::default();
-        let waiting = sample_builtin_transaction(&mut rng);
-        let state_root = waiting.builtin().unwrap().body.state_root;
+        let waiting = sample_proofless_execution_transaction(&mut rng);
+        let state_root = waiting.proofless_execution().unwrap().body.header.state_root;
         let ledger =
             Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -1827,31 +1829,31 @@ mod tests {
         assert_eq!((awaiting.resolved.len(), awaiting.num_entries, awaiting.num_bytes), (0, 0, 0));
     }
 
-    /// Held-back built-ins have no budget of their own: as many as fit are taken at once.
+    /// Held-back proof-less executions have no budget of their own: as many as fit are taken at once.
     #[tokio::test]
-    async fn held_back_builtins_are_taken_up_to_the_capacity() {
-        const NUM_BUILTINS: usize = 300;
+    async fn held_back_proofless_executions_are_taken_up_to_the_capacity() {
+        const NUM_PROOFLESS: usize = 300;
         let mut rng = TestRng::default();
         let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
 
         {
             let mut awaiting = consensus.awaiting_state_root.lock();
-            for _ in 0..NUM_BUILTINS {
-                let builtin = sample_builtin_transaction(&mut rng);
-                let size = builtin.to_bytes_le().unwrap().len();
-                assert!(awaiting.push(Queued { transaction: builtin, on_verified: noop() }, 0, size));
+            for _ in 0..NUM_PROOFLESS {
+                let proofless = sample_proofless_execution_transaction(&mut rng);
+                let size = proofless.to_bytes_le().unwrap().len();
+                assert!(awaiting.push(Queued { transaction: proofless, on_verified: noop() }, 0, size));
             }
         }
         ledger.advance_height();
-        let ready = consensus.take_awaited_transactions(NUM_BUILTINS - 1);
-        assert_eq!(ready.len(), NUM_BUILTINS - 1);
-        assert!(ready.iter().all(|queued| queued.transaction.is_builtin()));
+        let ready = consensus.take_awaited_transactions(NUM_PROOFLESS - 1);
+        assert_eq!(ready.len(), NUM_PROOFLESS - 1);
+        assert!(ready.iter().all(|queued| queued.transaction.is_proofless_execution()));
         {
             let awaiting = consensus.awaiting_state_root.lock();
             assert_eq!((awaiting.entries.len(), awaiting.resolved.len(), awaiting.num_entries), (0, 1, 1));
         }
-        // The next pass takes the remaining built-in without waiting for another block.
+        // The next pass takes the remaining proof-less execution without waiting for another block.
         assert_eq!(consensus.take_awaited_transactions(10).len(), 1);
         let awaiting = consensus.awaiting_state_root.lock();
         assert_eq!((awaiting.resolved.len(), awaiting.num_entries, awaiting.num_bytes), (0, 0, 0));

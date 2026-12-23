@@ -38,10 +38,10 @@ pub(super) const GAUGE_NAMES: [&str; 36] = [
     blocks::TRANSACTIONS,
     blocks::ACCEPTED_DEPLOY,
     blocks::ACCEPTED_EXECUTE,
-    blocks::ACCEPTED_BUILTIN,
+    blocks::ACCEPTED_PROOFLESS,
     blocks::REJECTED_DEPLOY,
     blocks::REJECTED_EXECUTE,
-    blocks::REJECTED_BUILTIN,
+    blocks::REJECTED_PROOFLESS,
     blocks::ABORTED_TRANSACTIONS,
     blocks::ABORTED_SOLUTIONS,
     blocks::PROOF_TARGET,
@@ -118,10 +118,10 @@ pub mod blocks {
     pub const SOLUTIONS: &str = "snarkos_blocks_solutions_total";
     pub const ACCEPTED_DEPLOY: &str = "snarkos_blocks_accepted_deploy";
     pub const ACCEPTED_EXECUTE: &str = "snarkos_blocks_accepted_execute";
-    pub const ACCEPTED_BUILTIN: &str = "snarkos_blocks_accepted_builtin";
+    pub const ACCEPTED_PROOFLESS: &str = "snarkos_blocks_accepted_proofless";
     pub const REJECTED_DEPLOY: &str = "snarkos_blocks_rejected_deploy";
     pub const REJECTED_EXECUTE: &str = "snarkos_blocks_rejected_execute";
-    pub const REJECTED_BUILTIN: &str = "snarkos_blocks_rejected_builtin";
+    pub const REJECTED_PROOFLESS: &str = "snarkos_blocks_rejected_proofless";
     pub const ABORTED_TRANSACTIONS: &str = "snarkos_blocks_aborted_transactions";
     pub const ABORTED_SOLUTIONS: &str = "snarkos_blocks_aborted_solutions";
     pub const PROOF_TARGET: &str = "snarkos_blocks_proof_target";
@@ -161,9 +161,9 @@ pub mod consensus {
     pub const DEPLOYMENTS_PRIORITY_QUEUE_SIZE: &str = "snarkos_consensus_deployments_priority_queue_size";
     /// The number of zero-fee deployment transactions in the fifo queue.
     pub const DEPLOYMENTS_ZERO_FEE_QUEUE_SIZE: &str = "snarkos_consensus_deployments_zero_fee_queue_size";
-    /// The number of execution and built-in transactions in the priority queue.
+    /// The number of executions and proof-less executions in the priority queue.
     pub const EXECUTIONS_PRIORITY_QUEUE_SIZE: &str = "snarkos_consensus_executions_priority_queue_size";
-    /// The number of zero-fee execution and built-in transactions in the fifo queue.
+    /// The number of zero-fee executions and proof-less executions in the fifo queue.
     pub const EXECUTIONS_ZERO_FEE_QUEUE_SIZE: &str = "snarkos_consensus_executions_zero_fee_queue_size";
     pub const VALIDATOR_CERTIFICATE_PARTICIPATION: &str = "snarkos_consensus_validator_certificate_participation";
     pub const VALIDATOR_SIGNATURE_PARTICIPATION: &str = "snarkos_consensus_validator_signature_participation";
@@ -171,7 +171,7 @@ pub mod consensus {
     pub const VALIDATOR_PARTICIPATION_GC_ROUND: &str = "snarkos_consensus_validator_participation_gc_round";
     /// The number of telemetry updates dropped because the worker queue was full.
     pub const VALIDATOR_PARTICIPATION_DROPPED: &str = "snarkos_consensus_validator_participation_dropped_total";
-    /// The transactions offered to the memory pool, labeled by `kind` (`execute`, `deploy`, `builtin` or `fee`)
+    /// The transactions offered to the memory pool, labeled by `kind` (`execute`, `deploy`, `proofless` or `fee`)
     /// and `outcome`: `accepted`, `recently_seen` (returns `Ok` without queuing), `in_ledger`,
     /// `already_queued`, `rejected_pool_full`, `rejected_fee_checks_busy`, `rejected_fee_transaction`,
     /// `rejected_invalid_fee`, or `awaiting_state_root` (held back until the node knows the transaction's

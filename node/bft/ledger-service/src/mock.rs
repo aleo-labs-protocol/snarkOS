@@ -70,8 +70,8 @@ pub struct MockLedgerService<N: Network> {
     num_fee_checks: AtomicUsize,
     /// The deployment freeze the ledger reports for the next block.
     deployment_freeze: Mutex<Option<FreezeWindow>>,
-    /// The consensus version of the next block. As the VM does, the checks refuse a built-in transaction
-    /// before the consensus version of its action.
+    /// The consensus version of the next block. As the VM does, the checks refuse a proof-less execution
+    /// before the consensus version of the function that it calls.
     consensus_version: Mutex<ConsensusVersion>,
     /// Whether the ledger reports the solution cutoff as reached, regardless of its height.
     is_solution_cutoff_reached: bool,
@@ -230,13 +230,13 @@ impl<N: Network> MockLedgerService<N> {
         *self.consensus_version.lock() = version;
     }
 
-    /// Fails for a built-in transaction that the VM refuses at the consensus version of the next block.
-    fn check_builtin_is_active(&self, transaction: &Transaction<N>) -> Result<()> {
+    /// Fails for a proof-less execution that the VM refuses at the consensus version of the next block.
+    fn check_proofless_execution_is_active(&self, transaction: &Transaction<N>) -> Result<()> {
         let version = *self.consensus_version.lock();
-        if let Some(signed) = transaction.builtin()
-            && version < signed.body.action.consensus_version()
+        if let Some(signed) = transaction.proofless_execution()
+            && version < signed.body.call.function()?.consensus_version()
         {
-            bail!("[MockLedgerService] Built-in transactions are inactive at {version:?}");
+            bail!("[MockLedgerService] Proof-less executions are inactive at {version:?}");
         }
         Ok(())
     }
@@ -437,21 +437,21 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         transaction_id: N::TransactionID,
         transaction: Transaction<N>,
     ) -> Result<()> {
-        self.check_builtin_is_active(&transaction)?;
+        self.check_proofless_execution_is_active(&transaction)?;
         trace!("[MockLedgerService] Check transaction basic {:?} - Ok", fmt_id(transaction_id));
         Ok(())
     }
 
-    /// Returns the transaction, unless the mock was configured to fail its fee check, or it is a built-in
-    /// transaction that the consensus version of the next block refuses.
+    /// Returns the transaction, unless the mock was configured to fail its fee check, or it is a proof-less
+    /// execution that the consensus version of the next block refuses.
     async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
         // As the core ledger does, refuse a deployment during a freeze before the check.
         if transaction.is_deploy() {
             crate::check_deployment_not_frozen(self.deployment_freeze_policy())?;
         }
         self.num_fee_checks.fetch_add(1, Ordering::Relaxed);
-        // The ledger checks a built-in transaction in full in place of a fee check.
-        self.check_builtin_is_active(&transaction)?;
+        // The ledger checks a proof-less execution in full in place of a fee check.
+        self.check_proofless_execution_is_active(&transaction)?;
         if self.invalid_fee_transaction_ids.contains(&transaction.id()) {
             bail!("[MockLedgerService] Invalid fee in transaction {}", fmt_id(transaction.id()));
         }
