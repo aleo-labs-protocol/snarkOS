@@ -19,7 +19,7 @@
 mod common;
 use common::{node::*, test_peer::TestPeer};
 
-use snarkos_node::{Client, Prover, Validator};
+use snarkos_node::{Client, Validator};
 use snarkos_node_network::PeerPoolHandling;
 use snarkos_node_tcp::{ConnectError, P2P, protocols::Handshake};
 use snarkvm::prelude::{MainnetV0 as CurrentNetwork, store::helpers::memory::ConsensusMemory};
@@ -59,7 +59,7 @@ macro_rules! impl_connect {
     };
 }
 
-impl_connect!(Client, Prover, Validator);
+impl_connect!(Client, Validator);
 
 // Implement the `Connect` trait for the test peer.
 #[async_trait::async_trait]
@@ -149,22 +149,6 @@ mod client {
         client <- client,
         // client <- validator, // router connections to untrusted peers are not allowed
         client <- prover
-    }
-}
-
-mod prover {
-    // Initiator side (full node connects to synthetic peer).
-    test_handshake! {
-        prover -> client,
-        // prover -> validator, // router connections to untrusted peers are not allowed
-        prover -> prover
-    }
-
-    // Responder side (synthetic peer connects to full node).
-    test_handshake! {
-        prover <- client,
-        // prover <- validator, // router connections to untrusted peers are not allowed
-        prover <- prover
     }
 }
 

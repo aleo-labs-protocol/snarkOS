@@ -299,6 +299,13 @@ impl<N: Network> Worker<N> {
 impl<N: Network> Worker<N> {
     /// Handles the incoming transmission ID from a worker ping event.
     fn process_transmission_id_from_ping(&self, peer_ip: SocketAddr, transmission_id: TransmissionID<N>) {
+        // From the solution cutoff before V25, which retires the prover puzzle, solutions are not fetched.
+        // Note: This only drops the IDs that peers advertise. The solutions of a batch are fetched
+        // through `get_or_fetch_transmission`, which must keep working for as long as a certified
+        // batch may contain them.
+        if matches!(transmission_id, TransmissionID::Solution(..)) && self.ledger.is_solution_cutoff_reached() {
+            return;
+        }
         // Check if the transmission ID exists.
         if self.contains_transmission(transmission_id) {
             return;
@@ -375,8 +382,9 @@ impl<N: Network> Worker<N> {
     /// Inserts a peer-provided transmission into the ready queue.
     ///
     /// If `source` is `TransmissionSource::Ping`, the transmission is dropped when the ready queue is
-    /// already full, or when it is a deployment and deployments are frozen. Callers that must retain
-    /// the transmission (e.g. materializing a peer's batch proposal before signing it) must pass
+    /// already full, when it is a deployment and deployments are frozen, or when it is a solution
+    /// and the solution cutoff is reached. Callers that must retain the transmission (e.g.
+    /// materializing a peer's batch proposal before signing it) must pass
     /// `TransmissionSource::PeerProposal`. See [`Worker::process_transmission_from_ping`] and
     /// [`Worker::process_transmission_from_peer`].
     fn insert_transmission_from_peer(
@@ -416,6 +424,14 @@ impl<N: Network> Worker<N> {
                 self.id,
                 self.format_transmission_id(transmission_id)
             );
+            return;
+        }
+        // On the worker-ping path, drop a solution whose fetch began before the solution cutoff and ended
+        // after it. A peer's batch proposal is not filtered here, as this node signs one until V25.
+        if source == TransmissionSource::Ping
+            && matches!(transmission_id, TransmissionID::Solution(..))
+            && self.ledger.is_solution_cutoff_reached()
+        {
             return;
         }
         // If the transmission is a deserialized execution, capture it so it can be verified
@@ -487,6 +503,11 @@ impl<N: Network> Worker<N> {
         // Check if the solution exists.
         if self.contains_transmission(transmission_id) {
             return Ok(false);
+        }
+        // From the solution cutoff before V25, which retires the prover puzzle, solutions are not
+        // added to the ready queue.
+        if self.ledger.is_solution_cutoff_reached() {
+            bail!("Solution '{}' is past the solution cutoff before {}", fmt_id(solution_id), ConsensusVersion::V25);
         }
         // Check that the solution is well-formed and unique.
         let result = self.ledger.check_solution_basic(solution_id, solution).await;
@@ -782,6 +803,8 @@ mod tests {
         impl<N: Network> LedgerService<N> for Ledger<N> {
             fn latest_round(&self) -> u64;
             fn latest_block_height(&self) -> u32;
+            fn is_puzzle_retired(&self) -> bool;
+            fn is_solution_cutoff_reached(&self) -> bool;
             fn latest_block(&self) -> Block<N>;
             fn latest_restrictions_id(&self) -> Field<N>;
             fn latest_leader(&self) -> Option<(u64, Address<N>)>;
@@ -886,6 +909,148 @@ mod tests {
         assert!(!worker.ready.read().contains(transmission_id));
     }
 
+    /// Returns a worker whose ledger reports the solution cutoff as given, and whose gateway
+    /// accepts every request without answering it.
+    fn worker_at_solution_cutoff(is_solution_cutoff_reached: bool, rng: &mut TestRng) -> Worker<CurrentNetwork> {
+        // Sample a committee.
+        let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+        let committee_clone = committee.clone();
+        // Setup the mock gateway and ledger.
+        let mut gateway = MockGateway::default();
+        gateway.expect_send().returning(|_, _| {
+            let (_tx, rx) = oneshot::channel();
+            Some(rx)
+        });
+        let mut mock_ledger = MockLedger::default();
+        mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
+        mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
+        mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
+        mock_ledger.expect_ensure_transmission_is_well_formed().returning(|_, _| Ok(()));
+        // The worker follows the solution cutoff alone: the ledger does not expect `is_puzzle_retired`.
+        mock_ledger.expect_is_solution_cutoff_reached().returning(move || is_solution_cutoff_reached);
+        let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
+        // Initialize the storage.
+        let storage = Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
+
+        // Create the Worker.
+        Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap()
+    }
+
+    /// Returns a random solution transmission ID.
+    fn sample_solution_transmission_id(rng: &mut TestRng) -> TransmissionID<CurrentNetwork> {
+        TransmissionID::Solution(
+            rng.random::<u64>().into(),
+            rng.random::<<CurrentNetwork as Network>::TransmissionChecksum>(),
+        )
+    }
+
+    /// Returns random bytes in place of a solution.
+    fn sample_solution_data(rng: &mut TestRng) -> Data<Solution<CurrentNetwork>> {
+        Data::Buffer(Bytes::from((0..512).map(|_| rng.random::<u8>()).collect::<Vec<_>>()))
+    }
+
+    /// Returns a random transaction transmission ID.
+    fn sample_transaction_transmission_id(rng: &mut TestRng) -> TransmissionID<CurrentNetwork> {
+        TransmissionID::Transaction(
+            <CurrentNetwork as Network>::TransactionID::default(),
+            rng.random::<<CurrentNetwork as Network>::TransmissionChecksum>(),
+        )
+    }
+
+    /// Waits until the worker has a pending request for the given transmission ID.
+    async fn wait_for_pending_request(
+        worker: &Worker<CurrentNetwork>,
+        transmission_id: TransmissionID<CurrentNetwork>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !worker.pending.contains(transmission_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Before the solution cutoff, a solution ID from a worker ping is fetched.
+    #[cfg_attr(not(shuttle), tokio::test)]
+    async fn test_process_transmission_id_from_ping_fetches_solutions_before_the_solution_cutoff() {
+        let rng = &mut TestRng::default();
+        let worker = worker_at_solution_cutoff(false, rng);
+        let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
+        let solution_id = sample_solution_transmission_id(rng);
+
+        worker.process_transmission_id_from_ping(peer_ip, solution_id);
+        wait_for_pending_request(&worker, solution_id).await;
+    }
+
+    /// From the solution cutoff, a solution ID from a worker ping is not fetched, while a transaction ID still is.
+    #[cfg_attr(not(shuttle), tokio::test)]
+    async fn test_process_transmission_id_from_ping_skips_solutions_from_the_solution_cutoff() {
+        let rng = &mut TestRng::default();
+        let worker = worker_at_solution_cutoff(true, rng);
+        let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
+        let solution_id = sample_solution_transmission_id(rng);
+        let transaction_id = sample_transaction_transmission_id(rng);
+
+        // Process the solution ID first. The transaction ID's fetch shows when both have been handled.
+        worker.process_transmission_id_from_ping(peer_ip, solution_id);
+        worker.process_transmission_id_from_ping(peer_ip, transaction_id);
+        wait_for_pending_request(&worker, transaction_id).await;
+        assert!(!worker.pending.contains(solution_id));
+    }
+
+    /// A solution whose fetch a worker ping began before the solution cutoff is not queued once the
+    /// cutoff is reached. The solution of a peer's batch still is, as a validator signs such a
+    /// batch until V25 and has to hold its transmissions.
+    #[cfg_attr(not(shuttle), tokio::test)]
+    async fn test_process_transmission_from_ping_drops_solutions_from_the_solution_cutoff() {
+        let rng = &mut TestRng::default();
+        let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
+
+        // Before the cutoff, the solution is queued.
+        let worker = worker_at_solution_cutoff(false, rng);
+        let solution_id = sample_solution_transmission_id(rng);
+        worker.process_transmission_from_ping(peer_ip, solution_id, Transmission::Solution(sample_solution_data(rng)));
+        assert!(worker.ready.read().contains(solution_id));
+
+        // From the cutoff, the solution from a worker ping is dropped.
+        let worker = worker_at_solution_cutoff(true, rng);
+        let solution_id = sample_solution_transmission_id(rng);
+        worker.process_transmission_from_ping(peer_ip, solution_id, Transmission::Solution(sample_solution_data(rng)));
+        assert!(!worker.ready.read().contains(solution_id));
+        assert_eq!(worker.num_transmissions(), 0);
+
+        // The solution of a peer's batch is kept.
+        let solution_id = sample_solution_transmission_id(rng);
+        let solution = Transmission::Solution(sample_solution_data(rng));
+        worker.process_transmission_from_peer(peer_ip, solution_id, solution.clone());
+        assert_eq!(worker.get_transmission(solution_id), Some(solution));
+    }
+
+    /// From the solution cutoff, a worker still fetches a solution on request, as it has to for
+    /// the solutions of a certified batch.
+    #[cfg_attr(not(shuttle), tokio::test)]
+    async fn test_get_or_fetch_solution_from_the_solution_cutoff() {
+        let rng = &mut TestRng::default();
+        let worker = worker_at_solution_cutoff(true, rng);
+        let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
+        let solution_id = sample_solution_transmission_id(rng);
+        let solution = Transmission::Solution(sample_solution_data(rng));
+
+        // Request the solution from the peer.
+        let worker_ = worker.clone();
+        let fetch = tokio::spawn(async move { worker_.get_or_fetch_transmission(peer_ip, solution_id).await });
+        wait_for_pending_request(&worker, solution_id).await;
+        // Fake the transmission response.
+        worker.finish_transmission_request(peer_ip, TransmissionResponse {
+            transmission_id: solution_id,
+            transmission: solution.clone(),
+        });
+        // The solution was fetched.
+        assert_eq!(fetch.await.unwrap().unwrap(), (solution_id, solution));
+        assert!(!worker.pending.contains(solution_id));
+    }
+
     #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_process_transmission_from_ping_respects_capacity() {
         let rng = &mut TestRng::default();
@@ -898,6 +1063,7 @@ mod tests {
         mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
         mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
         mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
+        mock_ledger.expect_is_solution_cutoff_reached().returning(|| false);
         let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
         // Initialize the storage.
         let storage = Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
@@ -1029,6 +1195,7 @@ mod tests {
         mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
         mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
         mock_ledger.expect_check_solution_basic().returning(|_, _| Ok(()));
+        mock_ledger.expect_is_solution_cutoff_reached().returning(|| false);
         let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
         // Initialize the storage.
         let storage = Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
@@ -1066,6 +1233,7 @@ mod tests {
         mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
         mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
         mock_ledger.expect_check_solution_basic().returning(|_, _| Err(anyhow!("")));
+        mock_ledger.expect_is_solution_cutoff_reached().returning(|| false);
         let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
         // Initialize the storage.
         let storage = Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
@@ -1079,6 +1247,25 @@ mod tests {
         let worker_ = worker.clone();
         let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
         let _ = worker_.send_transmission_request(peer_ip, transmission_id).await;
+        assert!(worker.pending.contains(transmission_id));
+        let result = worker.process_unconfirmed_solution(solution_id, solution).await;
+        assert!(result.is_err());
+        assert!(!worker.pending.contains(transmission_id));
+        assert!(!worker.ready.read().contains(transmission_id));
+    }
+
+    /// From the solution cutoff, a solution is not added to the ready queue, but it still resolves a pending request.
+    #[cfg_attr(not(shuttle), tokio::test)]
+    async fn test_process_solution_from_the_solution_cutoff() {
+        let rng = &mut TestRng::default();
+        // The ledger does not expect `check_solution_basic`: the solution is refused before it is checked.
+        let worker = worker_at_solution_cutoff(true, rng);
+        let solution = sample_solution_data(rng);
+        let solution_id = rng.random::<u64>().into();
+        let solution_checksum = solution.to_checksum::<CurrentNetwork>().unwrap();
+        let transmission_id = TransmissionID::Solution(solution_id, solution_checksum);
+        let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
+        let _ = worker.send_transmission_request(peer_ip, transmission_id).await;
         assert!(worker.pending.contains(transmission_id));
         let result = worker.process_unconfirmed_solution(solution_id, solution).await;
         assert!(result.is_err());
@@ -1647,6 +1834,40 @@ mod tests {
         #[test]
         fn test_storage_gc_on_initialization() {
             check_async(ITERATIONS, super::test_storage_gc_on_initialization);
+        }
+
+        #[test]
+        fn test_process_transmission_id_from_ping_fetches_solutions_before_the_solution_cutoff() {
+            check_async(
+                ITERATIONS,
+                super::test_process_transmission_id_from_ping_fetches_solutions_before_the_solution_cutoff,
+            );
+        }
+
+        #[test]
+        fn test_process_transmission_id_from_ping_skips_solutions_from_the_solution_cutoff() {
+            check_async(
+                ITERATIONS,
+                super::test_process_transmission_id_from_ping_skips_solutions_from_the_solution_cutoff,
+            );
+        }
+
+        #[test]
+        fn test_process_transmission_from_ping_drops_solutions_from_the_solution_cutoff() {
+            check_async(
+                ITERATIONS,
+                super::test_process_transmission_from_ping_drops_solutions_from_the_solution_cutoff,
+            );
+        }
+
+        #[test]
+        fn test_get_or_fetch_solution_from_the_solution_cutoff() {
+            check_async(ITERATIONS, super::test_get_or_fetch_solution_from_the_solution_cutoff);
+        }
+
+        #[test]
+        fn test_process_solution_from_the_solution_cutoff() {
+            check_async(ITERATIONS, super::test_process_solution_from_the_solution_cutoff);
         }
     }
 }

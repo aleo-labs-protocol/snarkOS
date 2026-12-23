@@ -40,9 +40,6 @@ pub use bootstrap_client::*;
 mod client;
 pub use client::*;
 
-mod prover;
-pub use prover::*;
-
 mod validator;
 pub use validator::*;
 
