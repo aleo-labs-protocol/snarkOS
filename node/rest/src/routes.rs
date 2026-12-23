@@ -415,11 +415,34 @@ pub(crate) struct CheckSolution {
     check_solution: Option<bool>,
 }
 
-/// The query object for `get_state_paths_for_commitments`.
+/// The query object for `get_state_paths_for_commitments` and `get_commitment_paths`.
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Commitments {
     #[serde(deserialize_with = "de_csv")]
     commitments: Vec<String>,
+}
+
+impl Commitments {
+    /// Parses the commitments. Rejects an empty list, a list of more than `max` commitments, and a
+    /// commitment that is not a field element, with `422 Unprocessable Entity`.
+    fn parse<N: Network>(&self, max: usize) -> Result<Vec<Field<N>>, RestError> {
+        let num_commitments = self.commitments.len();
+        if num_commitments == 0 {
+            return Err(RestError::unprocessable_entity(anyhow!("No commitments provided")));
+        }
+        if num_commitments > max {
+            return Err(RestError::unprocessable_entity(anyhow!(
+                "Too many commitments provided (max: {max}, got: {num_commitments})"
+            )));
+        }
+        self.commitments
+            .iter()
+            .map(|s| {
+                s.parse::<Field<N>>()
+                    .map_err(|err| RestError::unprocessable_entity(err.context(format!("Invalid commitment: {s}"))))
+            })
+            .collect()
+    }
 }
 
 /// Resolves a `/history/` route's program and mapping to the upstream snapshot that serves it in
@@ -1342,31 +1365,9 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         State(rest): State<Self>,
         Query(commitments): Query<Commitments>,
     ) -> Result<ErasedJson, RestError> {
-        // Retrieve the number of commitments.
-        let num_commitments = commitments.commitments.len();
-        // Return an error if no commitments are provided.
-        if num_commitments == 0 {
-            return Err(RestError::unprocessable_entity(anyhow!("No commitments provided")));
-        }
-        // Return an error if the number of commitments exceeds the maximum allowed.
-        if num_commitments > N::MAX_INPUTS {
-            return Err(RestError::unprocessable_entity(anyhow!(format!(
-                "Too many commitments provided (max: {}, got: {num_commitments})",
-                N::MAX_INPUTS
-            ))));
-        }
-
         // Parse the commitments and retrieve their state paths in a blocking task.
         let get_json_state_paths = move || -> Result<ErasedJson, RestError> {
-            let commitments = commitments
-                .commitments
-                .iter()
-                .map(|s| {
-                    s.parse::<Field<N>>()
-                        .map_err(|err| RestError::unprocessable_entity(err.context(format!("Invalid commitment: {s}"))))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-
+            let commitments = commitments.parse::<N>(N::MAX_INPUTS)?;
             Ok(ErasedJson::new(rest.ledger.get_state_paths_for_commitments(&commitments)?))
         };
 
@@ -1386,31 +1387,9 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         State(rest): State<Self>,
         Query(commitments): Query<Commitments>,
     ) -> Result<ErasedJson, RestError> {
-        // Retrieve the number of commitments.
-        let num_commitments = commitments.commitments.len();
-        // Return an error if no commitments are provided.
-        if num_commitments == 0 {
-            return Err(RestError::unprocessable_entity(anyhow!("No commitments provided")));
-        }
-        // Return an error if the number of commitments exceeds the maximum allowed.
-        let max_commitments = BlockStore::<N, C::BlockStorage>::MAX_COMMITMENT_PATHS;
-        if num_commitments > max_commitments {
-            return Err(RestError::unprocessable_entity(anyhow!(
-                "Too many commitments provided (max: {max_commitments}, got: {num_commitments})"
-            )));
-        }
-
         // Parse the commitments and retrieve their paths in a blocking task.
         let get_json_commitment_paths = move || -> Result<ErasedJson, RestError> {
-            let commitments = commitments
-                .commitments
-                .iter()
-                .map(|s| {
-                    s.parse::<Field<N>>()
-                        .map_err(|err| RestError::unprocessable_entity(err.context(format!("Invalid commitment: {s}"))))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-
+            let commitments = commitments.parse::<N>(BlockStore::<N, C::BlockStorage>::MAX_COMMITMENT_PATHS)?;
             let block_store = rest.ledger.vm().block_store();
             match block_store.get_commitment_paths(&commitments) {
                 Ok(root_and_paths) => Ok(ErasedJson::new(root_and_paths)),
