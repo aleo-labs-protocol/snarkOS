@@ -118,6 +118,8 @@ pub struct MockLedgerService<N: Network> {
     invalid_fee_transaction_ids: HashSet<N::TransactionID>,
     /// The transactions whose fee check fails, compared in full.
     invalid_fee_transactions: Vec<Transaction<N>>,
+    /// Transactions that pass validation but do not fit alongside pending public fees.
+    unreserved_fee_ids: HashSet<N::TransactionID>,
     /// The block that the ledger returns as its latest one, and prepares as the next one for any subdag.
     block: Option<Block<N>>,
     /// The serial numbers the ledger contains.
@@ -175,6 +177,7 @@ impl<N: Network> MockLedgerService<N> {
             is_shutting_down: Default::default(),
             invalid_fee_transaction_ids: Default::default(),
             invalid_fee_transactions: Default::default(),
+            unreserved_fee_ids: Default::default(),
             block: None,
             spent_serial_numbers: Default::default(),
             unknown_state_roots: Default::default(),
@@ -297,6 +300,11 @@ impl<N: Network> MockLedgerService<N> {
     /// bytes, such as another proof, passes.
     pub fn with_invalid_fee_copies(mut self, transactions: impl IntoIterator<Item = Transaction<N>>) -> Self {
         self.invalid_fee_transactions.extend(transactions);
+        self
+    }
+
+    pub fn with_unreserved_fees(mut self, transaction_ids: impl IntoIterator<Item = N::TransactionID>) -> Self {
+        self.unreserved_fee_ids.extend(transaction_ids);
         self
     }
 
@@ -698,6 +706,19 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
     ) -> Result<u64> {
         let height = N::CONSENSUS_HEIGHT(consensus_version).unwrap();
         Ok(consensus_config_value!(N, TRANSACTION_SPEND_LIMIT, height).unwrap())
+    }
+
+    fn reserve_public_fees(
+        &self,
+        transactions: &[&Transaction<N>],
+        _round: u64,
+        _gc_round: u64,
+        _from_peer: bool,
+    ) -> Result<crate::PublicFeeReservation> {
+        if transactions.iter().any(|tx| self.unreserved_fee_ids.contains(&tx.id())) {
+            bail!(crate::UnreservedPublicFee);
+        }
+        Ok(Default::default())
     }
 
     fn is_stopped(&self) -> bool {
