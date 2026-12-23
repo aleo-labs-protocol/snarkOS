@@ -55,6 +55,14 @@ pub(super) const DEFAULT_TRANSACTION_EXPIRES_IN: u32 = 300;
 /// `--transaction-expires-in` of a vote submission): the transaction can enter the block after the latest
 /// one only if it expires later than that block.
 pub(super) const MIN_TRANSACTION_EXPIRES_IN: u32 = 2;
+
+/// Fails unless a proof-less transaction that expires `expires_in` blocks after the latest block can enter
+/// the next block. `flag` names the option that sets `expires_in`.
+pub(super) fn ensure_transaction_expires_in(expires_in: u32, flag: &str) -> Result<()> {
+    ensure!(expires_in >= MIN_TRANSACTION_EXPIRES_IN, "{flag} must be at least {MIN_TRANSACTION_EXPIRES_IN} blocks");
+    Ok(())
+}
+
 /// The edition of `credits.aleo` that the commands call.
 const CREDITS_EDITION: u16 = 0;
 
@@ -161,10 +169,7 @@ impl ProoflessOptions {
     /// The command refuses a call that the network refuses for this signer whatever the ledger state
     /// is. It does so before it queries the node.
     pub(super) fn send<N: Network>(&self, call: ProoflessCall<N>) -> Result<String> {
-        ensure!(
-            self.expires_in >= MIN_TRANSACTION_EXPIRES_IN,
-            "--expires-in must be at least {MIN_TRANSACTION_EXPIRES_IN} blocks"
-        );
+        ensure_transaction_expires_in(self.expires_in, "--expires-in")?;
         let endpoint = endpoint_uri::<N>(&self.endpoint)?;
         let private_key = self.private_key::<N>()?;
         let operation = format!("{}/{}", call.program_id, call.function_name);

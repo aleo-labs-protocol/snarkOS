@@ -20,10 +20,10 @@ use super::{
         MIN_EXPIRES_IN,
         SubmissionForm,
         TRANSACTION_EXPIRES_IN_HELP,
+        Tally,
         VoteArgs,
         activation,
         endpoint_uri,
-        ensure_transaction_expires_in,
         fetch_committee,
         fetch_height,
         fetch_nonce,
@@ -32,7 +32,7 @@ use super::{
         payload_instructions,
         submit_protocol_vote,
     },
-    transfer_public::ProoflessOptions,
+    transfer_public::{ProoflessOptions, ensure_transaction_expires_in},
 };
 
 use snarkvm::{
@@ -195,9 +195,6 @@ fn describe(vote: &ProofSwitchVote) -> String {
     }
 }
 
-/// The result of checking collected signatures over a proof switch vote against a committee.
-type Tally<N> = super::deployment_freeze::Tally<N, ProofSwitchVote>;
-
 /// Checks each signature over the vote against `committee` (see [`Tally::new`]), for a submission in a
 /// `protocol_vote` built-in transaction.
 fn tally<N: Network>(
@@ -262,7 +259,7 @@ fn payload<N: Network>(endpoint: &str, system: ProofSystem, action: Action, expi
 /// Tallies the signatures, refuses to send them short of the quorum threshold or before the switch
 /// version, and sends them in one `protocol_vote` built-in transaction.
 fn submit<N: Network>(votes: &VoteArgs, options: &ProoflessOptions) -> Result<String> {
-    ensure_transaction_expires_in(options.expires_in)?;
+    ensure_transaction_expires_in(options.expires_in, "--transaction-expires-in")?;
     let endpoint = endpoint_uri::<N>(&options.endpoint)?;
     let height = fetch_height::<N>(&endpoint)?;
     ensure_votes_accepted::<N>(height)?;
@@ -465,7 +462,7 @@ pub(super) mod tests {
     }
 
     /// Builds the submission of a tally with fixed chain inputs.
-    fn sample_submission(
+    pub(crate) fn sample_submission(
         tally: &Tally<CurrentNetwork>,
         payer: &PrivateKey<CurrentNetwork>,
         rng: &mut TestRng,
@@ -655,7 +652,7 @@ pub(super) mod tests {
         let (url, requested) = stub_node(node_routes(700, vote.system, None, Some(vote.nonce), &committee));
         let from_node =
             tally_from_node::<CurrentNetwork>(&endpoint_uri::<CurrentNetwork>(&url).unwrap(), &votes).unwrap();
-        assert_eq!((from_node.vote, from_node.signed_stake()), (vote, result.signed_stake()));
+        assert_eq!((from_node.vote, from_node.signed_stake()), (vote.into(), result.signed_stake()));
         assert_eq!(from_node.report(), result.report());
         assert!(from_node.report().contains("Vote: disable the proof system `varuna`"), "{}", from_node.report());
         let requested: Vec<_> = requested.try_iter().collect();

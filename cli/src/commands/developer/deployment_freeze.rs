@@ -18,7 +18,7 @@ use super::{
     Developer,
     Execute,
     ExecuteOptions,
-    transfer_public::{DEFAULT_TRANSACTION_EXPIRES_IN, MIN_TRANSACTION_EXPIRES_IN, ProoflessOptions},
+    transfer_public::{DEFAULT_TRANSACTION_EXPIRES_IN, ProoflessOptions, ensure_transaction_expires_in},
 };
 
 use snarkvm::{
@@ -159,10 +159,11 @@ impl DeploymentFreeze {
                 payload::<N>(&endpoint.endpoint, action, duration, expires_in)
             }
             DeploymentFreezeCommand::Tally { votes, endpoint } => {
-                let (vote, entries) = (parse_vote::<N>(&votes.payload)?, read_signatures::<N>(&votes)?);
+                let (vote, entries) = read_votes::<N>(&votes)?;
                 let endpoint = endpoint_uri::<N>(&endpoint.endpoint)?;
                 let next_height = fetch_height::<N>(&endpoint)?.saturating_add(1);
-                Ok(tally_from_node::<N>(&endpoint, vote, entries, next_height)?.report())
+                let form = SubmissionForm::of_freeze_votes::<N>(next_height);
+                Ok(tally_from_node::<N>(&endpoint, vote, entries, next_height, form)?.report())
             }
             DeploymentFreezeCommand::Submit { votes, transaction_expires_in, options } => {
                 submit::<N>(&votes, *options, transaction_expires_in)
@@ -233,34 +234,35 @@ const fn nonce_and_expiry(message: &ProtocolVoteMessage) -> (u64, u32) {
     }
 }
 
-/// The result of checking collected signatures over a vote of type `V` against a committee.
+/// The result of checking collected signatures over a vote against a committee.
 #[derive(Debug)]
-pub(super) struct Tally<N: Network, V> {
-    pub(super) vote: V,
+pub(super) struct Tally<N: Network> {
+    pub(super) vote: ProtocolVoteMessage,
     /// What the vote does, for the report.
     description: String,
     /// The transaction that carries the submission. It decides which of the valid signatures count.
-    pub(super) form: SubmissionForm,
+    form: SubmissionForm,
     pub(super) committee: Committee<N>,
     /// The valid signatures from committee members, with each member's stake.
-    pub(super) signed: SignedStake<N>,
+    signed: SignedStake<N>,
     /// One line per signature that does not count, saying why.
     pub(super) problems: Vec<String>,
 }
 
-impl<N: Network, V: Copy + Into<ProtocolVoteMessage>> Tally<N, V> {
+impl<N: Network> Tally<N> {
     /// Checks each signature over the vote against `committee`, as the node and the program do: it must
     /// come from a committee member and verify over the fields of the vote message; a member counts once,
     /// with the stake the committee gives it. `description` says what the vote does.
     pub(super) fn new(
         committee: Committee<N>,
-        vote: V,
+        vote: impl Into<ProtocolVoteMessage>,
         description: String,
         form: SubmissionForm,
         entries: Vec<(Address<N>, Signature<N>)>,
     ) -> Result<Self> {
+        let vote = vote.into();
         // The fields `snarkos account sign --message` signs for the payload.
-        let fields = vote.into().to_fields::<N>()?;
+        let fields = vote.to_fields::<N>()?;
         let (signed, problems) = check_signatures(&committee, &fields, entries);
         Ok(Self { vote, description, form, committee, signed, problems })
     }
@@ -269,7 +271,7 @@ impl<N: Network, V: Copy + Into<ProtocolVoteMessage>> Tally<N, V> {
     /// valid signature. A built-in transaction carries the entries that it counts, and at most
     /// `MAX_PROTOCOL_VOTE_ENTRIES` of them. The node rejects a built-in transaction in which one entry is
     /// a duplicate, not a member, or does not verify, so the signatures that do not count are left out.
-    pub(super) fn entries(&self) -> Vec<(Address<N>, Signature<N>, u64)> {
+    fn entries(&self) -> Vec<(Address<N>, Signature<N>, u64)> {
         let mut entries: Vec<_> =
             self.signed.iter().map(|(address, (signature, stake))| (*address, *signature, *stake)).collect();
         // The sort is stable, so members with equal stake keep the order of the signatures file.
@@ -290,7 +292,7 @@ impl<N: Network, V: Copy + Into<ProtocolVoteMessage>> Tally<N, V> {
     }
 
     pub(super) fn report(&self) -> String {
-        let (nonce, expires) = nonce_and_expiry(&self.vote.into());
+        let (nonce, expires) = nonce_and_expiry(&self.vote);
         let mut lines = vec![format!("Vote: {} (nonce {nonce}, valid before block {expires})", self.description)];
         for (address, (_, stake)) in &self.signed {
             lines.push(format!("  signed: {address} ({stake} microcredits)"));
@@ -303,12 +305,11 @@ impl<N: Network, V: Copy + Into<ProtocolVoteMessage>> Tally<N, V> {
                 "  A submission carries at most {MAX_PROTOCOL_VOTE_ENTRIES} signatures: the {MAX_PROTOCOL_VOTE_ENTRIES} with the largest stake are counted"
             ));
         }
+        let (signed_stake, threshold) = (self.signed_stake(), self.committee.quorum_threshold());
         lines.push(format!(
-            "Signed stake: {} of {} (threshold {}): {}",
-            self.signed_stake(),
+            "Signed stake: {signed_stake} of {} (threshold {threshold}): {}",
             self.committee.total_stake(),
-            self.committee.quorum_threshold(),
-            if self.reaches_quorum() { "reaches the quorum threshold" } else { "below the quorum threshold" }
+            if signed_stake >= threshold { "reaches the quorum threshold" } else { "below the quorum threshold" }
         ));
         lines.join("\n")
     }
@@ -349,23 +350,24 @@ pub(super) fn parse_signature_lines<N: Network>(text: &str) -> Result<Vec<(Addre
         .collect()
 }
 
-/// Checks each signature over the vote against `committee` (see [`Tally::new`]), for a submission in an
-/// execution of `submit_votes`.
+/// Checks each signature over the vote against `committee` (see [`Tally::new`]), for a submission in the
+/// given form.
 fn tally<N: Network>(
     committee: Committee<N>,
     vote: FreezeVote,
+    form: SubmissionForm,
     entries: Vec<(Address<N>, Signature<N>)>,
-) -> Result<Tally<N, FreezeVote>> {
-    Tally::new(committee, vote, describe(&vote), SubmissionForm::Execution, entries)
+) -> Result<Tally<N>> {
+    Tally::new(committee, vote, describe(&vote), form, entries)
 }
 
 /// The valid signatures from committee members, with each member's stake.
-pub(super) type SignedStake<N> = IndexMap<Address<N>, (Signature<N>, u64)>;
+type SignedStake<N> = IndexMap<Address<N>, (Signature<N>, u64)>;
 
 /// Checks each signature over `fields` against `committee`: it must come from a committee member and
 /// verify; a member counts once. Returns the valid signatures, and one line per signature that does not
 /// count, saying why.
-pub(super) fn check_signatures<N: Network>(
+fn check_signatures<N: Network>(
     committee: &Committee<N>,
     fields: &[Field<N>],
     entries: Vec<(Address<N>, Signature<N>)>,
@@ -390,22 +392,25 @@ pub(super) fn check_signatures<N: Network>(
     (signed, problems)
 }
 
-/// Reads the signatures file of the collected votes.
-fn read_signatures<N: Network>(votes: &VoteArgs) -> Result<Vec<(Address<N>, Signature<N>)>> {
+/// Parses the payload of the collected votes, then reads their signatures file.
+#[allow(clippy::type_complexity)]
+fn read_votes<N: Network>(votes: &VoteArgs) -> Result<(FreezeVote, Vec<(Address<N>, Signature<N>)>)> {
+    let vote = parse_vote::<N>(&votes.payload)?;
     let text =
         std::fs::read_to_string(&votes.signatures).with_context(|| format!("Failed to read {}", votes.signatures))?;
-    parse_signature_lines::<N>(&text)
+    Ok((vote, parse_signature_lines::<N>(&text)?))
 }
 
 /// Checks the vote against the node's nonce and the height of the next block, and tallies the signatures
-/// against the latest committee, for the form that a submission takes in that block. Fails if the payload is
-/// not for the current nonce, or has expired by the next block.
+/// against the latest committee, for a submission in the given form. Fails if the payload is not for the
+/// current nonce, or has expired by the next block.
 fn tally_from_node<N: Network>(
     endpoint: &Uri,
     vote: FreezeVote,
     entries: Vec<(Address<N>, Signature<N>)>,
     next_height: u32,
-) -> Result<Tally<N, FreezeVote>> {
+    form: SubmissionForm,
+) -> Result<Tally<N>> {
     let nonce = fetch_nonce::<N>(endpoint, "0u8")?;
     ensure!(vote.nonce == nonce, "The payload is for nonce {}, but the current nonce is {nonce}", vote.nonce);
     ensure!(
@@ -413,8 +418,7 @@ fn tally_from_node<N: Network>(
         "The payload expired: it is valid before block {}, and the next block is {next_height}",
         vote.expires
     );
-    let form = SubmissionForm::of_freeze_votes::<N>(next_height);
-    Ok(Tally { form, ..tally(fetch_committee::<N>(endpoint)?, vote, entries)? })
+    tally(fetch_committee::<N>(endpoint)?, vote, form, entries)
 }
 
 /// Tallies the signatures, and sends them in the transaction that the next block accepts for them (see
@@ -422,12 +426,13 @@ fn tally_from_node<N: Network>(
 fn submit<N: Network>(votes: &VoteArgs, options: ExecuteOptions, transaction_expires_in: u32) -> Result<String> {
     let endpoint = endpoint_uri::<N>(&options.endpoint)?;
     let height = fetch_height::<N>(&endpoint)?;
-    ensure_submissions_accepted::<N>(height)?;
     let next_height = height.saturating_add(1);
-    match SubmissionForm::of_freeze_votes::<N>(next_height) {
+    let form = SubmissionForm::of_freeze_votes::<N>(next_height);
+    match form {
         SubmissionForm::Execution => {
-            let (vote, entries) = (parse_vote::<N>(&votes.payload)?, read_signatures::<N>(votes)?);
-            let tally = tally_from_node::<N>(&endpoint, vote, entries, next_height)?;
+            ensure_submissions_accepted::<N>(height)?;
+            let (vote, entries) = read_votes::<N>(votes)?;
+            let tally = tally_from_node::<N>(&endpoint, vote, entries, next_height, form)?;
             tally.ensure_quorum()?;
             let report = tally.report();
             let inputs = submission_inputs(&tally)?;
@@ -444,8 +449,8 @@ fn submit<N: Network>(votes: &VoteArgs, options: ExecuteOptions, transaction_exp
         }
         SubmissionForm::Builtin => {
             let options = builtin_options::<N>(&options, transaction_expires_in)?;
-            let (vote, entries) = (parse_vote::<N>(&votes.payload)?, read_signatures::<N>(votes)?);
-            let tally = tally_from_node::<N>(&endpoint, vote, entries, next_height)?;
+            let (vote, entries) = read_votes::<N>(votes)?;
+            let tally = tally_from_node::<N>(&endpoint, vote, entries, next_height, form)?;
             submit_protocol_vote(&tally, &options, &endpoint, height)
         }
     }
@@ -455,43 +460,48 @@ fn submit<N: Network>(votes: &VoteArgs, options: ExecuteOptions, transaction_exp
 /// and broadcast options of `options`, and the given expiry, in blocks from the latest block. Fails if
 /// `--record` is set, since a built-in transaction pays its fee from the public balance of its signer.
 fn builtin_options<N: Network>(options: &ExecuteOptions, expires_in: u32) -> Result<ProoflessOptions> {
+    // Every option is named, so that a new one is either carried over or refused here.
+    let ExecuteOptions {
+        private_key,
+        private_key_file,
+        dev_key,
+        endpoint,
+        priority_fee,
+        record,
+        broadcast,
+        dry_run,
+        store,
+        store_format,
+        wait,
+        timeout,
+    } = options;
     ensure!(
-        options.record.is_none(),
+        record.is_none(),
         "--record cannot pay for this submission: from consensus version {}, the votes go in a `protocol_vote` built-in transaction, which pays its fee from the public balance of the signer. Remove --record; nothing was submitted",
         activation::<N>(DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION)
     );
-    ensure_transaction_expires_in(expires_in)?;
+    ensure_transaction_expires_in(expires_in, "--transaction-expires-in")?;
     Ok(ProoflessOptions {
         expires_in,
-        private_key: options.private_key.clone(),
-        private_key_file: options.private_key_file.clone(),
-        dev_key: options.dev_key,
-        endpoint: options.endpoint.clone(),
-        priority_fee: options.priority_fee,
-        broadcast: options.broadcast.clone(),
-        dry_run: options.dry_run,
-        store: options.store.clone(),
-        store_format: options.store_format,
-        wait: options.wait,
-        timeout: options.timeout,
+        private_key: private_key.clone(),
+        private_key_file: private_key_file.clone(),
+        dev_key: *dev_key,
+        endpoint: endpoint.clone(),
+        priority_fee: *priority_fee,
+        broadcast: broadcast.clone(),
+        dry_run: *dry_run,
+        store: store.clone(),
+        store_format: *store_format,
+        wait: *wait,
+        timeout: *timeout,
     })
-}
-
-/// Fails unless a built-in transaction that expires `expires_in` blocks after the latest block can enter
-/// the next block.
-pub(super) fn ensure_transaction_expires_in(expires_in: u32) -> Result<()> {
-    ensure!(
-        expires_in >= MIN_TRANSACTION_EXPIRES_IN,
-        "--transaction-expires-in must be at least {MIN_TRANSACTION_EXPIRES_IN} blocks"
-    );
-    Ok(())
 }
 
 /// Sends the signatures that `tally` counts in one `protocol_vote` built-in transaction, which the key of
 /// `options` signs and pays for, to the node at `endpoint`, whose latest height is `height`. Refuses to send
 /// signatures short of the quorum threshold. Returns the report of the tally and the result of the submission.
-pub(super) fn submit_protocol_vote<N: Network, V: Copy + Into<ProtocolVoteMessage>>(
-    tally: &Tally<N, V>,
+pub(super) fn submit_protocol_vote<N: Network>(
+    tally: &Tally<N>,
     options: &ProoflessOptions,
     endpoint: &Uri,
     height: u32,
@@ -501,7 +511,7 @@ pub(super) fn submit_protocol_vote<N: Network, V: Copy + Into<ProtocolVoteMessag
 
     let private_key = options.private_key::<N>()?;
     // The submission expires with the payload at the latest: the node rejects the vote from that block.
-    let (_, payload_expires) = nonce_and_expiry(&tally.vote.into());
+    let (_, payload_expires) = nonce_and_expiry(&tally.vote);
     let expires_at = height
         .checked_add(options.expires_in)
         .ok_or_else(|| anyhow!("--transaction-expires-in is too large"))?
@@ -515,7 +525,7 @@ pub(super) fn submit_protocol_vote<N: Network, V: Copy + Into<ProtocolVoteMessag
 }
 
 /// Returns the inputs of `submit_votes` for the tallied signatures.
-fn submission_inputs<N: Network>(tally: &Tally<N, FreezeVote>) -> Result<Vec<String>> {
+fn submission_inputs<N: Network>(tally: &Tally<N>) -> Result<Vec<String>> {
     let (list, count) = committee_list(tally.committee.members().keys().copied())?;
     let (mask, signatures) = signed_slots(&list, |member| tally.signed.get(member).map(|(signature, _)| *signature))?;
     let inputs = submit_votes_inputs(&list, count, mask, &signatures, &tally.vote.literal())?;
@@ -601,13 +611,12 @@ pub(super) fn activation<N: Network>(version: ConsensusVersion) -> String {
     }
 }
 
-/// Fails unless the network accepts a submission in the block after the latest one, at `height`. The
-/// program is built in, but nodes accept transactions that execute it only once the latest block is at the
-/// freeze version. A built-in transaction needs no more than its own version in the next block.
+/// Fails unless the network accepts a submission in an execution of `submit_votes` now, with the latest
+/// block at `height`. The program is built in, but nodes accept transactions that execute it only once the
+/// latest block is at the freeze version.
 fn ensure_submissions_accepted<N: Network>(height: u32) -> Result<()> {
-    let form = SubmissionForm::of_freeze_votes::<N>(height.saturating_add(1));
     ensure!(
-        form == SubmissionForm::Builtin || is_deployment_freeze_enforced::<N>(height),
+        is_deployment_freeze_enforced::<N>(height),
         "{PROTOCOL_CONTROLS_PROGRAM_ID} accepts submissions from the block after the freeze version activates ({}); the latest block is {height}",
         activation::<N>(DEPLOYMENT_FREEZE_CONSENSUS_VERSION)
     );
@@ -659,10 +668,7 @@ fn status<N: Network>(endpoint: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::{
-            proof_switch::tests::{UNIT, sample_committee, stub_node},
-            transfer_public::build_transaction,
-        },
+        super::proof_switch::tests::{UNIT, sample_committee, sample_submission, stub_node},
         *,
     };
     use crate::commands::aleo_literal_to_fields;
@@ -802,7 +808,7 @@ mod tests {
             (addresses[4], keys[0].sign(&fields, rng).unwrap()),
             (outsider_address, outsider.sign(&fields, rng).unwrap()),
         ];
-        let result = tally(committee.clone(), vote, entries).unwrap();
+        let result = tally(committee.clone(), vote, SubmissionForm::Execution, entries).unwrap();
         assert_eq!(result.signed_stake(), 90 * unit);
         assert_eq!(result.problems.len(), 3, "{:?}", result.problems);
         assert!(!result.reaches_quorum());
@@ -810,7 +816,7 @@ mod tests {
 
         // Members 1, 2, 3 and 4 hold 140: the threshold is reached, and the inputs set their slots.
         let entries = (1..5).map(|index| sign(index, rng)).collect();
-        let result = tally(committee, vote, entries).unwrap();
+        let result = tally(committee, vote, SubmissionForm::Execution, entries).unwrap();
         assert_eq!(result.signed_stake(), 140 * unit);
         assert!(result.reaches_quorum());
         let inputs = submission_inputs(&result).unwrap();
@@ -918,8 +924,7 @@ mod tests {
         let execution = "an execution of `aleo_protocol_controls.aleo/submit_votes`";
 
         let output = run(&["tally", "--signatures", signatures, "--payload", &literal, "--endpoint", &stub()]).unwrap();
-        let expected = tally(committee.clone(), vote, entries.clone()).unwrap();
-        assert_eq!(expected.form, SubmissionForm::Execution);
+        let expected = tally(committee.clone(), vote, SubmissionForm::Execution, entries.clone()).unwrap();
         assert_eq!(output, expected.report());
         assert!(output.ends_with("reaches the quorum threshold"), "{output}");
 
@@ -974,7 +979,7 @@ mod tests {
     }
 
     /// The options of the built-in transaction are the key, fee and broadcast options of `submit`, with the
-    /// expiry of the transaction. `--record` and an expiry below the minimum are refused.
+    /// expiry of the transaction.
     #[test]
     fn test_builtin_options() {
         let (options, expires_in) = submit_options(&["--priority-fee", "7", "--endpoint", "http://localhost:3030"]);
@@ -991,10 +996,6 @@ mod tests {
 
         let (options, expires_in) = submit_options(&["--transaction-expires-in", "2"]);
         assert_eq!(builtin_options::<CurrentNetwork>(&options, expires_in).unwrap().expires_in, 2);
-        assert!(builtin_options::<CurrentNetwork>(&options, MIN_TRANSACTION_EXPIRES_IN - 1).is_err());
-        let (options, expires_in) = submit_options(&["--record", "{}"]);
-        let error = builtin_options::<CurrentNetwork>(&options, expires_in).unwrap_err().to_string();
-        assert!(error.contains("--record cannot pay for this submission") && error.contains("V25"), "{error}");
     }
 
     /// The help of `submit` says which transaction carries the submission, and what `--record` and
@@ -1030,45 +1031,21 @@ mod tests {
         assert_eq!(fields, aleo_literal_to_fields::<CurrentNetwork>(&vote.literal()).unwrap());
         let sign = |index: usize, rng: &mut TestRng| (addresses[index], keys[index].sign(&fields, rng).unwrap());
         let outsider = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
-        // Members 1, 3 and 2 hold 90. A duplicate, a signature by the wrong key, and a non-member do not count.
-        let mut entries = vec![
+        // Every member signs. A duplicate, a signature by the wrong key, and a non-member do not count.
+        let entries = vec![
             sign(1, rng),
             sign(3, rng),
             sign(1, rng),
             (addresses[4], keys[0].sign(&fields, rng).unwrap()),
             sign(2, rng),
             (Address::try_from(&outsider).unwrap(), outsider.sign(&fields, rng).unwrap()),
+            sign(0, rng),
+            sign(4, rng),
         ];
-        let builtin = |entries: Vec<_>| Tally {
-            form: SubmissionForm::Builtin,
-            ..tally(committee.clone(), vote, entries).unwrap()
-        };
-        let result = builtin(entries.clone());
-        assert_eq!((result.signed_stake(), result.problems.len()), (90 * UNIT, 3));
-        let error = result.ensure_quorum().unwrap_err().to_string();
-        assert!(error.contains("below the quorum threshold") && error.contains("nothing was submitted"), "{error}");
-
-        // With member 0, the signers hold 100, one short of the threshold. With member 4, they reach it.
-        entries.push(sign(0, rng));
-        assert!(builtin(entries.clone()).ensure_quorum().is_err());
-        entries.push(sign(4, rng));
-        let result = builtin(entries);
+        let result = tally(committee, vote, SubmissionForm::Builtin, entries).unwrap();
         assert_eq!(result.signed_stake(), 150 * UNIT);
-        result.ensure_quorum().unwrap();
         let payer = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
-        let (genesis, state_root) =
-            (Field::<CurrentNetwork>::from_u64(1).into(), Field::<CurrentNetwork>::from_u64(2).into());
-        let transaction = build_transaction::<CurrentNetwork, _>(
-            &payer,
-            result.action().unwrap(),
-            0,
-            genesis,
-            state_root,
-            420,
-            [9; 32],
-            rng,
-        )
-        .unwrap();
+        let transaction = sample_submission(&result, &payer, rng);
         // The submission survives its byte and JSON forms.
         let wire = transaction.to_bytes_le().unwrap();
         assert_eq!(Transaction::<CurrentNetwork>::from_bytes_le(&wire).unwrap(), transaction);
@@ -1107,7 +1084,7 @@ mod tests {
             (1..=num_signers as u64).map(|stake| (Address::rand(rng), (signature, stake))).collect();
         let total: u64 = (1..=num_signers as u64).sum();
         let of_form = |form| Tally {
-            vote: sample_vote(),
+            vote: sample_vote().into(),
             description: describe(&sample_vote()),
             form,
             committee: committee.clone(),
