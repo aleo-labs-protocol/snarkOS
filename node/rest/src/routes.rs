@@ -2000,8 +2000,11 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             // Get the current (latest-edition) stack for the program.
             let stack = rest.ledger.vm().process().get_stack(program_id)?;
 
-            // Evaluate the view against the current finalize store.
-            let outputs = stack.evaluate_view(state, rest.ledger.vm().finalize_store(), &view_name, inputs)?;
+            // Evaluate the view against the current finalize store. The view runs on its own, so the total
+            // declared size of the values it stores in registers starts at zero.
+            let stored_bits = Default::default();
+            let outputs =
+                stack.evaluate_view(state, rest.ledger.vm().finalize_store(), &view_name, inputs, &stored_bits)?;
 
             Ok::<_, anyhow::Error>((outputs, height))
         })
