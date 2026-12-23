@@ -627,7 +627,7 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                     // For each execution, spawn a task to verify it.
                     tokio::task::spawn_blocking(move || {
                         // Drop an execution queued before a proof disable passed: it is neither verified nor
-                        // propagated. A built-in in this queue is verified and propagated.
+                        // propagated. A transaction without a proof in this queue is verified and propagated.
                         if let Err(error) =
                             AdmissionClass::of(&transaction).check(|| _node.admission_policy.policy(&_node.ledger))
                         {

@@ -72,7 +72,7 @@ impl<N: Network> SeenTransactions<N> {
     /// Disabled proofs drop the queued deployments and executions, as a freeze drops the deployments,
     /// and this lets their owners send the same transactions again after proofs are enabled. A vote
     /// writes a window that starts in the block after it, so each disable has a window of its own.
-    /// Built-in transactions stay seen.
+    /// Transactions without a proof stay seen.
     pub fn forget_proof_carrying(&mut self, window: FreezeWindow) {
         if self.forgotten_for_proofs == Some(window) {
             return;
@@ -97,9 +97,9 @@ mod tests {
     use crate::transactions_queue::{QueueInsertion, TransactionsQueue};
     use snarkvm::{
         ledger::test_helpers::{
-            sample_builtin_transaction,
             sample_deployment_transaction,
             sample_execution_transaction_with_fee,
+            sample_proofless_execution_transaction,
         },
         prelude::{MainnetV0, TestRng, U64, Zero},
     };
@@ -150,24 +150,24 @@ mod tests {
     }
 
     /// A deployment and an execution seen before proofs are disabled, and dropped then, are not
-    /// recently seen when resent after an enable. A built-in stays seen throughout.
+    /// recently seen when resent after an enable. A proof-less execution stays seen throughout.
     #[test]
     fn test_resend_after_proofs_are_disabled() {
         let rng = &mut TestRng::default();
         let deployment = sample_deployment_transaction(2, 0, false, true, rng);
         let execution = sample_execution_transaction_with_fee(false, rng, 0);
-        let builtin = sample_builtin_transaction(rng);
+        let proofless = sample_proofless_execution_transaction(rng);
         let mut seen = SeenTransactions::<CurrentNetwork>::new(NonZeroUsize::new(16).unwrap());
         let insert_all = |seen: &mut SeenTransactions<CurrentNetwork>| {
             (
                 seen.insert(deployment.id(), AdmissionClass::Deployment),
                 seen.insert(execution.id(), AdmissionClass::Proof),
-                seen.insert(builtin.id(), AdmissionClass::Proofless),
+                seen.insert(proofless.id(), AdmissionClass::Proofless),
             )
         };
         assert_eq!(insert_all(&mut seen), (false, false, false));
 
-        // A disable passes: the proof-carrying transactions are forgotten, the built-in is not.
+        // A disable passes: the proof-carrying transactions are forgotten, the proof-less execution is not.
         let window = FreezeWindow { start: 20, end: u32::MAX };
         seen.forget_proof_carrying(window);
         assert_eq!(insert_all(&mut seen), (false, false, true));

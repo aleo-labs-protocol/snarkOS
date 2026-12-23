@@ -13,18 +13,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The commands that send a staking built-in transaction. A built-in transaction carries one account
+//! The commands that send a staking proof-less execution. A proof-less execution carries one account
 //! signature and no proof. For each of these, the network runs the finalize of the `credits.aleo`
 //! function of the same name, with the signer in the place of the caller.
 
-use super::transfer_public::{BuiltinOptions, parse_address};
+use super::transfer_public::{ProoflessOptions, credits_call, parse_address};
 
-use snarkvm::{console::network::Network, ledger::block::BuiltinAction};
+use snarkvm::{
+    console::network::Network,
+    ledger::block::{ProoflessCall, ProoflessFunction},
+    prelude::{Boolean, Literal, U8, U64},
+};
 
 use anyhow::Result;
 use clap::Parser;
 
-/// Bonds public credits of the signer to the signer as a validator, with a built-in transaction: one
+/// Bonds public credits of the signer to the signer as a validator, with a proof-less execution: one
 /// account signature, no proof. The network runs the finalize of `credits.aleo/bond_validator`.
 #[derive(Debug, Parser)]
 pub struct BondValidator {
@@ -38,23 +42,28 @@ pub struct BondValidator {
     #[clap(long)]
     commission: u8,
     #[clap(flatten)]
-    options: BuiltinOptions,
+    options: ProoflessOptions,
 }
 
 impl BondValidator {
-    /// Returns the built-in action of the command.
-    fn action<N: Network>(&self) -> Result<BuiltinAction<N>> {
+    /// Returns the call of the command.
+    fn call<N: Network>(&self) -> Result<ProoflessCall<N>> {
         let withdrawal = parse_address::<N>(&self.withdrawal, "withdrawal")?;
-        Ok(BuiltinAction::BondValidator { withdrawal, amount: self.amount, commission: self.commission })
+        let inputs = vec![
+            Literal::Address(withdrawal),
+            Literal::U64(U64::new(self.amount)),
+            Literal::U8(U8::new(self.commission)),
+        ];
+        credits_call(ProoflessFunction::BondValidator, inputs)
     }
 
-    /// Builds, and broadcasts or prints, a built-in `bond_validator` transaction.
+    /// Builds, and broadcasts or prints, a proof-less execution of `bond_validator`.
     pub fn parse<N: Network>(self) -> Result<String> {
-        self.options.send(self.action::<N>()?)
+        self.options.send(self.call::<N>()?)
     }
 }
 
-/// Bonds public credits of the signer to a validator, with a built-in transaction: one account signature,
+/// Bonds public credits of the signer to a validator, with a proof-less execution: one account signature,
 /// no proof. The network runs the finalize of `credits.aleo/bond_public`.
 #[derive(Debug, Parser)]
 pub struct BondPublic {
@@ -68,24 +77,26 @@ pub struct BondPublic {
     #[clap(long)]
     amount: u64,
     #[clap(flatten)]
-    options: BuiltinOptions,
+    options: ProoflessOptions,
 }
 
 impl BondPublic {
-    /// Returns the built-in action of the command.
-    fn action<N: Network>(&self) -> Result<BuiltinAction<N>> {
+    /// Returns the call of the command.
+    fn call<N: Network>(&self) -> Result<ProoflessCall<N>> {
         let validator = parse_address::<N>(&self.validator, "validator")?;
         let withdrawal = parse_address::<N>(&self.withdrawal, "withdrawal")?;
-        Ok(BuiltinAction::BondPublic { validator, withdrawal, amount: self.amount })
+        let inputs =
+            vec![Literal::Address(validator), Literal::Address(withdrawal), Literal::U64(U64::new(self.amount))];
+        credits_call(ProoflessFunction::BondPublic, inputs)
     }
 
-    /// Builds, and broadcasts or prints, a built-in `bond_public` transaction.
+    /// Builds, and broadcasts or prints, a proof-less execution of `bond_public`.
     pub fn parse<N: Network>(self) -> Result<String> {
-        self.options.send(self.action::<N>()?)
+        self.options.send(self.call::<N>()?)
     }
 }
 
-/// Unbonds credits of a staker, with a built-in transaction: one account signature, no proof. The signer
+/// Unbonds credits of a staker, with a proof-less execution: one account signature, no proof. The signer
 /// is the withdrawal address of the staker, or of the validator of the staker. The network runs the
 /// finalize of `credits.aleo/unbond_public`.
 #[derive(Debug, Parser)]
@@ -97,24 +108,27 @@ pub struct UnbondPublic {
     #[clap(long)]
     amount: u64,
     #[clap(flatten)]
-    options: BuiltinOptions,
+    options: ProoflessOptions,
 }
 
 impl UnbondPublic {
-    /// Returns the built-in action of the command.
-    fn action<N: Network>(&self) -> Result<BuiltinAction<N>> {
+    /// Returns the call of the command.
+    fn call<N: Network>(&self) -> Result<ProoflessCall<N>> {
         let staker = parse_address::<N>(&self.staker, "staker")?;
-        Ok(BuiltinAction::UnbondPublic { staker, amount: self.amount })
+        credits_call(ProoflessFunction::UnbondPublic, vec![
+            Literal::Address(staker),
+            Literal::U64(U64::new(self.amount)),
+        ])
     }
 
-    /// Builds, and broadcasts or prints, a built-in `unbond_public` transaction.
+    /// Builds, and broadcasts or prints, a proof-less execution of `unbond_public`.
     pub fn parse<N: Network>(self) -> Result<String> {
-        self.options.send(self.action::<N>()?)
+        self.options.send(self.call::<N>()?)
     }
 }
 
-/// Moves the unbonded credits of a staker to the withdrawal address of the staker, with a built-in
-/// transaction: one account signature, no proof. The signer pays the fee, and can be any account. The
+/// Moves the unbonded credits of a staker to the withdrawal address of the staker, with a proof-less
+/// execution: one account signature, no proof. The signer pays the fee, and can be any account. The
 /// network runs the finalize of `credits.aleo/claim_unbond_public`.
 #[derive(Debug, Parser)]
 pub struct ClaimUnbondPublic {
@@ -122,22 +136,23 @@ pub struct ClaimUnbondPublic {
     #[clap(long)]
     staker: String,
     #[clap(flatten)]
-    options: BuiltinOptions,
+    options: ProoflessOptions,
 }
 
 impl ClaimUnbondPublic {
-    /// Returns the built-in action of the command.
-    fn action<N: Network>(&self) -> Result<BuiltinAction<N>> {
-        Ok(BuiltinAction::ClaimUnbondPublic { staker: parse_address::<N>(&self.staker, "staker")? })
+    /// Returns the call of the command.
+    fn call<N: Network>(&self) -> Result<ProoflessCall<N>> {
+        let staker = parse_address::<N>(&self.staker, "staker")?;
+        credits_call(ProoflessFunction::ClaimUnbondPublic, vec![Literal::Address(staker)])
     }
 
-    /// Builds, and broadcasts or prints, a built-in `claim_unbond_public` transaction.
+    /// Builds, and broadcasts or prints, a proof-less execution of `claim_unbond_public`.
     pub fn parse<N: Network>(self) -> Result<String> {
-        self.options.send(self.action::<N>()?)
+        self.options.send(self.call::<N>()?)
     }
 }
 
-/// Opens the signer, a validator, to new stakers, or closes it, with a built-in transaction: one account
+/// Opens the signer, a validator, to new stakers, or closes it, with a proof-less execution: one account
 /// signature, no proof. The network runs the finalize of `credits.aleo/set_validator_state`.
 #[derive(Debug, Parser)]
 #[command(group(clap::ArgGroup::new("state").required(true).multiple(false)))]
@@ -149,19 +164,20 @@ pub struct SetValidatorState {
     #[clap(long, group = "state")]
     closed: bool,
     #[clap(flatten)]
-    options: BuiltinOptions,
+    options: ProoflessOptions,
 }
 
 impl SetValidatorState {
-    /// Returns the built-in action of the command.
-    fn action<N: Network>(&self) -> BuiltinAction<N> {
+    /// Returns the call of the command.
+    fn call<N: Network>(&self) -> Result<ProoflessCall<N>> {
         // The `state` group holds exactly one of `--open` and `--closed`.
-        BuiltinAction::SetValidatorState { is_open: self.open && !self.closed }
+        let is_open = self.open && !self.closed;
+        credits_call(ProoflessFunction::SetValidatorState, vec![Literal::Boolean(Boolean::new(is_open))])
     }
 
-    /// Builds, and broadcasts or prints, a built-in `set_validator_state` transaction.
+    /// Builds, and broadcasts or prints, a proof-less execution of `set_validator_state`.
     pub fn parse<N: Network>(self) -> Result<String> {
-        self.options.send(self.action::<N>())
+        self.options.send(self.call::<N>()?)
     }
 }
 
@@ -170,7 +186,7 @@ mod tests {
     use super::{
         super::{
             Developer,
-            transfer_public::{build_transaction, debit_of, ensure_action_is_valid, ensure_balance_covers},
+            transfer_public::{build_transaction, debit_of, ensure_balance_covers, ensure_call_is_valid},
         },
         *,
     };
@@ -192,28 +208,28 @@ mod tests {
         CLI::try_parse_from([&["snarkos", "developer"], args, &["--private-key-file", "key", "--dry-run"]].concat())
     }
 
-    /// Returns the built-in action of a parsed staking command.
-    fn action_of(cli: CLI) -> BuiltinAction<CurrentNetwork> {
+    /// Returns the call of a parsed staking command.
+    fn call_of(cli: CLI) -> ProoflessCall<CurrentNetwork> {
         let Command::Developer(developer) = cli.command else { panic!("expected a developer command") };
         match developer.command {
-            DeveloperCommand::BondValidator(command) => command.action().unwrap(),
-            DeveloperCommand::BondPublic(command) => command.action().unwrap(),
-            DeveloperCommand::UnbondPublic(command) => command.action().unwrap(),
-            DeveloperCommand::ClaimUnbondPublic(command) => command.action().unwrap(),
-            DeveloperCommand::SetValidatorState(command) => command.action(),
+            DeveloperCommand::BondValidator(command) => command.call().unwrap(),
+            DeveloperCommand::BondPublic(command) => command.call().unwrap(),
+            DeveloperCommand::UnbondPublic(command) => command.call().unwrap(),
+            DeveloperCommand::ClaimUnbondPublic(command) => command.call().unwrap(),
+            DeveloperCommand::SetValidatorState(command) => command.call().unwrap(),
             _ => panic!("expected a staking command"),
         }
     }
 
-    /// Builds and signs the transaction of an action, with fixed chain inputs.
+    /// Builds and signs the transaction of a call, with fixed chain inputs.
     fn build(
         key: &PrivateKey<CurrentNetwork>,
-        action: BuiltinAction<CurrentNetwork>,
+        call: ProoflessCall<CurrentNetwork>,
         rng: &mut TestRng,
     ) -> Result<Transaction<CurrentNetwork>> {
         let genesis = Field::<CurrentNetwork>::from_u64(1).into();
         let state_root = Field::<CurrentNetwork>::from_u64(2).into();
-        build_transaction::<CurrentNetwork, _>(key, action, PRIORITY_FEE, genesis, state_root, 420, [9; 32], rng)
+        build_transaction::<CurrentNetwork, _>(key, call, PRIORITY_FEE, genesis, state_root, 420, [9; 32], rng)
     }
 
     /// Samples the key of a signer, and two other addresses.
@@ -224,20 +240,27 @@ mod tests {
         (key, Address::try_from(&key).unwrap(), Uniform::rand(rng), Uniform::rand(rng))
     }
 
-    /// Returns one valid command line for each staking command, with the action that it gives, the size
+    /// Returns one valid command line for each staking command, with the call that it gives, the size
     /// of its transaction in bytes, and the number of finalize operations of an accepted transaction.
     #[allow(clippy::type_complexity)]
     fn sample_commands(
         first: Address<CurrentNetwork>,
         second: Address<CurrentNetwork>,
-    ) -> Vec<(Vec<String>, BuiltinAction<CurrentNetwork>, usize, usize)> {
+    ) -> Vec<(Vec<String>, ProoflessCall<CurrentNetwork>, usize, usize)> {
+        let call = |function, inputs| credits_call::<CurrentNetwork>(function, inputs).unwrap();
+        let (address, amount) = (Literal::Address, |amount| Literal::U64(U64::new(amount)));
+        let is_open = |is_open| vec![Literal::Boolean(Boolean::new(is_open))];
         let args = |args: &[&str]| args.iter().map(ToString::to_string).collect::<Vec<_>>();
         let (first_string, second_string) = (first.to_string(), second.to_string());
         vec![
             (
                 args(&["bond-validator", "--withdrawal", &first_string, "--amount", "1000000", "--commission", "100"]),
-                BuiltinAction::BondValidator { withdrawal: first, amount: 1_000_000, commission: 100 },
-                390,
+                call(ProoflessFunction::BondValidator, vec![
+                    address(first),
+                    amount(1_000_000),
+                    Literal::U8(U8::new(100)),
+                ]),
+                428,
                 5,
             ),
             (
@@ -250,36 +273,46 @@ mod tests {
                     "--amount",
                     "5000000",
                 ]),
-                BuiltinAction::BondPublic { validator: first, withdrawal: second, amount: 5_000_000 },
-                422,
+                call(ProoflessFunction::BondPublic, vec![address(first), address(second), amount(5_000_000)]),
+                456,
                 4,
             ),
             (
                 args(&["unbond-public", "--staker", &first_string, "--amount", "3"]),
-                BuiltinAction::UnbondPublic { staker: first, amount: 3 },
-                389,
+                call(ProoflessFunction::UnbondPublic, vec![address(first), amount(3)]),
+                423,
                 4,
             ),
             (
                 args(&["claim-unbond-public", "--staker", &second_string]),
-                BuiltinAction::ClaimUnbondPublic { staker: second },
-                381,
+                call(ProoflessFunction::ClaimUnbondPublic, vec![address(second)]),
+                418,
                 3,
             ),
-            (args(&["set-validator-state", "--open"]), BuiltinAction::SetValidatorState { is_open: true }, 349, 2),
-            (args(&["set-validator-state", "--closed"]), BuiltinAction::SetValidatorState { is_open: false }, 349, 2),
+            (
+                args(&["set-validator-state", "--open"]),
+                call(ProoflessFunction::SetValidatorState, is_open(true)),
+                387,
+                2,
+            ),
+            (
+                args(&["set-validator-state", "--closed"]),
+                call(ProoflessFunction::SetValidatorState, is_open(false)),
+                387,
+                2,
+            ),
         ]
     }
 
-    /// Each command gives the action of its name with the arguments given. The transaction of that action
-    /// verifies, has the size and the minimum base fee that snarkVM gives the action, and survives its
-    /// byte and JSON forms.
+    /// Each command gives the call of the function of its name with the arguments given. The transaction of
+    /// that call verifies, has the size and the minimum base fee that snarkVM gives the call, and survives
+    /// its byte and JSON forms.
     #[test]
-    fn test_each_command_builds_a_transaction_of_its_action() {
+    fn test_each_command_builds_a_transaction_of_its_call() {
         let rng = &mut TestRng::default();
         let (key, signer, first, second) = sample_accounts(rng);
         let commands = sample_commands(first, second);
-        let names: Vec<_> = commands.iter().map(|(_, action, ..)| action.function_name()).collect();
+        let names: Vec<_> = commands.iter().map(|(_, call, ..)| call.function_name.to_string()).collect();
         assert_eq!(names, [
             "bond_validator",
             "bond_public",
@@ -289,26 +322,26 @@ mod tests {
             "set_validator_state"
         ]);
         // The minimum base fee of each command: 1,000, the size, and the compute charge of the function.
-        let fees = [6_092, 5_524, 10_786, 3_116, 2_063, 2_063];
+        let fees = [6_130, 5_558, 10_820, 3_153, 2_101, 2_101];
         assert_eq!(commands.len(), fees.len());
         for ((args, expected, size, _), fee) in commands.into_iter().zip(fees) {
             let args: Vec<_> = args.iter().map(String::as_str).collect();
-            let action = action_of(parse(&args).unwrap());
-            assert_eq!(action, expected, "{args:?}");
+            let call = call_of(parse(&args).unwrap());
+            assert_eq!(call, expected, "{args:?}");
             // The command name is the function name.
-            assert_eq!(args[0].replace('-', "_"), action.function_name());
-            ensure_action_is_valid(&action, &signer).unwrap();
+            assert_eq!(args[0].replace('-', "_"), call.function_name.to_string());
+            ensure_call_is_valid(&call, &signer).unwrap();
 
-            let transaction = build(&key, action, rng).unwrap();
-            let signed = transaction.builtin().unwrap();
+            let transaction = build(&key, call, rng).unwrap();
+            let signed = transaction.proofless_execution().unwrap();
             signed.verify().unwrap();
-            assert_eq!((&signed.body.signer, &signed.body.action), (&signer, &expected), "{args:?}");
-            assert_eq!(signed.body.base_fee, signed.body.minimum_base_fee().unwrap());
-            assert_eq!(signed.body.base_fee, fee, "{args:?}");
-            assert_eq!(fee, 1_000 + size as u64 + expected.compute_charge(), "{args:?}");
-            assert_eq!(*transaction.fee_amount().unwrap(), signed.body.base_fee + PRIORITY_FEE);
+            assert_eq!((&signed.body.header.signer, &signed.body.call), (&signer, &expected), "{args:?}");
+            assert_eq!(signed.body.header.base_fee, signed.body.minimum_base_fee().unwrap());
+            assert_eq!(signed.body.header.base_fee, fee, "{args:?}");
+            assert_eq!(fee, 1_000 + size as u64 + expected.function().unwrap().compute_charge(), "{args:?}");
+            assert_eq!(*transaction.fee_amount().unwrap(), signed.body.header.base_fee + PRIORITY_FEE);
             let wire = transaction.to_bytes_le().unwrap();
-            assert_eq!((&wire[..2], wire.len()), (&[1u8, 3][..], size), "{args:?}");
+            assert_eq!((&wire[..2], wire.len()), (&[1u8, 4][..], size), "{args:?}");
             assert_eq!(Transaction::<CurrentNetwork>::from_bytes_le(&wire).unwrap(), transaction);
             assert_eq!(
                 serde_json::from_str::<Transaction<CurrentNetwork>>(&transaction.to_string()).unwrap(),
@@ -318,14 +351,14 @@ mod tests {
             let mut tampered = wire.clone();
             *tampered.last_mut().unwrap() ^= 1;
             if let Ok(transaction) = Transaction::<CurrentNetwork>::from_bytes_le(&tampered) {
-                assert!(transaction.builtin().unwrap().verify().is_err());
+                assert!(transaction.proofless_execution().unwrap().verify().is_err());
             }
         }
     }
 
-    /// A command refuses an action that the network refuses for the signer whatever the ledger state is,
-    /// and it queries no node first: nothing listens at the endpoint. An action without such a check goes
-    /// on to the node, and the command fails there.
+    /// A command refuses a call that the network refuses for the signer whatever the ledger state is: one
+    /// whose inputs the body of the function refuses. It queries no node first: nothing listens at the
+    /// endpoint. A call that the body accepts goes on to the node, and the command fails there.
     #[test]
     fn test_stateless_violations_are_refused_before_the_node_is_queried() {
         let rng = &mut TestRng::default();
@@ -341,45 +374,44 @@ mod tests {
         let violations: [(&[&str], &str); 5] = [
             (
                 &["bond-validator", "--withdrawal", &signer_string, "--amount", "1000000", "--commission", "5"],
-                "The withdrawal address of a validator must not be the validator",
+                "Instruction (assert.neq self.signer r0;) at index 0 failed",
             ),
             (
                 &["bond-validator", "--withdrawal", &first_string, "--amount", "999999", "--commission", "5"],
-                "The bond amount is below 1000000 microcredits",
+                "Instruction (assert.eq r3 true;) at index 2 failed",
             ),
             (
                 &["bond-validator", "--withdrawal", &first_string, "--amount", "1000000", "--commission", "101"],
-                "The commission exceeds 100 percent",
+                "Instruction (assert.neq r4 true;) at index 4 failed",
             ),
             (
                 &["bond-public", "--validator", &first_string, "--withdrawal", &second_string, "--amount", "999999"],
-                "The bond amount is below 1000000 microcredits",
+                "Instruction (assert.eq r3 true;) at index 1 failed",
             ),
             (
                 &["bond-public", "--validator", &signer_string, "--withdrawal", &second_string, "--amount", "1000000"],
-                "A validator must bond to itself with 'bond_validator'",
+                "Instruction (assert.neq self.caller r0;) at index 2 failed",
             ),
         ];
         for (args, reason) in violations {
             let error = run(args);
             let function = args[0].replace('-', "_");
             assert!(
-                error.contains(&format!(
-                    "The network refuses this '{function}' transaction from {signer}: {reason}. Nothing was sent"
-                )),
+                error.contains(&format!("The network refuses this '{function}' transaction from {signer}: ")),
                 "{args:?}: {error}"
             );
-            // The signing code refuses the same action, so no transaction exists to send.
-            assert!(build(&key, action_of(parse(args).unwrap()), rng).unwrap_err().to_string().contains(reason));
+            assert!(error.contains(reason) && error.contains(". Nothing was sent"), "{args:?}: {error}");
+            // The signing code does not evaluate the body: it signs the same call.
+            build(&key, call_of(parse(args).unwrap()), rng).unwrap();
         }
 
-        // A valid action goes on to the node. So does each action that has no such check.
-        for (args, action, ..) in sample_commands(first, second) {
+        // A call that the body accepts goes on to the node.
+        for (args, call, ..) in sample_commands(first, second) {
             let args: Vec<_> = args.iter().map(String::as_str).collect();
             let error = run(&args);
             assert!(!error.contains("The network refuses"), "{args:?}: {error}");
             assert!(error.contains("http://127.0.0.1:1/v2/mainnet/block/height/latest"), "{args:?}: {error}");
-            ensure_action_is_valid(&action, &signer).unwrap();
+            ensure_call_is_valid(&call, &signer).unwrap();
         }
         // An address that does not parse is refused by name.
         let error = run(&["claim-unbond-public", "--staker", "aleo1staker"]);
@@ -433,7 +465,7 @@ mod tests {
         assert!(command.options.wait);
     }
 
-    /// The help of each command says that it sends a built-in transaction with one signature and no proof,
+    /// The help of each command says that it sends a proof-less execution with one signature and no proof,
     /// and names the `credits.aleo` function whose finalize the network runs.
     #[test]
     fn test_help_names_the_function() {
@@ -444,20 +476,21 @@ mod tests {
             let help = developer.find_subcommand_mut(name).unwrap().render_long_help().to_string();
             // The help is wrapped, so compare with single spaces.
             let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert!(help.contains("with a built-in transaction: one signature, no proof"), "{help}");
+            assert!(help.contains("with a proof-less execution: one signature, no proof"), "{help}");
             let function = name.replace('-', "_");
             assert!(help.contains(&format!("Runs the finalize of `credits.aleo/{function}`")), "{help}");
         }
     }
 
-    /// The balance check counts what the action takes from the public balance of the signer. A bond takes
-    /// its amount. The other staking actions take nothing, and the signer still needs the fee: the
+    /// The balance check counts what the call takes from the public balance of the signer. A bond takes
+    /// its amount. The other staking calls take nothing, and the signer still needs the fee: the
     /// credits that a claim moves cannot pay the fee of the claim.
     #[test]
     fn test_the_balance_covers_the_bond_and_the_fee() {
         let rng = &mut TestRng::default();
         let (_, _, first, second) = sample_accounts(rng);
-        let debits: Vec<_> = sample_commands(first, second).iter().map(|(_, action, ..)| debit_of(action)).collect();
+        let debits: Vec<_> =
+            sample_commands(first, second).iter().map(|(_, call, ..)| debit_of(call).unwrap()).collect();
         assert_eq!(debits, [1_000_000, 5_000_000, 0, 0, 0, 0]);
 
         let fee = 1_390;
@@ -475,8 +508,8 @@ mod tests {
     fn test_wait_tells_an_accepted_transaction_from_a_rejected_one() {
         let rng = &mut TestRng::default();
         let (key, _, first, second) = sample_accounts(rng);
-        for (_, action, _, num_operations) in sample_commands(first, second) {
-            let transaction = build(&key, action, rng).unwrap();
+        for (_, call, _, num_operations) in sample_commands(first, second) {
+            let transaction = build(&key, call, rng).unwrap();
             let id = transaction.id();
             let mut operation =
                 || FinalizeOperation::UpdateKeyValue(Uniform::rand(rng), Uniform::rand(rng), Uniform::rand(rng));
@@ -489,18 +522,20 @@ mod tests {
             };
 
             let operations = (0..num_operations).map(|_| operation()).collect();
-            let accepted =
-                from_response(ConfirmedTransaction::accepted_builtin(0, transaction.clone(), operations).unwrap());
+            let accepted = from_response(
+                ConfirmedTransaction::accepted_proofless_execution(0, transaction.clone(), operations).unwrap(),
+            );
             assert_eq!(accepted.id(), id);
             Developer::ensure_accepted(&accepted, &id).unwrap();
 
-            let rejected =
-                from_response(ConfirmedTransaction::rejected_builtin(0, transaction, vec![operation()]).unwrap());
+            let rejected = from_response(
+                ConfirmedTransaction::rejected_proofless_execution(0, transaction, vec![operation()]).unwrap(),
+            );
             assert_eq!(rejected.id(), id);
             let error = Developer::ensure_accepted(&rejected, &id).unwrap_err();
             assert_eq!(
                 error.to_string(),
-                format!("❌ Built-in transaction {id} was rejected, and only its fee was paid")
+                format!("❌ Proof-less execution {id} was rejected, and only its fee was paid")
             );
         }
     }

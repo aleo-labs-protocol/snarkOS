@@ -24,7 +24,8 @@
 //! Each proof system has a switch of its own. `varuna` is the only proof system, so every transaction
 //! that carries a proof rests on it: deployments, executions and fee transactions. From the block after
 //! a disable of `varuna` passes until an enable passes, a node turns every such transaction away in the
-//! same way. A built-in transaction carries no proof, and is admitted throughout.
+//! same way. A proof-less execution or a built-in transaction carries no proof, and is admitted
+//! throughout.
 //!
 //! Hazard: this policy does not ask which proof system a transaction rests on. With a second
 //! `ProofSystem`, it must.
@@ -102,7 +103,7 @@ pub enum AdmissionClass {
     Deployment,
     /// An execution or a fee transaction: turned away while proofs are disabled.
     Proof,
-    /// A transaction without a proof (a built-in): never turned away.
+    /// A transaction without a proof (a proof-less execution or a built-in): never turned away.
     Proofless,
 }
 
@@ -112,16 +113,16 @@ impl AdmissionClass {
         match transaction {
             Transaction::Deploy(..) => Self::Deployment,
             Transaction::Execute(..) | Transaction::Fee(..) => Self::Proof,
-            Transaction::Builtin(..) => Self::Proofless,
+            Transaction::ProoflessExecution(..) | Transaction::Builtin(..) => Self::Proofless,
         }
     }
 
     /// Returns the class of a transaction, without deserializing a buffered transaction.
     ///
     /// A serialized transaction starts with its version (1) and its variant: 0 for a deployment, 1 for
-    /// an execution, 2 for a fee and 3 for a built-in. Bytes with another version or variant do not
-    /// deserialize, so they are classed as carrying no proof, and are rejected when deserialized. The
-    /// router, the worker, and the primary all use this check.
+    /// an execution, 2 for a fee, 3 for a built-in and 4 for a proof-less execution. Bytes with another
+    /// version or variant do not deserialize, so they are classed as carrying no proof, and are rejected
+    /// when deserialized. The router, the worker, and the primary all use this check.
     pub fn of_data<N: Network>(transaction: &Data<Transaction<N>>) -> Self {
         match transaction {
             Data::Object(transaction) => Self::of(transaction),
@@ -351,9 +352,11 @@ fn read_switch_nonce<N: Network, C: snarkvm::ledger::store::ConsensusStorage<N>>
 mod tests {
     use super::*;
     use snarkvm::{
-        ledger::{
-            block::BuiltinAction,
-            test_helpers::{sample_builtin_transaction, sample_builtin_transaction_of},
+        ledger::test_helpers::{
+            self,
+            sample_builtin_transaction,
+            sample_proofless_execution_transaction,
+            sample_proofless_execution_transaction_of,
         },
         prelude::{Field, MainnetV0, TestRng, ToBytes, Uniform, anyhow},
     };
@@ -395,7 +398,7 @@ mod tests {
     }
 
     /// Disabled proofs keep a deployment, an execution and a fee transaction from being checked. A
-    /// built-in is checked, and the policy is not read for it.
+    /// proof-less execution is checked, and the policy is not read for it.
     #[test]
     fn test_check_if_admissible_while_proofs_are_disabled() {
         let disabled = || AdmissionPolicy::proofs_disabled(DISABLED);
@@ -420,32 +423,28 @@ mod tests {
         assert_eq!(checks, 1);
     }
 
-    /// A staking built-in of each action carries no proof, from its bytes and as an object. The policy
-    /// admits it while proofs are disabled, with or without a deployment freeze, and is not read for it.
+    /// A proof-less execution of each staking function carries no proof, from its bytes and as an object. The
+    /// policy admits it while proofs are disabled, with or without a deployment freeze, and is not read for it.
     #[test]
-    fn test_staking_builtins_are_admitted_while_proofs_are_disabled() {
+    fn test_staking_proofless_executions_are_admitted_while_proofs_are_disabled() {
         let rng = &mut TestRng::default();
-        let actions = [
-            BuiltinAction::BondValidator { withdrawal: Uniform::rand(rng), amount: 1_000_000, commission: 5 },
-            BuiltinAction::BondPublic {
-                validator: Uniform::rand(rng),
-                withdrawal: Uniform::rand(rng),
-                amount: 1_000_000,
-            },
-            BuiltinAction::UnbondPublic { staker: Uniform::rand(rng), amount: 1 },
-            BuiltinAction::ClaimUnbondPublic { staker: Uniform::rand(rng) },
-            BuiltinAction::SetValidatorState { is_open: true },
+        let calls = [
+            test_helpers::sample_bond_validator_call(Uniform::rand(rng), 1_000_000, 5),
+            test_helpers::sample_bond_public_call(Uniform::rand(rng), Uniform::rand(rng), 1_000_000),
+            test_helpers::sample_unbond_public_call(Uniform::rand(rng), 1),
+            test_helpers::sample_claim_unbond_public_call(Uniform::rand(rng)),
+            test_helpers::sample_set_validator_state_call(true),
         ];
         let disabled = AdmissionPolicy::proofs_disabled(DISABLED);
         let both = AdmissionPolicy { deployments: Some(FREEZE), proofs: Some(DISABLED), votes: None };
         let mut functions = vec![];
-        for action in actions {
-            functions.push(action.function_name());
+        for call in calls {
+            functions.push(call.function_name.to_string());
             let genesis = Field::<CurrentNetwork>::rand(rng).into();
             let state_root = Field::<CurrentNetwork>::rand(rng).into();
-            let transaction = sample_builtin_transaction_of(genesis, state_root, action, rng);
+            let transaction = sample_proofless_execution_transaction_of(genesis, state_root, call, rng);
             let bytes = transaction.to_bytes_le().unwrap();
-            assert_eq!(bytes[..2], [1, 3]);
+            assert_eq!(bytes[..2], [1, 4]);
             let class = AdmissionClass::of(&transaction);
             assert_eq!(class, AdmissionClass::Proofless);
             for data in [Data::Buffer(bytes.into()), Data::Object(transaction)] {
@@ -600,7 +599,7 @@ mod tests {
     }
 
     /// The class read from the bytes snarkVM writes is the class of the transaction they encode, for
-    /// each of the four kinds.
+    /// each of the five kinds.
     #[test]
     fn test_admission_class() {
         use snarkvm::ledger::test_helpers::{
@@ -615,11 +614,13 @@ mod tests {
         let execution = sample_execution_transaction_with_fee(true, rng, 0);
         let fee = sample_fee_public_transaction(rng);
         let builtin = sample_builtin_transaction(rng);
+        let proofless = sample_proofless_execution_transaction(rng);
         for (transaction, class) in [
             (&deployment, AdmissionClass::Deployment),
             (&execution, AdmissionClass::Proof),
             (&fee, AdmissionClass::Proof),
             (&builtin, AdmissionClass::Proofless),
+            (&proofless, AdmissionClass::Proofless),
         ] {
             let bytes = buffer(transaction.to_bytes_le().unwrap());
             let object = Data::Object(transaction.clone());
@@ -630,8 +631,10 @@ mod tests {
                 assert_eq!(carries_proof(data), class != AdmissionClass::Proofless);
             }
         }
-        // The built-in is the only kind whose bytes begin `[1, 3]`.
+        // The built-in is the only kind whose bytes begin `[1, 3]`, and the proof-less execution the only kind
+        // whose bytes begin `[1, 4]`.
         assert_eq!(builtin.to_bytes_le().unwrap()[..2], [1, 3]);
+        assert_eq!(proofless.to_bytes_le().unwrap()[..2], [1, 4]);
 
         // Bytes with another transaction version are not taken for a proof-carrying transaction.
         for transaction in [&deployment, &execution, &fee] {

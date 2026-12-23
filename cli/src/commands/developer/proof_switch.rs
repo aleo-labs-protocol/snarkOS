@@ -30,7 +30,7 @@ use super::{
         parse_signature_lines,
         payload_instructions,
     },
-    transfer_public::{BuiltinOptions, MIN_TRANSACTION_EXPIRES_IN},
+    transfer_public::{MIN_TRANSACTION_EXPIRES_IN, ProoflessOptions},
 };
 
 use snarkvm::{
@@ -139,7 +139,7 @@ enum ProofSwitchCommand {
         #[clap(flatten)]
         votes: VoteArgs,
         #[clap(flatten)]
-        options: Box<BuiltinOptions>,
+        options: Box<ProoflessOptions>,
     },
 }
 
@@ -347,7 +347,7 @@ fn payload<N: Network>(endpoint: &str, system: ProofSystem, action: Action, expi
 
 /// Tallies the signatures, refuses to send them short of the quorum threshold or before the switch
 /// version, and sends them in one `protocol_vote` built-in transaction.
-fn submit<N: Network>(votes: &VoteArgs, options: &BuiltinOptions) -> Result<String> {
+fn submit<N: Network>(votes: &VoteArgs, options: &ProoflessOptions) -> Result<String> {
     ensure!(
         options.expires_in >= MIN_TRANSACTION_EXPIRES_IN,
         "--transaction-expires-in must be at least {MIN_TRANSACTION_EXPIRES_IN} blocks"
@@ -465,7 +465,7 @@ mod tests {
     use crate::helpers::dev::get_development_key;
     use indexmap::IndexMap;
     use snarkvm::{
-        ledger::block::{BUILTIN_CONSENSUS_VERSION, Transaction},
+        ledger::block::Transaction,
         prelude::{Field, FromBytes, MainnetV0, PrivateKey, TestRng, ToBytes, Value},
     };
 
@@ -778,10 +778,10 @@ mod tests {
         assert_eq!(serde_json::from_str::<Transaction<CurrentNetwork>>(&transaction.to_string()).unwrap(), transaction);
         let signed = transaction.builtin().unwrap();
         signed.verify().unwrap();
-        assert_eq!(signed.body.signer, Address::try_from(&payer).unwrap());
-        assert_eq!(signed.body.base_fee, signed.body.minimum_base_fee().unwrap());
+        assert_eq!(signed.body.header.signer, Address::try_from(&payer).unwrap());
+        assert_eq!(signed.body.header.base_fee, signed.body.minimum_base_fee().unwrap());
         assert_eq!(signed.body.action.function_name(), "protocol_vote");
-        let BuiltinAction::ProtocolVote(protocol_vote) = &signed.body.action else { panic!("expected a vote") };
+        let BuiltinAction::ProtocolVote(protocol_vote) = &signed.body.action;
         assert_eq!(protocol_vote.vote, vote);
         assert_eq!(protocol_vote.vote.system, ProofSystem::Varuna);
         // The entries are listed by stake, largest first.
@@ -850,7 +850,7 @@ mod tests {
         assert_eq!(result.signed_stake(), 140 * UNIT);
         assert!(result.reaches_quorum());
         result.ensure_quorum().unwrap();
-        let BuiltinAction::ProtocolVote(protocol_vote) = result.action().unwrap() else { panic!("expected a vote") };
+        let BuiltinAction::ProtocolVote(protocol_vote) = result.action().unwrap();
         let listed: Vec<_> = protocol_vote.entries.iter().map(|(address, _)| *address).collect();
         assert_eq!(listed, vec![addresses[4], addresses[3], addresses[2], addresses[1]]);
         // The node's rule passes on the submitted list: members, once each, at the threshold, valid signatures.
@@ -892,12 +892,11 @@ mod tests {
         assert!(check(&enable, 3, enabled, 600).unwrap_err().contains("not disabled"));
     }
 
-    /// Submit refuses to send before the switch version, `V25`, which is also the built-in version. No
-    /// network schedules it, so every height is before it. Submit asks the node for its height only.
+    /// Submit refuses to send before the switch version, `V25`. No network schedules it, so every height is
+    /// before it. Submit asks the node for its height only.
     #[test]
     fn test_submit_refuses_before_the_switch_version() {
         assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, snarkvm::prelude::ConsensusVersion::V25);
-        assert_eq!(BUILTIN_CONSENSUS_VERSION, PROOF_SWITCH_CONSENSUS_VERSION);
         let error = ensure_votes_accepted::<CurrentNetwork>(1_000_000).unwrap_err().to_string();
         assert!(error.contains("accepts votes on the proof switch from V25"), "{error}");
 

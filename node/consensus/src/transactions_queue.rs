@@ -62,7 +62,7 @@ pub struct HeldVote<N: Network> {
 
 pub struct TransactionsQueue<N: Network> {
     pub deployments: TransactionsQueueInner<N>,
-    /// The executions and the built-in transactions, which compete by priority fee alone.
+    /// The executions and the proof-less executions, which compete by priority fee alone.
     pub executions: TransactionsQueueInner<N>,
     /// The proof switch votes that pass on the committed state, at most one per vote message. The
     /// message names the proof system, so votes on two systems do not share a place. They are
@@ -101,7 +101,7 @@ impl<N: Network> TransactionsQueue<N> {
 
     /// Holds the transaction, which carries a vote with the given message, outside the queues, unless the
     /// transaction is in the memory pool already. If a vote with the message is held already, it gives the
-    /// transaction back, for the caller to queue it as any other built-in.
+    /// transaction back, for the caller to queue it as any proof-less execution.
     pub fn try_insert_vote(
         &mut self,
         message: ProofSwitchVote,
@@ -143,9 +143,9 @@ impl<N: Network> TransactionsQueue<N> {
         (passing, dropped)
     }
 
-    /// Returns `true` if [`Self::insert`] would now admit a new deployment, or a new execution or built-in, of
-    /// the given priority fee: the queue has room, or the priority fee is at least the lowest queued one, which
-    /// it evicts.
+    /// Returns `true` if [`Self::insert`] would now admit a new deployment, or a new execution or proof-less
+    /// execution, of the given priority fee: the queue has room, or the priority fee is at least the lowest
+    /// queued one, which it evicts.
     pub fn would_admit(&self, is_deploy: bool, priority_fee: U64<N>) -> bool {
         match is_deploy {
             true => self.deployments.would_admit(priority_fee),
@@ -179,7 +179,7 @@ impl<N: Network> TransactionsQueue<N> {
     }
 
     /// Pops the transactions to send in one interval, `capacity` at most: up to `max_deployments`
-    /// deployments, then executions and built-ins in the capacity that remains.
+    /// deployments, then executions and proof-less executions in the capacity that remains.
     /// Each queue gives its transactions in its own order, and the two queues are interleaved.
     /// Note: interleaving ensures we will never have consecutive invalid deployments blocking the queue.
     pub fn pop_interval(&mut self, capacity: usize, max_deployments: usize) -> Vec<Queued<N>> {
@@ -477,9 +477,9 @@ pub(crate) mod tests {
     use snarkos_utilities::test_fixture::cached_fixture;
     use snarkvm::{
         ledger::{
-            block::{BuiltinAction, BuiltinBody, Fee, Input, SignedBuiltin, Transition},
+            block::{BuiltinAction, BuiltinBody, Fee, Input, ProoflessCall, SignedBuiltin, Transition},
             committee::{Committee, test_helpers::sample_committee_and_keys_for_round},
-            test_helpers::{self, sample_builtin_transaction, sample_builtin_transaction_of},
+            test_helpers::{self, sample_proofless_execution_transaction, sample_proofless_execution_transaction_of},
         },
         prelude::{Address, MainnetV0, PrivateKey, Signature, TestRng, Uniform},
         synthesizer::process::aleo_protocol_controls::ProofSystem,
@@ -561,18 +561,15 @@ pub(crate) mod tests {
         samples(rng).1.clone()
     }
 
-    /// Samples one staking action of each kind, with arguments that a random signer may sign.
-    pub(crate) fn sample_staking_actions(rng: &mut TestRng) -> [BuiltinAction<CurrentNetwork>; 5] {
+    /// Samples one call of each staking function, with inputs that the body of the function accepts from
+    /// a random signer.
+    pub(crate) fn sample_staking_calls(rng: &mut TestRng) -> [ProoflessCall<CurrentNetwork>; 5] {
         [
-            BuiltinAction::BondValidator { withdrawal: Uniform::rand(rng), amount: 1_000_000, commission: 5 },
-            BuiltinAction::BondPublic {
-                validator: Uniform::rand(rng),
-                withdrawal: Uniform::rand(rng),
-                amount: 1_000_000,
-            },
-            BuiltinAction::UnbondPublic { staker: Uniform::rand(rng), amount: 1 },
-            BuiltinAction::ClaimUnbondPublic { staker: Uniform::rand(rng) },
-            BuiltinAction::SetValidatorState { is_open: false },
+            test_helpers::sample_bond_validator_call(Uniform::rand(rng), 1_000_000, 5),
+            test_helpers::sample_bond_public_call(Uniform::rand(rng), Uniform::rand(rng), 1_000_000),
+            test_helpers::sample_unbond_public_call(Uniform::rand(rng), 1),
+            test_helpers::sample_claim_unbond_public_call(Uniform::rand(rng)),
+            test_helpers::sample_set_validator_state_call(false),
         ]
     }
 
@@ -918,7 +915,8 @@ pub(crate) mod tests {
         check(&mut queue, 6, 300);
         assert_eq!(queue.len(), 3);
 
-        // The outer queue routes by kind: a full queue of executions and built-ins does not reject a deployment.
+        // The outer queue routes by kind: a full queue of executions and proof-less executions does not reject a
+        // deployment.
         let transactions_queue = TransactionsQueue::<CurrentNetwork> { executions: queue, ..Default::default() };
         assert!(!transactions_queue.would_admit(false, U64::new(0)));
         assert!(!transactions_queue.would_admit(false, U64::new(99)));
@@ -975,13 +973,14 @@ pub(crate) mod tests {
     }
 
     /// One interval takes at most the given number of deployments, and fills the capacity that remains
-    /// from the queue the executions and the built-ins share.
+    /// from the queue the executions and the proof-less executions share.
     #[test]
     fn pop_interval_keeps_the_deployment_budget_and_the_capacity() {
         let mut rng = TestRng::default();
         let mut queue = TransactionsQueue::<CurrentNetwork>::default();
         for priority_fee in 1..=4 {
-            let (_, result) = insert_with_fee(&mut queue, sample_builtin_transaction(&mut rng), priority_fee);
+            let (_, result) =
+                insert_with_fee(&mut queue, sample_proofless_execution_transaction(&mut rng), priority_fee);
             assert_eq!(result.unwrap(), QueueInsertion::Inserted);
             let (_, result) = insert_with_fee(&mut queue, sample_execution_transaction(&mut rng), priority_fee);
             assert_eq!(result.unwrap(), QueueInsertion::Inserted);
@@ -993,12 +992,12 @@ pub(crate) mod tests {
             let count = |is_kind: fn(&Transaction<CurrentNetwork>) -> bool| {
                 popped.iter().filter(|queued| is_kind(&queued.transaction)).count()
             };
-            (count(Transaction::is_deploy), count(Transaction::is_execute), count(Transaction::is_builtin))
+            (count(Transaction::is_deploy), count(Transaction::is_execute), count(Transaction::is_proofless_execution))
         };
 
         // No capacity, no transactions.
         assert!(queue.pop_interval(0, 1).is_empty());
-        // A zero budget sends no deployment. The two highest fees are a built-in's and an execution's.
+        // A zero budget sends no deployment. The two highest fees are a proof-less execution's and an execution's.
         assert_eq!(kinds(&queue.pop_interval(2, 0)), (0, 1, 1));
         // The budget bounds the deployments; the shared queue takes the rest, with no bound per kind.
         assert_eq!(kinds(&queue.pop_interval(5, 1)), (1, 2, 2));
@@ -1006,19 +1005,19 @@ pub(crate) mod tests {
         assert_eq!((queue.deployments.len(), queue.executions.len()), (0, 0));
     }
 
-    /// A staking built-in is queued as a built-in transfer is: whatever its action, it shares the queue of
-    /// the executions.
+    /// A staking proof-less execution is queued as a proof-less transfer is: whatever function it calls, it
+    /// shares the queue of the executions.
     #[test]
-    fn staking_builtins_are_queued_with_the_executions() {
+    fn staking_proofless_executions_are_queued_with_the_executions() {
         let mut rng = TestRng::default();
         let mut queue = TransactionsQueue::<CurrentNetwork>::default();
         let mut functions = vec![];
-        for (index, action) in sample_staking_actions(&mut rng).into_iter().enumerate() {
-            functions.push(action.function_name());
+        for (index, call) in sample_staking_calls(&mut rng).into_iter().enumerate() {
+            functions.push(call.function_name.to_string());
             let genesis = Field::<CurrentNetwork>::rand(&mut rng).into();
             let state_root = Field::<CurrentNetwork>::rand(&mut rng).into();
-            let transaction = sample_builtin_transaction_of(genesis, state_root, action, &mut rng);
-            assert!(transaction.is_builtin());
+            let transaction = sample_proofless_execution_transaction_of(genesis, state_root, call, &mut rng);
+            assert!(transaction.is_proofless_execution());
             assert_eq!(insert_with_fee(&mut queue, transaction, 7).1.unwrap(), QueueInsertion::Inserted);
             assert_eq!((queue.deployments.len(), queue.executions.len()), (0, index + 1));
         }
@@ -1030,51 +1029,51 @@ pub(crate) mod tests {
             "set_validator_state"
         ]);
         let popped = queue.pop_interval(usize::MAX, 0);
-        assert!(popped.len() == 5 && popped.iter().all(|queued| queued.transaction.is_builtin()));
+        assert!(popped.len() == 5 && popped.iter().all(|queued| queued.transaction.is_proofless_execution()));
     }
 
-    /// A built-in transaction is queued with the executions, and leaves the queue in the order of the
+    /// A proof-less execution is queued with the executions, and leaves the queue in the order of the
     /// priority fees, whichever kind pays more.
     #[test]
-    fn builtins_and_executions_pop_in_priority_fee_order() {
+    fn proofless_executions_and_executions_pop_in_priority_fee_order() {
         let mut rng = TestRng::default();
-        let builtin = sample_builtin_transaction(&mut rng);
+        let proofless = sample_proofless_execution_transaction(&mut rng);
         let execution = sample_execution_transaction(&mut rng);
         let deployment = sample_deployment_transaction(&mut rng);
-        assert!(builtin.is_builtin() && execution.is_execute() && deployment.is_deploy());
+        assert!(proofless.is_proofless_execution() && execution.is_execute() && deployment.is_deploy());
 
         let mut queue = TransactionsQueue::<CurrentNetwork>::default();
         assert!(queue.would_admit(false, U64::new(7)));
-        assert_eq!(insert_with_fee(&mut queue, builtin.clone(), 7).1.unwrap(), QueueInsertion::Inserted);
-        assert_eq!(insert_with_fee(&mut queue, builtin.clone(), 7).1.unwrap(), QueueInsertion::Duplicate);
-        assert!(queue.contains(&builtin.id()));
+        assert_eq!(insert_with_fee(&mut queue, proofless.clone(), 7).1.unwrap(), QueueInsertion::Inserted);
+        assert_eq!(insert_with_fee(&mut queue, proofless.clone(), 7).1.unwrap(), QueueInsertion::Duplicate);
+        assert!(queue.contains(&proofless.id()));
         assert_eq!((queue.deployments.len(), queue.executions.len()), (0, 1));
-        assert_eq!(queue.transactions().map(|(id, _)| id).collect::<Vec<_>>(), vec![builtin.id()]);
+        assert_eq!(queue.transactions().map(|(id, _)| id).collect::<Vec<_>>(), vec![proofless.id()]);
         assert!(queue.deployments.pop().is_none());
-        assert_eq!(queue.executions.pop_transaction().unwrap(), (builtin.id(), builtin.clone()));
-        assert!(!queue.contains(&builtin.id()));
+        assert_eq!(queue.executions.pop_transaction().unwrap(), (proofless.id(), proofless.clone()));
+        assert!(!queue.contains(&proofless.id()));
 
         // Each kind pays more in turn, and is inserted first in turn.
-        for (builtin_fee, execution_fee) in [(5, 3), (3, 5), (0, 3), (3, 0)] {
-            for builtin_first in [true, false] {
+        for (proofless_fee, execution_fee) in [(5, 3), (3, 5), (0, 3), (3, 0)] {
+            for proofless_first in [true, false] {
                 let mut queue = TransactionsQueue::<CurrentNetwork>::default();
-                match builtin_first {
+                match proofless_first {
                     true => {
-                        insert_with_fee(&mut queue, builtin.clone(), builtin_fee).1.unwrap();
+                        insert_with_fee(&mut queue, proofless.clone(), proofless_fee).1.unwrap();
                         insert_with_fee(&mut queue, execution.clone(), execution_fee).1.unwrap();
                     }
                     false => {
                         insert_with_fee(&mut queue, execution.clone(), execution_fee).1.unwrap();
-                        insert_with_fee(&mut queue, builtin.clone(), builtin_fee).1.unwrap();
+                        insert_with_fee(&mut queue, proofless.clone(), proofless_fee).1.unwrap();
                     }
                 }
                 let popped: Vec<_> =
                     queue.pop_interval(usize::MAX, 0).into_iter().map(|queued| queued.transaction.id()).collect();
-                let expected = match builtin_fee > execution_fee {
-                    true => vec![builtin.id(), execution.id()],
-                    false => vec![execution.id(), builtin.id()],
+                let expected = match proofless_fee > execution_fee {
+                    true => vec![proofless.id(), execution.id()],
+                    false => vec![execution.id(), proofless.id()],
                 };
-                assert_eq!(popped, expected, "built-in fee {builtin_fee}, execution fee {execution_fee}");
+                assert_eq!(popped, expected, "proof-less fee {proofless_fee}, execution fee {execution_fee}");
             }
         }
 
@@ -1082,10 +1081,10 @@ pub(crate) mod tests {
         for fee in [0, 3] {
             let mut queue = TransactionsQueue::<CurrentNetwork>::default();
             insert_with_fee(&mut queue, execution.clone(), fee).1.unwrap();
-            insert_with_fee(&mut queue, builtin.clone(), fee).1.unwrap();
+            insert_with_fee(&mut queue, proofless.clone(), fee).1.unwrap();
             let popped: Vec<_> =
                 queue.pop_interval(usize::MAX, 0).into_iter().map(|queued| queued.transaction.id()).collect();
-            assert_eq!(popped, vec![execution.id(), builtin.id()]);
+            assert_eq!(popped, vec![execution.id(), proofless.id()]);
         }
     }
 
@@ -1152,41 +1151,42 @@ pub(crate) mod tests {
     fn remove_where_keeps_the_order_of_the_rest() {
         let mut rng = TestRng::default();
         let mut queue = TransactionsQueue::<CurrentNetwork>::default();
-        // Built-ins and executions alternate, with the fees 3, 2, 1, 0, 0 for each kind.
-        let (mut builtins, mut executions) = (vec![], vec![]);
+        // Proof-less executions and executions alternate, with the fees 3, 2, 1, 0, 0 for each kind.
+        let (mut transfers, mut executions) = (vec![], vec![]);
         for priority_fee in [3, 2, 1, 0, 0] {
-            builtins.push(insert_with_fee(&mut queue, sample_builtin_transaction(&mut rng), priority_fee).0);
+            transfers
+                .push(insert_with_fee(&mut queue, sample_proofless_execution_transaction(&mut rng), priority_fee).0);
             executions.push(insert_with_fee(&mut queue, sample_execution_transaction(&mut rng), priority_fee).0);
         }
         assert_eq!(queue.executions.len(), 10);
 
-        let removed = queue.executions.remove_where(|transaction| !transaction.is_builtin());
+        let removed = queue.executions.remove_where(Transaction::is_execute);
         assert_eq!(removed.len(), executions.len());
         assert!(executions.iter().all(|id| removed.contains(id)));
         assert!(executions.iter().all(|id| !queue.contains(id)));
         assert_eq!(queue.executions.len(), 5);
-        // The built-ins leave by priority fee, then in the order of arrival.
+        // The proof-less executions leave by priority fee, then in the order of arrival.
         let popped: Vec<_> = std::iter::from_fn(|| queue.executions.pop_transaction()).map(|(id, _)| id).collect();
-        assert_eq!(popped, builtins);
+        assert_eq!(popped, transfers);
         // Nothing is left behind in either queue.
         assert!(queue.executions.remove_where(|_| true).is_empty());
         assert!(queue.executions.would_admit(U64::new(0)));
     }
 
-    /// A full queue of executions and built-ins evicts and refuses by priority fee, whatever the kinds
+    /// A full queue of executions and proof-less executions evicts and refuses by priority fee, whatever the kinds
     /// of the transaction that arrives and of the one that leaves.
     #[test]
     fn a_full_executions_queue_evicts_and_refuses_by_fee_regardless_of_kind() {
         let mut rng = TestRng::default();
-        // Each entry is whether the transaction is a built-in, and its priority fee.
+        // Each entry is whether the transaction is a proof-less execution, and its priority fee.
         let full_queue = |rng: &mut TestRng, fees: [(bool, u64); 2]| {
             let mut queue = TransactionsQueue::<CurrentNetwork> {
                 executions: TransactionsQueueInner::new(2),
                 ..Default::default()
             };
-            let ids = fees.map(|(is_builtin, fee)| {
-                let transaction = match is_builtin {
-                    true => sample_builtin_transaction(rng),
+            let ids = fees.map(|(is_proofless, fee)| {
+                let transaction = match is_proofless {
+                    true => sample_proofless_execution_transaction(rng),
                     false => sample_execution_transaction(rng),
                 };
                 let (id, result) = insert_with_fee(&mut queue, transaction, fee);
@@ -1195,21 +1195,22 @@ pub(crate) mod tests {
             });
             (queue, ids)
         };
-        let (builtin, execution) = (true, false);
+        let (proofless, execution) = (true, false);
 
-        // A higher fee evicts the lowest fee: a built-in evicts an execution, and an execution a built-in.
-        for (low, high) in [(execution, builtin), (builtin, execution)] {
+        // A higher fee evicts the lowest fee: a proof-less execution evicts an execution, and an execution a
+        // proof-less execution.
+        for (low, high) in [(execution, proofless), (proofless, execution)] {
             let (mut queue, [low_id, high_id]) = full_queue(&mut rng, [(low, 10), (high, 20)]);
             assert!(queue.would_admit(false, U64::new(15)));
             assert!(!queue.would_admit(false, U64::new(9)));
             assert!(!queue.would_admit(false, U64::new(0)));
             // A lower fee is refused, and nothing leaves.
-            assert!(insert_with_fee(&mut queue, sample_builtin_transaction(&mut rng), 9).1.is_err());
+            assert!(insert_with_fee(&mut queue, sample_proofless_execution_transaction(&mut rng), 9).1.is_err());
             assert!(insert_with_fee(&mut queue, sample_execution_transaction(&mut rng), 0).1.is_err());
             assert!(queue.contains(&low_id) && queue.contains(&high_id));
             // The transaction of the kind that holds the higher fee arrives, and evicts the other kind.
             let arriving = match high {
-                true => sample_builtin_transaction(&mut rng),
+                true => sample_proofless_execution_transaction(&mut rng),
                 false => sample_execution_transaction(&mut rng),
             };
             let (id, result) = insert_with_fee(&mut queue, arriving, 15);
@@ -1219,10 +1220,10 @@ pub(crate) mod tests {
         }
 
         // A priority fee evicts a zero-fee transaction of either kind; a zero fee is refused.
-        for zero_fee in [execution, builtin] {
+        for zero_fee in [execution, proofless] {
             let (mut queue, [zero_id, _]) = full_queue(&mut rng, [(zero_fee, 0), (execution, 0)]);
-            assert!(insert_with_fee(&mut queue, sample_builtin_transaction(&mut rng), 0).1.is_err());
-            let (_, result) = insert_with_fee(&mut queue, sample_builtin_transaction(&mut rng), 1);
+            assert!(insert_with_fee(&mut queue, sample_proofless_execution_transaction(&mut rng), 0).1.is_err());
+            let (_, result) = insert_with_fee(&mut queue, sample_proofless_execution_transaction(&mut rng), 1);
             assert_eq!(result.unwrap(), QueueInsertion::InsertedWithEviction(zero_id));
         }
     }
