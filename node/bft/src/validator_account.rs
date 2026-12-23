@@ -40,10 +40,7 @@ impl<N: Network> From<Account<N>> for ValidatorAccount<N> {
 impl<N: Network> ValidatorAccount<N> {
     /// Pairs a node transport account with a transparent validator key.
     pub fn new_transparent(transport: Account<N>, signer: ValidatorSigningKey<N>) -> Result<Self> {
-        ensure!(
-            cfg!(feature = "dev-network") && N::CREDITS_T_STAKING_HEIGHT.is_some(),
-            "Transparent validators require a dev-network build"
-        );
+        ensure!(N::identities_active(u32::MAX), "Transparent validator keys require a scheduled V25 on {}", N::NAME);
         let identity = signer.identity()?;
         ensure!(matches!(identity, ValidatorIdentity::Transparent(_)), "Expected a transparent validator key");
         Ok(Self { transport, signer: Arc::new(signer), identity })
@@ -58,7 +55,8 @@ impl<N: Network> ValidatorAccount<N> {
         self.signer.clone()
     }
 
-    pub(crate) const fn identity(&self) -> &ValidatorIdentity<N> {
+    /// Returns the public identity used for committee membership.
+    pub const fn identity(&self) -> &ValidatorIdentity<N> {
         &self.identity
     }
 

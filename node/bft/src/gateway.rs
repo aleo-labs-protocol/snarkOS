@@ -127,7 +127,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// The first gateway handshake version carrying the devnet validator proof.
+/// The first gateway handshake version carrying the transparent validator proof.
 const VALIDATOR_PROOF_VERSION: u32 = 17;
 /// Bounds encrypted proof and verdict frames while the validator's identity is still unverified.
 const MAX_VALIDATOR_AUTH_FRAME_LEN: usize = 8 * 1024;
@@ -293,7 +293,10 @@ impl<N: Network> Gateway<N> {
         dev: Option<u16>,
     ) -> Result<Self> {
         let account = account.into();
-        ensure!(!account.is_transparent() || dev.is_some(), "Transparent validators require dev mode");
+        ensure!(
+            !account.is_transparent() || N::identities_active(ledger.latest_block_height().saturating_add(1)),
+            "Transparent validators require V25 for the next block. Sync the ledger as a client first"
+        );
 
         // Initialize the gateway IP.
         let ip = match (ip, dev) {
@@ -634,7 +637,7 @@ impl<N: Network> Gateway<N> {
     }
 
     pub(crate) fn supports_validator_proofs(&self) -> bool {
-        cfg!(feature = "dev-network") && self.dev().is_some() && N::CREDITS_T_STAKING_HEIGHT.is_some()
+        N::identities_active(self.ledger.latest_block_height().saturating_add(1))
     }
 
     /// Returns the list of connected addresses.
@@ -788,7 +791,7 @@ impl<N: Network> Gateway<N> {
                             && self
                                 .get_connected_peer(peer_ip)
                                 .is_some_and(|peer| peer.version >= VALIDATOR_PROOF_VERSION)),
-                    "Transparent endorsement requires a devnet validator connection"
+                    "Transparent endorsement requires a V25 validator connection"
                 );
                 // Send the batch signature to the primary.
                 let _ = self.primary_sender().tx_batch_signature.send((peer_ip, batch_signature)).await;
@@ -1955,7 +1958,8 @@ impl<N: Network> Gateway<N> {
         let peer_metadata = noise.recv().await?;
         let ResponderInfo { info: peer_info, trailer: peer_trailer } =
             decode_responder_info(our_info.version, peer_addr, &peer_metadata)?;
-        let validator_proof = self.supports_validator_proofs() && peer_info.version >= VALIDATOR_PROOF_VERSION;
+        let validator_proof =
+            our_info.version >= VALIDATOR_PROOF_VERSION && peer_info.version >= VALIDATOR_PROOF_VERSION;
         if self.account.is_transparent() && !validator_proof {
             return Err(DisconnectReason::OutdatedClientVersion.into_connect_error(peer_addr));
         }

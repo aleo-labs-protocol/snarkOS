@@ -209,6 +209,13 @@ impl<N: Network> Router<N> {
         mut self,
         signer: Arc<snarkvm::console::account::ValidatorSigningKey<N>>,
     ) -> Result<Self> {
+        if !matches!(signer.as_ref(), snarkvm::console::account::ValidatorSigningKey::Legacy(_)) {
+            anyhow::ensure!(
+                self.node_type == NodeType::Validator
+                    && N::identities_active(self.ledger.latest_block_height().saturating_add(1)),
+                "Transparent validator authentication requires V25 for the next block. Sync the ledger as a client first"
+            );
+        }
         Arc::get_mut(&mut self.0).ok_or_else(|| anyhow::anyhow!("Router already shared"))?.validator_signer =
             Some(signer);
         Ok(self)

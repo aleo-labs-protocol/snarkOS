@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use crate::helpers::{
-    args::{network_id_parser, parse_node_data_dir},
+    args::{decode_signing_key_hex, network_id_parser, parse_node_data_dir},
     dev::*,
 };
 
@@ -23,7 +23,7 @@ use snarkos_display::Display;
 use snarkos_node::{
     AuthorityRetention,
     Node,
-    bft::MEMORY_POOL_PORT,
+    bft::{MEMORY_POOL_PORT, ValidatorAccount},
     network::{NodeType, bootstrap_peers},
     rest::{DEFAULT_REST_PORT, RestVerificationLimits},
     router::{DEFAULT_NODE_PORT, messages::Message},
@@ -33,7 +33,7 @@ use snarkos_utilities::{DevHotswapConfig, NodeDataDir, SignalHandler, jwt_secret
 use snarkvm::{
     algorithms::msm::{BUCKET_MIN_BASES_VAR, MinBasesConfigSource, VariableBase},
     console::{
-        account::{Address, PrivateKey},
+        account::{Address, MlDsa65SigningKey, P521SigningKey, PrivateKey, ValidatorSigningKey},
         algorithms::Hash,
         network::{MainnetV0, Network, TestnetV0},
     },
@@ -56,7 +56,7 @@ use snarkvm::{
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::prelude::{BASE64_STANDARD, Engine};
-use clap::{Parser, builder::RangedU64ValueParser};
+use clap::{Parser, ValueEnum, builder::RangedU64ValueParser};
 use colored::Colorize;
 use core::str::FromStr;
 use indexmap::IndexMap;
@@ -134,6 +134,13 @@ impl FromStr for BondedBalances {
     }
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ValidatorScheme {
+    P521,
+    #[value(name = "ml-dsa-65")]
+    MlDsa65,
+}
+
 // Starts the snarkOS node.
 #[derive(Clone, Debug, Parser)]
 #[command(
@@ -187,6 +194,22 @@ pub struct Start {
     /// Specify the path to a file containing the account private key of the node
     #[clap(long = "private-key-file")]
     pub private_key_file: Option<PathBuf>,
+
+    /// Choose the consensus signer for a transparent validator on a V25 network.
+    #[clap(long, value_enum, requires_all = ["validator", "validator_key_file"], conflicts_with_all = ["client", "bootstrap_client", "dev_on_prod"])]
+    validator_scheme: Option<ValidatorScheme>,
+
+    /// Read a hex P-521 scalar (66 bytes) or ML-DSA-65 seed (32 bytes) from an owner-only file.
+    #[clap(long, requires = "validator_scheme")]
+    validator_key_file: Option<PathBuf>,
+
+    /// Bind the signer to a matching long receiving address from a file.
+    #[clap(long, requires = "validator_scheme")]
+    validator_receiving_address_file: Option<PathBuf>,
+
+    /// Use a 64-byte hex tag for a public-only validator. Defaults to all zeros.
+    #[clap(long, requires = "validator_scheme", conflicts_with = "validator_receiving_address_file", value_parser = crate::helpers::args::public_tag)]
+    validator_public_tag: Option<snarkvm::console::account::KemBinding>,
 
     /// Set the IP address and port used for P2P communication.
     #[clap(long)]
@@ -659,6 +682,49 @@ impl Start {
         }
     }
 
+    fn parse_validator_account<N: Network>(&self, transport: Account<N>) -> Result<ValidatorAccount<N>> {
+        let (scheme, key_file) = match (self.validator_scheme, &self.validator_key_file) {
+            (Some(scheme), Some(key_file)) => (scheme, key_file),
+            (None, None) => return Ok(transport.into()),
+            _ => bail!("Both transparent validator flags must be set"),
+        };
+        ensure!(N::identities_active(u32::MAX), "Transparent validator keys require a scheduled V25 on {}", N::NAME);
+
+        check_permissions(key_file)?;
+        let encoded = zeroize::Zeroizing::new(fs::read_to_string(key_file).context("Failed to read validator key")?);
+        let receiving = self
+            .validator_receiving_address_file
+            .as_ref()
+            .map(|path| -> Result<snarkvm::console::account::ZAddress> { fs::read_to_string(path)?.trim().parse() })
+            .transpose()?;
+        let kem = receiving
+            .as_ref()
+            .map_or(self.validator_public_tag.unwrap_or(snarkvm::console::account::KemBinding::NONE), |z| {
+                z.kem_binding()
+            });
+        let key = match scheme {
+            ValidatorScheme::P521 => {
+                let scalar = decode_signing_key_hex::<66>(&encoded)?;
+                let key = P521SigningKey::from_slice(scalar.as_slice())
+                    .map_err(|_| anyhow::anyhow!("Invalid P-521 scalar"))?;
+                ValidatorSigningKey::P521(Box::new(key), kem)
+            }
+            ValidatorScheme::MlDsa65 => {
+                let seed = decode_signing_key_hex(&encoded)?;
+                ValidatorSigningKey::MlDsa65(Box::new(MlDsa65SigningKey::from_seed(&seed)), kem)
+            }
+        };
+        if let Some(receiving) = receiving {
+            ensure!(
+                key.identity()? == snarkvm::console::account::ValidatorIdentity::Transparent(receiving.identity()),
+                "Validator key does not match the receiving address"
+            );
+        }
+        let account = ValidatorAccount::new_transparent(transport, key)?;
+        info!("Configured validator identity {}", account.identity());
+        Ok(account)
+    }
+
     /// Updates the configurations if the node is in development mode.
     fn parse_development(
         &mut self,
@@ -913,6 +979,10 @@ impl Start {
             bail!("The 'dev' flag is set, but the 'dev-network' feature is not enabled");
         }
 
+        if self.validator_scheme.is_some() || self.validator_key_file.is_some() {
+            ensure!(self.validator && !self.dev_on_prod, "Transparent keys require a validator without a committee override");
+        }
+
         let authority_retention = self.parse_authority_retention::<N>()?;
 
         // Parse the node type.
@@ -946,6 +1016,7 @@ impl Start {
         let genesis = task::spawn_blocking(move || start.parse_genesis::<N>()).await??;
         // Parse the private key of the node.
         let account = self.parse_private_key::<N>()?;
+        let validator = if self.validator { Some(self.parse_validator_account(account.clone())?) } else { None };
 
         // Parse the node IP or use the default IP/port.
         let node_ip = self.node.unwrap_or(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DEFAULT_NODE_PORT)));
@@ -1109,7 +1180,7 @@ impl Start {
 
         // Initialize the node.
         let node = match node_type {
-            NodeType::Validator => Node::new_validator(node_ip, self.bft, rest_ip, self.rest_rps, rest_verification_limits, history_api_url.clone(), self.history_json, self.allow_history_change, authority_retention, account, &trusted_peers, &trusted_validators, genesis, cdn, storage_mode, node_data_dir, self.trusted_peers_only, self.auto_db_checkpoints.clone(), dev_txs, self.dev, dev_hotswap_config, self.proposal_spent_limit_multiplier, signal_handler.clone()).await,
+            NodeType::Validator => Node::new_validator(node_ip, self.bft, rest_ip, self.rest_rps, rest_verification_limits, history_api_url.clone(), self.history_json, self.allow_history_change, authority_retention, validator.context("Missing validator account")?, &trusted_peers, &trusted_validators, genesis, cdn, storage_mode, node_data_dir, self.trusted_peers_only, self.auto_db_checkpoints.clone(), dev_txs, self.dev, dev_hotswap_config, self.proposal_spent_limit_multiplier, signal_handler.clone()).await,
             NodeType::Prover => bail!("Prover nodes are no longer supported"),
             NodeType::Client => Node::new_client(node_ip, rest_ip, self.rest_rps, rest_verification_limits, history_api_url.clone(), self.history_json, history_programs, self.archival, self.allow_history_change, authority_retention, account, &trusted_peers, genesis, cdn, storage_mode, node_data_dir, self.trusted_peers_only, self.auto_db_checkpoints.clone(), self.dev, signal_handler.clone()).await,
             NodeType::BootstrapClient => Node::new_bootstrap_client(node_ip, account, *genesis.header(), genesis.hash(), self.dev).await,
@@ -1530,6 +1601,137 @@ mod tests {
     use ureq::http;
 
     type CurrentNetwork = MainnetV0;
+
+    #[test]
+    fn validator_key_flags_require_a_validator_and_both_options() {
+        let flags = ["--validator-scheme", "p521", "--validator-key-file", "key.hex"];
+        let parse =
+            |args: &[&str]| Start::try_parse_from(["start"].into_iter().chain(args.iter().copied()).chain(flags));
+        assert!(parse(&["--validator"]).is_ok());
+        assert!(parse(&["--validator", "--dev", "0"]).is_ok());
+        assert!(parse(&["--validator", "--dev", "0", "--dev-on-prod"]).is_err());
+        assert!(parse(&["--validator", "--validator-public-tag", "12"]).is_err());
+        assert!(
+            parse(&[
+                "--validator",
+                "--validator-public-tag",
+                &"12".repeat(64),
+                "--validator-receiving-address-file",
+                "address"
+            ])
+            .is_err()
+        );
+        for args in [&[][..], &["--client"], &["--bootstrap-client"]] {
+            assert!(parse(args).is_err(), "Unexpectedly accepted {args:?}");
+        }
+        for pair in [&flags[..2], &flags[2..], &["--validator-public-tag", &"12".repeat(64)], &[
+            "--validator-receiving-address-file",
+            "address",
+        ]] {
+            assert!(Start::try_parse_from(["start", "--validator"].into_iter().chain(pair.iter().copied())).is_err());
+        }
+    }
+
+    #[test]
+    fn validator_key_selection_follows_network_schedule() -> Result<()> {
+        use snarkvm::console::account::{KemBinding, ValidatorIdentity};
+        let rng = &mut snarkvm::prelude::TestRng::fixed(4055);
+        let transport = Account::<CurrentNetwork>::new(rng)?;
+        let legacy = Start::try_parse_from(["start", "--validator"])?.parse_validator_account(transport.clone())?;
+        assert_eq!(*legacy.identity(), ValidatorIdentity::Legacy(transport.address()));
+        let directory = tempfile::tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
+        }
+        let file = tempfile::NamedTempFile::new_in(directory.path())?;
+        let seed = [3; 32];
+        fs::write(file.path(), hex::encode(seed))?;
+        let start = Start::try_parse_from([
+            "start",
+            "--validator",
+            "--validator-scheme",
+            "ml-dsa-65",
+            "--validator-key-file",
+            &file.path().to_string_lossy(),
+        ])?;
+        let result = start.parse_validator_account(transport.clone());
+        if !CurrentNetwork::identities_active(u32::MAX) {
+            assert!(result.err().unwrap().to_string().contains("scheduled V25"));
+            return Ok(());
+        }
+        let account = result?;
+        assert_eq!(account.transport().address(), transport.address());
+        let expected = ValidatorSigningKey::MlDsa65(Box::new(MlDsa65SigningKey::from_seed(&seed)), KemBinding::NONE);
+        assert_eq!(*account.identity(), expected.identity()?);
+        fs::write(file.path(), "00")?;
+        assert!(start.parse_validator_account(transport.clone()).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(file.path(), hex::encode(seed))?;
+            fs::set_permissions(file.path(), fs::Permissions::from_mode(0o644))?;
+            assert!(start.parse_validator_account(transport).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "dev-network")]
+    #[test]
+    fn validator_receiving_address_matches_key() -> Result<()> {
+        use snarkvm::console::account::{ZSigningKey, ZViewKey};
+        let directory = tempfile::tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
+        }
+        let key = tempfile::NamedTempFile::new_in(directory.path())?;
+        let receiving = tempfile::NamedTempFile::new_in(directory.path())?;
+        let mut scalar = [0; 66];
+        scalar[65] = 7;
+        fs::write(key.path(), hex::encode(scalar))?;
+        let signing = P521SigningKey::from_slice(&scalar).map_err(|_| anyhow::anyhow!("Invalid test scalar"))?;
+        let address = ZSigningKey::P521(&signing).address(&ZViewKey::from_seed(&[61; 64]))?;
+        fs::write(receiving.path(), address.to_string())?;
+        let tagged = Start::try_parse_from([
+            "start",
+            "--validator",
+            "--validator-scheme",
+            "p521",
+            "--validator-key-file",
+            &key.path().to_string_lossy(),
+            "--validator-public-tag",
+            &"03".repeat(64),
+        ])?;
+        let mut rng = snarkvm::prelude::TestRng::fixed(4055);
+        assert_eq!(tagged.validator_public_tag, Some(snarkvm::console::account::KemBinding::public_only([3; 64])));
+        let tagged_account = tagged.parse_validator_account(Account::<CurrentNetwork>::new(&mut rng)?);
+        if !CurrentNetwork::identities_active(u32::MAX) {
+            assert!(tagged_account.is_err());
+            return Ok(());
+        }
+        let tagged_account = tagged_account?;
+        let expected = ValidatorSigningKey::P521(Box::new(signing), tagged.validator_public_tag.unwrap());
+        assert_eq!(*tagged_account.identity(), expected.identity()?);
+        let start = Start::try_parse_from([
+            "start",
+            "--validator",
+            "--validator-scheme",
+            "p521",
+            "--validator-key-file",
+            &key.path().to_string_lossy(),
+            "--validator-receiving-address-file",
+            &receiving.path().to_string_lossy(),
+        ])?;
+        let mut rng = snarkvm::prelude::TestRng::fixed(4055);
+        start.parse_validator_account(Account::<CurrentNetwork>::new(&mut rng)?)?;
+        scalar[65] = 8;
+        fs::write(key.path(), hex::encode(scalar))?;
+        assert!(start.parse_validator_account(Account::<CurrentNetwork>::new(&mut rng)?).is_err());
+        Ok(())
+    }
 
     #[test]
     fn test_parse_trusted_addrs() {

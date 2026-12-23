@@ -402,7 +402,7 @@ impl<N: Network> Primary<N> {
     /// Legacy signatures omit the genesis hash.
     fn signing_genesis(&self, required: bool) -> Result<N::BlockHash> {
         if required {
-            ensure!(self.gateway.supports_validator_proofs(), "Transparent consensus requires dev mode");
+            ensure!(self.gateway.supports_validator_proofs(), "Transparent consensus requires V25 for the next block");
             self.ledger.get_block_hash(0)
         } else {
             Ok(Default::default())
@@ -5501,7 +5501,7 @@ mod tests {
             let round = 1;
             let mut rng = TestRng::default();
             let (accounts, committee) = sample_committee(&mut rng);
-            let author = accounts[0].1.address();
+            let author = snarkvm::prelude::ValidatorIdentity::Legacy(accounts[0].1.address());
             let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V1).unwrap();
 
             // Sign once: the batch of the primary, and the signature of each peer for it.
@@ -5597,7 +5597,7 @@ mod tests {
 
             let mut rng = TestRng::default();
             let (accounts, committee) = sample_committee(&mut rng);
-            let author = accounts[0].1.address();
+            let author = snarkvm::prelude::ValidatorIdentity::Legacy(accounts[0].1.address());
             let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V1).unwrap();
             let (solution_id, solution) = sample_unconfirmed_solution(&mut rng);
             let transmission_id =

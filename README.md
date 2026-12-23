@@ -192,6 +192,33 @@ To start a validator, you can also run the following command from the `snarkOS` 
 ./scripts/run-validator.sh
 ```
 
+#### Transparent validator keys at V25
+
+The command above uses the same legacy account for transport and consensus. To sign as a transparent validator,
+keep `--private-key-file` for transport and add these options to the command.
+
+```sh
+--validator-scheme ml-dsa-65 --validator-key-file ~/.aleo/keys/validator.hex
+```
+
+Use a file with a 32-byte hex seed for `ml-dsa-65` or a 66-byte hex scalar for `p521`.
+On Unix, set the key directory to `0700` and each private key file to `0400` or `0600`.
+Keep the key offline when you make a backup. Do not put the signing key on the command line.
+
+Use the same binding you used when you bonded the validator.
+
+- For a public-only identity, supply the 64-byte hex tag with `--validator-public-tag`. The default tag is all zeros.
+- For a receiving identity, supply the public long address with `--validator-receiving-address-file`. The node checks that the signing key matches the address.
+
+Back up the binding with the key. Check the public validator identity in the startup log against the bonded address.
+Changing the key or binding selects a different identity. It does not move stake or delegations.
+Run only one signer for that identity and retain its proposal cache across restarts.
+
+The network must schedule V25 and the next block on the local ledger must use V25 or later.
+If the ledger is behind, sync it as a client first. The node refuses an early start or an invalid key.
+It never switches a configured transparent validator to legacy consensus signing.
+Neither mainnet nor testnet has an activation height in the pinned VM. These options cannot schedule an upgrade.
+
 ### 3.2.1 Validator Telemetry Metrics
 
 Validator telemetry allows you to track participation in consensus. This is enabled by default in the standard build.
@@ -350,6 +377,18 @@ The following are the options for the `snarkos start` command:
 
       --private-key-file <PRIVATE_KEY_FILE>
           Specify the path to a file containing the account private key of the node
+
+      --validator-scheme <VALIDATOR_SCHEME>
+          Choose a transparent validator consensus signer (ml-dsa-65 or p521)
+
+      --validator-key-file <VALIDATOR_KEY_FILE>
+          Read the validator seed or scalar from a hex file. Requires --validator-scheme
+
+      --validator-public-tag <VALIDATOR_PUBLIC_TAG>
+          Set a 64-byte hex tag for a public-only validator
+
+      --validator-receiving-address-file <VALIDATOR_RECEIVING_ADDRESS_FILE>
+          Use a matching public long address instead of a public tag
 
       --node <NODE>
           Set the IP address and port used for P2P communication

@@ -177,7 +177,12 @@ mod tests {
         let binding = b"initiator transcript";
         let metadata = b"claimed consensus identity, version, schedule and listener port";
         for signer in signers {
-            let account = ValidatorAccount::<N>::new_transparent(Account::new(rng)?, signer)?;
+            let account = ValidatorAccount::<N>::new_transparent(Account::new(rng)?, signer);
+            if !N::identities_active(u32::MAX) {
+                assert!(account.is_err());
+                continue;
+            }
+            let account = account?;
             let proof = ValidatorProof::sign(&account, genesis, binding, metadata)?;
             let bytes = proof.encode()?;
             assert_eq!(bytes.len(), 32 + 128 + proof.validator_signature.to_bytes_le()?.len());
@@ -245,12 +250,20 @@ mod tests {
                 _ => Ok(ValidatorAccount::from(transport)),
             }
         };
+        if !N::identities_active(u32::MAX) {
+            assert!(validator(0).is_err());
+            assert!(validator(2).is_err());
+            assert!(validator(3).is_ok());
+            return Ok(());
+        }
         let accounts = (0..transports.len()).map(validator).collect::<Result<Vec<_>>>()?;
         let members = accounts.iter().map(|account| (account.address(), (MIN_VALIDATOR_STAKE, true, 0))).collect();
         let committee = Committee::new_typed(1, members)?;
-        let ledger = Arc::new(MockLedgerService::new_at_height(committee, 0));
+        let activation = N::CONSENSUS_HEIGHT(snarkvm::prelude::ConsensusVersion::V25)?;
+        assert!((2..u32::MAX).contains(&activation));
         let data_dir = tempfile::tempdir()?;
-        let gateway = |index| -> Result<Gateway<N>> {
+        let gateway = |index, tip| -> Result<Gateway<N>> {
+            let ledger = Arc::new(MockLedgerService::new_at_height(committee.clone(), tip));
             let storage = Storage::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 10)?;
             Gateway::new(
                 validator(index)?,
@@ -260,15 +273,20 @@ mod tests {
                 &[],
                 false,
                 NodeDataDir::new(data_dir.path().to_path_buf()),
-                Some(0),
+                None,
             )
         };
+
+        assert!(!gateway(3, activation - 2)?.supports_validator_proofs());
+        assert!(gateway(0, activation - 2).is_err());
+        assert!(gateway(3, activation - 1)?.supports_validator_proofs());
+        assert!(gateway(0, activation)?.supports_validator_proofs());
 
         // Each pair opens fresh connections with both peers taking a turn as the initiator.
         for (first, second) in [(0, 1), (0, 2), (0, 3), (2, 3), (3, 4)] {
             for (initiator, responder) in [(first, second), (second, first)] {
-                let initiator = gateway(initiator)?;
-                let responder = gateway(responder)?;
+                let initiator = gateway(initiator, activation - 1)?;
+                let responder = gateway(responder, activation)?;
                 initiator.enable_handshake().await;
                 responder.enable_handshake().await;
                 let initiator_addr = initiator.tcp().enable_listener().await?;

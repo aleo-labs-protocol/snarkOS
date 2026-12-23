@@ -2872,7 +2872,7 @@ mod tests {
                         [SocketAddr::from(([127, 0, 0, 1], 5001)), SocketAddr::from(([127, 0, 0, 1], 5002))];
                     let mut sent_requests = Vec::new();
                     for (peer_ip, address) in sent_peers.into_iter().zip(validators) {
-                        sync.gateway.insert_connected_peer(peer_ip, peer_ip, address);
+                        sync.gateway.insert_connected_peer(peer_ip, peer_ip, address.legacy().unwrap());
                         sent_requests.push(insert_sent_request(&sync, certificate.id(), peer_ip));
                     }
 

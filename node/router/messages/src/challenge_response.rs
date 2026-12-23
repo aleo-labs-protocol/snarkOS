@@ -110,7 +110,9 @@ impl<N: Network> FromBytes for ChallengeResponse<N> {
         let tag = u8::read_le(&mut reader)?;
         let (genesis_header, validator_signature) = match tag {
             1 => (Header::read_le([tag].as_slice().chain(&mut reader))?, None),
-            2 if N::CREDITS_T_STAKING_HEIGHT.is_some() => {
+            // A syncing client can authenticate an active peer before its local tip reaches V25.
+            // Only the BFT gateway grants committee privileges.
+            2 if N::identities_active(u32::MAX) => {
                 let proof = ValidatorSignature::read_le(&mut reader)?;
                 if !matches!(proof, ValidatorSignature::Transparent(_)) {
                     return Err(error("Expected a validator identity"));
@@ -154,9 +156,6 @@ pub mod prop_tests {
             prelude::{Address, Network},
         };
         type N = CurrentNetwork;
-        if N::CREDITS_T_STAKING_HEIGHT.is_none() {
-            return Ok(());
-        }
         let rng = &mut TestRng::fixed(4055);
         let key = PrivateKey::<N>::new(rng)?;
         let transport = Address::try_from(&key)?;
@@ -166,6 +165,10 @@ pub mod prop_tests {
         let bytes = response.to_bytes_le()?;
         assert_eq!(bytes[0], 2);
         assert!(bytes.len() + 2 <= crate::MAX_SMALL_MESSAGE_SIZE);
+        if !N::identities_active(u32::MAX) {
+            assert!(ChallengeResponse::<N>::from_bytes_le(&bytes).is_err());
+            return Ok(());
+        }
         let mut decoded = ChallengeResponse::<N>::from_bytes_le(&bytes)?;
         let signature = decoded.signature.clone().deserialize_blocking()?;
         assert!(decoded.verify(transport, 11, &signature));
