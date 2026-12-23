@@ -174,7 +174,7 @@ impl<N: Network> Tally<N> {
     /// Returns the built-in action that submits the counted signatures.
     pub(super) fn action(&self) -> Result<BuiltinAction<N>> {
         let entries = self.entries().into_iter().map(|(address, signature, _)| (address, signature)).collect();
-        Ok(BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(self.vote, entries)?)))
+        Ok(BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new_legacy(self.vote, entries)?)))
     }
 }
 
@@ -215,7 +215,9 @@ fn check_signatures<N: Network>(
             problems.push(format!("{address}: duplicate"));
             continue;
         }
-        let Some((stake, _, _)) = committee.members().get(&address) else {
+        let Some((stake, _, _)) =
+            committee.members().get(&snarkvm::console::account::ValidatorIdentity::Legacy(address))
+        else {
             problems.push(format!("{address}: not in the committee"));
             continue;
         };

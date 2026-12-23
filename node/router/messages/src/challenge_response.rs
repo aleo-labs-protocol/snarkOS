@@ -20,7 +20,11 @@ use snarkvm::{
     prelude::{Field, FromBytes, ToBytes},
 };
 
-use std::borrow::Cow;
+use snarkvm::console::{
+    account::{PrivateKey, ValidatorSignature, ValidatorSigningContext, ValidatorSigningKey},
+    prelude::{CryptoRng, Rng},
+};
+use std::{borrow::Cow, io::Read};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChallengeResponse<N: Network> {
@@ -28,6 +32,56 @@ pub struct ChallengeResponse<N: Network> {
     pub restrictions_id: Field<N>,
     pub signature: Data<Signature<N>>,
     pub nonce: u64,
+    pub validator_signature: Option<ValidatorSignature<N>>,
+}
+
+impl<N: Network> ChallengeResponse<N> {
+    /// The validator signs both nonces. The transport also signs the metadata and validator proof.
+    pub fn signed<R: Rng + CryptoRng>(
+        key: &PrivateKey<N>,
+        signer: Option<&ValidatorSigningKey<N>>,
+        genesis_header: Header<N>,
+        restrictions_id: Field<N>,
+        challenge: u64,
+        nonce: u64,
+        rng: &mut R,
+    ) -> snarkvm::prelude::Result<Self> {
+        let mut data = [challenge.to_le_bytes(), nonce.to_le_bytes()].concat();
+        let validator_signature = match signer {
+            None | Some(ValidatorSigningKey::Legacy(_)) => None,
+            Some(signer) => {
+                let proof = signer.sign(&ValidatorSigningContext::P2pPeer { binding: &data }, rng)?;
+                Address::try_from(key)?.write_le(&mut data)?;
+                genesis_header.write_le(&mut data)?;
+                restrictions_id.write_le(&mut data)?;
+                proof.write_le(&mut data)?;
+                Some(proof)
+            }
+        };
+        Ok(Self {
+            genesis_header,
+            restrictions_id,
+            nonce,
+            signature: Data::Object(key.sign_bytes(&data, rng)?),
+            validator_signature,
+        })
+    }
+
+    /// This authenticates the presented identity. Committee membership is checked by the consensus gateway.
+    pub fn verify(&self, transport: Address<N>, challenge: u64, signature: &Signature<N>) -> bool {
+        let mut data = [challenge.to_le_bytes(), self.nonce.to_le_bytes()].concat();
+        if let Some(proof) = &self.validator_signature
+            && (!matches!(proof, ValidatorSignature::Transparent(_))
+                || proof.verify(&ValidatorSigningContext::P2pPeer { binding: &data }).is_err()
+                || transport.write_le(&mut data).is_err()
+                || self.genesis_header.write_le(&mut data).is_err()
+                || self.restrictions_id.write_le(&mut data).is_err()
+                || proof.write_le(&mut data).is_err())
+        {
+            return false;
+        }
+        signature.verify_bytes(&transport, &data)
+    }
 }
 
 impl<N: Network> MessageTrait for ChallengeResponse<N> {
@@ -40,6 +94,10 @@ impl<N: Network> MessageTrait for ChallengeResponse<N> {
 
 impl<N: Network> ToBytes for ChallengeResponse<N> {
     fn write_le<W: io::Write>(&self, mut writer: W) -> io::Result<()> {
+        if let Some(proof) = &self.validator_signature {
+            2u8.write_le(&mut writer)?;
+            proof.write_le(&mut writer)?;
+        }
         self.genesis_header.write_le(&mut writer)?;
         self.restrictions_id.write_le(&mut writer)?;
         self.signature.write_le(&mut writer)?;
@@ -49,8 +107,21 @@ impl<N: Network> ToBytes for ChallengeResponse<N> {
 
 impl<N: Network> FromBytes for ChallengeResponse<N> {
     fn read_le<R: io::Read>(mut reader: R) -> io::Result<Self> {
+        let tag = u8::read_le(&mut reader)?;
+        let (genesis_header, validator_signature) = match tag {
+            1 => (Header::read_le([tag].as_slice().chain(&mut reader))?, None),
+            2 if N::CREDITS_T_STAKING_HEIGHT.is_some() => {
+                let proof = ValidatorSignature::read_le(&mut reader)?;
+                if !matches!(proof, ValidatorSignature::Transparent(_)) {
+                    return Err(error("Expected a validator identity"));
+                }
+                (Header::read_le(&mut reader)?, Some(proof))
+            }
+            _ => return Err(error("Invalid challenge response version")),
+        };
         Ok(Self {
-            genesis_header: Header::read_le(&mut reader)?,
+            genesis_header,
+            validator_signature,
             restrictions_id: Field::read_le(&mut reader)?,
             signature: Data::read_le(&mut reader)?,
             nonce: u64::read_le(reader)?,
@@ -74,6 +145,39 @@ pub mod prop_tests {
     use test_strategy::proptest;
 
     type CurrentNetwork = snarkvm::prelude::MainnetV0;
+
+    #[cfg(test)]
+    #[test]
+    fn transparent_p2p_proof_binds_transport_and_nonces() -> snarkvm::prelude::Result<()> {
+        use snarkvm::{
+            console::account::{KemBinding, MlDsa65SigningKey, ValidatorSigningKey},
+            prelude::{Address, Network},
+        };
+        type N = CurrentNetwork;
+        if N::CREDITS_T_STAKING_HEIGHT.is_none() {
+            return Ok(());
+        }
+        let rng = &mut TestRng::fixed(4055);
+        let key = PrivateKey::<N>::new(rng)?;
+        let transport = Address::try_from(&key)?;
+        let voter = ValidatorSigningKey::MlDsa65(Box::new(MlDsa65SigningKey::from_seed(&[53; 32])), KemBinding::NONE);
+        let header = *sample_genesis_block(rng).header();
+        let response = ChallengeResponse::signed(&key, Some(&voter), header, Field::from_u64(3), 11, 12, rng)?;
+        let bytes = response.to_bytes_le()?;
+        assert_eq!(bytes[0], 2);
+        assert!(bytes.len() + 2 <= crate::MAX_SMALL_MESSAGE_SIZE);
+        let mut decoded = ChallengeResponse::<N>::from_bytes_le(&bytes)?;
+        let signature = decoded.signature.clone().deserialize_blocking()?;
+        assert!(decoded.verify(transport, 11, &signature));
+        assert!(!decoded.verify(transport, 12, &signature));
+        assert!(!decoded.verify(Address::try_from(PrivateKey::<N>::new(rng)?)?, 11, &signature));
+        decoded.validator_signature = None;
+        assert!(!decoded.verify(transport, 11, &signature));
+        let legacy = ChallengeResponse::signed(&key, None, header, Field::from_u64(3), 11, 12, rng)?;
+        assert_eq!(legacy.to_bytes_le()?[0], 1);
+        assert!(legacy.verify(transport, 11, &legacy.signature.clone().deserialize_blocking()?));
+        Ok(())
+    }
 
     pub fn any_restrictions_id() -> Field<CurrentNetwork> {
         Uniform::rand(&mut TestRng::default())
@@ -100,6 +204,7 @@ pub mod prop_tests {
                 genesis_header,
                 restrictions_id: any_restrictions_id(),
                 signature: Data::Object(sig),
+                validator_signature: None,
                 nonce,
             })
             .boxed()

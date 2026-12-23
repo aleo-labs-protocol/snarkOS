@@ -265,6 +265,7 @@ impl<N: Network> Event<N> {
     pub fn id(&self) -> u16 {
         match self {
             Self::BatchPropose(..) => 0,
+            Self::BatchSignature(event) if event.signature.as_legacy().is_none() => 16,
             Self::BatchSignature(..) => 1,
             Self::BatchCertified(..) => 2,
             Self::BlockRequest(..) => 3,
@@ -290,6 +291,7 @@ impl<N: Network> ToBytes for Event<N> {
 
         match self {
             Self::BatchPropose(event) => event.write_le(writer),
+            Self::BatchSignature(event) if event.signature.as_legacy().is_none() => event.write_transparent(writer),
             Self::BatchSignature(event) => event.write_le(writer),
             Self::BatchCertified(event) => event.write_le(writer),
             Self::BlockRequest(event) => event.write_le(writer),
@@ -332,7 +334,8 @@ impl<N: Network> FromBytes for Event<N> {
             13 => Self::ValidatorsRequest(ValidatorsRequest::read_le(&mut reader)?),
             14 => Self::ValidatorsResponse(ValidatorsResponse::read_le(&mut reader)?),
             15 => Self::WorkerPing(WorkerPing::read_le(&mut reader)?),
-            16.. => return Err(error(format!("Unknown event ID {id}"))),
+            16 => Self::BatchSignature(BatchSignature::read_transparent(&mut reader)?),
+            17.. => return Err(error(format!("Unknown event ID {id}"))),
         };
 
         // Ensure that there are no "dangling" bytes.

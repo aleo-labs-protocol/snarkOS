@@ -1344,7 +1344,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// GET /<network>/delegators/{validator}
     pub(crate) async fn get_delegators_for_validator(
         State(rest): State<Self>,
-        Path(validator): Path<Address<N>>,
+        Path(validator): Path<snarkvm::console::account::ValidatorIdentity<N>>,
     ) -> Result<ErasedJson, RestError> {
         // Do not process the request if the node is too far behind to avoid sending outdated data.
         if !rest.routing.is_within_sync_leniency() {
@@ -1811,10 +1811,10 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         AdmissionClass::of(&tx).check(|| self.admission_policy.policy(&self.ledger))?;
 
         // Prepare the unconfirmed transaction message, reusing the serialized bytes.
-        let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
+        let message = Message::UnconfirmedTransaction(Box::new(UnconfirmedTransaction {
             transaction_id: tx_id,
             transaction: Data::Buffer(bytes.into()),
-        });
+        }));
 
         let admission = match &self.consensus {
             // A validator admits the transaction to its memory pool, and relays it once its BFT worker has checked it
@@ -1883,7 +1883,13 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         }
         let block_store = self.ledger.vm().block_store();
         let is_in_index = block_store.contains_rejected_or_aborted_transaction_id(tx_id)?;
-        if is_rejected_or_aborted(is_in_index, is_proofless, || block_store.get_confirmed_transaction(tx_id))? {
+        if is_rejected_or_aborted(is_in_index, is_proofless, || {
+            // Looking up an abort through the block store returns an error. Only a confirmed ID has a stored transaction.
+            if !block_store.transaction_store().contains_transaction_id(tx_id)? {
+                return Ok(None);
+            }
+            block_store.get_confirmed_transaction(tx_id)
+        })? {
             let block_hash = block_store
                 .find_block_hash(tx_id)?
                 .ok_or_else(|| anyhow!("The block of transaction '{tx_id}' is missing"))?;
@@ -2213,22 +2219,19 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     }
 }
 
-/// Returns `true` if the ledger, which holds the transaction, rejected or aborted it. `is_in_index` is whether the
-/// index of rejected and aborted IDs holds the ID of the transaction. That index holds each aborted transaction, and
-/// the ID of each rejected deployment or execution, whose confirmed transaction is a fee transaction of another ID.
-/// A rejected proof-less execution or built-in keeps its ID, so the index does not hold it: for one of these
-/// (`is_proofless`) that the index does not hold, `read_confirmed` reads its confirmed transaction, which tells. No
-/// other transaction is read.
+/// Classifies an ID already in the ledger. A later abort can put a confirmed ID in the index.
+/// The confirmation determines the outcome in the block returned by `find_block_hash`.
 fn is_rejected_or_aborted<N: Network>(
     is_in_index: bool,
     is_proofless: bool,
     read_confirmed: impl FnOnce() -> anyhow::Result<Option<ConfirmedTransaction<N>>>,
 ) -> anyhow::Result<bool> {
-    if is_in_index || !is_proofless {
-        return Ok(is_in_index);
+    if !is_in_index && !is_proofless {
+        return Ok(false);
     }
     match read_confirmed()? {
         Some(confirmed) => Ok(confirmed.is_rejected()),
+        None if is_in_index => Ok(true),
         None => Err(anyhow!("The confirmed transaction of a proof-less transaction in the ledger is missing")),
     }
 }
@@ -2238,9 +2241,6 @@ mod tests {
     use super::*;
     use snarkvm::prelude::MainnetV0;
 
-    /// A proof-less execution that a block rejected keeps its ID, so the index of rejected and aborted IDs does not
-    /// hold it. Its confirmed transaction tells that it was rejected. The confirmed transaction of a transaction that
-    /// the index holds, or of one that is not a proof-less execution, is not read.
     #[test]
     fn a_rejected_proofless_execution_is_told_from_its_confirmed_transaction() {
         let rng = &mut snarkvm::prelude::TestRng::default();
@@ -2255,13 +2255,27 @@ mod tests {
 
         assert!(is_rejected_or_aborted(false, true, rejected).unwrap());
         assert!(!is_rejected_or_aborted(false, true, accepted).unwrap());
-        // A rejected deployment or execution, or an aborted transaction, is in the index.
-        assert!(is_rejected_or_aborted(true, true, unread).unwrap());
-        assert!(is_rejected_or_aborted(true, false, unread).unwrap());
+        // A later abort can put the ID of an accepted or rejected transaction in the index.
+        assert!(!is_rejected_or_aborted(true, true, accepted).unwrap());
+        assert!(is_rejected_or_aborted(true, true, rejected).unwrap());
+        // An abort or the original ID of a rejected deployment or execution has no confirmation under that ID.
+        assert!(is_rejected_or_aborted::<MainnetV0>(true, true, || Ok(None)).unwrap());
+        assert!(is_rejected_or_aborted::<MainnetV0>(true, false, || Ok(None)).unwrap());
         // An accepted deployment or execution is not in the index.
         assert!(!is_rejected_or_aborted(false, false, unread).unwrap());
-        // A proof-less execution in the ledger has a confirmed transaction.
+        // A proof-less execution outside the index must have a confirmed transaction.
         assert!(is_rejected_or_aborted::<MainnetV0>(false, true, || Ok(None)).is_err());
+    }
+
+    #[test]
+    fn a_later_abort_does_not_change_the_proofless_vote_result() {
+        let rng = &mut snarkvm::prelude::TestRng::default();
+        let vote = snarkvm::ledger::test_helpers::sample_builtin_transaction(rng);
+        let accepted = ConfirmedTransaction::<MainnetV0>::AcceptedBuiltin(0, vote.clone(), vec![]);
+        let rejected = ConfirmedTransaction::<MainnetV0>::RejectedBuiltin(0, vote, vec![]);
+        assert!(!is_rejected_or_aborted(true, true, || Ok(Some(accepted))).unwrap());
+        assert!(is_rejected_or_aborted(true, true, || Ok(Some(rejected))).unwrap());
+        assert!(is_rejected_or_aborted::<MainnetV0>(true, true, || anyhow::bail!("read failed")).is_err());
     }
 
     #[test]

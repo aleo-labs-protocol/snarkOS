@@ -25,6 +25,7 @@ use crate::{
 };
 
 use snarkos_account::Account;
+use snarkos_node_bft::ValidatorAccount;
 use snarkos_utilities::{DevHotswapConfig, NodeDataDir, SignalHandler, locks::parking_lot::RwLock};
 
 use snarkvm::prelude::{
@@ -72,7 +73,7 @@ impl<N: Network> Node<N> {
         history_json: bool,
         allow_history_change: bool,
         authority_retention: AuthorityRetention,
-        account: Account<N>,
+        account: impl Into<ValidatorAccount<N>>,
         trusted_peers: &[SocketAddr],
         trusted_validators: &[SocketAddr],
         genesis: Block<N>,

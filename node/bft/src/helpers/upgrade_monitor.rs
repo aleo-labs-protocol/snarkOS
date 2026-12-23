@@ -15,10 +15,12 @@
 
 use snarkos_node_bft_events::ConsensusSchedule;
 use snarkos_utilities::locks::parking_lot::Mutex;
+#[cfg(test)]
+use snarkvm::prelude::Address;
 use snarkvm::{
-    console::network::Network,
+    console::{account::ValidatorIdentity, network::Network},
     ledger::committee::Committee,
-    prelude::{Address, FromBytes, IoResult, Read, Result, ToBytes, Write},
+    prelude::{FromBytes, IoResult, Read, Result, ToBytes, Write},
 };
 
 use std::{
@@ -205,7 +207,7 @@ struct State<N: Network> {
     ///
     /// The steps of a validator that disconnects are kept: its schedule is fixed by its build, and
     /// dropping it could hide a required upgrade at the moment its height is reached.
-    schedules: HashMap<Address<N>, Steps>,
+    schedules: HashMap<ValidatorIdentity<N>, Steps>,
     /// The required upgrade that a previous run recorded, until connected validators refute it.
     recorded: Option<RequiredUpgrade>,
     /// When the monitor last asked for the scheduled upgrade to be logged.
@@ -220,7 +222,7 @@ struct State<N: Network> {
 /// [`Self::record_path`] before it stops, so that the requirement outlives the process.
 pub struct UpgradeMonitor<N: Network> {
     /// The address of this validator.
-    address: Address<N>,
+    address: ValidatorIdentity<N>,
     /// The steps of this build's schedule.
     own: Steps,
     /// The file that records a required upgrade.
@@ -237,7 +239,7 @@ impl<N: Network> UpgradeMonitor<N> {
     /// A record of an upgrade that this build schedules is removed. Any other record holds back the
     /// blocks from its stop height until connected validators refute it, and one that cannot be
     /// read holds back every block.
-    pub fn new(address: Address<N>, record_path: PathBuf) -> Self {
+    pub fn new(address: ValidatorIdentity<N>, record_path: PathBuf) -> Self {
         let own = Steps::new(&ConsensusSchedule::of::<N>());
         let recorded = match read_record(&record_path) {
             Ok(None) => None,
@@ -271,7 +273,7 @@ impl<N: Network> UpgradeMonitor<N> {
 
     /// Records the schedule that the validator at `address` disclosed in a completed handshake, or
     /// forgets its previous one if it disclosed none.
-    pub fn record_schedule(&self, address: Address<N>, schedule: Option<&ConsensusSchedule>) {
+    pub fn record_schedule(&self, address: ValidatorIdentity<N>, schedule: Option<&ConsensusSchedule>) {
         let mut state = self.state.lock();
         match schedule {
             Some(schedule) => state.schedules.insert(address, Steps::new(schedule)),
@@ -284,7 +286,12 @@ impl<N: Network> UpgradeMonitor<N> {
     /// `connected` holds the validators that are connected now. A record is removed once this
     /// validator and the connected validators that are not ahead of it at the recorded height hold
     /// the quorum threshold of stake.
-    pub fn update(&self, committee: &Committee<N>, connected: &HashSet<Address<N>>, next_height: u32) -> UpgradeStatus {
+    pub fn update(
+        &self,
+        committee: &Committee<N>,
+        connected: &HashSet<ValidatorIdentity<N>>,
+        next_height: u32,
+    ) -> UpgradeStatus {
         self.update_locked(&mut self.state.lock(), committee, connected, next_height)
     }
 
@@ -293,7 +300,7 @@ impl<N: Network> UpgradeMonitor<N> {
         &self,
         state: &mut State<N>,
         committee: &Committee<N>,
-        connected: &HashSet<Address<N>>,
+        connected: &HashSet<ValidatorIdentity<N>>,
         next_height: u32,
     ) -> UpgradeStatus {
         if let UpgradeStatus::Required(required) = self.status() {
@@ -362,7 +369,7 @@ impl<N: Network> UpgradeMonitor<N> {
     pub fn ensure_block_may_be_built(
         &self,
         committee: &Committee<N>,
-        connected: &HashSet<Address<N>>,
+        connected: &HashSet<ValidatorIdentity<N>>,
         height: u32,
     ) -> Result<()> {
         let mut state = self.state.lock();
@@ -402,7 +409,7 @@ impl<N: Network> UpgradeMonitor<N> {
         &self,
         state: &State<N>,
         committee: &Committee<N>,
-        connected: &HashSet<Address<N>>,
+        connected: &HashSet<ValidatorIdentity<N>>,
         height: Option<u32>,
     ) -> bool {
         let is_ahead = |steps: &Steps| match height {
@@ -523,10 +530,13 @@ mod tests {
     /// Returns a committee of four validators with equal stake, so that one validator is below the
     /// availability threshold, two reach it, and three reach the quorum threshold. The monitor runs
     /// as the last one.
-    fn sample_committee() -> (Committee<CurrentNetwork>, Vec<Address<CurrentNetwork>>) {
+    fn sample_committee() -> (Committee<CurrentNetwork>, Vec<ValidatorIdentity<CurrentNetwork>>) {
         let rng = &mut TestRng::default();
         let addresses: Vec<_> = (0..4).map(|_| Address::new(rng.random())).collect();
-        (sample_committee_for_round_and_members(1, addresses.clone(), rng), addresses)
+        (
+            sample_committee_for_round_and_members(1, addresses.clone(), rng),
+            addresses.into_iter().map(Into::into).collect(),
+        )
     }
 
     /// A directory for the record of a required upgrade, removed on drop.
@@ -550,14 +560,14 @@ mod tests {
         }
     }
 
-    fn monitor(addresses: &[Address<CurrentNetwork>], dir: &RecordDir) -> UpgradeMonitor<CurrentNetwork> {
+    fn monitor(addresses: &[ValidatorIdentity<CurrentNetwork>], dir: &RecordDir) -> UpgradeMonitor<CurrentNetwork> {
         UpgradeMonitor::new(*addresses.last().unwrap(), dir.record_path())
     }
 
     /// A monitor running as the last of the validators of [`sample_committee`].
     struct Fixture {
         committee: Committee<CurrentNetwork>,
-        addresses: Vec<Address<CurrentNetwork>>,
+        addresses: Vec<ValidatorIdentity<CurrentNetwork>>,
         /// Removes the record when dropped, so it must outlive `monitor`.
         dir: RecordDir,
         monitor: UpgradeMonitor<CurrentNetwork>,
@@ -572,7 +582,11 @@ mod tests {
 
     /// Has validators 0 and 1, which reach the availability threshold, disclose a version beyond this
     /// build's at `height`.
-    fn two_ahead_at(monitor: &UpgradeMonitor<CurrentNetwork>, addresses: &[Address<CurrentNetwork>], height: u32) {
+    fn two_ahead_at(
+        monitor: &UpgradeMonitor<CurrentNetwork>,
+        addresses: &[ValidatorIdentity<CurrentNetwork>],
+        height: u32,
+    ) {
         monitor.record_schedule(addresses[0], Some(&ahead_at(height)));
         monitor.record_schedule(addresses[1], Some(&ahead_at(height)));
     }
@@ -593,7 +607,7 @@ mod tests {
         ConsensusSchedule::new(heights).unwrap()
     }
 
-    fn connected(addresses: &[Address<CurrentNetwork>]) -> HashSet<Address<CurrentNetwork>> {
+    fn connected(addresses: &[ValidatorIdentity<CurrentNetwork>]) -> HashSet<ValidatorIdentity<CurrentNetwork>> {
         addresses.iter().copied().collect()
     }
 
@@ -673,7 +687,7 @@ mod tests {
         let dir = RecordDir::new();
         let monitor = monitor(&addresses, &dir);
         for _ in 0..4 {
-            monitor.record_schedule(Address::new(rng.random()), Some(&ahead_at(H)));
+            monitor.record_schedule(Address::<CurrentNetwork>::new(rng.random()).into(), Some(&ahead_at(H)));
         }
         monitor.record_schedule(addresses[0], Some(&ahead_at(H)));
         assert_eq!(monitor.update(&committee, &connected(&addresses), H), UpgradeStatus::Clear);

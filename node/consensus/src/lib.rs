@@ -26,11 +26,13 @@ extern crate tracing;
 #[cfg(feature = "metrics")]
 extern crate snarkos_node_metrics as metrics;
 
+#[cfg(test)]
 use snarkos_account::Account;
 use snarkos_node_bft::{
     BFT,
     MAX_BATCH_DELAY,
     Primary,
+    ValidatorAccount,
     helpers::{
         ConsensusReceiver,
         ConsensusSender,
@@ -220,10 +222,7 @@ fn refusal_outcome(error: &anyhow::Error) -> &'static str {
 /// Returns `true` if every signature of the protocol vote verifies over the vote message. It stops at the
 /// first signature that does not.
 fn verify_vote_signatures<N: Network>(vote: &ProtocolVote<N>) -> bool {
-    let Ok(fields) = vote.vote.to_fields::<N>() else {
-        return false;
-    };
-    vote.entries.iter().all(|(address, signature)| signature.verify(address, &fields))
+    vote.verify_signatures().unwrap_or(false)
 }
 
 type BftRunArgs<N> = Arc<Mutex<Option<(ConsensusSender<N>, PrimaryReceiver<N>)>>>;
@@ -278,7 +277,7 @@ impl<N: Network> Consensus<N> {
     /// Initializes a new instance of consensus.
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
-        account: Account<N>,
+        account: impl Into<ValidatorAccount<N>>,
         ledger: Arc<dyn LedgerService<N>>,
         block_sync: Arc<BlockSync<N>>,
         ip: Option<SocketAddr>,

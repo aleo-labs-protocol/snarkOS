@@ -16,41 +16,122 @@
 use snarkos_node_sync::locators::NUM_RECENT_BLOCKS;
 use snarkvm::{
     console::{
-        account::{Address, Signature},
+        account::{Address, Signature, ValidatorIdentity, ValidatorSignature},
         network::Network,
         types::Field,
     },
-    prelude::{FromBytes, IoResult, Read, ToBytes, Write, error},
+    ledger::{committee::Committee, narwhal::BatchHeader},
+    prelude::{FromBytes, IoResult, Read, Result, ToBytes, Write, ensure, error},
 };
 
 use std::{collections::HashMap, ops::Deref};
 
-/// The recently-signed batch proposals.
-/// A map of `address` to (`round`, `batch ID`, `signature`).
+/// A vote and its signed batch header for a mixed committee.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedProposals<N: Network>(pub HashMap<Address<N>, (u64, Field<N>, Signature<N>)>);
+pub enum CachedEndorsement<N: Network> {
+    Legacy(Signature<N>),
+    WithHeader(Box<(BatchHeader<N>, ValidatorSignature<N>)>),
+}
 
-impl<N: Network> SignedProposals<N> {
-    /// Ensure that every signed proposal is associated with the `expected_signer`.
-    pub fn is_valid(&self, expected_signer: Address<N>) -> bool {
-        self.0.iter().all(|(_, (_, _, signature))| signature.to_address() == expected_signer)
+impl<N: Network> CachedEndorsement<N> {
+    pub(crate) fn new(header: BatchHeader<N>, signature: ValidatorSignature<N>, mixed_roster: bool) -> Self {
+        match signature {
+            ValidatorSignature::Legacy(signature) if !mixed_roster && header.genesis_hash().is_none() => {
+                Self::Legacy(signature)
+            }
+            signature => Self::WithHeader(Box::new((header, signature))),
+        }
+    }
+
+    pub(crate) fn signature(&self) -> ValidatorSignature<N> {
+        match self {
+            Self::Legacy(signature) => ValidatorSignature::Legacy(*signature),
+            Self::WithHeader(batch) => batch.1.clone(),
+        }
+    }
+
+    pub(crate) fn header(&self) -> Option<&BatchHeader<N>> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::WithHeader(batch) => Some(&batch.0),
+        }
+    }
+
+    pub(crate) fn validate(
+        &self,
+        expected_signer: &ValidatorIdentity<N>,
+        committee: &Committee<N>,
+        header: &BatchHeader<N>,
+        genesis: N::BlockHash,
+    ) -> Result<()> {
+        header.verify_author(genesis)?;
+        if let Some(cached_header) = self.header() {
+            ensure!(
+                cached_header.unsigned_batch_bytes()? == header.unsigned_batch_bytes()?,
+                "Cached vote is for different batch contents"
+            );
+        }
+        ensure!(
+            header.round() >= committee.starting_round() && header.committee_id() == committee.id(),
+            "Cached vote does not match the historical committee"
+        );
+        ensure!(
+            committee.contains_validator_identity(&header.author_identity())?,
+            "Cached vote is for an author outside the historical committee"
+        );
+        let signer = header.verify_endorsement(&self.signature(), genesis)?;
+        ensure!(
+            &signer == expected_signer && committee.contains_validator_identity(&signer)?,
+            "Cached vote signer is not the local historical committee member"
+        );
+        Ok(())
     }
 }
 
+type Endorsements<N> = HashMap<ValidatorIdentity<N>, (u64, Field<N>, CachedEndorsement<N>)>;
+
+/// The recently signed proposals, indexed by author.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedProposals<N: Network>(pub Endorsements<N>);
+
+impl<N: Network> SignedProposals<N> {
+    /// Ensures the cached votes are associated with the local validator address.
+    pub fn is_valid(&self, expected_signer: ValidatorIdentity<N>) -> bool {
+        self.0.iter().all(|(author, (round, batch_id, vote))| {
+            vote.header().is_none_or(|header| {
+                (header.author(), header.round(), header.batch_id()) == (*author, *round, *batch_id)
+            }) && vote.signature().identity().is_ok_and(|signer| signer == expected_signer)
+        })
+    }
+}
+
+// The high bit flags a cache with explicit endorsement variants.
+const TYPED_ENDORSEMENTS: u32 = 1 << 31;
+
 impl<N: Network> ToBytes for SignedProposals<N> {
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
-        // Write the number of signed proposals.
-        u32::try_from(self.0.len()).map_err(error)?.write_le(&mut writer)?;
-        // Serialize the signed proposals.
-        for (address, (round, batch_id, signature)) in &self.0 {
-            // Write the address.
-            address.write_le(&mut writer)?;
-            // Write the round.
+        let typed = self.0.values().any(|(_, _, vote)| vote.header().is_some());
+        let count = u32::try_from(self.0.len()).map_err(error)?;
+        (count | if typed { TYPED_ENDORSEMENTS } else { 0 }).write_le(&mut writer)?;
+        for (address, (round, batch_id, vote)) in &self.0 {
+            if typed {
+                address.write_le(&mut writer)?;
+            } else {
+                address.legacy().map_err(error)?.write_le(&mut writer)?;
+            }
             round.write_le(&mut writer)?;
-            // Write the batch id.
             batch_id.write_le(&mut writer)?;
-            // Write the signature.
-            signature.write_le(&mut writer)?;
+            if typed {
+                vote.header().is_some().write_le(&mut writer)?;
+            }
+            match vote {
+                CachedEndorsement::Legacy(signature) => signature.write_le(&mut writer)?,
+                CachedEndorsement::WithHeader(batch) => {
+                    let (header, signature) = batch.as_ref();
+                    header.write_le(&mut writer)?;
+                    signature.write_le(&mut writer)?;
+                }
+            }
         }
 
         Ok(())
@@ -60,7 +141,9 @@ impl<N: Network> ToBytes for SignedProposals<N> {
 impl<N: Network> FromBytes for SignedProposals<N> {
     fn read_le<R: Read>(mut reader: R) -> IoResult<Self> {
         // Read the number of signed proposals.
-        let num_signed_proposals = u32::read_le(&mut reader)?;
+        let count = u32::read_le(&mut reader)?;
+        let typed = count & TYPED_ENDORSEMENTS != 0;
+        let num_signed_proposals = count & !TYPED_ENDORSEMENTS;
 
         let max_certificates = N::LATEST_MAX_CERTIFICATES();
         // Ensure the number of signed proposals is within bounds
@@ -73,23 +156,36 @@ impl<N: Network> FromBytes for SignedProposals<N> {
         let mut signed_proposals = HashMap::with_capacity(num_signed_proposals as usize);
         for _ in 0..num_signed_proposals {
             // Read the address.
-            let address = FromBytes::read_le(&mut reader)?;
+            let address = if typed {
+                ValidatorIdentity::read_le(&mut reader)?
+            } else {
+                ValidatorIdentity::Legacy(Address::read_le(&mut reader)?)
+            };
             // Read the round.
             let round = FromBytes::read_le(&mut reader)?;
             // Read the batch id.
             let batch_id = FromBytes::read_le(&mut reader)?;
-            // Read the signature.
-            let signature = FromBytes::read_le(&mut reader)?;
-            // Insert the signed proposal.
-            signed_proposals.insert(address, (round, batch_id, signature));
+            let vote = if typed && bool::read_le(&mut reader)? {
+                let header = BatchHeader::read_le(&mut reader)?;
+                let signature = ValidatorSignature::read_le(&mut reader)?;
+                CachedEndorsement::WithHeader(Box::new((header, signature)))
+            } else {
+                CachedEndorsement::Legacy(FromBytes::read_le(&mut reader)?)
+            };
+            if signed_proposals.insert(address, (round, batch_id, vote)).is_some() {
+                return Err(error("Duplicate cached proposal author"));
+            }
         }
 
+        if typed != signed_proposals.values().any(|(_, _, vote)| vote.header().is_some()) {
+            return Err(error("Noncanonical cached endorsement table"));
+        }
         Ok(Self(signed_proposals))
     }
 }
 
 impl<N: Network> Deref for SignedProposals<N> {
-    type Target = HashMap<Address<N>, (u64, Field<N>, Signature<N>)>;
+    type Target = Endorsements<N>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -129,7 +225,7 @@ pub(crate) mod tests {
             let round = rng.random();
             let batch_id = Field::rand(rng);
             let signature = signer.sign(&[batch_id], rng).unwrap();
-            signed_proposals.insert(address, (round, batch_id, signature));
+            signed_proposals.insert(address.into(), (round, batch_id, CachedEndorsement::Legacy(signature)));
         }
 
         SignedProposals(signed_proposals)
@@ -148,6 +244,42 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "dev-network")]
+    #[test]
+    fn transparent_cached_vote_roundtrip() -> Result<()> {
+        use snarkvm::console::account::{KemBinding, MlDsa65SigningKey, ValidatorSigningKey};
+        let rng = &mut TestRng::fixed(4055);
+        let key = |seed| {
+            ValidatorSigningKey::<CurrentNetwork>::MlDsa65(
+                Box::new(MlDsa65SigningKey::from_seed(&[seed; 32])),
+                KemBinding::ml_kem_768([seed; 64]),
+            )
+        };
+        let author = key(51);
+        let voter = key(52);
+        let genesis = Field::<CurrentNetwork>::rand(rng).into();
+        let header = BatchHeader::new_with_signer(
+            &author,
+            genesis,
+            1,
+            1,
+            Field::rand(rng),
+            Default::default(),
+            Default::default(),
+            rng,
+        )?;
+        let signature = header.sign_endorsement(&voter, genesis, rng)?;
+        let entry = (header.round(), header.batch_id(), CachedEndorsement::new(header, signature, true));
+        let expected = SignedProposals(HashMap::from([(author.identity()?, entry)]));
+        let bytes = expected.to_bytes_le()?;
+        let actual = SignedProposals::from_bytes_le(&bytes)?;
+        assert_eq!(actual, expected);
+        assert!(actual.is_valid(voter.identity()?));
+        assert!(!actual.is_valid(author.identity()?));
+        assert!(SignedProposals::<CurrentNetwork>::from_bytes_le(&bytes[..bytes.len() - 1]).is_err());
+        Ok(())
+    }
+
     #[test]
     fn test_is_valid() {
         let rng = &mut TestRng::default();
@@ -157,7 +289,7 @@ pub(crate) mod tests {
             let singer_address = Address::try_from(&singer_private_key).unwrap();
             let signed_proposals = sample_signed_proposals(&singer_private_key, rng);
             // Ensure that the signed proposals are valid.
-            assert!(signed_proposals.is_valid(singer_address));
+            assert!(signed_proposals.is_valid(singer_address.into()));
         }
     }
 }

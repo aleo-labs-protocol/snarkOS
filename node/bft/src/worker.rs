@@ -30,6 +30,8 @@ use snarkos_utilities::{
     locks::parking_lot::{Mutex, RwLock},
     time::timeout,
 };
+#[cfg(test)]
+use snarkvm::console::account::ValidatorIdentity;
 use snarkvm::{
     console::prelude::*,
     ledger::{
@@ -804,8 +806,8 @@ mod tests {
             narwhal::{BatchCertificate, Transmission, TransmissionID},
             test_helpers::{sample_deployment_transaction, sample_proofless_execution_transaction},
         },
-        prelude::{Address, ToBytes},
-        synthesizer::process::aleo_protocol_controls::{FreezeWindow, ProtocolVote, ProtocolVoteMessage},
+        prelude::ToBytes,
+        synthesizer::process::aleo_protocol_controls::{FreezeWindow, ProtocolVote},
     };
 
     use bytes::Bytes;
@@ -842,8 +844,8 @@ mod tests {
             fn is_solution_cutoff_reached(&self) -> bool;
             fn latest_block(&self) -> Block<N>;
             fn latest_restrictions_id(&self) -> Field<N>;
-            fn latest_leader(&self) -> Option<(u64, Address<N>)>;
-            fn update_latest_leader(&self, round: u64, leader: Address<N>);
+            fn latest_leader(&self) -> Option<(u64, ValidatorIdentity<N>)>;
+            fn update_latest_leader(&self, round: u64, leader: ValidatorIdentity<N>);
             fn contains_block_height(&self, height: u32) -> bool;
             fn get_block_height(&self, hash: &N::BlockHash) -> Result<u32>;
             fn get_block_hash(&self, height: u32) -> Result<N::BlockHash>;
@@ -1665,7 +1667,7 @@ mod tests {
         assert!(worker.ready.read().contains(transmission_id));
     }
 
-    /// A proof switch vote that passes on the committed state goes to the front of the ready queue. A vote
+    /// A protocol vote that passes on the committed state goes to the front of the ready queue. A vote
     /// that does not pass goes to the back, as any proof-less execution does. The policy is not read for either.
     /// The votes are tallied on a thread other than the one that admits them.
     #[cfg_attr(not(shuttle), tokio::test)]
@@ -1686,7 +1688,7 @@ mod tests {
         let tally_threads_clone = tally_threads.clone();
         mock_ledger.expect_check_protocol_vote().times(2).returning(move |vote| {
             tally_threads_clone.lock().push(std::thread::current().id());
-            Ok(matches!(vote.vote, ProtocolVoteMessage::ProofSwitch(message) if message.nonce == 1))
+            Ok(vote.vote.nonce() == 1)
         });
         let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
         // Initialize the storage.

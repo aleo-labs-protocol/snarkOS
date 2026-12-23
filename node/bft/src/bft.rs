@@ -20,7 +20,7 @@ use crate::{
     sync::SyncCallback,
 };
 
-use snarkos_account::Account;
+use crate::ValidatorAccount;
 use snarkos_node_bft_ledger_service::LedgerService;
 use snarkos_node_sync::{BlockSync, Ping};
 use snarkos_utilities::{
@@ -29,7 +29,7 @@ use snarkos_utilities::{
 };
 
 use snarkvm::{
-    console::account::Address,
+    console::account::ValidatorIdentity,
     ledger::{
         block::Transaction,
         committee::Committee,
@@ -81,7 +81,7 @@ impl<N: Network> BFT<N> {
     /// Initializes a new instance of the BFT.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        account: Account<N>,
+        account: impl Into<ValidatorAccount<N>>,
         storage: Storage<N>,
         ledger: Arc<dyn LedgerService<N>>,
         block_sync: Arc<BlockSync<N>>,
@@ -166,7 +166,7 @@ impl<N: Network> BFT<N> {
     }
 
     /// Returns the leader of the current even round, if one was present.
-    pub fn leader(&self) -> Option<Address<N>> {
+    pub fn leader(&self) -> Option<ValidatorIdentity<N>> {
         self.leader_certificate.read().as_ref().map(|certificate| certificate.author())
     }
 
@@ -806,7 +806,7 @@ impl<N: Network> BFT<N> {
                     for certificate in commit_subdag.values().flatten() {
                         metrics::histogram(
                             metrics::bft::SUBDAG_CERTIFICATE_SIGNATURES,
-                            certificate.signatures().len() as f64,
+                            certificate.validator_signatures().len() as f64,
                         );
                         metrics::histogram(
                             metrics::bft::SUBDAG_CERTIFICATE_PREVIOUS_REFS,
@@ -1059,10 +1059,10 @@ mod tests {
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee_for_round_and_members(
             1,
             vec![
-                certificates[0].author(),
-                certificates[1].author(),
-                certificates[2].author(),
-                certificates[3].author(),
+                certificates[0].author().legacy().expect("legacy test certificate"),
+                certificates[1].author().legacy().expect("legacy test certificate"),
+                certificates[2].author().legacy().expect("legacy test certificate"),
+                certificates[3].author().legacy().expect("legacy test certificate"),
             ],
             rng,
         );
@@ -1156,10 +1156,10 @@ mod tests {
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee_for_round_and_members(
             2,
             vec![
-                certificates[0].author(),
-                certificates[1].author(),
-                certificates[2].author(),
-                certificates[3].author(),
+                certificates[0].author().legacy().expect("legacy test certificate"),
+                certificates[1].author().legacy().expect("legacy test certificate"),
+                certificates[2].author().legacy().expect("legacy test certificate"),
+                certificates[3].author().legacy().expect("legacy test certificate"),
             ],
             rng,
         );
@@ -1260,10 +1260,10 @@ mod tests {
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee_for_round_and_members(
             2,
             vec![
-                certificates[0].author(),
-                certificates[1].author(),
-                certificates[2].author(),
-                certificates[3].author(),
+                certificates[0].author().legacy().expect("legacy test certificate"),
+                certificates[1].author().legacy().expect("legacy test certificate"),
+                certificates[2].author().legacy().expect("legacy test certificate"),
+                certificates[3].author().legacy().expect("legacy test certificate"),
             ],
             rng,
         );
@@ -1447,10 +1447,10 @@ mod tests {
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee_for_round_and_members(
             committee_round,
             vec![
-                certificates[0].author(),
-                certificates[1].author(),
-                certificates[2].author(),
-                certificates[3].author(),
+                certificates[0].author().legacy().expect("legacy test certificate"),
+                certificates[1].author().legacy().expect("legacy test certificate"),
+                certificates[2].author().legacy().expect("legacy test certificate"),
+                certificates[3].author().legacy().expect("legacy test certificate"),
             ],
             rng,
         );
@@ -1515,10 +1515,10 @@ mod tests {
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee_for_round_and_members(
             committee_round,
             vec![
-                certificates[0].author(),
-                certificates[1].author(),
-                certificates[2].author(),
-                certificates[3].author(),
+                certificates[0].author().legacy().expect("legacy test certificate"),
+                certificates[1].author().legacy().expect("legacy test certificate"),
+                certificates[2].author().legacy().expect("legacy test certificate"),
+                certificates[3].author().legacy().expect("legacy test certificate"),
             ],
             rng,
         );
@@ -2037,7 +2037,11 @@ mod tests {
                     .iter()
                     .filter_map(|cert| {
                         // Only have the leader endorse the previous round's leader certificate.
-                        if cert.author() == leader1 && cert.author() != addresses[idx] { None } else { Some(cert.id()) }
+                        if cert.author() == leader1 && cert.author() != addresses[idx].into() {
+                            None
+                        } else {
+                            Some(cert.id())
+                        }
                     })
                     .collect();
 
@@ -2186,7 +2190,11 @@ mod tests {
                     .iter()
                     .filter_map(|cert| {
                         // Only have the leader endorse the previous round's leader certificate.
-                        if cert.author() == leader1 && cert.author() != addresses[idx] { None } else { Some(cert.id()) }
+                        if cert.author() == leader1 && cert.author() != addresses[idx].into() {
+                            None
+                        } else {
+                            Some(cert.id())
+                        }
                     })
                     .collect();
 

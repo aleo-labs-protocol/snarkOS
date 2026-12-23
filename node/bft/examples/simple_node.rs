@@ -235,7 +235,7 @@ fn create_ledger(
         (CurrentNetwork::STARTING_SUPPLY - (num_nodes as u64) * MIN_VALIDATOR_STAKE) / (num_nodes as u64);
     let mut balances = IndexMap::<Address<CurrentNetwork>, u64>::new();
     for address in committee.members().keys() {
-        balances.insert(*address, public_balance_per_validator);
+        balances.insert(address.legacy().expect("legacy genesis validator"), public_balance_per_validator);
     }
     let mut rng = TestRng::fixed(0);
     let block = genesis_block(*gen_key.private_key(), committee, balances, &mut rng);
@@ -256,8 +256,14 @@ fn genesis_block(
     // Initialize a new VM.
     let vm = VM::from(store).unwrap();
     // Initialize the genesis block.
-    let bonded_balances: IndexMap<_, _> =
-        committee.members().iter().map(|(address, (amount, _, _))| (*address, (*address, *address, *amount))).collect();
+    let bonded_balances: IndexMap<_, _> = committee
+        .members()
+        .iter()
+        .map(|(address, (amount, _, _))| {
+            let address = address.legacy().expect("legacy genesis validator");
+            (address, (address, address, *amount))
+        })
+        .collect();
     vm.genesis_quorum(&genesis_private_key, committee, public_balances, bonded_balances, rng).unwrap()
 }
 

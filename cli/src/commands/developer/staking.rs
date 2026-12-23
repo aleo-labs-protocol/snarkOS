@@ -322,7 +322,7 @@ mod tests {
             "set_validator_state"
         ]);
         // The minimum base fee of each command: 1,000, the size, and the compute charge of the function.
-        let fees = [6_130, 5_558, 10_820, 3_153, 2_101, 2_101];
+        let fees = [7_371, 6_667, 12_668, 3_338, 2_246, 2_246];
         assert_eq!(commands.len(), fees.len());
         for ((args, expected, size, _), fee) in commands.into_iter().zip(fees) {
             let args: Vec<_> = args.iter().map(String::as_str).collect();
@@ -335,7 +335,7 @@ mod tests {
             let transaction = build(&key, call, rng).unwrap();
             let signed = transaction.proofless_execution().unwrap();
             signed.verify().unwrap();
-            assert_eq!((&signed.body.header.signer, &signed.body.call), (&signer, &expected), "{args:?}");
+            assert_eq!((&signed.body.header.signer, &signed.body.call), (&signer.into(), &expected), "{args:?}");
             assert_eq!(signed.body.header.base_fee, signed.body.minimum_base_fee().unwrap());
             assert_eq!(signed.body.header.base_fee, fee, "{args:?}");
             assert_eq!(fee, 1_000 + size as u64 + expected.function().unwrap().compute_charge(), "{args:?}");

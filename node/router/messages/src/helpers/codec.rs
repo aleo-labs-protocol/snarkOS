@@ -178,7 +178,7 @@ mod tests {
     fn unconfirmed_transaction(#[strategy(any_unconfirmed_transaction())] tx: UnconfirmedTransaction<CurrentNetwork>) {
         let mut bytes = BytesMut::new();
         let mut codec = MessageCodec::<CurrentNetwork>::default();
-        assert!(codec.encode(Message::UnconfirmedTransaction(tx), &mut bytes).is_ok());
+        assert!(codec.encode(Message::UnconfirmedTransaction(Box::new(tx)), &mut bytes).is_ok());
         // `Ok(None)` ("frame incomplete") would also pass a bare `.is_ok()` check, so this must
         // pin down that a message was actually decoded, not merely that decoding didn't error.
         assert!(matches!(codec.decode(&mut bytes), Ok(Some(Message::UnconfirmedTransaction(_)))));
@@ -197,7 +197,7 @@ mod tests {
         let transaction_len = transaction_bytes.into_inner().len();
 
         let mut frame = BytesMut::default().writer();
-        Message::UnconfirmedTransaction(transaction.into()).write_le(&mut frame).unwrap();
+        Message::UnconfirmedTransaction(Box::new(transaction.into())).write_le(&mut frame).unwrap();
         let frame_len = frame.into_inner().len();
 
         assert_eq!(frame_len, transaction_len + UnconfirmedTransaction::<CurrentNetwork>::OVERHEAD);
@@ -209,7 +209,7 @@ mod tests {
     ) {
         let mut bytes = BytesMut::new();
         let mut codec = MessageCodec::<CurrentNetwork>::default();
-        assert!(codec.encode(Message::UnconfirmedTransaction(tx), &mut bytes).is_ok());
+        assert!(codec.encode(Message::UnconfirmedTransaction(Box::new(tx)), &mut bytes).is_ok());
         assert!(matches!(codec.decode(&mut bytes), Err(err) if err.kind() == std::io::ErrorKind::InvalidData));
     }
 
@@ -222,7 +222,7 @@ mod tests {
     ) {
         let mut bytes = BytesMut::new();
         let mut codec = MessageCodec::<CurrentNetwork>::default();
-        assert!(codec.encode(Message::UnconfirmedTransaction(tx), &mut bytes).is_ok());
+        assert!(codec.encode(Message::UnconfirmedTransaction(Box::new(tx)), &mut bytes).is_ok());
         assert!(matches!(codec.decode(&mut bytes), Ok(Some(Message::UnconfirmedTransaction(_)))));
     }
 

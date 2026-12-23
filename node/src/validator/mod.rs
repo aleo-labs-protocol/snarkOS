@@ -17,10 +17,12 @@ mod router;
 
 use crate::{AuthorityRetention, traits::NodeInterface};
 
+#[cfg(test)]
 use snarkos_account::Account;
+
 #[cfg(feature = "dev-committee-override")]
 use snarkos_node_bft::ledger_service::{persist_dev_committee_start_round_if_unwritten, prepare_dev_committee_options};
-use snarkos_node_bft::{helpers::UpgradeMonitor, ledger_service::CoreLedgerService, spawn_blocking};
+use snarkos_node_bft::{ValidatorAccount, helpers::UpgradeMonitor, ledger_service::CoreLedgerService, spawn_blocking};
 use snarkos_node_cdn::CdnBlockSync;
 use snarkos_node_consensus::Consensus;
 use snarkos_node_network::{ConnectionMode, NodeType, PeerPoolHandling};
@@ -84,7 +86,7 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
         history_json: bool,
         allow_history_change: bool,
         authority_retention: AuthorityRetention,
-        account: Account<N>,
+        account: impl Into<ValidatorAccount<N>>,
         trusted_peers: &[SocketAddr],
         trusted_validators: &[SocketAddr],
         genesis: Block<N>,
@@ -99,6 +101,8 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
         proposal_spent_limit_multiplier: u64,
         signal_handler: Arc<SignalHandler>,
     ) -> Result<Self> {
+        let account = account.into();
+
         // Initialize the ledger, installing the dev committee override (when configured)
         // so that snarkVM's block-sync path honors the hotswap.
         let ledger = {
@@ -153,7 +157,7 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
         let router = Router::new(
             node_ip,
             NodeType::Validator,
-            account.clone(),
+            account.transport().clone(),
             ledger_service.clone(),
             trusted_peers,
             Self::MAXIMUM_NUMBER_OF_PEERS as u16,
@@ -161,7 +165,8 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
             node_data_dir.clone(),
             dev.is_some(),
         )
-        .await?;
+        .await?
+        .with_validator_signer(account.signer())?;
 
         // Initialize the block synchronization logic.
         let sync = Arc::new(
@@ -172,7 +177,7 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
 
         // Initialize the consensus layer.
         let consensus = Consensus::new(
-            account.clone(),
+            account,
             ledger_service.clone(),
             sync.clone(),
             bft_ip,

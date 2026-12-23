@@ -18,6 +18,7 @@ use crate::{AdmissionPolicy, BeginLedgerUpdateError, CoreLedgerService, LedgerSe
 use snarkos_utilities::Stoppable;
 
 use snarkvm::{
+    console::account::ValidatorIdentity,
     ledger::{
         Block,
         CheckBlockError,
@@ -29,7 +30,7 @@ use snarkvm::{
         puzzle::{Solution, SolutionID},
         store::ConsensusStorage,
     },
-    prelude::{Address, ConsensusVersion, Field, Network, Result, narwhal::BatchCertificate},
+    prelude::{ConsensusVersion, Field, Network, Result, narwhal::BatchCertificate},
     synthesizer::process::aleo_protocol_controls::ProtocolVote,
 };
 
@@ -87,12 +88,12 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for TranslucentLedgerS
     }
 
     /// Returns the latest cached leader and its associated round.
-    fn latest_leader(&self) -> Option<(u64, Address<N>)> {
+    fn latest_leader(&self) -> Option<(u64, ValidatorIdentity<N>)> {
         self.inner.latest_leader()
     }
 
     /// Updates the latest cached leader and its associated round.
-    fn update_latest_leader(&self, round: u64, leader: Address<N>) {
+    fn update_latest_leader(&self, round: u64, leader: ValidatorIdentity<N>) {
         self.inner.update_latest_leader(round, leader);
     }
 

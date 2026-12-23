@@ -31,12 +31,9 @@ use crate::{
 };
 use snarkos_node_network::{ConnectingPeerGuard, get_repo_commit_hash, log_repo_sha_comparison};
 use snarkos_node_tcp::{ConnectError, ConnectionSide, P2P, Tcp};
-use snarkvm::{
-    ledger::narwhal::Data,
-    prelude::{Address, ConsensusVersion, Field, Network, block::Header},
-};
+use snarkvm::prelude::{Address, ConsensusVersion, Field, Network, block::Header};
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 
 use std::{io, net::SocketAddr};
 use tokio::{
@@ -173,7 +170,7 @@ impl<N: Network> Router<N> {
             // If the IP is already banned reject the connection.
             if self.is_ip_banned(peer_addr.ip()) {
                 trace!("Rejected a connection request from banned IP '{}'", peer_addr.ip());
-                return Err(ConnectError::other(anyhow!("'{}' is a banned IP address", peer_addr.ip())));
+                return Err(ConnectError::other(anyhow::anyhow!("'{}' is a banned IP address", peer_addr.ip())));
             }
 
             let num_attempts =
@@ -183,7 +180,10 @@ impl<N: Network> Router<N> {
             if num_attempts > Router::<N>::MAX_CONNECTION_ATTEMPTS {
                 self.update_ip_ban(peer_addr.ip());
                 trace!("Rejected a consecutive connection request from IP '{}'", peer_addr.ip());
-                return Err(ConnectError::other(anyhow!("'{}' appears to be spamming connections", peer_addr.ip())));
+                return Err(ConnectError::other(anyhow::anyhow!(
+                    "'{}' appears to be spamming connections",
+                    peer_addr.ip()
+                )));
             }
         }
 
@@ -285,18 +285,16 @@ impl<N: Network> Router<N> {
         /* Step 3: Send the challenge response. */
 
         let response_nonce: u64 = rand::random();
-        let data = [peer_request.nonce.to_le_bytes(), response_nonce.to_le_bytes()].concat();
-        // Sign the counterparty nonce.
-        let Ok(our_signature) = self.account.sign_bytes(&data, &mut rand::rng()) else {
-            return Err(ConnectError::other(anyhow!("Failed to sign the challenge request nonce")));
-        };
-        // Send the challenge response.
-        let our_response = ChallengeResponse {
+        let our_response = ChallengeResponse::signed(
+            self.account.private_key(),
+            self.validator_signer.as_deref(),
             genesis_header,
             restrictions_id,
-            signature: Data::Object(our_signature),
-            nonce: response_nonce,
-        };
+            peer_request.nonce,
+            response_nonce,
+            &mut rand::rng(),
+        )
+        .map_err(ConnectError::other)?;
         send(&mut stream, peer_addr, Message::ChallengeResponse(our_response)).await?;
 
         Ok((peer_request, connecting))
@@ -348,19 +346,16 @@ impl<N: Network> Router<N> {
 
         // Sign the counterparty nonce.
         let response_nonce: u64 = rand::random();
-        let data = [peer_request.nonce.to_le_bytes(), response_nonce.to_le_bytes()].concat();
-        let Ok(our_signature) = self.account.sign_bytes(&data, &mut rand::rng()) else {
-            return Err(ConnectError::Other(
-                anyhow!("Failed to sign the challenge request nonce from '{peer_addr}'").into(),
-            ));
-        };
-        // Send the challenge response.
-        let our_response = ChallengeResponse {
+        let our_response = ChallengeResponse::signed(
+            self.account.private_key(),
+            self.validator_signer.as_deref(),
             genesis_header,
             restrictions_id,
-            signature: Data::Object(our_signature),
-            nonce: response_nonce,
-        };
+            peer_request.nonce,
+            response_nonce,
+            &mut rand::rng(),
+        )
+        .map_err(ConnectError::other)?;
         send(&mut stream, peer_addr, Message::ChallengeResponse(our_response)).await?;
 
         // Sample a random nonce.
@@ -457,7 +452,11 @@ impl<N: Network> Router<N> {
         expected_nonce: u64,
     ) -> Option<DisconnectReason> {
         // Retrieve the components of the challenge response.
-        let ChallengeResponse { genesis_header, restrictions_id, signature, nonce } = response;
+        if response.validator_signature.is_some() && peer_node_type != NodeType::Validator {
+            return Some(DisconnectReason::InvalidChallengeResponse);
+        }
+        let genesis_header = response.genesis_header;
+        let restrictions_id = response.restrictions_id;
 
         // Verify the challenge response, by checking that the block header matches.
         if genesis_header != expected_genesis_header {
@@ -470,12 +469,12 @@ impl<N: Network> Router<N> {
             return Some(DisconnectReason::InvalidChallengeResponse);
         }
         // Perform the deferred non-blocking deserialization of the signature.
-        let Ok(signature) = signature.deserialize().await else {
+        let Ok(signature) = response.signature.clone().deserialize().await else {
             warn!("Handshake with '{peer_addr}' failed (cannot deserialize the signature)");
             return Some(DisconnectReason::InvalidChallengeResponse);
         };
         // Verify the signature.
-        if !signature.verify_bytes(&peer_address, &[expected_nonce.to_le_bytes(), nonce.to_le_bytes()].concat()) {
+        if !response.verify(peer_address, expected_nonce, &signature) {
             warn!("Handshake with '{peer_addr}' failed (invalid signature)");
             return Some(DisconnectReason::InvalidChallengeResponse);
         }

@@ -78,6 +78,7 @@ impl RawPeer {
         let data = [request_nonce.to_le_bytes(), nonce.to_le_bytes()].concat();
         let signature = self.account.sign_bytes(&data, &mut self.rng).unwrap();
         Message::ChallengeResponse(ChallengeResponse {
+            validator_signature: None,
             genesis_header: genesis_header(),
             restrictions_id: sample_restrictions_id(),
             signature: Data::Object(signature),

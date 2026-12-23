@@ -16,8 +16,10 @@
 use crate::helpers::{Proposal, SignedProposals};
 use snarkos_utilities::NodeDataDir;
 
+#[cfg(test)]
+use snarkvm::prelude::Address;
 use snarkvm::{
-    console::{account::Address, network::Network, program::SUBDAG_CERTIFICATES_DEPTH},
+    console::{account::ValidatorIdentity, network::Network, program::SUBDAG_CERTIFICATES_DEPTH},
     ledger::narwhal::BatchCertificate,
     prelude::{FromBytes, IoResult, Read, Result, ToBytes, Write, anyhow, bail, error},
 };
@@ -50,7 +52,7 @@ impl<N: Network> ProposalCache<N> {
     }
 
     /// Ensure that the proposal and every signed proposal is associated with the `expected_signer`.
-    pub fn is_valid(&self, expected_signer: Address<N>) -> bool {
+    pub fn is_valid(&self, expected_signer: ValidatorIdentity<N>) -> bool {
         self.proposal
             .as_ref()
             .map(|proposal| {
@@ -66,18 +68,18 @@ impl<N: Network> ProposalCache<N> {
     }
 
     /// Load the proposal cache from the file system and ensure that the proposal cache is valid.
-    pub fn load(expected_signer: Address<N>, node_data_dir: &NodeDataDir) -> Result<Self> {
+    pub fn load(expected_signer: ValidatorIdentity<N>, node_data_dir: &NodeDataDir) -> Result<Self> {
         // Construct the proposal cache file system path.
         let path = node_data_dir.current_proposal_cache_path();
 
-        // Deserialize the proposal cache from the file system.
-        let proposal_cache = match fs::read(&path) {
-            Ok(bytes) => match Self::from_bytes_le(&bytes) {
-                Ok(proposal_cache) => proposal_cache,
-                Err(_) => bail!("Couldn't deserialize the proposal stored at {}", path.display()),
-            },
-            Err(_) => bail!("Couldn't read the proposal stored at {}", path.display()),
-        };
+        let bytes = fs::read(&path)
+            .map_err(|error| anyhow!("Couldn't read the proposal stored at {} - {error}", path.display()))?;
+        let mut bytes = bytes.as_slice();
+        let proposal_cache = Self::read_le(&mut bytes)
+            .map_err(|error| anyhow!("Couldn't deserialize the proposal stored at {} - {error}", path.display()))?;
+        if !bytes.is_empty() {
+            bail!("Unexpected bytes after the proposal stored at {}", path.display());
+        }
 
         // Ensure the proposal cache is valid.
         if !proposal_cache.is_valid(expected_signer) {
@@ -227,6 +229,119 @@ mod tests {
         ProposalCache::new(round, Some(proposal), signed_proposals, pending_certificates)
     }
 
+    #[cfg(feature = "dev-network")]
+    #[test]
+    fn test_mixed_cache_round_trip_checks_genesis_and_historical_roster() -> Result<()> {
+        use crate::helpers::{CachedEndorsement, now};
+        use indexmap::IndexMap;
+        use snarkvm::{
+            console::account::{MlDsa65SigningKey, P521SigningKey, ValidatorSigningKey},
+            ledger::{
+                committee::{Committee, MIN_VALIDATOR_STAKE},
+                narwhal::BatchHeader,
+            },
+            prelude::{Field, TestnetV0},
+        };
+
+        type N = TestnetV0;
+        let rng = &mut TestRng::default();
+        let mut scalar = [0; 66];
+        scalar[65] = 1;
+        let p521 = ValidatorSigningKey::P521(
+            Box::new(P521SigningKey::from_slice(&scalar)?),
+            snarkvm::console::account::KemBinding::ml_kem_768([53; 64]),
+        );
+        let ml_dsa = ValidatorSigningKey::MlDsa65(
+            Box::new(MlDsa65SigningKey::from_seed(&[3; 32])),
+            snarkvm::console::account::KemBinding::ml_kem_768([53; 64]),
+        );
+        let legacy = ValidatorSigningKey::Legacy(PrivateKey::new(rng)?);
+        let extra = ValidatorSigningKey::Legacy(PrivateKey::new(rng)?);
+        let mut members = IndexMap::new();
+        for key in [&p521, &ml_dsa, &legacy, &extra] {
+            let identity = key.identity()?;
+            members.insert(identity, (MIN_VALIDATOR_STAKE, true, 0));
+        }
+        let committee = Committee::<N>::new_typed(1, members.clone())?;
+        let genesis = <N as Network>::BlockHash::from(Field::<N>::from_u64(9));
+        let header = BatchHeader::new_with_signer(
+            &p521,
+            genesis,
+            1,
+            now(),
+            committee.id(),
+            Default::default(),
+            Default::default(),
+            rng,
+        )?;
+        let local_signer = p521.identity()?;
+        let mut proposal = Proposal::new(committee.clone(), header.clone(), Default::default())?;
+        let ml_vote = header.sign_endorsement(&ml_dsa, genesis, rng)?;
+        let event = crate::events::Event::BatchSignature(crate::events::BatchSignature {
+            batch_id: header.batch_id(),
+            signature: ml_vote.clone(),
+        });
+        assert_eq!(crate::events::Event::from_bytes_le(&event.to_bytes_le()?)?, event);
+        use crate::events::{Event, EventCodec};
+        use snarkvm::ledger::narwhal::BatchCertificate;
+        use tokio_util::codec::{Decoder, Encoder};
+        let certificate = BatchCertificate::from_with_signatures(header.clone(), genesis, [ml_vote.clone()])?;
+        let mut codec = EventCodec::<N>::default();
+        for message in [event, Event::CertificateResponse(certificate.clone().into())] {
+            let mut frame = bytes::BytesMut::new();
+            codec.encode(message.clone(), &mut frame)?;
+            assert!(frame.ends_with(&ml_vote.to_bytes_le()?));
+            assert_eq!(codec.decode(&mut frame)?.unwrap().to_bytes_le()?, message.to_bytes_le()?);
+            assert!(frame.is_empty());
+        }
+        let mut proposal_event = Event::BatchPropose(header.clone().into());
+        proposal_event.serialize_payload()?;
+        let Event::BatchPropose(msg) = proposal_event else { unreachable!() };
+        assert_eq!(msg.batch_header.deserialize_blocking()?.to_bytes_le()?, header.to_bytes_le()?);
+        let mut certification = Event::BatchCertified(certificate.clone().into());
+        certification.serialize_payload()?;
+        let Event::BatchCertified(msg) = certification else { unreachable!() };
+        assert_eq!(msg.certificate.deserialize_blocking()?.to_bytes_le()?, certificate.to_bytes_le()?);
+        for (identity, vote) in
+            [(ml_dsa.identity()?, ml_vote), (legacy.identity()?, header.sign_endorsement(&legacy, genesis, rng)?)]
+        {
+            assert!(proposal.add_signature(identity, vote, &committee, genesis)?);
+        }
+        let peer_header = BatchHeader::new_with_signer(
+            &ml_dsa,
+            genesis,
+            1,
+            now(),
+            committee.id(),
+            Default::default(),
+            Default::default(),
+            rng,
+        )?;
+        let vote =
+            CachedEndorsement::new(peer_header.clone(), peer_header.sign_endorsement(&p521, genesis, rng)?, true);
+        let votes = SignedProposals(
+            [(peer_header.author(), (peer_header.round(), peer_header.batch_id(), vote))].into_iter().collect(),
+        );
+        let dir = tempfile::tempdir()?;
+        let data_dir = NodeDataDir::new(dir.path().to_path_buf());
+        ProposalCache::new(1, Some(proposal.clone()), votes, Default::default()).store(&data_dir)?;
+        let (_, restored, restored_votes, _) = ProposalCache::<N>::load(local_signer, &data_dir)?.into();
+        let restored = restored.unwrap();
+        assert_eq!(restored, proposal);
+        restored.validate(&committee, genesis)?;
+        assert_eq!(restored.to_certificate(&committee, genesis)?.0.validator_signatures().len(), 2);
+        assert!(restored.validate(&committee, Default::default()).is_err());
+
+        let (_, _, vote) = restored_votes.get(&peer_header.author()).unwrap();
+        vote.validate(&local_signer, &committee, &peer_header, genesis)?;
+        assert!(vote.validate(&local_signer, &committee, &peer_header, Default::default()).is_err());
+        assert!(vote.validate(&local_signer, &committee, &header, genesis).is_err());
+        let different_roster = Committee::new_typed(2, members)?;
+        assert!(restored.validate(&different_roster, genesis).is_err());
+        assert!(vote.validate(&local_signer, &different_roster, &peer_header, genesis).is_err());
+        Ok(())
+    }
+
     #[test]
     fn test_bytes() {
         let rng = &mut TestRng::default();
@@ -259,7 +374,7 @@ mod tests {
         let expected = ProposalCache::new(7, None, sample_signed_proposals(&signer, rng), Default::default());
         expected.store(&node_data_dir).unwrap();
         let address = Address::try_from(&signer).unwrap();
-        assert_eq!(ProposalCache::load(address, &node_data_dir).unwrap(), expected);
+        assert_eq!(ProposalCache::load(address.into(), &node_data_dir).unwrap(), expected);
 
         fs::remove_dir_all(&dir).unwrap();
     }

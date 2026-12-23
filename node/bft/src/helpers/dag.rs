@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use snarkvm::{
-    console::types::{Address, Field},
+    console::{account::ValidatorIdentity, types::Field},
     ledger::narwhal::BatchCertificate,
     prelude::Network,
 };
@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, HashMap};
 pub struct DAG<N: Network> {
     /// The in-memory collection of certificates that comprise the DAG.
     /// For each round, there is a mapping from node address to batch.
-    graph: BTreeMap<u64, HashMap<Address<N>, BatchCertificate<N>>>,
+    graph: BTreeMap<u64, HashMap<ValidatorIdentity<N>, BatchCertificate<N>>>,
 
     /// The in-memory collection of recently committed certificate IDs (up to GC),
     /// where each entry has a round number as its key and a set of certificate IDs as its value.
@@ -62,7 +62,7 @@ impl<N: Network> DAG<N> {
     }
 
     /// Returns the DAG.
-    pub const fn graph(&self) -> &BTreeMap<u64, HashMap<Address<N>, BatchCertificate<N>>> {
+    pub const fn graph(&self) -> &BTreeMap<u64, HashMap<ValidatorIdentity<N>, BatchCertificate<N>>> {
         &self.graph
     }
 
@@ -82,7 +82,11 @@ impl<N: Network> DAG<N> {
     }
 
     /// Returns the batch certificate for the given round and author.
-    pub fn get_certificate_for_round_with_author(&self, round: u64, author: Address<N>) -> Option<BatchCertificate<N>> {
+    pub fn get_certificate_for_round_with_author(
+        &self,
+        round: u64,
+        author: ValidatorIdentity<N>,
+    ) -> Option<BatchCertificate<N>> {
         self.graph.get(&round).and_then(|certificates| certificates.get(&author)).cloned()
     }
 
@@ -99,7 +103,7 @@ impl<N: Network> DAG<N> {
     }
 
     /// Returns the batch certificates for the given round.
-    pub fn get_certificates_for_round(&self, round: u64) -> Option<HashMap<Address<N>, BatchCertificate<N>>> {
+    pub fn get_certificates_for_round(&self, round: u64) -> Option<HashMap<ValidatorIdentity<N>, BatchCertificate<N>>> {
         self.graph.get(&round).cloned()
     }
 

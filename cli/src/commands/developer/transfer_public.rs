@@ -293,7 +293,11 @@ fn evaluate_call<N: Network, A: Aleo<Network = N>>(call: &dyn Any, signer: &dyn 
         call.program_id
     );
     stack
-        .evaluate_function_without_request::<A>(&call.function_name, *signer, &call.inputs)
+        .evaluate_function_without_request::<A>(
+            &call.function_name,
+            snarkvm::prelude::Plaintext::from(Literal::Address(*signer)),
+            &call.inputs,
+        )
         .map_err(|error| anyhow!("{error}"))?;
     Ok(())
 }
@@ -406,7 +410,7 @@ mod tests {
     const RECIPIENT: &str = "aleo15l76x7yla35rx7hmj89dse3t8e5at0j56f8cxmun9qyd5cqvqvzs7r96lc";
     const AMOUNT: u64 = 100_000_000;
     const PRIORITY_FEE: u64 = 7;
-    const BASE_FEE: u64 = 2_730;
+    const BASE_FEE: u64 = 3_021;
     const EXPIRES_AT: u32 = 420;
     const TRANSACTION_ID: &str = "at15shvqha4akhaw0hhsfykntk6hwhcnls8kw80jms7yyzfnxjncvrskl29gk";
     const WIRE_HEX: &str = "0104a42ec05fb5edafd73ef7824969aedabbaf89fe07b38ef96e1e2104999a53c3070100000100000000000000000000000000000000000000000000000000000000000000076372656469747304616c656f00000f7472616e736665725f7075626c696302000000a7fda3789fec68337afb91cad8662b3e69d5be54d24f836f932808da600c0305000c0000e1f50500000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0200000000000000000000000000000000000000000000000000000000000000a4010000aa0a000000000000070000000000000000dde8930c41b61c7c010bf37c24af9b3c25acb86f1d24aae6ede2a691e97d520200dde8930c41b61c7c010bf37c24af9b3c25acb86f1d24aae6ede2a691e97d52026920cd6c284f82a86bf2839135d09d73c188a980ec8dbe3603a59dc214c7e10160ec03b7e2a5321682b7077717347a1a2a55ce3a78e298751928d4443161db03249e2bdf76894c1d1c08e234b2ae811a0f4d1cd9e248d3740f769805b1828f009c6086985865ff21d74e338de2d33f1d25b7fc04b6e7afc734352d3cbdc92b00";
@@ -426,8 +430,7 @@ mod tests {
         std::array::from_fn(|index| index as u8)
     }
 
-    /// The command builds the transaction of snarkVM's test vector from the vector's inputs: the same ID
-    /// and the same bytes. The transaction verifies, and survives its byte and JSON forms.
+    /// The ARC-53 vector keeps its original wire bytes and ID. A new call uses the active address price.
     #[test]
     fn test_build_matches_the_vm_test_vector() {
         let private_key = PrivateKey::<CurrentNetwork>::try_from(Field::from_u64(SIGNER_KEY_SEED)).unwrap();
@@ -448,15 +451,20 @@ mod tests {
         .unwrap();
         let signed = transaction.proofless_execution().unwrap();
         signed.verify().unwrap();
-        assert_eq!(signed.body.header.signer, Address::try_from(&private_key).unwrap());
+        assert_eq!(signed.body.header.signer, Address::try_from(&private_key).unwrap().into());
         assert_eq!(signed.body.call, transfer_call(recipient, AMOUNT));
         assert_eq!(signed.body.header.base_fee, BASE_FEE);
         assert_eq!(signed.body.header.base_fee, signed.body.minimum_base_fee().unwrap());
         assert_eq!(*transaction.fee_amount().unwrap(), BASE_FEE + PRIORITY_FEE);
-        assert_eq!(transaction.id().to_string(), TRANSACTION_ID);
+        let reference = Transaction::<CurrentNetwork>::from_bytes_le(&hex::decode(WIRE_HEX).unwrap()).unwrap();
+        assert_eq!(reference.id().to_string(), TRANSACTION_ID);
+        let mut original = reference.proofless_execution().unwrap().body.clone();
+        assert_eq!(original.header.base_fee, 2_730);
+        original.header.base_fee = BASE_FEE;
+        assert_eq!(signed.body, original);
         let wire = transaction.to_bytes_le().unwrap();
         assert_eq!(wire.len(), 425);
-        assert_eq!(hex(&wire), WIRE_HEX);
+        assert_eq!(hex(&reference.to_bytes_le().unwrap()), WIRE_HEX);
         assert_eq!(Transaction::<CurrentNetwork>::from_bytes_le(&wire).unwrap(), transaction);
         assert_eq!(serde_json::from_str::<Transaction<CurrentNetwork>>(&transaction.to_string()).unwrap(), transaction);
 
@@ -478,7 +486,7 @@ mod tests {
         assert_eq!(debit_of(&transfer).unwrap(), AMOUNT);
         ensure_balance_covers(AMOUNT, BASE_FEE, AMOUNT + BASE_FEE).unwrap();
         let error = ensure_balance_covers(AMOUNT, BASE_FEE, AMOUNT + BASE_FEE - 1).unwrap_err().to_string();
-        assert!(error.contains("insufficient to pay 100000000 microcredits and a fee of 2730"), "{error}");
+        assert!(error.contains("insufficient to pay 100000000 microcredits and a fee of 3021"), "{error}");
         // No address is refused as the recipient, the signer included.
         let key = PrivateKey::<CurrentNetwork>::try_from(Field::from_u64(SIGNER_KEY_SEED)).unwrap();
         ensure_call_is_valid(&transfer, &Address::try_from(&key).unwrap()).unwrap();

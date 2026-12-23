@@ -78,6 +78,8 @@ pub struct ConnectedPeer<N: Network> {
     pub trusted: bool,
     /// The Aleo address of the peer.
     pub aleo_addr: Address<N>,
+    /// The validator authenticated alongside the transport key on this connection.
+    pub validator: Option<snarkvm::console::account::ValidatorIdentity<N>>,
     /// The node type of the peer.
     pub node_type: NodeType,
     /// The message version of the peer.
@@ -216,6 +218,7 @@ impl<N: Network> Peer<N> {
             connected_addr,
             connection_mode,
             aleo_addr: aleo_address,
+            validator: None,
             node_type,
             trusted: self.is_trusted(),
             version: node_version,

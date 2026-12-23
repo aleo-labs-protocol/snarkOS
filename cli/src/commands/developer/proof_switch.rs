@@ -602,7 +602,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Transaction<CurrentNetwork>>(&transaction.to_string()).unwrap(), transaction);
         let signed = transaction.builtin().unwrap();
         signed.verify().unwrap();
-        assert_eq!(signed.body.header.signer, Address::try_from(&payer).unwrap());
+        assert_eq!(signed.body.header.signer, Address::try_from(&payer).unwrap().into());
         assert_eq!(signed.body.header.base_fee, signed.body.minimum_base_fee().unwrap());
         assert_eq!(signed.body.action.function_name(), "protocol_vote");
         let BuiltinAction::ProtocolVote(protocol_vote) = &signed.body.action;
@@ -610,11 +610,18 @@ mod tests {
         assert_eq!(protocol_vote.vote.control_key(), ProofSystem::Varuna.control_key());
         // The entries are listed by stake, largest first.
         entries.reverse();
-        assert_eq!(protocol_vote.entries, entries);
+        assert_eq!(
+            protocol_vote
+                .entries
+                .iter()
+                .map(|(address, signature)| (address.legacy().unwrap(), *signature.as_legacy().unwrap()))
+                .collect::<Vec<_>>(),
+            entries
+        );
         // The node verifies each entry over the fields of the carried vote message.
         assert_eq!(fields, protocol_vote.vote.to_fields::<CurrentNetwork>().unwrap());
         assert_eq!(fields, crate::commands::aleo_literal_to_fields::<CurrentNetwork>(&literal).unwrap());
-        assert!(protocol_vote.entries.iter().all(|(address, signature)| signature.verify(address, &fields)));
+        assert!(protocol_vote.verify_signatures().unwrap());
         // The signature does not verify over the other action.
         let enable = ProofSwitchVote { action: Action::Enable.code(), ..vote };
         assert!(!entries[0].1.verify(&entries[0].0, &enable.to_fields::<CurrentNetwork>().unwrap()));
@@ -675,13 +682,13 @@ mod tests {
         assert!(result.reaches_quorum());
         result.ensure_quorum().unwrap();
         let BuiltinAction::ProtocolVote(protocol_vote) = result.action().unwrap();
-        let listed: Vec<_> = protocol_vote.entries.iter().map(|(address, _)| *address).collect();
+        let listed: Vec<_> = protocol_vote.entries.iter().map(|(address, _)| address.legacy().unwrap()).collect();
         assert_eq!(listed, vec![addresses[4], addresses[3], addresses[2], addresses[1]]);
         // The node's rule passes on the submitted list: members, once each, at the threshold, valid signatures.
         let stake: u64 = listed.iter().map(|address| committee.get_stake(*address)).sum();
         assert!(listed.iter().all(|address| committee.is_committee_member(*address)));
         assert!(stake >= committee.quorum_threshold());
-        assert!(protocol_vote.entries.iter().all(|(address, signature)| signature.verify(address, &fields)));
+        assert!(protocol_vote.verify_signatures().unwrap());
 
         // One microcredit below the threshold is not enough: members 0, 3 and 4 hold 100 units.
         let entries = [0, 3, 4].map(|index| sign(index, rng)).to_vec();
@@ -716,16 +723,20 @@ mod tests {
         assert!(check(&enable, 3, enabled, 600).unwrap_err().contains("not disabled"));
     }
 
-    /// Submit refuses to send before the switch version, `V25`. No network schedules it, so every height is
-    /// before it. Submit asks the node for its height only.
+    /// Before the first eligible block, submit asks the node for its height only.
     #[test]
     fn test_submit_refuses_before_the_switch_version() {
         assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, snarkvm::prelude::ConsensusVersion::V25);
-        let error = ensure_votes_accepted::<CurrentNetwork>(1_000_000).unwrap_err().to_string();
+        let first = CurrentNetwork::CONSENSUS_HEIGHT(PROOF_SWITCH_CONSENSUS_VERSION).unwrap();
+        let height = first - 2;
+        if first != u32::MAX {
+            assert!(ensure_votes_accepted::<CurrentNetwork>(first - 1).is_ok());
+        }
+        let error = ensure_votes_accepted::<CurrentNetwork>(height).unwrap_err().to_string();
         assert!(error.contains("accepts votes on the proof switch from V25"), "{error}");
 
         let (_, _, committee) = sample_committee(3, &mut TestRng::default());
-        let (url, requested) = stub_node(node_routes(700, ProofSystem::Varuna, None, Some(0), &committee));
+        let (url, requested) = stub_node(node_routes(height, ProofSystem::Varuna, None, Some(0), &committee));
         let args = ["submit", "--signatures", "votes.txt", "--payload", ARC_LITERAL, "--dev-key", "0", "--dry-run"];
         let error = run(&[&args[..], &["--endpoint", &url]].concat()).unwrap_err();
         assert!(format!("{error:#}").contains("accepts votes on the proof switch from V25"), "{error:#}");
@@ -757,7 +768,12 @@ mod tests {
         let report = status_report::<CurrentNetwork>(498, &disabled, &committee);
         assert!(report.contains("A disable has passed: `varuna` is disabled from block 500"), "{report}");
         let enabled = [(ProofSystem::Varuna, FreezeWindow::default(), 2)];
-        let report = status_report::<CurrentNetwork>(700, &enabled, &committee);
+        let first = CurrentNetwork::CONSENSUS_HEIGHT(PROOF_SWITCH_CONSENSUS_VERSION).unwrap();
+        if first != u32::MAX {
+            let active = status_report::<CurrentNetwork>(first - 1, &enabled, &committee);
+            assert!(!active.contains("not active yet"), "{active}");
+        }
+        let report = status_report::<CurrentNetwork>(first - 2, &enabled, &committee);
         assert!(report.contains("  Enabled\n  Vote nonce (nonce[1u8]): 2"), "{report}");
         assert!(report.contains("not active yet"), "{report}");
     }

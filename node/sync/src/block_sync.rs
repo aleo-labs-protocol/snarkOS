@@ -784,8 +784,13 @@ impl<N: Network> BlockSync<N> {
                 );
             }
         } else {
-            let chunk_size = DataBlocks::<N>::MAXIMUM_NUMBER_OF_BLOCKS as usize;
             for (block_requests, sync_peers) in batches {
+                // A V25 response may span several frames. Request each height separately.
+                let chunk_size = if block_requests.last().is_some_and(|request| N::identities_active(request.0)) {
+                    1
+                } else {
+                    DataBlocks::<N>::MAXIMUM_NUMBER_OF_BLOCKS as usize
+                };
                 for (i, requests) in block_requests.chunks(chunk_size).enumerate() {
                     let outcome = self.send_block_requests(communication, &sync_peers, requests, limit).await;
                     if outcome != ChunkOutcome::Sent {

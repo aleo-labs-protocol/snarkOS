@@ -182,8 +182,8 @@ impl<N: Network> BootstrapClient<N> {
             let response = self.http_client.get(committe_query_addr).send().await?;
             debug!("Received response from the explorer: {:?}", response);
             let json = response.text().await?;
-            let full_committee = Committee::from_str(&json)?;
-            *committee = full_committee.members().keys().copied().collect();
+            let full_committee = Committee::<N>::from_str(&json)?;
+            *committee = full_committee.members().keys().filter_map(|member| member.legacy().ok()).collect();
             debug!("The validator committee has {} members now", committee.len());
 
             Ok(Some(committee.clone()))

@@ -315,7 +315,8 @@ fn builtin_options<N: Network>(options: &ExecuteOptions, expires_in: u32) -> Res
 
 /// Returns the inputs of `submit_votes` for the tallied signatures.
 fn submission_inputs<N: Network>(tally: &Tally<N>) -> Result<Vec<String>> {
-    let (list, count) = committee_list(tally.committee.members().keys().copied())?;
+    let (list, count) =
+        committee_list(tally.committee.members().keys().map(|member| member.legacy()).collect::<Result<Vec<_>>>()?)?;
     let (mask, signatures) = signed_slots(&list, |member| tally.signed.get(member).map(|(signature, _)| *signature))?;
     let inputs = submit_votes_inputs(&list, count, mask, &signatures, &tally.vote.literal())?;
     Ok(inputs.iter().map(ToString::to_string).collect())
@@ -642,9 +643,10 @@ mod tests {
         let first = first_builtin_height();
         assert_eq!(form(0), SubmissionForm::Execution);
         assert_eq!(form(first - 1), SubmissionForm::Execution);
-        assert_eq!(form(first), SubmissionForm::Builtin);
-        assert_eq!(form(first.saturating_add(1)), SubmissionForm::Builtin);
-        assert_eq!(form(u32::MAX), SubmissionForm::Builtin);
+        let expected = if first == u32::MAX { SubmissionForm::Execution } else { SubmissionForm::Builtin };
+        assert_eq!(form(first), expected);
+        assert_eq!(form(first.saturating_add(1)), expected);
+        assert_eq!(form(u32::MAX), expected);
     }
 
     /// Before the version of the vote, `tally`, `status` and `payload` report a submission in an execution, and
@@ -678,18 +680,23 @@ mod tests {
             output.lines().last(),
             Some(format!("At the next block, `submit` sends them in {execution}.").as_str())
         );
-        let (url, _) = stub_node(node_routes(height - 100, vote.nonce, &committee));
+        let payload_height = height.saturating_sub(100);
+        let (url, _) = stub_node(node_routes(payload_height, vote.nonce, &committee));
         let output = run(&["payload", "--action", "thaw", "--expires-in", "100", "--endpoint", &url]).unwrap();
         let last = format!("At the next block, `submit` sends the signatures in {execution}.");
         assert_eq!(output.lines().last(), Some(last.as_str()), "{output}");
-        let thaw = FreezeVote { action: ACTION_THAW, duration: 0, expires: height, ..vote };
+        let thaw = FreezeVote { action: ACTION_THAW, duration: 0, expires: payload_height + 100, ..vote };
         assert_eq!(output.lines().nth(1), Some(format!("  {}", thaw.literal()).as_str()), "{output}");
 
-        // `submit` refuses neither option, and reads the signatures file next.
+        // The execution path requires a tip at or after the deployment freeze activation.
         let args = ["submit", "--signatures", "no-such-file", "--payload", &literal, "--dev-key", "0", "--dry-run"];
         let options = ["--record", "{}", "--transaction-expires-in", "1", "--endpoint", &stub()];
         let error = run(&[&args[..], &options[..]].concat()).unwrap_err();
-        assert!(error.to_string().contains("Failed to read no-such-file"), "{error:#}");
+        if height < CurrentNetwork::CONSENSUS_HEIGHT(DEPLOYMENT_FREEZE_CONSENSUS_VERSION).unwrap() {
+            assert!(error.to_string().contains("from the block after the freeze version activates"), "{error:#}");
+        } else {
+            assert!(error.to_string().contains("Failed to read no-such-file"), "{error:#}");
+        }
     }
 
     /// From the version of the vote, `status` reports a submission in a built-in transaction, and `submit`
@@ -699,11 +706,17 @@ mod tests {
     fn test_commands_from_the_vote_version() {
         let (_, _, committee) = sample_committee(3, &mut TestRng::default());
         let literal = sample_vote().literal();
-        // The next block is the first one of the version of the vote.
-        let height = first_builtin_height() - 1;
+        let first = first_builtin_height();
+        let height = first - 1;
         let stub = || stub_node(node_routes(height, 3, &committee));
 
         let output = run(&["status", "--endpoint", &stub().0]).unwrap();
+        if first == u32::MAX {
+            let last =
+                "At the next block, `submit` sends them in an execution of `aleo_protocol_controls.aleo/submit_votes`.";
+            assert_eq!(output.lines().last(), Some(last), "{output}");
+            return;
+        }
         let last = "At the next block, `submit` sends them in a `protocol_vote` built-in transaction.";
         assert_eq!(output.lines().last(), Some(last), "{output}");
 
@@ -797,22 +810,27 @@ mod tests {
         assert_eq!(serde_json::from_str::<Transaction<CurrentNetwork>>(&transaction.to_string()).unwrap(), transaction);
         let signed = transaction.builtin().unwrap();
         signed.verify().unwrap();
-        assert_eq!(signed.body.header.signer, Address::try_from(&payer).unwrap());
+        assert_eq!(signed.body.header.signer, Address::try_from(&payer).unwrap().into());
         assert_eq!(signed.body.header.base_fee, signed.body.minimum_base_fee().unwrap());
         assert_eq!(signed.body.action.function_name(), "protocol_vote");
         let BuiltinAction::ProtocolVote(protocol_vote) = &signed.body.action;
         assert_eq!(protocol_vote.vote, ProtocolVoteMessage::DeploymentFreeze(vote));
         assert_eq!(protocol_vote.vote.control_key(), 0);
         // It lists the signers only, each once, by stake.
-        let listed: Vec<_> = protocol_vote.entries.iter().map(|(address, _)| *address).collect();
+        let listed: Vec<_> = protocol_vote.entries.iter().map(|(address, _)| address.legacy().unwrap()).collect();
         assert_eq!(listed, vec![addresses[4], addresses[3], addresses[2], addresses[1], addresses[0]]);
         let carried_fields = protocol_vote.vote.to_fields::<CurrentNetwork>().unwrap();
         assert_eq!(carried_fields, fields);
-        assert!(protocol_vote.entries.iter().all(|(address, signature)| signature.verify(address, &carried_fields)));
+        assert!(protocol_vote.verify_signatures().unwrap());
         // A signature does not verify over another vote.
         let thaw = FreezeVote { action: ACTION_THAW, duration: 0, ..vote };
-        let (address, signature) = protocol_vote.entries[0];
-        assert!(!signature.verify(&address, &thaw.to_fields::<CurrentNetwork>().unwrap()));
+        let (address, signature) = &protocol_vote.entries[0];
+        assert!(
+            !signature
+                .as_legacy()
+                .unwrap()
+                .verify(&address.legacy().unwrap(), &thaw.to_fields::<CurrentNetwork>().unwrap())
+        );
     }
 
     /// An execution counts every valid signature. A built-in transaction counts and carries the
@@ -850,6 +868,13 @@ mod tests {
         assert!(builtin.report().contains(&format!("Signed stake: {} of", total - 1)), "{}", builtin.report());
         let BuiltinAction::ProtocolVote(protocol_vote) = builtin.action().unwrap();
         let carried: Vec<_> = entries.iter().map(|(address, signature, _)| (*address, *signature)).collect();
-        assert_eq!(protocol_vote.entries, carried);
+        assert_eq!(
+            protocol_vote
+                .entries
+                .iter()
+                .map(|(address, signature)| (address.legacy().unwrap(), *signature.as_legacy().unwrap()))
+                .collect::<Vec<_>>(),
+            carried
+        );
     }
 }

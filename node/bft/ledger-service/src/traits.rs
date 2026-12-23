@@ -16,6 +16,7 @@
 use crate::{AdmissionClass, AdmissionPolicy};
 
 use snarkvm::{
+    console::account::ValidatorIdentity,
     ledger::{
         Block,
         CheckBlockError,
@@ -25,7 +26,7 @@ use snarkvm::{
         narwhal::{BatchCertificate, Data, Subdag, Transmission, TransmissionID},
         puzzle::{Solution, SolutionID},
     },
-    prelude::{Address, ConsensusVersion, Field, Network, Result},
+    prelude::{ConsensusVersion, Field, Network, Result},
     synthesizer::process::aleo_protocol_controls::ProtocolVote,
 };
 
@@ -128,10 +129,10 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     fn latest_restrictions_id(&self) -> Field<N>;
 
     /// Returns the latest cached leader and its associated round.
-    fn latest_leader(&self) -> Option<(u64, Address<N>)>;
+    fn latest_leader(&self) -> Option<(u64, ValidatorIdentity<N>)>;
 
     /// Updates the latest cached leader and its associated round.
-    fn update_latest_leader(&self, round: u64, leader: Address<N>);
+    fn update_latest_leader(&self, round: u64, leader: ValidatorIdentity<N>);
 
     /// Returns `true` if the given block height exists in the ledger.
     fn contains_block_height(&self, height: u32) -> bool;

@@ -618,7 +618,7 @@ pub(crate) mod tests {
     ) -> Transaction<CurrentNetwork> {
         let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
         let signer = Address::try_from(&key).unwrap();
-        let vote = ProtocolVote::new(message, entries).unwrap();
+        let vote = ProtocolVote::new_legacy(message, entries).unwrap();
         let body = BuiltinBody::new(
             Field::<CurrentNetwork>::rand(rng).into(),
             Field::<CurrentNetwork>::rand(rng).into(),

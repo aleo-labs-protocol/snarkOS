@@ -71,8 +71,8 @@ impl<N: Network> PeerPoolHandling<N> for BootstrapClient<N> {
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum MessageOrEvent<N: Network> {
-    Message(Message<N>),
-    Event(Event<N>),
+    Message(Box<Message<N>>),
+    Event(Box<Event<N>>),
 }
 
 #[async_trait]
@@ -129,7 +129,7 @@ impl<N: Network> Reading for BootstrapClient<N> {
 
         // Handle the right peer request.
         match message {
-            MessageOrEvent::Message(Message::PeerRequest(_)) => {
+            MessageOrEvent::Message(message) if matches!(message.as_ref(), Message::PeerRequest(_)) => {
                 debug!("Received a PeerRequest from '{listener_addr}'");
                 let mut peers = self.get_candidate_peers();
 
@@ -156,7 +156,7 @@ impl<N: Network> Reading for BootstrapClient<N> {
                 let peers = peers.into_iter().map(|peer| (peer.listener_addr, None)).collect::<Vec<_>>();
 
                 debug!("Sending {} peer address(es) to '{listener_addr}'", peers.len());
-                let msg = MessageOrEvent::Message(Message::PeerResponse(messages::PeerResponse { peers }));
+                let msg = MessageOrEvent::Message(Box::new(Message::PeerResponse(messages::PeerResponse { peers })));
                 if let Err(err) = self.unicast(peer_addr, msg)?.await {
                     warn!("Couldn't deliver a peer list to '{listener_addr}': {err}; disconnecting");
                 } else {
@@ -165,7 +165,7 @@ impl<N: Network> Reading for BootstrapClient<N> {
 
                 self.tcp().disconnect(peer_addr).await;
             }
-            MessageOrEvent::Event(Event::ValidatorsRequest(_)) => {
+            MessageOrEvent::Event(event) if matches!(event.as_ref(), Event::ValidatorsRequest(_)) => {
                 debug!("Received a ValidatorsRequest from '{listener_addr}'");
 
                 // Procure a list of applicable validator addresses.
@@ -174,13 +174,15 @@ impl<N: Network> Reading for BootstrapClient<N> {
                     .into_iter()
                     .filter_map(|(listener_addr, (aleo_addr, connection_mode))| {
                         // Only pick addresses connected in Gateway mode.
-                        (connection_mode == ConnectionMode::Gateway).then_some((listener_addr, aleo_addr))
+                        (connection_mode == ConnectionMode::Gateway).then_some((listener_addr, aleo_addr.into()))
                     })
                     .take(MAX_VALIDATORS_TO_SEND)
                     .collect::<IndexMap<_, _>>();
 
                 debug!("Sending {} validator address(es) to '{listener_addr}'", validators.len());
-                let msg = MessageOrEvent::Event(Event::ValidatorsResponse(events::ValidatorsResponse { validators }));
+                let msg = MessageOrEvent::Event(Box::new(Event::ValidatorsResponse(events::ValidatorsResponse {
+                    validators,
+                })));
                 if let Err(err) = self.unicast(peer_addr, msg)?.await {
                     warn!("Couldn't deliver a peer list to '{listener_addr}': {err}; disconnecting");
                 } else {

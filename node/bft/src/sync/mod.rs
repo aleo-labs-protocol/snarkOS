@@ -1338,8 +1338,9 @@ mod tests {
 
                 // Generate all certificates for the round.
                 for (i, private_key) in private_keys.iter().enumerate() {
-                    let previous_leader_index =
-                        addresses.iter().position(|&addr| prev_leader.is_some_and(|prev_leader| addr == prev_leader));
+                    let previous_leader_index = addresses
+                        .iter()
+                        .position(|&addr| prev_leader.is_some_and(|prev_leader| prev_leader == addr.into()));
 
                     // For the first two blocks non-leaders will not reference the leader certificate.
                     // This means, while there was an anchor in the previous round, it is not committed until later.
