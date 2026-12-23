@@ -49,11 +49,8 @@ impl BondValidator {
     /// Returns the call of the command.
     fn call<N: Network>(&self) -> Result<SignedCall<N>> {
         let withdrawal = parse_address::<N>(&self.withdrawal, "withdrawal")?;
-        let inputs = vec![
-            Literal::Address(withdrawal),
-            Literal::U64(U64::new(self.amount)),
-            Literal::U8(U8::new(self.commission)),
-        ];
+        let inputs =
+            vec![Literal::from(withdrawal), Literal::U64(U64::new(self.amount)), Literal::U8(U8::new(self.commission))];
         credits_call(SignedFunction::BondValidator, inputs)
     }
 
@@ -85,8 +82,7 @@ impl BondPublic {
     fn call<N: Network>(&self) -> Result<SignedCall<N>> {
         let validator = parse_address::<N>(&self.validator, "validator")?;
         let withdrawal = parse_address::<N>(&self.withdrawal, "withdrawal")?;
-        let inputs =
-            vec![Literal::Address(validator), Literal::Address(withdrawal), Literal::U64(U64::new(self.amount))];
+        let inputs = vec![Literal::from(validator), Literal::from(withdrawal), Literal::U64(U64::new(self.amount))];
         credits_call(SignedFunction::BondPublic, inputs)
     }
 
@@ -115,7 +111,7 @@ impl UnbondPublic {
     /// Returns the call of the command.
     fn call<N: Network>(&self) -> Result<SignedCall<N>> {
         let staker = parse_address::<N>(&self.staker, "staker")?;
-        credits_call(SignedFunction::UnbondPublic, vec![Literal::Address(staker), Literal::U64(U64::new(self.amount))])
+        credits_call(SignedFunction::UnbondPublic, vec![Literal::from(staker), Literal::U64(U64::new(self.amount))])
     }
 
     /// Builds, and broadcasts or prints, a signed execution of `unbond_public`.
@@ -140,7 +136,7 @@ impl ClaimUnbondPublic {
     /// Returns the call of the command.
     fn call<N: Network>(&self) -> Result<SignedCall<N>> {
         let staker = parse_address::<N>(&self.staker, "staker")?;
-        credits_call(SignedFunction::ClaimUnbondPublic, vec![Literal::Address(staker)])
+        credits_call(SignedFunction::ClaimUnbondPublic, vec![Literal::from(staker)])
     }
 
     /// Builds, and broadcasts or prints, a signed execution of `claim_unbond_public`.
@@ -245,7 +241,7 @@ mod tests {
         second: Address<CurrentNetwork>,
     ) -> Vec<(Vec<String>, SignedCall<CurrentNetwork>, usize, usize)> {
         let call = |function, inputs| credits_call::<CurrentNetwork>(function, inputs).unwrap();
-        let (address, amount) = (Literal::Address, |amount| Literal::U64(U64::new(amount)));
+        let (address, amount) = (Literal::from, |amount| Literal::U64(U64::new(amount)));
         let is_open = |is_open| vec![Literal::Boolean(Boolean::new(is_open))];
         let args = |args: &[&str]| args.iter().map(ToString::to_string).collect::<Vec<_>>();
         let (first_string, second_string) = (first.to_string(), second.to_string());
@@ -310,7 +306,7 @@ mod tests {
             "set_validator_state"
         ]);
         // The minimum base fee of each command: 1,000, the size, and the compute charge of the function.
-        let fees = [6_130, 5_558, 10_820, 3_153, 2_101, 2_101];
+        let fees = [7_371, 6_667, 12_668, 3_338, 2_246, 2_246];
         assert_eq!(commands.len(), fees.len());
         for ((args, expected, size, _), fee) in commands.into_iter().zip(fees) {
             let args: Vec<_> = args.iter().map(String::as_str).collect();
@@ -323,7 +319,7 @@ mod tests {
             let transaction = build(&key, call, rng).unwrap();
             let signed = transaction.signed_execution().unwrap();
             signed.verify().unwrap();
-            assert_eq!((&signed.body.header.signer, &signed.body.call), (&signer, &expected), "{args:?}");
+            assert_eq!((&signed.body.header.signer, &signed.body.call), (&signer.into(), &expected), "{args:?}");
             assert_eq!(signed.body.header.base_fee, signed.body.minimum_base_fee().unwrap());
             assert_eq!(signed.body.header.base_fee, fee, "{args:?}");
             assert_eq!(fee, 1_000 + size as u64 + expected.function().unwrap().compute_charge(), "{args:?}");

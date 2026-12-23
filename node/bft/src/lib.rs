@@ -48,6 +48,9 @@ pub use sync::*;
 #[cfg(test)]
 mod test_helpers;
 
+mod validator_account;
+pub use validator_account::ValidatorAccount;
+
 mod worker;
 pub use worker::*;
 
