@@ -28,6 +28,9 @@ pub use execute::*;
 mod proof_switch;
 pub use proof_switch::*;
 
+mod protocol_vote;
+pub use protocol_vote::*;
+
 mod scan;
 pub use scan::*;
 

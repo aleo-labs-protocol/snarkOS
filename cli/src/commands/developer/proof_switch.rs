@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use super::{
-    deployment_freeze::{
+    protocol_vote::{
         DEFAULT_EXPIRES_IN,
         EndpointArgs,
         MIN_EXPIRES_IN,
@@ -356,26 +356,21 @@ fn status_report<N: Network>(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
-    use super::{super::transfer_public::build_transaction, *};
+mod tests {
+    use super::{
+        super::protocol_vote::tests::{UNIT, sample_committee, sample_submission, stub_node},
+        *,
+    };
     use crate::helpers::dev::get_development_key;
-    use indexmap::IndexMap;
     use snarkvm::{
         ledger::block::{BuiltinAction, Transaction},
-        prelude::{Field, FromBytes, MainnetV0, PrivateKey, TestRng, ToBytes, Value},
+        prelude::{FromBytes, MainnetV0, PrivateKey, TestRng, ToBytes, Value},
     };
 
-    use std::{
-        io::{BufRead, BufReader, Write},
-        net::TcpListener,
-        str::FromStr,
-        sync::mpsc::{Receiver, channel},
-    };
+    use std::{io::Write, str::FromStr};
 
     type CurrentNetwork = MainnetV0;
 
-    /// The stake unit of the sample committees.
-    pub(crate) const UNIT: u64 = 1_000_000_000_000;
     /// The vote message of ARC-53: a disable of `varuna` on mainnet, at nonce 0.
     const ARC_LITERAL: &str = "{ aleo_proof_switch: true, network_id: 0u16, system: 'varuna', action: 1u8, nonce: 0u64, expires: 25000000u32 }";
 
@@ -387,36 +382,6 @@ pub(super) mod tests {
             nonce: 3,
             expires: 1_000_000,
         }
-    }
-
-    /// Starts a node stub that answers GET requests as the REST API of a node does. A request whose path
-    /// ends with a route gets the JSON body of that route; another path gets 404. Returns the base URL
-    /// of the stub, and the paths that it is asked for.
-    pub(crate) fn stub_node(routes: Vec<(String, String)>) -> (String, Receiver<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let (sender, requested) = channel();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let Ok(read_half) = stream.try_clone() else { continue };
-                let mut lines = BufReader::new(read_half).lines().map_while(Result::ok);
-                let request_line = lines.next().unwrap_or_default();
-                // Read the headers, up to the empty line that ends them.
-                lines.by_ref().take_while(|line| !line.is_empty()).for_each(drop);
-                let path = request_line.split_whitespace().nth(1).unwrap_or_default().to_string();
-                let response = match routes.iter().find(|(route, _)| path.ends_with(route.as_str())) {
-                    Some((_, body)) => format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    ),
-                    None => "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
-                };
-                let _ = sender.send(path);
-                let _ = stream.write_all(response.as_bytes());
-            }
-        });
-        (url, requested)
     }
 
     /// Returns the routes of a node at the given height, with the given switch window and nonce of
@@ -443,43 +408,6 @@ pub(super) mod tests {
     fn run(args: &[&str]) -> Result<String> {
         use crate::commands::CLI;
         CLI::try_parse_from([&["snarkos", "developer", "proof-switch"], args].concat())?.command.parse()
-    }
-
-    /// Samples keys, and a committee in which member `i` holds `(i + 1) * 10` units of stake.
-    pub(crate) fn sample_committee(
-        num_members: usize,
-        rng: &mut TestRng,
-    ) -> (Vec<PrivateKey<CurrentNetwork>>, Vec<Address<CurrentNetwork>>, Committee<CurrentNetwork>) {
-        let keys: Vec<_> = (0..num_members).map(|_| PrivateKey::<CurrentNetwork>::new(rng).unwrap()).collect();
-        let addresses: Vec<_> = keys.iter().map(|key| Address::try_from(key).unwrap()).collect();
-        let members: IndexMap<_, _> = addresses
-            .iter()
-            .enumerate()
-            .map(|(index, address)| (*address, ((index as u64 + 1) * 10 * UNIT, true, 0u8)))
-            .collect();
-        let committee = Committee::<CurrentNetwork>::new(1, members).unwrap();
-        (keys, addresses, committee)
-    }
-
-    /// Builds the submission of a tally with fixed chain inputs.
-    pub(crate) fn sample_submission(
-        tally: &Tally<CurrentNetwork>,
-        payer: &PrivateKey<CurrentNetwork>,
-        rng: &mut TestRng,
-    ) -> Transaction<CurrentNetwork> {
-        let genesis = Field::<CurrentNetwork>::from_u64(1).into();
-        let state_root = Field::<CurrentNetwork>::from_u64(2).into();
-        build_transaction::<CurrentNetwork, _>(
-            payer,
-            tally.action().unwrap(),
-            0,
-            genesis,
-            state_root,
-            420,
-            [9; 32],
-            rng,
-        )
-        .unwrap()
     }
 
     #[test]

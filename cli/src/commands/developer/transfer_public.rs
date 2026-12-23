@@ -16,7 +16,7 @@
 use super::{
     DEFAULT_ENDPOINT,
     Developer,
-    deployment_freeze::{activation, endpoint_uri, fetch_height},
+    protocol_vote::{activation, endpoint_uri, fetch_height},
 };
 use crate::{
     commands::StoreFormat,
