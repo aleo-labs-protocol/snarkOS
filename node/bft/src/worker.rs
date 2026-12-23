@@ -564,7 +564,7 @@ impl<N: Network> Worker<N> {
         class.check(|| self.ledger.admission_policy())?;
         // Deserialize the transaction. If the transaction exceeds the maximum size, then return an error.
         let transaction = spawn_blocking!(deserialize_transaction_strict(transaction))?;
-        // A proof switch vote goes to the front of the ready queue if it passes on the committed state.
+        // A protocol vote goes to the front of the ready queue if it passes on the committed state.
         let vote = transaction.protocol_vote().cloned();
 
         // Check that the transaction is well-formed and unique.

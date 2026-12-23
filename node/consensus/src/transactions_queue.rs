@@ -51,7 +51,7 @@ pub struct Queued<N: Network> {
     pub on_verified: OnVerified,
 }
 
-/// A transaction that carries a proof switch vote that passed its tally.
+/// A transaction that carries a protocol vote that passed its tally.
 pub struct HeldVote<N: Network> {
     pub transaction_id: N::TransactionID,
     pub queued: Queued<N>,
@@ -64,8 +64,8 @@ pub struct TransactionsQueue<N: Network> {
     pub deployments: TransactionsQueueInner<N>,
     /// The executions and the proof-less executions, which compete by priority fee alone.
     pub executions: TransactionsQueueInner<N>,
-    /// The proof switch votes that pass on the committed state, at most one per vote message. The
-    /// message names the proof system, so votes on two systems do not share a place. They are
+    /// The protocol votes that pass on the committed state, at most one per vote message. The
+    /// message names its control, so votes on two controls do not share a place. They are
     /// outside the queues: no priority fee evicts them, a full queue does not refuse them, and
     /// [`Self::take_votes`] gives them before any other transaction.
     votes: IndexMap<ProtocolVoteMessage, HeldVote<N>>,
@@ -482,7 +482,13 @@ pub(crate) mod tests {
             test_helpers::{self, sample_proofless_execution_transaction, sample_proofless_execution_transaction_of},
         },
         prelude::{Address, MainnetV0, PrivateKey, Signature, TestRng, Uniform},
-        synthesizer::process::aleo_protocol_controls::ProofSystem,
+        synthesizer::process::aleo_protocol_controls::{
+            ACTION_FREEZE,
+            FREEZE_DELAY,
+            FreezeVote,
+            ProofSwitchVote,
+            ProofSystem,
+        },
     };
 
     use std::sync::OnceLock;
@@ -633,6 +639,18 @@ pub(crate) mod tests {
             network_id: CurrentNetwork::ID,
             system: ProofSystem::Varuna,
             action: ProofSwitchVote::ACTION_DISABLE,
+            nonce: 0,
+            expires: 1_000_000 + index,
+        }
+    }
+
+    /// Returns a vote message to freeze deployments, on nonce 0. It agrees with the message that
+    /// [`sample_vote_message`] returns for the index on every member that both messages have.
+    pub(crate) fn sample_freeze_vote_message(index: u32) -> FreezeVote {
+        FreezeVote {
+            network_id: CurrentNetwork::ID,
+            action: ACTION_FREEZE,
+            duration: FREEZE_DELAY + 1,
             nonce: 0,
             expires: 1_000_000 + index,
         }
@@ -1090,7 +1108,7 @@ pub(crate) mod tests {
     }
 
     /// A vote is held outside the queues, one per vote message. A second vote with a held message is given back.
-    /// `take_votes` and `split_votes` give the votes that still pass, in the order of arrival, and the IDs of the
+    /// A deployment freeze vote and a proof switch vote do not share a message, whatever their members. `take_votes` and `split_votes` give the votes that still pass, in the order of arrival, and the IDs of the
     /// others. A vote last tallied on the latest block passes without a tally.
     #[test]
     fn votes_are_held_once_per_message_and_taken_if_they_still_pass() {
@@ -1103,7 +1121,8 @@ pub(crate) mod tests {
             queued: Queued { transaction: transaction.clone(), on_verified: noop() },
             tallied_on,
         };
-        let messages = [0, 1, 2].map(|index| ProtocolVoteMessage::from(sample_vote_message(index)));
+        let messages: [ProtocolVoteMessage; 3] =
+            [sample_vote_message(0).into(), sample_vote_message(1).into(), sample_freeze_vote_message(0).into()];
         let [first_message, second_message, third_message] = messages;
         let first = sample_vote_transaction(&mut rng, first_message, 0);
         let replay = sample_vote_transaction(&mut rng, first_message, 0);

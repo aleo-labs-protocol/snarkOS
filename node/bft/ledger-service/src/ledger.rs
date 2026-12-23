@@ -549,7 +549,7 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
         self.admission_policy.policy(&self.ledger)
     }
 
-    /// Returns `true` if the proof switch vote would pass in the next block, given the committed state.
+    /// Returns `true` if the protocol vote would pass in the next block, given the committed state.
     fn check_protocol_vote(&self, vote: &ProtocolVote<N>) -> Result<bool> {
         self.ledger.vm().check_protocol_vote(vote, self.ledger.latest_height().saturating_add(1))
     }

@@ -19,7 +19,7 @@ use crate::{
     BeginLedgerUpdateError,
     LedgerService,
     LedgerUpdateService,
-    SwitchVoteState,
+    VoteState,
     fmt_id,
 };
 use snarkvm::{
@@ -34,7 +34,12 @@ use snarkvm::{
         puzzle::{Solution, SolutionID},
     },
     prelude::{Address, ConsensusVersion, Field, Network, Result, Zero, bail, consensus_config_value},
-    synthesizer::process::aleo_protocol_controls::{FreezeWindow, ProtocolVote, ProtocolVoteMessage},
+    synthesizer::process::aleo_protocol_controls::{
+        DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION,
+        FreezeWindow,
+        ProtocolVote,
+        ProtocolVoteMessage,
+    },
 };
 
 use indexmap::IndexMap;
@@ -130,6 +135,8 @@ pub struct MockLedgerService<N: Network> {
     tally_gate: Mutex<Option<Arc<TallyGate>>>,
     /// The committed nonce of the proof switch of `varuna`.
     proof_switch_nonce: Mutex<u64>,
+    /// The committed nonce of the deployment freeze.
+    deployment_freeze_nonce: Mutex<u64>,
     /// The number of calls of `current_committee`.
     num_committee_reads: AtomicUsize,
     /// Whether the ledger reports the solution cutoff as reached, regardless of its height.
@@ -164,6 +171,7 @@ impl<N: Network> MockLedgerService<N> {
             vote_tally_threads: Default::default(),
             tally_gate: Default::default(),
             proof_switch_nonce: Default::default(),
+            deployment_freeze_nonce: Default::default(),
             num_committee_reads: Default::default(),
             is_solution_cutoff_reached: false,
             puzzle_retired_from_check: None,
@@ -294,7 +302,7 @@ impl<N: Network> MockLedgerService<N> {
         self.admission_policy.lock().proofs = window;
     }
 
-    /// Reports a proof switch vote with the given message as passing, or not, from now on.
+    /// Reports a protocol vote with the given message as passing, or not, from now on.
     pub fn set_vote_passes(&self, message: impl Into<ProtocolVoteMessage>, passes: bool) {
         let message = message.into();
         match passes {
@@ -323,6 +331,12 @@ impl<N: Network> MockLedgerService<N> {
     /// another.
     pub fn set_proof_switch_nonce(&self, nonce: u64) {
         *self.proof_switch_nonce.lock() = nonce;
+    }
+
+    /// Reports the given committed nonce of the deployment freeze from now on. It is zero until a test sets
+    /// another.
+    pub fn set_deployment_freeze_nonce(&self, nonce: u64) {
+        *self.deployment_freeze_nonce.lock() = nonce;
     }
 
     /// Returns the number of calls of `current_committee`.
@@ -619,19 +633,20 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         false
     }
 
-    /// Returns the configured admission policy. Its vote state is the configured nonce of the proof switch at the
-    /// height after the latest one, from `PROOF_SWITCH_CONSENSUS_VERSION`.
+    /// Returns the configured admission policy. The vote state of each control is its configured nonce at the
+    /// height after the latest one, from the consensus version of the votes on the control.
     fn admission_policy(&self) -> AdmissionPolicy {
-        let is_active = *self.consensus_version.lock() >= PROOF_SWITCH_CONSENSUS_VERSION;
-        let votes = is_active.then(|| SwitchVoteState {
-            height: self.latest_block_height() + 1,
-            nonce: *self.proof_switch_nonce.lock(),
-        });
-        AdmissionPolicy { votes, ..*self.admission_policy.lock() }
+        let version = *self.consensus_version.lock();
+        let height = self.latest_block_height() + 1;
+        let votes = (version >= PROOF_SWITCH_CONSENSUS_VERSION)
+            .then(|| VoteState { height, nonce: *self.proof_switch_nonce.lock() });
+        let freeze_votes = (version >= DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION)
+            .then(|| VoteState { height, nonce: *self.deployment_freeze_nonce.lock() });
+        AdmissionPolicy { votes, freeze_votes, ..*self.admission_policy.lock() }
     }
 
-    /// Returns `true` if a test set the vote message as passing, from `PROOF_SWITCH_CONSENSUS_VERSION`. Panics if
-    /// a test set it to panic.
+    /// Returns `true` if a test set the vote message as passing, from the consensus version of the message.
+    /// Panics if a test set it to panic.
     fn check_protocol_vote(&self, vote: &ProtocolVote<N>) -> Result<bool> {
         self.vote_tally_threads.lock().push(std::thread::current().id());
         // The lock is released before the wait.
@@ -641,7 +656,7 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         }
         let panics = self.panicking_votes.lock().contains(&vote.vote);
         assert!(!panics, "[MockLedgerService] The tally of the vote panics");
-        let is_active = *self.consensus_version.lock() >= PROOF_SWITCH_CONSENSUS_VERSION;
+        let is_active = *self.consensus_version.lock() >= vote.vote.consensus_version();
         Ok(is_active && self.passing_votes.lock().contains(&vote.vote))
     }
 }
