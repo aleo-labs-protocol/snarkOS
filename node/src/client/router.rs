@@ -379,7 +379,12 @@ pub(super) mod tests {
     const DISABLED: FreezeWindow = FreezeWindow { start: 20, end: u32::MAX };
 
     async fn sample_client() -> Client<CurrentNetwork, ConsensusMemory<CurrentNetwork>> {
-        sample_client_with(Block::from_bytes_le(CurrentNetwork::genesis_bytes()).unwrap()).await
+        let genesis = if cfg!(feature = "dev-network") {
+            snarkvm::ledger::test_helpers::sample_genesis_block(&mut TestRng::default())
+        } else {
+            Block::from_bytes_le(CurrentNetwork::genesis_bytes()).unwrap()
+        };
+        sample_client_with(genesis).await
     }
 
     /// Returns a client on a new ledger with the given genesis block.
@@ -487,10 +492,10 @@ pub(super) mod tests {
         let peer_ip = SocketAddr::from(([127, 0, 0, 1], 4130));
         client.router().resolver().write().insert_peer(peer_ip, peer_addr, None);
         let message = |transaction_id, bytes: Vec<u8>| {
-            Message::UnconfirmedTransaction(UnconfirmedTransaction {
+            Message::UnconfirmedTransaction(Box::new(UnconfirmedTransaction {
                 transaction_id,
                 transaction: Data::Buffer(bytes.into()),
-            })
+            }))
         };
         // Bytes that begin as each proof-carrying variant, and do not deserialize.
         let malformed = |variant: u8| [vec![1, variant], vec![0xff; 64]].concat();

@@ -274,7 +274,7 @@ fn bench_mapping_lookups(c: &mut Criterion) {
     // sizes only add more entries after it).
     let key_private_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
     let key_address = Address::<CurrentNetwork>::try_from(&key_private_key).unwrap();
-    let key = Plaintext::from(Literal::Address(key_address));
+    let key = Plaintext::from(Literal::from(key_address));
 
     let mut group = c.benchmark_group("mapping_lookups");
 
@@ -284,7 +284,7 @@ fn bench_mapping_lookups(c: &mut Criterion) {
             key.clone(),
             Value::Plaintext(Plaintext::Struct(
                 indexmap::indexmap! {
-                    validator_identifier => Plaintext::from(Literal::Address(validator_address)),
+                    validator_identifier => Plaintext::from(Literal::from(validator_address)),
                     microcredits_identifier => Plaintext::from(Literal::U64(U64::new(1_000_000))),
                 },
                 Default::default(),
@@ -294,11 +294,11 @@ fn bench_mapping_lookups(c: &mut Criterion) {
             let staker_address =
                 Address::<CurrentNetwork>::try_from(&PrivateKey::try_from(Field::from_u64(i)).unwrap()).unwrap();
             let bonded_state = indexmap::indexmap! {
-                validator_identifier => Plaintext::from(Literal::Address(validator_address)),
+                validator_identifier => Plaintext::from(Literal::from(validator_address)),
                 microcredits_identifier => Plaintext::from(Literal::U64(U64::new(1_000_000))),
             };
             entries.push((
-                Plaintext::from(Literal::Address(staker_address)),
+                Plaintext::from(Literal::from(staker_address)),
                 Value::Plaintext(Plaintext::Struct(bonded_state, Default::default())),
             ));
         }
