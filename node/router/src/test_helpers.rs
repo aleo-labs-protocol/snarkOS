@@ -326,12 +326,36 @@ async fn new_router(
     rng: &mut TestRng,
 ) -> TestRouter<CurrentNetwork> {
     let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
-    let ledger_service = Arc::new(MockLedgerService::new(committee));
+    let ledger_service = MockLedgerService::new(committee);
+    new_router_with_ledger(
+        ledger_service,
+        node_type,
+        listening_port,
+        max_peers,
+        trusted_peers,
+        trusted_peers_only,
+        is_dev,
+        rng,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn new_router_with_ledger(
+    ledger_service: MockLedgerService<CurrentNetwork>,
+    node_type: NodeType,
+    listening_port: u16,
+    max_peers: u16,
+    trusted_peers: &[SocketAddr],
+    trusted_peers_only: bool,
+    is_dev: bool,
+    rng: &mut TestRng,
+) -> TestRouter<CurrentNetwork> {
     Router::new(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listening_port),
         node_type,
         sample_account(rng),
-        ledger_service,
+        Arc::new(ledger_service),
         trusted_peers,
         max_peers,
         trusted_peers_only,
@@ -346,6 +370,16 @@ async fn new_router(
 /// Initializes a client router. Setting the `listening_port = 0` will result in a random port being assigned.
 pub async fn client(listening_port: u16, max_peers: u16, rng: &mut TestRng) -> TestRouter<CurrentNetwork> {
     sample_router(NodeType::Client, listening_port, max_peers, &[], false, rng).await
+}
+
+/// Initializes a client router over the given ledger. Setting the `listening_port = 0` will result in a random port being assigned.
+pub async fn client_with_ledger(
+    ledger_service: MockLedgerService<CurrentNetwork>,
+    listening_port: u16,
+    max_peers: u16,
+    rng: &mut TestRng,
+) -> TestRouter<CurrentNetwork> {
+    new_router_with_ledger(ledger_service, NodeType::Client, listening_port, max_peers, &[], false, true, rng).await
 }
 
 /// Initializes a prover router. Setting the `listening_port = 0` will result in a random port being assigned.

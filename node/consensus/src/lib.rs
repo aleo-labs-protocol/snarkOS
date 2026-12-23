@@ -462,6 +462,10 @@ impl<N: Network> Consensus<N> {
     /// Adds the given unconfirmed solution to the memory pool, which will then eventually be passed
     /// to the BFT layer for inclusion in a batch.
     pub async fn add_unconfirmed_solution(&self, solution: Solution<N>) -> Result<()> {
+        // From the solution cutoff before V25, which retires the prover puzzle, solutions are not accepted.
+        if self.ledger.is_solution_cutoff_reached() {
+            bail!("Solution '{}' is past the solution cutoff before {}", fmt_id(solution.id()), ConsensusVersion::V25);
+        }
         // Calculate the transmission checksum.
         let checksum = Data::<Solution<N>>::Buffer(solution.to_bytes_le()?.into()).to_checksum::<N>()?;
         // Queue the unconfirmed solution.
@@ -505,6 +509,11 @@ impl<N: Network> Consensus<N> {
     /// Processes unconfirmed solutions in the mempool, and passes them to the BFT layer
     /// (if sufficient space is available).
     async fn process_unconfirmed_solutions(&self) -> Result<()> {
+        // From the solution cutoff before V25, which retires the prover puzzle, discard the queued solutions.
+        if self.ledger.is_solution_cutoff_reached() {
+            self.solutions_queue.lock().clear();
+            return Ok(());
+        }
         // If the memory pool of this node is full, return early.
         let num_unconfirmed_solutions = self.num_unconfirmed_solutions();
         let num_unconfirmed_transmissions = self.num_unconfirmed_transmissions();

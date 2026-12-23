@@ -66,9 +66,6 @@ features = [ "sink" ]
 [dependencies.lru]
 workspace = true
 
-[dependencies.num_cpus]
-workspace = true
-
 [dependencies.rand]
 workspace = true
 

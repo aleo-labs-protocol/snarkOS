@@ -95,6 +95,9 @@ pub struct RestVerificationLimits {
     /// Maximum number of concurrent REST execute transaction verifications.
     pub num_verifying_executions: usize,
     /// Maximum number of concurrent REST solution verifications.
+    ///
+    /// This has no effect, as the solution routes are retired and verify nothing. It exists so
+    /// that `--num-verifying-solutions` is accepted.
     pub num_verifying_solutions: usize,
 }
 
@@ -153,11 +156,10 @@ pub(crate) struct VerificationSlot {
     _concurrent: OwnedSemaphorePermit,
 }
 
-/// Concurrent and queued REST verification permits for deployments, executions, and solutions.
+/// Concurrent and queued REST verification permits for deployments and executions.
 pub(crate) struct VerificationSlots {
     pub(crate) deploys: VerificationLane,
     pub(crate) executions: VerificationLane,
-    pub(crate) solutions: VerificationLane,
 }
 
 /// A concurrent semaphore and a queued semaphore for one kind of REST verification.
@@ -175,7 +177,6 @@ impl VerificationSlots {
         Self {
             deploys: VerificationLane::new(limits.num_verifying_deploys),
             executions: VerificationLane::new(limits.num_verifying_executions),
-            solutions: VerificationLane::new(limits.num_verifying_solutions),
         }
     }
 }
@@ -189,6 +190,7 @@ impl VerificationLane {
     }
 
     /// Rejects immediately when this lane's queue is already full.
+    #[cfg(test)]
     pub(crate) async fn acquire(&self) -> Result<VerificationSlot, RestError> {
         self.reserve()?.start().await
     }
@@ -266,7 +268,7 @@ pub struct Rest<N: Network, C: ConsensusStorage<N>, R: Routing<N>> {
     handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
     /// A reference to BlockSync,
     block_sync: Arc<BlockSync<N>>,
-    /// Concurrent and queued REST verification slots for deploys, executions, and solutions.
+    /// Concurrent and queued REST verification slots for deploys and executions.
     verification_slots: Arc<VerificationSlots>,
     /// A cache containing recently requested blocks.
     block_cache: Arc<Mutex<BlockCache<N>>>,
@@ -407,8 +409,9 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             .route("/transaction/broadcast", post(Self::transaction_broadcast))
 
             // GET and POST ../solution/..
-            .route("/solution/limits/{prover_address}", get(Self::get_solution_limits_for_prover))
-            .route("/solution/broadcast", post(Self::solution_broadcast))
+            // The prover puzzle is retired from `ConsensusVersion::V25`; these routes are gone at every height.
+            .route("/solution/limits/{prover_address}", get(Self::solution_routes_gone))
+            .route("/solution/broadcast", post(Self::solution_routes_gone))
 
             // GET ../find/..
             .route("/find/blockHash/{tx_id}", get(Self::find_block_hash))
@@ -808,7 +811,7 @@ mod tests {
             num_verifying_solutions: 4,
         });
 
-        for (lane, queued_capacity) in [(&slots.deploys, 2), (&slots.executions, 6), (&slots.solutions, 8)] {
+        for (lane, queued_capacity) in [(&slots.deploys, 2), (&slots.executions, 6)] {
             let held: Vec<_> = (0..queued_capacity).map(|_| lane.queued.try_acquire().expect("queue permit")).collect();
             assert!(lane.queued.try_acquire().is_err(), "queue should be full at {queued_capacity}");
             drop(held);
@@ -1646,6 +1649,41 @@ mod route_tests {
         for route in ["memoryPool/transmissions", "memoryPool/solutions", "memoryPool/transactions"] {
             let (status, _) = get_versioned(&rest, &format!("/v2/mainnet/{route}")).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{route} did not report being unavailable");
+        }
+    }
+
+    /// The solution routes refuse every request as soon as the release runs: `410 Gone` on v2, and
+    /// the 500 that v1 uses for every error on the v1 and unversioned prefixes. The test ledger is at
+    /// genesis, on a network that has not scheduled V25, so this is neither the solution cutoff
+    /// nor V25 taking effect.
+    #[tokio::test]
+    async fn the_solution_routes_are_gone_at_every_height() {
+        let rest = sample_rest().await;
+        assert_eq!(rest.ledger.latest_height(), 0);
+        let router = rest.build_versioned_router(TEST_RPS);
+
+        let prover_address = "aleo1vfukg8ky2mhfprw63s0k0hl4vvd8573s6fkn8cv9y0ca6q27eq8qwdnxls";
+        for (prefix, expected_status) in [
+            ("/mainnet", StatusCode::INTERNAL_SERVER_ERROR),
+            ("/v1/mainnet", StatusCode::INTERNAL_SERVER_ERROR),
+            ("/v2/mainnet", StatusCode::GONE),
+        ] {
+            // The broadcast route answers without reading the body, which here is not a solution.
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("{prefix}/solution/broadcast?check_solution=true"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from("not a solution"))
+                .unwrap();
+            let (status, _) = send_request(router.clone(), request).await;
+            assert_eq!(status, expected_status, "{prefix} still serves the broadcast route");
+
+            // The limits route answers without parsing the address.
+            for address in [prover_address, "not-an-address"] {
+                let (status, body) = send(&router, &format!("{prefix}/solution/limits/{address}")).await;
+                assert_eq!(status, expected_status, "{prefix} still serves the limits route");
+                assert!(body.contains("retired"), "{prefix} does not say why the route is gone: {body}");
+            }
         }
     }
 

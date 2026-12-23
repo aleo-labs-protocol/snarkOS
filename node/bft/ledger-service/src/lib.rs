@@ -36,9 +36,6 @@ pub mod mock;
 #[cfg(feature = "mock")]
 pub use mock::*;
 
-pub mod prover;
-pub use prover::*;
-
 #[cfg(feature = "test-helpers")]
 pub mod translucent;
 #[cfg(feature = "test-helpers")]

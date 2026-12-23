@@ -738,6 +738,9 @@ impl<N: Network> Primary<N> {
         // through carefully when there is more than one worker. The fairness
         // provided by one worker (FIFO) is no longer guaranteed with multiple workers.
         debug_assert_eq!(MAX_WORKERS, 1);
+        // The prover puzzle is retired from V25, and solutions are no longer proposed from the
+        // solution cutoff before it, so that none is left to certify once validators stop signing them.
+        let is_solution_cutoff_reached = self.ledger.is_solution_cutoff_reached();
 
         // Note: a drained transmission is held only in `transmissions` or the local variables below,
         // so an early return (e.g. `?`) in this loop drops every transmission drained so far.
@@ -809,6 +812,14 @@ impl<N: Network> Primary<N> {
                 // Check the transmission is still valid.
                 match (id, transmission.clone()) {
                     (TransmissionID::Solution(solution_id, checksum), Transmission::Solution(solution)) => {
+                        // Skip and discard the solution if the solution cutoff is reached.
+                        if is_solution_cutoff_reached {
+                            trace!(
+                                "Proposing - Skipping and discarding solution '{}' - Past the solution cutoff",
+                                fmt_id(solution_id)
+                            );
+                            continue;
+                        }
                         // Ensure the checksum matches. If not, skip the solution.
                         if !matches!(solution.to_checksum::<N>(), Ok(solution_checksum) if solution_checksum == checksum)
                         {
@@ -1108,6 +1119,16 @@ impl<N: Network> Primary<N> {
             );
         }
 
+        // From V25, the prover puzzle is retired, so do not sign a batch that contains solutions.
+        // Note: This is at V25 itself, not at the solution cutoff before it from which this node stops
+        // proposing solutions. A proposal that falls short of a quorum of signatures is not withdrawn,
+        // so declining from the height at which proposers stop could stall the round of a proposer
+        // that is a block behind.
+        // The peer is not disconnected, as a peer that lags behind this node's tip may still propose them.
+        if self.declines_batch_with_solutions(peer_ip, &batch_header) {
+            return Ok(());
+        }
+
         // If the peer is ahead, use the batch header to sync up to the peer.
         let mut missing_transmissions = self.sync_with_batch_header_from_peer::<true>(peer_ip, &batch_header).await?;
 
@@ -1169,6 +1190,14 @@ impl<N: Network> Primary<N> {
         let account = self.gateway.account().clone();
         let signature = spawn_blocking!(account.sign(&[batch_id], &mut rand::rng()))?;
 
+        // Check for solutions again, as the ledger may have reached V25 while this handler awaited the
+        // sync, the header check and the signature. Nothing is recorded as signed before this point. The
+        // transmissions inserted above stay in the workers, as they do for any proposal that is not
+        // signed, and the solutions among them are not proposed, as the solution cutoff is reached.
+        if self.declines_batch_with_solutions(peer_ip, &batch_header) {
+            return Ok(());
+        }
+
         // Ensure the proposal has not already been signed.
         //
         // Note: Due to the need to sync the batch header with the peer, it is possible
@@ -1193,6 +1222,22 @@ impl<N: Network> Primary<N> {
         });
 
         Ok(())
+    }
+
+    /// Returns `true` if this primary declines to sign the given batch of a peer, because the batch
+    /// contains solutions and the prover puzzle is retired for the next block, which is from V25.
+    fn declines_batch_with_solutions(&self, peer_ip: SocketAddr, batch_header: &BatchHeader<N>) -> bool {
+        let declines = self.ledger.is_puzzle_retired()
+            && batch_header.transmission_ids().iter().any(|id| matches!(id, TransmissionID::Solution(..)));
+        if declines {
+            debug!(
+                "Primary is not signing a batch for round {} from '{peer_ip}' - it contains solutions, \
+                 which are retired from {}",
+                batch_header.round(),
+                ConsensusVersion::V25
+            );
+        }
+        declines
     }
 
     /// Records that this primary signed `batch_id` at `batch_round`, on behalf of `batch_author`,
@@ -3255,6 +3300,55 @@ mod tests {
         assert_eq!(primary.workers().iter().map(|worker| worker.transmissions().len()).sum::<usize>(), 3);
     }
 
+    /// From the solution cutoff, solutions are drained from the workers and discarded rather than
+    /// proposed. That is 100 blocks before V25, and it stays so from V25.
+    /// `test_propose_batch_skip_transmissions_from_previous_certificates` proposes a solution before the cutoff.
+    #[test_log::test(tokio::test)]
+    async fn test_propose_batch_discards_solutions_from_the_solution_cutoff() {
+        let mut rng = TestRng::default();
+        let (accounts, committee) = sample_committee(&mut rng);
+
+        for ledger in [
+            MockLedgerService::new(committee.clone()).with_solution_cutoff_reached(),
+            MockLedgerService::new(committee).with_retired_puzzle(),
+        ] {
+            let primary = primary_with_ledger(0, &accounts, ledger);
+
+            // Store a solution and a transaction on the worker.
+            let (solution_id, solution) = sample_unconfirmed_solution(&mut rng);
+            let solution_checksum = solution.to_checksum::<CurrentNetwork>().unwrap();
+            primary.workers()[0].process_transmission_from_peer(
+                accounts[1].0,
+                TransmissionID::Solution(solution_id, solution_checksum),
+                Transmission::Solution(solution),
+            );
+            let (transaction_id, transaction) = sample_unconfirmed_transaction(&mut rng);
+            primary.workers()[0].process_unconfirmed_transaction(transaction_id, transaction).await.unwrap();
+            assert_eq!(primary.workers()[0].num_solutions(), 1);
+
+            // Propose a batch. It contains only the transaction.
+            assert!(primary.propose_batch().await.is_ok());
+            let proposed_transmissions = primary.proposed_batch.read().as_proposal().unwrap().transmissions().clone();
+            assert_eq!(proposed_transmissions.len(), 1);
+            assert!(proposed_transmissions.keys().all(|id| matches!(id, TransmissionID::Transaction(..))));
+            // The solution was drained from the worker.
+            assert!(primary.workers()[0].transmissions().is_empty());
+        }
+    }
+
+    /// From the solution cutoff, an unconfirmed solution is not queued on a worker.
+    #[test_log::test(tokio::test)]
+    async fn test_unconfirmed_solution_is_not_queued_from_the_solution_cutoff() {
+        let mut rng = TestRng::default();
+        let (accounts, committee) = sample_committee(&mut rng);
+        let primary =
+            primary_with_ledger(0, &accounts, MockLedgerService::new(committee).with_solution_cutoff_reached());
+
+        let (solution_id, solution) = sample_unconfirmed_solution(&mut rng);
+        assert!(primary.workers()[0].process_unconfirmed_solution(solution_id, solution).await.is_err());
+        assert_eq!(primary.workers()[0].num_solutions(), 0);
+    }
+
     #[test_log::test(tokio::test)]
     async fn test_batch_propose_from_peer() {
         let mut rng = TestRng::default();
@@ -3289,6 +3383,149 @@ mod tests {
         );
         // The primary signed the proposal.
         assert!(primary.signed_proposals.read().get(&peer_account.1.address()).is_some());
+    }
+
+    /// Returns a primary with the given ledger, the proposal of a peer for round 1, and the IP of the
+    /// peer. The proposal contains a transaction, and a solution if `with_solution` is set. The
+    /// primary holds the transmissions of the proposal, and its resolver knows the peer.
+    fn primary_and_peer_proposal(
+        accounts: &[(SocketAddr, Account<CurrentNetwork>)],
+        ledger: MockLedgerService<CurrentNetwork>,
+        with_solution: bool,
+        rng: &mut TestRng,
+    ) -> (Primary<CurrentNetwork>, Proposal<CurrentNetwork>, SocketAddr) {
+        let primary = primary_with_ledger(0, accounts, ledger);
+
+        // Create a valid proposal from an author that isn't the primary.
+        let round = 1;
+        let peer_account = &accounts[1];
+        let peer_ip = peer_account.0;
+        let committee = primary.ledger.current_committee().unwrap();
+        let timestamp = now() + MIN_BATCH_DELAY.as_secs() as i64;
+        let proposal = if with_solution {
+            create_test_proposal(&peer_account.1, committee, round, Default::default(), timestamp, 1, rng)
+        } else {
+            let (transaction_id, transaction) = sample_unconfirmed_transaction(rng);
+            let transmission_id = (&transaction_id, &transaction.to_checksum::<CurrentNetwork>().unwrap()).into();
+            let transmissions = [(transmission_id, Transmission::Transaction(transaction))].into_iter().collect();
+            create_test_proposal_with(
+                &peer_account.1,
+                committee,
+                round,
+                Default::default(),
+                timestamp,
+                transmissions,
+                rng,
+            )
+        };
+        assert_eq!(proposal.transmissions().keys().any(|id| matches!(id, TransmissionID::Solution(..))), with_solution);
+
+        // Make sure the primary is aware of the transmissions in the proposal.
+        for (transmission_id, transmission) in proposal.transmissions() {
+            primary.workers()[0].process_transmission_from_peer(peer_ip, *transmission_id, transmission.clone())
+        }
+        // The author must be known to resolver to pass propose checks.
+        primary.gateway.resolver().write().insert_peer(peer_ip, peer_ip, Some(peer_account.1.address()));
+
+        (primary, proposal, peer_ip)
+    }
+
+    /// Between the solution cutoff and V25, a proposal that contains a solution is still signed:
+    /// this primary no longer proposes solutions, but a proposer whose ledger is behind may, and its
+    /// proposal has to be able to gather a quorum of signatures.
+    #[test_log::test(tokio::test)]
+    async fn test_batch_propose_from_peer_with_solution_from_the_solution_cutoff() {
+        let mut rng = TestRng::default();
+        let (accounts, committee) = sample_committee(&mut rng);
+        let ledger = MockLedgerService::new(committee).with_solution_cutoff_reached();
+        assert!(ledger.is_solution_cutoff_reached() && !ledger.is_puzzle_retired());
+        let (primary, proposal, peer_ip) = primary_and_peer_proposal(&accounts, ledger, true, &mut rng);
+
+        // The primary signs the proposal.
+        primary.process_batch_propose_from_peer(peer_ip, (*proposal.batch_header()).clone().into()).await.unwrap();
+        assert!(primary.signed_proposals.read().get(&accounts[1].1.address()).is_some());
+
+        // The primary does not include the solution in a batch of its own.
+        assert!(primary.propose_batch().await.is_ok());
+        let proposed_transmissions = primary.proposed_batch.read().as_proposal().unwrap().transmissions().clone();
+        assert!(!proposed_transmissions.is_empty());
+        assert!(proposed_transmissions.keys().all(|id| matches!(id, TransmissionID::Transaction(..))));
+    }
+
+    /// From V25, a proposal that contains a solution is not signed.
+    /// `test_batch_propose_from_peer` signs the same proposal before the solution cutoff, and
+    /// `test_batch_propose_from_peer_with_solution_from_the_solution_cutoff` between the cutoff and V25.
+    #[test_log::test(tokio::test)]
+    async fn test_batch_propose_from_peer_with_solution_from_v25() {
+        let mut rng = TestRng::default();
+        let (accounts, committee) = sample_committee(&mut rng);
+        let ledger = MockLedgerService::new(committee).with_retired_puzzle();
+        let (primary, proposal, peer_ip) = primary_and_peer_proposal(&accounts, ledger, true, &mut rng);
+
+        // Processing the proposal does not fail, but the primary does not sign it.
+        primary.process_batch_propose_from_peer(peer_ip, (*proposal.batch_header()).clone().into()).await.unwrap();
+        assert!(primary.signed_proposals.read().get(&accounts[1].1.address()).is_none());
+    }
+
+    /// A proposal that contains a solution is not signed if the ledger reaches V25 after the first
+    /// check, while the primary syncs with and checks the proposal: the primary checks again just
+    /// before it signs.
+    #[test_log::test(tokio::test)]
+    async fn test_batch_propose_from_peer_with_solution_when_v25_is_reached_before_signing() {
+        let mut rng = TestRng::default();
+        let (accounts, committee) = sample_committee(&mut rng);
+        // The first check finds the puzzle not yet retired, and the second finds it retired.
+        let ledger = MockLedgerService::new(committee).with_puzzle_retired_from_check(1);
+        let (primary, proposal, peer_ip) = primary_and_peer_proposal(&accounts, ledger, true, &mut rng);
+
+        // Processing the proposal does not fail, but the primary does not sign it.
+        primary.process_batch_propose_from_peer(peer_ip, (*proposal.batch_header()).clone().into()).await.unwrap();
+        assert!(primary.signed_proposals.read().get(&accounts[1].1.address()).is_none());
+    }
+
+    /// From V25, a proposal without a solution is signed as before.
+    #[test_log::test(tokio::test)]
+    async fn test_batch_propose_from_peer_without_solution_from_v25() {
+        let mut rng = TestRng::default();
+        let (accounts, committee) = sample_committee(&mut rng);
+        let ledger = MockLedgerService::new(committee).with_retired_puzzle();
+        let (primary, proposal, peer_ip) = primary_and_peer_proposal(&accounts, ledger, false, &mut rng);
+
+        // The primary signs the proposal.
+        primary.process_batch_propose_from_peer(peer_ip, (*proposal.batch_header()).clone().into()).await.unwrap();
+        assert!(primary.signed_proposals.read().get(&accounts[1].1.address()).is_some());
+    }
+
+    /// From V25, a certified batch that contains a solution is still stored, along with the
+    /// solution: such a batch may have been certified just before V25, and the block that commits
+    /// it lists the solution as aborted, for which the node needs the solution.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_sync_with_certificate_with_solution_from_v25() {
+        let round = 3;
+        let mut rng = TestRng::default();
+        let (accounts, committee) = sample_committee(&mut rng);
+        let primary = primary_with_ledger(0, &accounts, MockLedgerService::new(committee).with_retired_puzzle());
+        let peer_ip = accounts[1].0;
+
+        // Fill primary storage.
+        let previous_certificate_ids = store_certificate_chain(&primary, &accounts, round, &mut rng);
+
+        // A certificate of a peer that contains a solution, which the peer serves on request.
+        let (certificate, transmissions) =
+            create_batch_certificate(accounts[1].1.address(), &accounts, round, previous_certificate_ids, &mut rng);
+        let solution_transmission_id =
+            *transmissions.keys().find(|id| matches!(id, TransmissionID::Solution(..))).unwrap();
+        for (transmission_id, transmission) in transmissions.clone() {
+            primary.workers()[0].process_transmission_from_peer(peer_ip, transmission_id, transmission);
+        }
+
+        // The certificate is stored, and its solution with it.
+        primary.sync_with_certificate_from_peer(peer_ip, certificate.clone()).await.unwrap();
+        assert!(primary.storage.contains_certificate(certificate.id()));
+        assert_eq!(
+            primary.storage.get_transmission(solution_transmission_id),
+            transmissions.get(&solution_transmission_id).cloned()
+        );
     }
 
     /// A signed proposal is persisted to the proposal cache without a shutdown.
