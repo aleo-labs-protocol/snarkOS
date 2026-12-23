@@ -805,7 +805,7 @@ mod tests {
             test_helpers::{sample_deployment_transaction, sample_proofless_execution_transaction},
         },
         prelude::{Address, ToBytes},
-        synthesizer::process::aleo_protocol_controls::{FreezeWindow, ProtocolVote},
+        synthesizer::process::aleo_protocol_controls::{FreezeWindow, ProtocolVote, ProtocolVoteMessage},
     };
 
     use bytes::Bytes;
@@ -1686,7 +1686,7 @@ mod tests {
         let tally_threads_clone = tally_threads.clone();
         mock_ledger.expect_check_protocol_vote().times(2).returning(move |vote| {
             tally_threads_clone.lock().push(std::thread::current().id());
-            Ok(vote.vote.nonce == 1)
+            Ok(matches!(vote.vote, ProtocolVoteMessage::ProofSwitch(message) if message.nonce == 1))
         });
         let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
         // Initialize the storage.

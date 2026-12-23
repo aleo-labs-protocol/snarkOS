@@ -34,7 +34,7 @@ use snarkvm::{
         puzzle::{Solution, SolutionID},
     },
     prelude::{Address, ConsensusVersion, Field, Network, Result, Zero, bail, consensus_config_value},
-    synthesizer::process::aleo_protocol_controls::{FreezeWindow, ProofSwitchVote, ProtocolVote},
+    synthesizer::process::aleo_protocol_controls::{FreezeWindow, ProtocolVote, ProtocolVoteMessage},
 };
 
 use indexmap::IndexMap;
@@ -117,9 +117,9 @@ pub struct MockLedgerService<N: Network> {
     /// The admission policy the ledger reports for the next block, apart from its vote state.
     admission_policy: Mutex<AdmissionPolicy>,
     /// The vote messages that `check_protocol_vote` reports as passing.
-    passing_votes: Mutex<HashSet<ProofSwitchVote>>,
+    passing_votes: Mutex<HashSet<ProtocolVoteMessage>>,
     /// The vote messages on which `check_protocol_vote` panics.
-    panicking_votes: Mutex<HashSet<ProofSwitchVote>>,
+    panicking_votes: Mutex<HashSet<ProtocolVoteMessage>>,
     /// The consensus version of the next block. As the VM does, the checks refuse a proof-less execution
     /// before the consensus version of the function that it calls, and a built-in transaction before the
     /// consensus version of its action. No vote passes before `PROOF_SWITCH_CONSENSUS_VERSION`.
@@ -295,7 +295,8 @@ impl<N: Network> MockLedgerService<N> {
     }
 
     /// Reports a proof switch vote with the given message as passing, or not, from now on.
-    pub fn set_vote_passes(&self, message: ProofSwitchVote, passes: bool) {
+    pub fn set_vote_passes(&self, message: impl Into<ProtocolVoteMessage>, passes: bool) {
+        let message = message.into();
         match passes {
             true => self.passing_votes.lock().insert(message),
             false => self.passing_votes.lock().remove(&message),
@@ -303,8 +304,8 @@ impl<N: Network> MockLedgerService<N> {
     }
 
     /// Makes `check_protocol_vote` panic on a vote with the given message from now on.
-    pub fn set_vote_panics(&self, message: ProofSwitchVote) {
-        self.panicking_votes.lock().insert(message);
+    pub fn set_vote_panics(&self, message: impl Into<ProtocolVoteMessage>) {
+        self.panicking_votes.lock().insert(message.into());
     }
 
     /// Returns the thread that each call of `check_protocol_vote` ran on, in order.

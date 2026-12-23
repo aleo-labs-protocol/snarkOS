@@ -60,7 +60,7 @@ use snarkvm::{
         store::StorageMode,
     },
     prelude::*,
-    synthesizer::process::aleo_protocol_controls::{ProofSwitchVote, ProtocolVote},
+    synthesizer::process::aleo_protocol_controls::{ProtocolVote, ProtocolVoteMessage},
     utilities::flatten_error,
 };
 
@@ -129,7 +129,7 @@ enum Via {
 struct VoteCheck<N: Network> {
     /// The vote message, if the vote passes, so that the memory pool exempts the transaction from its limits, and
     /// the hash of the latest block, read before the tally (see [`HeldVote::tallied_on`]).
-    exempt: Option<(ProofSwitchVote, N::BlockHash)>,
+    exempt: Option<(ProtocolVoteMessage, N::BlockHash)>,
     /// Whether the fee of the transaction passed its check.
     is_fee_checked: bool,
     /// Whether this node knew the global state roots of the transaction during the checks, if they looked.
@@ -155,7 +155,7 @@ struct AwaitingStateRoot<N: Network> {
     /// [`HeldVote::tallied_on`]). Their fees are not checked. They are not in the lists above, and the count and
     /// byte limits do not apply to them. They are built-in transactions, which the admission policy never refuses, so
     /// [`Self::drop_where`] does not look at them.
-    votes: IndexMap<ProofSwitchVote, (Queued<N>, u32, N::BlockHash)>,
+    votes: IndexMap<ProtocolVoteMessage, (Queued<N>, u32, N::BlockHash)>,
 }
 
 impl<N: Network> Default for AwaitingStateRoot<N> {
@@ -2958,7 +2958,7 @@ mod tests {
         // Once the held vote is taken, the message has a free place again.
         assert_eq!(consensus.take_interval(0).await.unwrap()[0].transaction.id(), held.id());
         assert!(consensus.admit_unconfirmed_transaction(third.clone(), noop()).await.unwrap());
-        assert!(consensus.transactions_queue.read().holds_vote(&message));
+        assert!(consensus.transactions_queue.read().holds_vote(&message.into()));
     }
 
     /// A held vote that no longer passes when it is taken is dropped, and forgotten in the seen cache.
@@ -3025,7 +3025,7 @@ mod tests {
         {
             let queue = consensus.transactions_queue.read();
             assert_eq!((queue.num_votes(), queue.executions.len()), (1, CAPACITY_FOR_EXECUTIONS));
-            assert!(queue.holds_vote(&message));
+            assert!(queue.holds_vote(&message.into()));
         }
         let sending = consensus.take_interval(0).await.unwrap();
         assert_eq!(sending[0].transaction.id(), vote.id());
@@ -3059,7 +3059,7 @@ mod tests {
         let error = consensus.admit_unconfirmed_transaction(vote.clone(), noop()).await.unwrap_err();
         assert!(error.to_string().contains("Built-in 'protocol_vote' transactions are inactive at V24"), "{error}");
         assert!(!consensus.contains_transaction(&vote.id()));
-        assert!(!consensus.transactions_queue.read().holds_vote(&message));
+        assert!(!consensus.transactions_queue.read().holds_vote(&message.into()));
         // A proof-less transfer is refused at the same version.
         let error =
             consensus.admit_unconfirmed_transaction(sample_proofless_execution_transaction(&mut rng), noop()).await;
@@ -3072,10 +3072,10 @@ mod tests {
         let vote = sample_vote_transaction(&mut rng, message, 0);
         // The check of the vote holds nothing.
         let exempt = consensus.check_vote(vote.clone(), Via::Gossip).await.unwrap().1.exempt;
-        assert_eq!(exempt, Some((message, ledger.latest_block_hash())));
-        assert!(!consensus.transactions_queue.read().holds_vote(&message));
+        assert_eq!(exempt, Some((message.into(), ledger.latest_block_hash())));
+        assert!(!consensus.transactions_queue.read().holds_vote(&message.into()));
         assert!(consensus.admit_unconfirmed_transaction(vote.clone(), noop()).await.unwrap());
-        assert!(consensus.transactions_queue.read().holds_vote(&message));
+        assert!(consensus.transactions_queue.read().holds_vote(&message.into()));
         let sending = consensus.take_interval(0).await.unwrap();
         assert_eq!(sending.iter().map(|queued| queued.transaction.id()).collect_vec(), vec![vote.id(), transfer.id()]);
     }
@@ -3130,7 +3130,7 @@ mod tests {
         }
         let queue = consensus.transactions_queue.read();
         assert_eq!((queue.num_votes(), queue.executions.len()), (1, MAX_PARALLEL_VOTE_TALLIES - 1));
-        assert!(queue.holds_vote(&message));
+        assert!(queue.holds_vote(&message.into()));
         assert!(admitted.iter().all(|index| queue.contains(&copies[*index].id())));
     }
 
@@ -3147,7 +3147,7 @@ mod tests {
             Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()).with_invalid_fees([invalid.id()]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
         ledger.set_vote_passes(message, true);
-        let holds = || consensus.transactions_queue.read().holds_vote(&message);
+        let holds = || consensus.transactions_queue.read().holds_vote(&message.into());
 
         assert!(consensus.admit_unconfirmed_transaction(invalid.clone(), noop()).await.is_err());
         assert!(!holds());
@@ -3175,7 +3175,7 @@ mod tests {
         assert!(consensus.admit_unconfirmed_transaction(held.clone(), noop()).await.unwrap());
         let queue = consensus.transactions_queue.read();
         assert_eq!((queue.num_votes(), queue.executions.len()), (1, CAPACITY_FOR_EXECUTIONS));
-        assert!(queue.contains(&held.id()) && queue.holds_vote(&message));
+        assert!(queue.contains(&held.id()) && queue.holds_vote(&message.into()));
     }
 
     /// A vote that arrives while `MAX_PARALLEL_VOTE_TALLIES` tallies run is not tallied, and has no exemption:
@@ -3199,7 +3199,7 @@ mod tests {
 
         drop(slots);
         assert!(consensus.admit_unconfirmed_transaction(vote.clone(), noop()).await.unwrap());
-        assert!(consensus.transactions_queue.read().holds_vote(&message));
+        assert!(consensus.transactions_queue.read().holds_vote(&message.into()));
         assert_eq!(ledger.vote_tally_threads().len(), 1);
         assert_eq!(consensus.vote_tally_slots.available_permits(), MAX_PARALLEL_VOTE_TALLIES);
     }
@@ -3215,7 +3215,7 @@ mod tests {
         let vote = sample_vote_transaction(&mut rng, message, 0);
 
         assert!(consensus.admit_unconfirmed_transaction(vote.clone(), noop()).await.unwrap());
-        assert!(consensus.transactions_queue.read().holds_vote(&message));
+        assert!(consensus.transactions_queue.read().holds_vote(&message.into()));
         ledger.advance_height();
         assert_eq!(consensus.take_interval(0).await.unwrap()[0].transaction.id(), vote.id());
         let threads = ledger.vote_tally_threads();
@@ -3271,7 +3271,7 @@ mod tests {
         // Three of the four members reach the quorum threshold.
         let vote = sample_vote_transaction_with_entries(&mut rng, message, signed[1..].to_vec(), 0);
         assert!(consensus.admit_unconfirmed_transaction(vote, noop()).await.unwrap());
-        assert!(consensus.transactions_queue.read().holds_vote(&message));
+        assert!(consensus.transactions_queue.read().holds_vote(&message.into()));
         assert_eq!(ledger.vote_tally_threads().len(), 1);
     }
 
@@ -3342,7 +3342,7 @@ mod tests {
             .collect_vec();
         assert_eq!(entries, vec![copy.id()]);
         assert!(consensus.admit_unconfirmed_transaction(known.clone(), noop()).await.unwrap());
-        assert!(consensus.transactions_queue.read().holds_vote(&message));
+        assert!(consensus.transactions_queue.read().holds_vote(&message.into()));
 
         for state_root in &state_roots {
             ledger.learn_state_root(state_root);
@@ -3437,7 +3437,7 @@ mod tests {
         ledger.set_proof_switch(None);
         let vote = sample_vote_transaction(&mut rng, message, 0);
         assert!(consensus.admit_unconfirmed_transaction(vote, noop()).await.unwrap());
-        assert!(consensus.transactions_queue.read().holds_vote(&message));
+        assert!(consensus.transactions_queue.read().holds_vote(&message.into()));
         assert_eq!(ledger.vote_tally_threads().len(), 1);
     }
 
@@ -3482,7 +3482,7 @@ mod tests {
         }
         assert!(admitted.unwrap());
         let queue = consensus.transactions_queue.read();
-        assert!(queue.holds_vote(&message) && queue.contains(&genuine.id()));
+        assert!(queue.holds_vote(&message.into()) && queue.contains(&genuine.id()));
         assert!(!queue.contains(&forged.id()) && !queue.contains(&unfunded.id()));
     }
 

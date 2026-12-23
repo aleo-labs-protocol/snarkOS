@@ -36,8 +36,8 @@ use snarkvm::{
     synthesizer::process::aleo_protocol_controls::{
         FreezeWindow,
         NONCE_MAPPING,
-        ProofSwitchVote,
         ProofSystem,
+        ProtocolVoteMessage,
         control_key,
         is_proof_switch_enforced,
         protocol_controls_program_id,
@@ -193,8 +193,12 @@ impl AdmissionPolicy {
     /// Returns `false` if a proof switch vote with the given message fails in the next block whatever its
     /// entries, as the tally decides from the committed state: the message is for another network, carries a
     /// reserved action, has expired, is not on the committed nonce, or does not change the switch state. A
-    /// disable changes it while proofs are enabled, and an enable while they are disabled.
-    pub fn may_pass_vote<N: Network>(&self, message: &ProofSwitchVote) -> bool {
+    /// disable changes it while proofs are enabled, and an enable while they are disabled. Returns `false` for
+    /// a deployment freeze vote.
+    pub fn may_pass_vote<N: Network>(&self, message: &ProtocolVoteMessage) -> bool {
+        let ProtocolVoteMessage::ProofSwitch(message) = message else {
+            return false;
+        };
         // `votes` and `proofs` are the state of `varuna`. A second proof system needs a state of its own.
         let ProofSystem::Varuna = message.system;
         let Some(state) = self.votes else {
@@ -359,6 +363,7 @@ mod tests {
             sample_proofless_execution_transaction_of,
         },
         prelude::{Field, MainnetV0, TestRng, ToBytes, Uniform, anyhow},
+        synthesizer::process::aleo_protocol_controls::ProofSwitchVote,
     };
 
     type CurrentNetwork = MainnetV0;
@@ -492,7 +497,8 @@ mod tests {
             expires: 101,
         };
         let enable = ProofSwitchVote { action: ProofSwitchVote::ACTION_ENABLE, ..disable };
-        let may_pass = |policy: AdmissionPolicy, message| policy.may_pass_vote::<CurrentNetwork>(&message);
+        let may_pass =
+            |policy: AdmissionPolicy, message: ProofSwitchVote| policy.may_pass_vote::<CurrentNetwork>(&message.into());
 
         assert!(may_pass(enabled, disable) && may_pass(disabled, enable));
         // A vote that does not change the switch state.

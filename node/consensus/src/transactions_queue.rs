@@ -25,7 +25,7 @@ use lru::LruCache;
 use snarkvm::{
     ledger::Transaction,
     prelude::*,
-    synthesizer::process::aleo_protocol_controls::{ProofSwitchVote, ProtocolVote},
+    synthesizer::process::aleo_protocol_controls::{ProtocolVote, ProtocolVoteMessage},
 };
 
 use crate::{CAPACITY_FOR_DEPLOYMENTS, CAPACITY_FOR_EXECUTIONS};
@@ -68,7 +68,7 @@ pub struct TransactionsQueue<N: Network> {
     /// message names the proof system, so votes on two systems do not share a place. They are
     /// outside the queues: no priority fee evicts them, a full queue does not refuse them, and
     /// [`Self::take_votes`] gives them before any other transaction.
-    votes: IndexMap<ProofSwitchVote, HeldVote<N>>,
+    votes: IndexMap<ProtocolVoteMessage, HeldVote<N>>,
 }
 
 impl<N: Network> Default for TransactionsQueue<N> {
@@ -89,7 +89,7 @@ impl<N: Network> TransactionsQueue<N> {
     }
 
     /// Returns `true` if a vote with the given message is held outside the queues.
-    pub fn holds_vote(&self, message: &ProofSwitchVote) -> bool {
+    pub fn holds_vote(&self, message: &ProtocolVoteMessage) -> bool {
         self.votes.contains_key(message)
     }
 
@@ -104,7 +104,7 @@ impl<N: Network> TransactionsQueue<N> {
     /// transaction back, for the caller to queue it as any proof-less execution.
     pub fn try_insert_vote(
         &mut self,
-        message: ProofSwitchVote,
+        message: ProtocolVoteMessage,
         vote: HeldVote<N>,
     ) -> Result<QueueInsertion<N::TransactionID>, Queued<N>> {
         if self.contains(&vote.transaction_id) {
@@ -583,10 +583,10 @@ pub(crate) mod tests {
     /// Returns the vote entry of the given key: its address and its signature over the vote message.
     pub(crate) fn sign_vote(
         key: &PrivateKey<CurrentNetwork>,
-        message: ProofSwitchVote,
+        message: impl Into<ProtocolVoteMessage>,
         rng: &mut TestRng,
     ) -> (Address<CurrentNetwork>, Signature<CurrentNetwork>) {
-        let signature = key.sign(&message.to_fields::<CurrentNetwork>().unwrap(), rng).unwrap();
+        let signature = key.sign(&message.into().to_fields::<CurrentNetwork>().unwrap(), rng).unwrap();
         (Address::try_from(key).unwrap(), signature)
     }
 
@@ -594,9 +594,10 @@ pub(crate) mod tests {
     /// member of [`sample_vote_committee`], with the given priority fee.
     pub(crate) fn sample_vote_transaction(
         rng: &mut TestRng,
-        message: ProofSwitchVote,
+        message: impl Into<ProtocolVoteMessage>,
         priority_fee: u64,
     ) -> Transaction<CurrentNetwork> {
+        let message = message.into();
         let entries = sample_vote_committee().1.iter().map(|key| sign_vote(key, message, rng)).collect();
         sample_vote_transaction_with_entries(rng, message, entries, priority_fee)
     }
@@ -605,7 +606,7 @@ pub(crate) mod tests {
     /// the given priority fee. One random key signs the transaction.
     pub(crate) fn sample_vote_transaction_with_entries(
         rng: &mut TestRng,
-        message: ProofSwitchVote,
+        message: impl Into<ProtocolVoteMessage>,
         entries: Vec<(Address<CurrentNetwork>, Signature<CurrentNetwork>)>,
         priority_fee: u64,
     ) -> Transaction<CurrentNetwork> {
@@ -1102,7 +1103,7 @@ pub(crate) mod tests {
             queued: Queued { transaction: transaction.clone(), on_verified: noop() },
             tallied_on,
         };
-        let messages = [0, 1, 2].map(sample_vote_message);
+        let messages = [0, 1, 2].map(|index| ProtocolVoteMessage::from(sample_vote_message(index)));
         let [first_message, second_message, third_message] = messages;
         let first = sample_vote_transaction(&mut rng, first_message, 0);
         let replay = sample_vote_transaction(&mut rng, first_message, 0);

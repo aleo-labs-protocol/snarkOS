@@ -782,8 +782,8 @@ mod tests {
         assert_eq!(signed.body.header.base_fee, signed.body.minimum_base_fee().unwrap());
         assert_eq!(signed.body.action.function_name(), "protocol_vote");
         let BuiltinAction::ProtocolVote(protocol_vote) = &signed.body.action;
-        assert_eq!(protocol_vote.vote, vote);
-        assert_eq!(protocol_vote.vote.system, ProofSystem::Varuna);
+        assert_eq!(protocol_vote.vote, vote.into());
+        assert_eq!(protocol_vote.vote.control_key(), ProofSystem::Varuna.control_key());
         // The entries are listed by stake, largest first.
         entries.reverse();
         assert_eq!(protocol_vote.entries, entries);
