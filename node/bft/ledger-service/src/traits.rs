@@ -270,6 +270,17 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
         consensus_version: ConsensusVersion,
     ) -> Result<u64>;
 
+    /// Reserves the public fees of a proposal on a blocking thread. Only validators track pending batches.
+    fn reserve_public_fees(
+        &self,
+        _transactions: &[&Transaction<N>],
+        _round: u64,
+        _gc_round: u64,
+        _from_peer: bool,
+    ) -> Result<crate::PublicFeeReservation> {
+        Ok(crate::PublicFeeReservation::default())
+    }
+
     fn is_stopped(&self) -> bool;
 }
 
