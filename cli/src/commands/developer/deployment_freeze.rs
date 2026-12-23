@@ -38,8 +38,9 @@ use super::{
 };
 
 use snarkvm::{
+    console::account::{ValidatorIdentity, ValidatorSignature},
     ledger::committee::Committee,
-    prelude::{Address, Network, Signature},
+    prelude::Network,
     synthesizer::process::aleo_protocol_controls::{
         ACTION_FREEZE,
         ACTION_THAW,
@@ -60,6 +61,8 @@ use snarkvm::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
+#[cfg(test)]
+use snarkvm::prelude::{Address, Signature};
 use ureq::http::Uri;
 
 /// The default freeze duration, in blocks (about one day), counted from the block that passes the vote.
@@ -90,6 +93,13 @@ enum Action {
 
 #[derive(Debug, Subcommand)]
 enum DeploymentFreezeCommand {
+    /// Sign a vote payload with a validator key file.
+    Sign {
+        #[arg(long)]
+        payload: String,
+        #[command(flatten)]
+        key: super::transfer_public::KeyFile,
+    },
     /// Print the freeze, the vote nonce, and the committee's quorum threshold.
     Status {
         #[clap(flatten)]
@@ -129,6 +139,8 @@ enum DeploymentFreezeCommand {
         transaction_expires_in: u32,
         #[clap(flatten)]
         options: Box<ExecuteOptions>,
+        #[command(flatten)]
+        details: super::transfer_public::KeyDetails,
     },
 }
 
@@ -136,6 +148,7 @@ impl DeploymentFreeze {
     /// Runs the deployment freeze subcommand.
     pub fn parse<N: Network>(self) -> Result<String> {
         match self.command {
+            DeploymentFreezeCommand::Sign { payload, key } => key.sign_vote::<N>(&parse_vote::<N>(&payload)?.into()),
             DeploymentFreezeCommand::Status { endpoint } => status::<N>(&endpoint.endpoint),
             DeploymentFreezeCommand::Payload { action, duration, expires_in, endpoint } => {
                 payload::<N>(&endpoint.endpoint, action, duration, expires_in)
@@ -147,8 +160,8 @@ impl DeploymentFreeze {
                 let form = SubmissionForm::of_freeze_votes::<N>(next_height);
                 Ok(tally_from_node::<N>(&endpoint, vote, entries, next_height, form)?.report())
             }
-            DeploymentFreezeCommand::Submit { votes, transaction_expires_in, options } => {
-                submit::<N>(&votes, *options, transaction_expires_in)
+            DeploymentFreezeCommand::Submit { votes, transaction_expires_in, options, details } => {
+                submit::<N>(&votes, *options, transaction_expires_in, details)
             }
         }
     }
@@ -203,14 +216,16 @@ fn tally<N: Network>(
     committee: Committee<N>,
     vote: FreezeVote,
     form: SubmissionForm,
-    entries: Vec<(Address<N>, Signature<N>)>,
+    entries: Vec<(ValidatorIdentity<N>, ValidatorSignature<N>)>,
 ) -> Result<Tally<N>> {
     Tally::new(committee, vote, describe(&vote), form, entries)
 }
 
 /// Parses the payload of the collected votes, then reads their signatures file.
 #[allow(clippy::type_complexity)]
-fn read_votes<N: Network>(votes: &VoteArgs) -> Result<(FreezeVote, Vec<(Address<N>, Signature<N>)>)> {
+fn read_votes<N: Network>(
+    votes: &VoteArgs,
+) -> Result<(FreezeVote, Vec<(ValidatorIdentity<N>, ValidatorSignature<N>)>)> {
     let vote = parse_vote::<N>(&votes.payload)?;
     let text =
         std::fs::read_to_string(&votes.signatures).with_context(|| format!("Failed to read {}", votes.signatures))?;
@@ -223,7 +238,7 @@ fn read_votes<N: Network>(votes: &VoteArgs) -> Result<(FreezeVote, Vec<(Address<
 fn tally_from_node<N: Network>(
     endpoint: &Uri,
     vote: FreezeVote,
-    entries: Vec<(Address<N>, Signature<N>)>,
+    entries: Vec<(ValidatorIdentity<N>, ValidatorSignature<N>)>,
     next_height: u32,
     form: SubmissionForm,
 ) -> Result<Tally<N>> {
@@ -239,13 +254,19 @@ fn tally_from_node<N: Network>(
 
 /// Tallies the signatures, and sends them in the transaction that the next block accepts for them (see
 /// [`SubmissionForm::of_freeze_votes`]). Refuses to send signatures short of the quorum threshold.
-fn submit<N: Network>(votes: &VoteArgs, options: ExecuteOptions, transaction_expires_in: u32) -> Result<String> {
+fn submit<N: Network>(
+    votes: &VoteArgs,
+    options: ExecuteOptions,
+    transaction_expires_in: u32,
+    details: super::transfer_public::KeyDetails,
+) -> Result<String> {
     let endpoint = endpoint_uri::<N>(&options.endpoint)?;
     let height = fetch_height::<N>(&endpoint)?;
     let next_height = height.saturating_add(1);
     let form = SubmissionForm::of_freeze_votes::<N>(next_height);
     match form {
         SubmissionForm::Execution => {
+            ensure!(details.is_legacy(), "A legacy submission requires a legacy payer");
             ensure_submissions_accepted::<N>(height)?;
             let (vote, entries) = read_votes::<N>(votes)?;
             let tally = tally_from_node::<N>(&endpoint, vote, entries, next_height, form)?;
@@ -264,7 +285,8 @@ fn submit<N: Network>(votes: &VoteArgs, options: ExecuteOptions, transaction_exp
             Ok(format!("{report}\n{execution}"))
         }
         SubmissionForm::Builtin => {
-            let options = builtin_options::<N>(&options, transaction_expires_in)?;
+            let mut options = builtin_options::<N>(&options, transaction_expires_in)?;
+            options.details = details;
             let (vote, entries) = read_votes::<N>(votes)?;
             let tally = tally_from_node::<N>(&endpoint, vote, entries, next_height, form)?;
             submit_protocol_vote(&tally, &options, &endpoint, height)
@@ -298,6 +320,8 @@ fn builtin_options<N: Network>(options: &ExecuteOptions, expires_in: u32) -> Res
     );
     ensure_transaction_expires_in(expires_in, "--transaction-expires-in")?;
     Ok(ProoflessOptions {
+        details: Default::default(),
+        expires_at: None,
         expires_in,
         private_key: private_key.clone(),
         private_key_file: private_key_file.clone(),
@@ -317,7 +341,12 @@ fn builtin_options<N: Network>(options: &ExecuteOptions, expires_in: u32) -> Res
 fn submission_inputs<N: Network>(tally: &Tally<N>) -> Result<Vec<String>> {
     let (list, count) =
         committee_list(tally.committee.members().keys().map(|member| member.legacy()).collect::<Result<Vec<_>>>()?)?;
-    let (mask, signatures) = signed_slots(&list, |member| tally.signed.get(member).map(|(signature, _)| *signature))?;
+    let (mask, signatures) = signed_slots(&list, |member| {
+        tally.signed.get(&ValidatorIdentity::Legacy(*member)).and_then(|(signature, _)| match signature {
+            ValidatorSignature::Legacy(s) => Some(*s),
+            ValidatorSignature::Transparent(_) => None,
+        })
+    })?;
     let inputs = submit_votes_inputs(&list, count, mask, &signatures, &tally.vote.literal())?;
     Ok(inputs.iter().map(ToString::to_string).collect())
 }
@@ -519,7 +548,7 @@ mod tests {
         // The line a validator returns parses.
         let lines =
             parse_signature_lines::<CurrentNetwork>(&format!("# collected\n\n{address} {signature}\n")).unwrap();
-        assert_eq!(lines, vec![(address, signature)]);
+        assert_eq!(lines, vec![(address.into(), ValidatorSignature::Legacy(signature))]);
         assert!(parse_signature_lines::<CurrentNetwork>(&format!("{address}")).is_err());
         assert!(parse_signature_lines::<CurrentNetwork>(&format!("{address} {signature} extra")).is_err());
     }
@@ -554,15 +583,27 @@ mod tests {
             (addresses[4], keys[0].sign(&fields, rng).unwrap()),
             (outsider_address, outsider.sign(&fields, rng).unwrap()),
         ];
-        let result = tally(committee.clone(), vote, SubmissionForm::Execution, entries).unwrap();
+        let result = tally(
+            committee.clone(),
+            vote,
+            SubmissionForm::Execution,
+            entries.into_iter().map(|(a, s)| (a.into(), ValidatorSignature::Legacy(s))).collect(),
+        )
+        .unwrap();
         assert_eq!(result.signed_stake(), 90 * unit);
         assert_eq!(result.problems.len(), 3, "{:?}", result.problems);
         assert!(!result.reaches_quorum());
         assert!(result.report().contains("below the quorum threshold"));
 
         // Members 1, 2, 3 and 4 hold 140: the threshold is reached, and the inputs set their slots.
-        let entries = (1..5).map(|index| sign(index, rng)).collect();
-        let result = tally(committee, vote, SubmissionForm::Execution, entries).unwrap();
+        let entries: Vec<_> = (1..5).map(|index| sign(index, rng)).collect();
+        let result = tally(
+            committee,
+            vote,
+            SubmissionForm::Execution,
+            entries.into_iter().map(|(a, s)| (a.into(), ValidatorSignature::Legacy(s))).collect(),
+        )
+        .unwrap();
         assert_eq!(result.signed_stake(), 140 * unit);
         assert!(result.reaches_quorum());
         let inputs = submission_inputs(&result).unwrap();
@@ -671,9 +712,20 @@ mod tests {
         let execution = "an execution of `aleo_protocol_controls.aleo/submit_votes`";
 
         let output = run(&["tally", "--signatures", signatures, "--payload", &literal, "--endpoint", &stub()]).unwrap();
-        let expected = tally(committee.clone(), vote, SubmissionForm::Execution, entries.clone()).unwrap();
+        let expected = tally(
+            committee.clone(),
+            vote,
+            SubmissionForm::Execution,
+            entries.clone().into_iter().map(|(a, s)| (a.into(), ValidatorSignature::Legacy(s))).collect(),
+        )
+        .unwrap();
         assert_eq!(output, expected.report());
-        assert!(output.ends_with("reaches the quorum threshold"), "{output}");
+        let (summary, details) = output.rsplit_once('\n').unwrap();
+        assert!(summary.ends_with("reaches the quorum threshold"), "{output}");
+        let details: serde_json::Value = serde_json::from_str(details).unwrap();
+        assert_eq!(details["quorum"], true);
+        assert_eq!(details["signers"], 3);
+        assert_eq!(details["stake"], committee.total_stake());
 
         let output = run(&["status", "--endpoint", &stub()]).unwrap();
         assert_eq!(
@@ -800,7 +852,13 @@ mod tests {
             sign(0, rng),
             sign(4, rng),
         ];
-        let result = tally(committee, vote, SubmissionForm::Builtin, entries).unwrap();
+        let result = tally(
+            committee,
+            vote,
+            SubmissionForm::Builtin,
+            entries.into_iter().map(|(a, s)| (a.into(), ValidatorSignature::Legacy(s))).collect(),
+        )
+        .unwrap();
         assert_eq!(result.signed_stake(), 150 * UNIT);
         let payer = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
         let transaction = sample_submission(&result, &payer, rng);
@@ -824,13 +882,11 @@ mod tests {
         assert!(protocol_vote.verify_signatures().unwrap());
         // A signature does not verify over another vote.
         let thaw = FreezeVote { action: ACTION_THAW, duration: 0, ..vote };
-        let (address, signature) = &protocol_vote.entries[0];
-        assert!(
-            !signature
-                .as_legacy()
-                .unwrap()
-                .verify(&address.legacy().unwrap(), &thaw.to_fields::<CurrentNetwork>().unwrap())
-        );
+        let (ValidatorIdentity::Legacy(address), ValidatorSignature::Legacy(signature)) = &protocol_vote.entries[0]
+        else {
+            panic!("expected a legacy vote")
+        };
+        assert!(!signature.verify(address, &thaw.to_fields::<CurrentNetwork>().unwrap()));
     }
 
     /// An execution counts every valid signature. A built-in transaction counts and carries the
@@ -843,8 +899,11 @@ mod tests {
         // committee of the network is that large, so the tally is put together here.
         let num_signers = MAX_PROTOCOL_VOTE_ENTRIES + 1;
         let signature = filler_signature::<CurrentNetwork>().unwrap();
-        let signed: SignedStake<CurrentNetwork> =
-            (1..=num_signers as u64).map(|stake| (Address::rand(rng), (signature, stake))).collect();
+        let signed: SignedStake<CurrentNetwork> = (1..=num_signers as u64)
+            .map(|stake| {
+                (ValidatorIdentity::Legacy(Address::rand(rng)), (ValidatorSignature::Legacy(signature), stake))
+            })
+            .collect();
         let total: u64 = (1..=num_signers as u64).sum();
         let of_form = |form| Tally {
             vote: sample_vote().into(),
@@ -867,14 +926,7 @@ mod tests {
         assert!(builtin.report().contains(limit), "{}", builtin.report());
         assert!(builtin.report().contains(&format!("Signed stake: {} of", total - 1)), "{}", builtin.report());
         let BuiltinAction::ProtocolVote(protocol_vote) = builtin.action().unwrap();
-        let carried: Vec<_> = entries.iter().map(|(address, signature, _)| (*address, *signature)).collect();
-        assert_eq!(
-            protocol_vote
-                .entries
-                .iter()
-                .map(|(address, signature)| (address.legacy().unwrap(), *signature.as_legacy().unwrap()))
-                .collect::<Vec<_>>(),
-            carried
-        );
+        let carried: Vec<_> = entries.iter().map(|(address, signature, _)| (*address, signature.clone())).collect();
+        assert_eq!(protocol_vote.entries, carried);
     }
 }

@@ -49,11 +49,7 @@ impl BondValidator {
     /// Returns the call of the command.
     fn call<N: Network>(&self) -> Result<ProoflessCall<N>> {
         let withdrawal = parse_address::<N>(&self.withdrawal, "withdrawal")?;
-        let inputs = vec![
-            Literal::Address(withdrawal),
-            Literal::U64(U64::new(self.amount)),
-            Literal::U8(U8::new(self.commission)),
-        ];
+        let inputs = vec![withdrawal, Literal::U64(U64::new(self.amount)), Literal::U8(U8::new(self.commission))];
         credits_call(ProoflessFunction::BondValidator, inputs)
     }
 
@@ -85,8 +81,7 @@ impl BondPublic {
     fn call<N: Network>(&self) -> Result<ProoflessCall<N>> {
         let validator = parse_address::<N>(&self.validator, "validator")?;
         let withdrawal = parse_address::<N>(&self.withdrawal, "withdrawal")?;
-        let inputs =
-            vec![Literal::Address(validator), Literal::Address(withdrawal), Literal::U64(U64::new(self.amount))];
+        let inputs = vec![validator, withdrawal, Literal::U64(U64::new(self.amount))];
         credits_call(ProoflessFunction::BondPublic, inputs)
     }
 
@@ -115,10 +110,7 @@ impl UnbondPublic {
     /// Returns the call of the command.
     fn call<N: Network>(&self) -> Result<ProoflessCall<N>> {
         let staker = parse_address::<N>(&self.staker, "staker")?;
-        credits_call(ProoflessFunction::UnbondPublic, vec![
-            Literal::Address(staker),
-            Literal::U64(U64::new(self.amount)),
-        ])
+        credits_call(ProoflessFunction::UnbondPublic, vec![staker, Literal::U64(U64::new(self.amount))])
     }
 
     /// Builds, and broadcasts or prints, a proof-less execution of `unbond_public`.
@@ -143,7 +135,7 @@ impl ClaimUnbondPublic {
     /// Returns the call of the command.
     fn call<N: Network>(&self) -> Result<ProoflessCall<N>> {
         let staker = parse_address::<N>(&self.staker, "staker")?;
-        credits_call(ProoflessFunction::ClaimUnbondPublic, vec![Literal::Address(staker)])
+        credits_call(ProoflessFunction::ClaimUnbondPublic, vec![staker])
     }
 
     /// Builds, and broadcasts or prints, a proof-less execution of `claim_unbond_public`.
@@ -330,7 +322,7 @@ mod tests {
             assert_eq!(call, expected, "{args:?}");
             // The command name is the function name.
             assert_eq!(args[0].replace('-', "_"), call.function_name.to_string());
-            ensure_call_is_valid(&call, &signer).unwrap();
+            ensure_call_is_valid(&call, &signer.into()).unwrap();
 
             let transaction = build(&key, call, rng).unwrap();
             let signed = transaction.proofless_execution().unwrap();
@@ -411,7 +403,7 @@ mod tests {
             let error = run(&args);
             assert!(!error.contains("The network refuses"), "{args:?}: {error}");
             assert!(error.contains("http://127.0.0.1:1/v2/mainnet/block/height/latest"), "{args:?}: {error}");
-            ensure_call_is_valid(&call, &signer).unwrap();
+            ensure_call_is_valid(&call, &signer.into()).unwrap();
         }
         // An address that does not parse is refused by name.
         let error = run(&["claim-unbond-public", "--staker", "aleo1staker"]);

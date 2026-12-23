@@ -29,6 +29,18 @@ use snarkos_node_rest::{API_VERSION_V1, API_VERSION_V2};
 use std::{path::PathBuf, str::FromStr};
 use ureq::http::{Uri, uri};
 
+pub(crate) fn decode_signing_key_hex<const SIZE: usize>(encoded: &str) -> Result<zeroize::Zeroizing<[u8; SIZE]>> {
+    let mut bytes = zeroize::Zeroizing::new([0; SIZE]);
+    hex::decode_to_slice(encoded.trim(), &mut *bytes).map_err(|_| anyhow!("Expected a {SIZE}-byte hex signing key"))?;
+    Ok(bytes)
+}
+
+pub(crate) fn public_tag(value: &str) -> Result<snarkvm::console::account::KemBinding> {
+    let mut tag = [0u8; 64];
+    hex::decode_to_slice(value, &mut tag).context("Expected a 64-byte hex public tag")?;
+    Ok(snarkvm::console::account::KemBinding::public_only(tag))
+}
+
 pub(crate) fn network_id_parser() -> RangedU64ValueParser<u16> {
     RangedU64ValueParser::<u16>::new().range((MainnetV0::ID as u64)..=(TestnetV0::ID as u64))
 }
