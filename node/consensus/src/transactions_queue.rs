@@ -1108,7 +1108,8 @@ pub(crate) mod tests {
     }
 
     /// A vote is held outside the queues, one per vote message. A second vote with a held message is given back.
-    /// A deployment freeze vote and a proof switch vote do not share a message, whatever their members. `take_votes` and `split_votes` give the votes that still pass, in the order of arrival, and the IDs of the
+    /// A deployment freeze vote and a proof switch vote do not share a message, whatever their members.
+    /// `take_votes` and `split_votes` give the votes that still pass, in the order of arrival, and the IDs of the
     /// others. A vote last tallied on the latest block passes without a tally.
     #[test]
     fn votes_are_held_once_per_message_and_taken_if_they_still_pass() {
