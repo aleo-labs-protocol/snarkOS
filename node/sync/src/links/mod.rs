@@ -14,4 +14,14 @@
 // limitations under the License.
 
 mod blocks_handler;
+mod fetch;
 pub mod route;
+mod sink;
+
+pub use fetch::{FetchHooks, NO_BLOCK_WAIT};
+
+use std::time::Duration;
+
+/// How long after a peer connected its link is still expected to come up, where this node opens
+/// the link: it dialed the connection, and it dials links.
+pub(crate) const LINK_WAIT: Duration = Duration::from_secs(5);

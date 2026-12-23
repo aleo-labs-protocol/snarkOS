@@ -6209,6 +6209,7 @@ dependencies = [
  "indexmap 2.14.2",
  "itertools 0.15.0",
  "rand 0.10.3",
+ "rayon",
  "serde",
  "shuttle-tokio-impl",
  "snarkos-node-bft-ledger-service",

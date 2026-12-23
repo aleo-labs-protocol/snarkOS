@@ -56,6 +56,9 @@ workspace = true
 [dependencies.rand]
 workspace = true
 
+[dependencies.rayon]
+workspace = true
+
 [dependencies.snarkos-node-bft-ledger-service]
 workspace = true
 
