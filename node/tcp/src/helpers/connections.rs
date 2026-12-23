@@ -82,7 +82,8 @@ impl Connections {
     /// Returns the number of active connections charged to the given address' IP.
     ///
     /// note: This is a scan rather than a lookup, as connections are keyed by their full address;
-    /// it is only performed once per connection setup, and is bounded by `Config::max_connections`.
+    /// it is performed at most twice per connection setup (twice only for an inbound connection on
+    /// a listener with a `TlsSink`), and is bounded by `Config::max_connections`.
     pub(crate) fn num_with_ip(&self, addr: SocketAddr) -> usize {
         let ip = canonical_ip(addr);
         self.0.read().keys().filter(|addr| canonical_ip(**addr) == ip).count()
