@@ -4,7 +4,8 @@
 [![Authors](https://img.shields.io/badge/authors-Aleo-orange.svg)](https://aleo.org)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](./LICENSE.md)
 
-The `snarkos-node-transport` crate sets up authenticated TLS 1.3 connections between nodes.
+The `snarkos-node-transport` crate sets up authenticated TLS 1.3 connections between nodes and carries
+requests and their replies over them as HTTP/2.
 
 ## Overview
 
@@ -14,4 +15,13 @@ The layers of the crate, each built on the one before:
 its key in a signed hello bound to the session (`hello.rs`), within a deadline for the whole setup. The
 node says who it is with `Identity` and whom it admits with `Admission` (`identity.rs`).
 
-Tests share their files with the code. `test_helpers.rs` holds what they share.
+**Requests and replies** over one connection, as HTTP/2 (`conn.rs`). A connection carries requests one
+way. A `Route` (`route.rs`) states the class of its requests, their limits in bytes and time, and the
+largest item of a reply: a reply is a sequence of items, each with its length before it (`items.rs`). The
+requesting end is in `request.rs` (`Response`), the serving end in `serve.rs`: the node's `Handler`, the
+places of the requests in service, and the counts of what was served and refused. A `Budget`
+(`budget.rs`) bounds the bytes of the items that the node's connections hold in assembly. `rt.rs` runs
+hyper on the crate's tokio.
+
+Tests share their files with the code. Those in `request.rs` cover the whole path of a request and its
+reply, the serving end included. `test_helpers.rs` holds what they share.

@@ -6269,12 +6269,17 @@ name = "snarkos-node-transport"
 version = "5.1.1"
 dependencies = [
  "aws-lc-rs",
+ "bytes",
+ "h2",
+ "http-body-util",
  "hyper",
+ "hyper-util",
  "rustls",
  "shuttle-tokio-impl",
  "thiserror 2.0.20",
  "tokio",
  "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]

@@ -19,9 +19,22 @@ edition = "2024"
 [dependencies.aws-lc-rs]
 workspace = true
 
+[dependencies.bytes]
+workspace = true
+
+[dependencies.h2]
+workspace = true
+
+[dependencies.http-body-util]
+workspace = true
+
 [dependencies.hyper]
 workspace = true
 features = [ "client", "http2", "server" ]
+
+[dependencies.hyper-util]
+workspace = true
+features = [ "tokio" ]
 
 [dependencies.rustls]
 workspace = true
@@ -42,6 +55,13 @@ features = [ "io-util", "net", "rt", "sync", "time" ]
 [dependencies.tokio-rustls]
 workspace = true
 features = [ "aws_lc_rs" ]
+
+[dependencies.tracing]
+workspace = true
+
+[dev-dependencies.tracing]
+workspace = true
+features = [ "std" ]
 
 [target.'cfg(not(shuttle))'.dev-dependencies.tokio]
 workspace = true
