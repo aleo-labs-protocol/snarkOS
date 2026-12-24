@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{DEFAULT_ENDPOINT, Developer, transfer_public::ProoflessOptions};
+use super::{DEFAULT_ENDPOINT, Developer, transfer_public::SignedOptions};
 
 use snarkvm::{
     ledger::{block::BuiltinAction, committee::Committee},
@@ -233,7 +233,7 @@ fn check_signatures<N: Network>(
 /// signatures short of the quorum threshold. Returns the report of the tally and the result of the submission.
 pub(super) fn submit_protocol_vote<N: Network>(
     tally: &Tally<N>,
-    options: &ProoflessOptions,
+    options: &SignedOptions,
     endpoint: &Uri,
     height: u32,
 ) -> Result<String> {

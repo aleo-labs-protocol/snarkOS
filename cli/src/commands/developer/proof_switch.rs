@@ -32,7 +32,7 @@ use super::{
         payload_instructions,
         submit_protocol_vote,
     },
-    transfer_public::{ProoflessOptions, ensure_transaction_expires_in},
+    transfer_public::{SignedOptions, ensure_transaction_expires_in},
 };
 
 use snarkvm::{
@@ -132,7 +132,7 @@ enum ProofSwitchCommand {
         #[clap(flatten)]
         votes: VoteArgs,
         #[clap(flatten)]
-        options: Box<ProoflessOptions>,
+        options: Box<SignedOptions>,
     },
 }
 
@@ -258,7 +258,7 @@ fn payload<N: Network>(endpoint: &str, system: ProofSystem, action: Action, expi
 
 /// Tallies the signatures, refuses to send them short of the quorum threshold or before the switch
 /// version, and sends them in one `protocol_vote` built-in transaction.
-fn submit<N: Network>(votes: &VoteArgs, options: &ProoflessOptions) -> Result<String> {
+fn submit<N: Network>(votes: &VoteArgs, options: &SignedOptions) -> Result<String> {
     ensure_transaction_expires_in(options.expires_in, "--transaction-expires-in")?;
     let endpoint = endpoint_uri::<N>(&options.endpoint)?;
     let height = fetch_height::<N>(&endpoint)?;

@@ -1625,7 +1625,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// POST /<network>/transaction/broadcast
     ///
     /// The route checks each transaction's fee, as gossip does; a validator's BFT worker checks the transaction
-    /// in full before it enters a batch. A transaction without a fee transition (a proof-less execution, or an
+    /// in full before it enters a batch. A transaction without a fee transition (a signed execution, or an
     /// execution without a fee) is checked in full. A transaction whose global state root this node still does not know
     /// after the wait below is rejected. The `check_transaction` query
     /// parameter only selects the 203 below.
@@ -1690,14 +1690,14 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
 
         // A transaction in the ledger cannot be verified again, since its inputs are spent, so
         // answer from the ledger first.
-        let is_proofless = tx.is_proofless_execution() || tx.is_builtin();
+        let is_signed_transaction = tx.is_signed_execution() || tx.is_builtin();
         if let Some(admission) = rest.transaction_in_ledger(&tx_id)? {
             return Ok(admission);
         }
 
         // Take a place in the verification queue before anything waits, so the broadcasts waiting for a global
         // state root or a verifier are bounded.
-        let queued = match tx.is_execute() || is_proofless {
+        let queued = match tx.is_execute() || is_signed_transaction {
             true => rest.verification_slots.executions.reserve()?,
             false => rest.verification_slots.deploys.reserve()?,
         };
@@ -1769,7 +1769,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                                     })
                                     .and_then(|()| ledger.vm().check_fee(&tx, None, false)),
                                 // The full check applies the VM's fee exemption, and checks the signature and the
-                                // call of a proof-less execution.
+                                // call of a signed execution.
                                 None => ledger.check_transaction_basic(&tx, None, &mut rand::rng()),
                             };
                             #[cfg(feature = "metrics")]
@@ -2229,7 +2229,7 @@ enum InLedgerOutcome {
 
 /// Returns what the ledger did with a transaction whose ID it holds. `is_rejected_or_aborted_id` is the answer of the
 /// block store: `true` for each aborted ID, for the ID of each rejected deployment or execution, and for a rejected
-/// proof-less execution or built-in, which keeps its ID. A later block can abort the ID of a transaction that an
+/// signed execution or built-in, which keeps its ID. A later block can abort the ID of a transaction that an
 /// earlier block confirmed, so that answer alone does not tell: `read_confirmed` reads the confirmed transaction of
 /// this ID, if there is one, and that transaction decides. The confirmed transaction of any other ID is not read.
 fn in_ledger_outcome<N: Network>(
@@ -2259,15 +2259,15 @@ mod tests {
         type Confirmed = ConfirmedTransaction<MainnetV0>;
         let rng = &mut snarkvm::prelude::TestRng::default();
         let execution = snarkvm::ledger::test_helpers::sample_execution_transaction_with_fee(false, rng, 0);
-        let proofless = snarkvm::ledger::test_helpers::sample_proofless_execution_transaction(rng);
+        let signed_execution = snarkvm::ledger::test_helpers::sample_signed_execution_transaction(rng);
         let builtin = snarkvm::ledger::test_helpers::sample_builtin_transaction(rng);
         let accepted = [
             Confirmed::AcceptedExecute(0, execution, vec![]),
-            Confirmed::AcceptedProoflessExecution(0, proofless.clone(), vec![]),
+            Confirmed::AcceptedSignedExecution(0, signed_execution.clone(), vec![]),
             Confirmed::AcceptedBuiltin(0, builtin.clone(), vec![]),
         ];
         let rejected = [
-            Confirmed::RejectedProoflessExecution(0, proofless, vec![]),
+            Confirmed::RejectedSignedExecution(0, signed_execution, vec![]),
             Confirmed::RejectedBuiltin(0, builtin, vec![]),
         ];
         let unread = || -> anyhow::Result<Option<Confirmed>> { panic!("the confirmed transaction is read") };
@@ -2276,7 +2276,7 @@ mod tests {
         for accepted in accepted {
             assert_eq!(in_ledger_outcome(true, || Ok(Some(accepted))).unwrap(), InLedgerOutcome::Accepted);
         }
-        // A rejected proof-less execution or built-in, with or without a later abort of its ID.
+        // A rejected signed execution or built-in, with or without a later abort of its ID.
         for rejected in rejected {
             assert_eq!(in_ledger_outcome(true, || Ok(Some(rejected))).unwrap(), InLedgerOutcome::Rejected);
         }

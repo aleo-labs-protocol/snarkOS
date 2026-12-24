@@ -77,7 +77,7 @@ use tokio::{
 /// The capacity of the queue reserved for deployments.
 /// Note: This is an inbound queue capacity, not a Narwhal-enforced capacity.
 const CAPACITY_FOR_DEPLOYMENTS: usize = 1 << 10;
-/// The capacity of the queue reserved for executions and proof-less executions.
+/// The capacity of the queue reserved for executions and signed executions.
 /// Note: This is an inbound queue capacity, not a Narwhal-enforced capacity.
 const CAPACITY_FOR_EXECUTIONS: usize = 1 << 10;
 /// The capacity of the queue reserved for solutions.
@@ -786,7 +786,7 @@ impl<N: Network> Consensus<N> {
         };
         // Add the transaction to the memory pool, with its callback. The queue decides capacity again. An exempt
         // vote is held, unless a vote with its message is held already or was sent on the block of this vote's
-        // tally: then it is queued as any proof-less execution, without another fee check.
+        // tally: then it is queued as any signed execution, without another fee check.
         let insertion = {
             let mut tx_queue = self.transactions_queue.write();
             let queued = Queued { transaction, on_verified };
@@ -914,7 +914,7 @@ impl<N: Network> Consensus<N> {
             if policy.turns_away_proofs() {
                 late_executions = tx_queue
                     .executions
-                    .remove_where(|transaction| AdmissionClass::of(transaction) != AdmissionClass::Proofless);
+                    .remove_where(|transaction| AdmissionClass::of(transaction) != AdmissionClass::Signed);
             }
             let queued = tx_queue.pop_interval(capacity, max_deployments);
             #[cfg(feature = "metrics")]
@@ -927,7 +927,7 @@ impl<N: Network> Consensus<N> {
     }
 
     /// Returns the votes to send on `tip`, the latest block, out of the votes that pass: one per vote message (see
-    /// [`TransactionsQueue::first_votes_on`]). It queues every other vote as any proof-less execution: the vote
+    /// [`TransactionsQueue::first_votes_on`]). It queues every other vote as any signed execution: the vote
     /// competes by priority fee, and a full queue refuses it. A transaction that the queue refuses or evicts is
     /// forgotten in the seen cache.
     fn take_first_votes(&self, tip: N::BlockHash, passing: Vec<Queued<N>>) -> Vec<Queued<N>> {
@@ -974,7 +974,7 @@ impl<N: Network> Consensus<N> {
                 Transaction::Deploy(..) => "deployment",
                 Transaction::Execute(..) => "execution",
                 Transaction::Fee(..) => "fee",
-                Transaction::ProoflessExecution(..) => "proof-less execution",
+                Transaction::SignedExecution(..) => "signed execution",
                 Transaction::Builtin(..) => "built-in",
             };
             trace!("Adding unconfirmed {tx_type_str} transaction '{}' to the memory pool...", fmt_id(transaction_id));
@@ -1108,7 +1108,7 @@ impl<N: Network> Consensus<N> {
     }
 
     /// Checks the fee of the given transaction, or the whole transaction if it has no fee transition (a
-    /// proof-less execution, or an execution without a fee), and returns the transaction. The record a private fee
+    /// signed execution, or an execution without a fee), and returns the transaction. The record a private fee
     /// consumes must not be spent in the ledger; then the ledger checks the fee (see
     /// [`LedgerService::check_fee`]), at most `MAX_PARALLEL_FEE_CHECKS` at a time. The deployment or
     /// execution proof is left to the BFT worker.
@@ -1143,7 +1143,7 @@ impl<N: Network> Consensus<N> {
                 dropped.extend(
                     tx_queue
                         .executions
-                        .remove_where(|transaction| AdmissionClass::of(transaction) != AdmissionClass::Proofless),
+                        .remove_where(|transaction| AdmissionClass::of(transaction) != AdmissionClass::Signed),
                 );
             }
             dropped
@@ -1764,15 +1764,15 @@ mod tests {
     use snarkvm::{
         ledger::{
             Ledger,
-            block::{Execution, Fee, PROOF_SWITCH_CONSENSUS_VERSION, PROOFLESS_EXECUTION_CONSENSUS_VERSION},
+            block::{Execution, Fee, PROOF_SWITCH_CONSENSUS_VERSION, SIGNED_EXECUTION_CONSENSUS_VERSION},
             committee::test_helpers::sample_committee,
             puzzle::PartialSolution,
             store::helpers::memory::ConsensusMemory,
             test_helpers::{
                 sample_execution_transaction_with_fee,
                 sample_genesis_block,
-                sample_proofless_execution_transaction,
-                sample_proofless_execution_transaction_of,
+                sample_signed_execution_transaction,
+                sample_signed_execution_transaction_of,
                 sample_transfer_public_call,
             },
         },
@@ -2079,30 +2079,30 @@ mod tests {
         assert!(!is_seen(&consensus, &waiting.id()));
     }
 
-    /// A proof-less execution is admitted on the full check the ledger runs in place of a fee check, and
+    /// A signed execution is admitted on the full check the ledger runs in place of a fee check, and
     /// queued with the executions.
     #[tokio::test]
-    async fn a_proofless_execution_is_admitted_and_queued_with_the_executions() {
+    async fn a_signed_execution_is_admitted_and_queued_with_the_executions() {
         let mut rng = TestRng::default();
-        let proofless = sample_proofless_execution_transaction(&mut rng);
+        let signed_execution = sample_signed_execution_transaction(&mut rng);
         let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
 
-        assert!(consensus.admit_unconfirmed_transaction(proofless.clone(), noop()).await.unwrap());
+        assert!(consensus.admit_unconfirmed_transaction(signed_execution.clone(), noop()).await.unwrap());
         assert_eq!(ledger.num_fee_checks(), 1);
-        assert!(consensus.contains_transaction(&proofless.id()));
-        assert!(is_seen(&consensus, &proofless.id()));
+        assert!(consensus.contains_transaction(&signed_execution.id()));
+        assert!(is_seen(&consensus, &signed_execution.id()));
         let queue = consensus.transactions_queue.read();
-        assert!(queue.contains(&proofless.id()));
+        assert!(queue.contains(&signed_execution.id()));
         assert_eq!((queue.deployments.len(), queue.executions.len()), (0, 1));
     }
 
-    /// A proof-less execution whose check fails is rejected, and stays seen, as an execution with an
+    /// A signed execution whose check fails is rejected, and stays seen, as an execution with an
     /// invalid fee does.
     #[tokio::test]
-    async fn an_invalid_proofless_execution_is_rejected_and_stays_seen() {
+    async fn an_invalid_signed_execution_is_rejected_and_stays_seen() {
         let mut rng = TestRng::default();
-        let invalid = sample_proofless_execution_transaction(&mut rng);
+        let invalid = sample_signed_execution_transaction(&mut rng);
         let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_invalid_fees([invalid.id()]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
 
@@ -2112,34 +2112,34 @@ mod tests {
         assert!(is_seen(&consensus, &invalid.id()));
     }
 
-    /// From `V25`, a proof-less transfer from a peer is admitted, and the send loop passes it to the BFT,
+    /// From `V25`, a signed transfer from a peer is admitted, and the send loop passes it to the BFT,
     /// which relays it once its worker accepts it. Before `V25`, its check fails. The mock ledger refuses
-    /// proof-less executions before `PROOFLESS_EXECUTION_CONSENSUS_VERSION`, as the VM does.
+    /// signed executions before `SIGNED_EXECUTION_CONSENSUS_VERSION`, as the VM does.
     #[tokio::test]
-    async fn a_proofless_transfer_is_admitted_from_v25() {
-        assert_eq!(PROOFLESS_EXECUTION_CONSENSUS_VERSION, ConsensusVersion::V25);
+    async fn a_signed_transfer_is_admitted_from_v25() {
+        assert_eq!(SIGNED_EXECUTION_CONSENSUS_VERSION, ConsensusVersion::V25);
         let mut rng = TestRng::default();
         let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
 
         ledger.set_consensus_version(ConsensusVersion::V24);
-        let refused = sample_proofless_execution_transaction(&mut rng);
+        let refused = sample_signed_execution_transaction(&mut rng);
         let error = consensus.admit_unconfirmed_transaction(refused.clone(), noop()).await.unwrap_err();
-        assert!(error.to_string().contains("Proof-less executions are inactive at V24"), "{error}");
+        assert!(error.to_string().contains("Signed executions are inactive at V24"), "{error}");
         assert!(!consensus.contains_transaction(&refused.id()));
 
         ledger.set_consensus_version(ConsensusVersion::V25);
-        let proofless = sample_proofless_execution_transaction(&mut rng);
-        assert!(consensus.admit_unconfirmed_transaction(proofless.clone(), noop()).await.unwrap());
+        let signed_execution = sample_signed_execution_transaction(&mut rng);
+        assert!(consensus.admit_unconfirmed_transaction(signed_execution.clone(), noop()).await.unwrap());
         let capacity = Primary::<CurrentNetwork>::MAX_TRANSMISSIONS_TOLERANCE;
         let sending = consensus.transactions_queue.write().pop_interval(capacity, 0);
-        assert_eq!(sending.iter().map(|queued| queued.transaction.id()).collect_vec(), vec![proofless.id()]);
+        assert_eq!(sending.iter().map(|queued| queued.transaction.id()).collect_vec(), vec![signed_execution.id()]);
     }
 
-    /// Before `V25`, the VM refuses a proof-less execution, so the memory pool rejects it. The ledger
+    /// Before `V25`, the VM refuses a signed execution, so the memory pool rejects it. The ledger
     /// is at its genesis block, which is before `V25` on every network.
     #[tokio::test]
-    async fn a_proofless_execution_is_refused_before_v25() {
+    async fn a_signed_execution_is_refused_before_v25() {
         let mut rng = TestRng::default();
         let genesis = sample_genesis_block(&mut rng);
         let ledger = tokio::task::spawn_blocking(move || {
@@ -2152,22 +2152,22 @@ mod tests {
             <CurrentNetwork as Network>::CONSENSUS_VERSION(ledger.latest_height() + 1).unwrap() < ConsensusVersion::V25
         );
         let call = sample_transfer_public_call(Uniform::rand(&mut rng), rng.random());
-        let proofless =
-            sample_proofless_execution_transaction_of(ledger.latest_hash(), ledger.latest_state_root(), call, &mut rng);
+        let signed_execution =
+            sample_signed_execution_transaction_of(ledger.latest_hash(), ledger.latest_state_root(), call, &mut rng);
         let ledger = Arc::new(CoreLedgerService::new(ledger, SimpleStoppable::new()));
         let consensus = sample_consensus_at(ledger, None, &mut rng).await;
 
-        let error = consensus.admit_unconfirmed_transaction(proofless.clone(), noop()).await.unwrap_err();
-        assert!(error.to_string().contains("Proof-less executions are inactive at height 1"), "{error}");
-        assert!(!consensus.contains_transaction(&proofless.id()));
+        let error = consensus.admit_unconfirmed_transaction(signed_execution.clone(), noop()).await.unwrap_err();
+        assert!(error.to_string().contains("Signed executions are inactive at height 1"), "{error}");
+        assert!(!consensus.contains_transaction(&signed_execution.id()));
     }
 
-    /// A proof-less execution is held back until this node knows its global state root.
+    /// A signed execution is held back until this node knows its global state root.
     #[tokio::test]
-    async fn a_proofless_execution_is_held_back_until_its_state_root_is_known() {
+    async fn a_signed_execution_is_held_back_until_its_state_root_is_known() {
         let mut rng = TestRng::default();
-        let waiting = sample_proofless_execution_transaction(&mut rng);
-        let state_root = waiting.proofless_execution().unwrap().body.header.state_root;
+        let waiting = sample_signed_execution_transaction(&mut rng);
+        let state_root = waiting.signed_execution().unwrap().body.header.state_root;
         let ledger =
             Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -2212,31 +2212,31 @@ mod tests {
         assert_eq!((awaiting.resolved.len(), awaiting.num_entries, awaiting.num_bytes), (0, 0, 0));
     }
 
-    /// Held-back proof-less executions have no budget of their own: as many as fit are taken at once.
+    /// Held-back signed executions have no budget of their own: as many as fit are taken at once.
     #[tokio::test]
-    async fn held_back_proofless_executions_are_taken_up_to_the_capacity() {
-        const NUM_PROOFLESS: usize = 300;
+    async fn held_back_signed_executions_are_taken_up_to_the_capacity() {
+        const NUM_SIGNED_EXECUTIONS: usize = 300;
         let mut rng = TestRng::default();
         let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
 
         {
             let mut awaiting = consensus.awaiting_state_root.lock();
-            for _ in 0..NUM_PROOFLESS {
-                let proofless = sample_proofless_execution_transaction(&mut rng);
-                let size = proofless.to_bytes_le().unwrap().len();
-                assert!(awaiting.push(Queued { transaction: proofless, on_verified: noop() }, 0, size));
+            for _ in 0..NUM_SIGNED_EXECUTIONS {
+                let signed_execution = sample_signed_execution_transaction(&mut rng);
+                let size = signed_execution.to_bytes_le().unwrap().len();
+                assert!(awaiting.push(Queued { transaction: signed_execution, on_verified: noop() }, 0, size));
             }
         }
         ledger.advance_height();
-        let ready = consensus.take_awaited_transactions(NUM_PROOFLESS - 1);
-        assert_eq!(ready.len(), NUM_PROOFLESS - 1);
-        assert!(ready.iter().all(|queued| queued.transaction.is_proofless_execution()));
+        let ready = consensus.take_awaited_transactions(NUM_SIGNED_EXECUTIONS - 1);
+        assert_eq!(ready.len(), NUM_SIGNED_EXECUTIONS - 1);
+        assert!(ready.iter().all(|queued| queued.transaction.is_signed_execution()));
         {
             let awaiting = consensus.awaiting_state_root.lock();
             assert_eq!((awaiting.entries.len(), awaiting.resolved.len(), awaiting.num_entries), (0, 1, 1));
         }
-        // The next pass takes the remaining proof-less execution without waiting for another block.
+        // The next pass takes the remaining signed execution without waiting for another block.
         assert_eq!(consensus.take_awaited_transactions(10).len(), 1);
         let awaiting = consensus.awaiting_state_root.lock();
         assert_eq!((awaiting.resolved.len(), awaiting.num_entries, awaiting.num_bytes), (0, 0, 0));
@@ -2624,13 +2624,13 @@ mod tests {
     const DISABLED: FreezeWindow = FreezeWindow { start: 20, end: u32::MAX };
 
     /// While proofs are disabled, a deployment and an execution are refused before any check, from a peer
-    /// and from a client, and a proof-less execution is admitted. After an enable, the same execution is admitted.
+    /// and from a client, and a signed execution is admitted. After an enable, the same execution is admitted.
     #[tokio::test]
     async fn a_proof_carrying_transaction_is_refused_while_proofs_are_disabled() {
         let mut rng = TestRng::default();
         let deployment = sample_deployment_transaction(&mut rng);
         let execution = sample_execution_transaction(&mut rng);
-        let proofless = sample_proofless_execution_transaction(&mut rng);
+        let signed_execution = sample_signed_execution_transaction(&mut rng);
         let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
         ledger.set_proof_switch(Some(DISABLED));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -2650,10 +2650,10 @@ mod tests {
         assert!(ProofsDisabled::is_in(&error) && !DeploymentsFrozen::is_in(&error), "{error}");
         ledger.set_deployment_freeze(None);
 
-        // A proof-less execution is checked and queued.
-        assert!(consensus.admit_unconfirmed_transaction(proofless.clone(), noop()).await.unwrap());
+        // A signed execution is checked and queued.
+        assert!(consensus.admit_unconfirmed_transaction(signed_execution.clone(), noop()).await.unwrap());
         assert_eq!(ledger.num_fee_checks(), 1);
-        assert!(consensus.contains_transaction(&proofless.id()));
+        assert!(consensus.contains_transaction(&signed_execution.id()));
 
         // After an enable, the same transactions are admitted.
         ledger.set_proof_switch(None);
@@ -2696,23 +2696,23 @@ mod tests {
     }
 
     /// A disable drops the queued and the held-back deployments and executions, and forgets them. It
-    /// keeps the proof-less executions, held back and queued: those that share the queue of the executions stay in
+    /// keeps the signed executions, held back and queued: those that share the queue of the executions stay in
     /// their order. After an enable, the dropped transactions are admitted again.
     #[tokio::test]
     async fn a_disable_drops_and_forgets_queued_and_held_back_proof_carrying_transactions() {
         let mut rng = TestRng::default();
         let deployment = sample_deployment_transaction(&mut rng);
-        // The priority fees of the executions lie below, among and above those of the proof-less executions.
+        // The priority fees of the executions lie below, among and above those of the signed executions.
         let executions: Vec<_> = [0, 1, 250_000, 500_000, 750_000, 2_000_000]
             .into_iter()
             .map(|priority_fee| sample_execution_transaction_with_priority_fee(&mut rng, Some(priority_fee)))
             .collect();
-        let transfers: Vec<_> = (0..6).map(|_| sample_proofless_execution_transaction(&mut rng)).collect();
+        let transfers: Vec<_> = (0..6).map(|_| sample_signed_execution_transaction(&mut rng)).collect();
         // The samples share one global state root, so the held-back execution gets a root of its own.
         let execution_state_root = Field::<CurrentNetwork>::rand(&mut rng).into();
         let held_back_execution = with_state_root(sample_execution_transaction(&mut rng), execution_state_root);
-        let held_back_transfer = sample_proofless_execution_transaction(&mut rng);
-        let transfer_state_root = held_back_transfer.proofless_execution().unwrap().body.header.state_root;
+        let held_back_transfer = sample_signed_execution_transaction(&mut rng);
+        let transfer_state_root = held_back_transfer.signed_execution().unwrap().body.header.state_root;
         let transfer_size = held_back_transfer.to_bytes_le().unwrap().len();
         let ledger = Arc::new(
             MockLedgerService::new(sample_committee(&mut rng))
@@ -2720,19 +2720,19 @@ mod tests {
         );
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
 
-        // The deployment is queued, the executions and the proof-less executions are queued together, and two
+        // The deployment is queued, the executions and the signed executions are queued together, and two
         // transactions are held back for their global state root.
         assert!(consensus.admit_unconfirmed_transaction(deployment.clone(), noop()).await.unwrap());
-        for (execution, proofless) in executions.iter().zip_eq(&transfers) {
+        for (execution, signed_execution) in executions.iter().zip_eq(&transfers) {
             assert!(consensus.admit_unconfirmed_transaction(execution.clone(), noop()).await.unwrap());
-            assert!(consensus.admit_unconfirmed_transaction(proofless.clone(), noop()).await.unwrap());
+            assert!(consensus.admit_unconfirmed_transaction(signed_execution.clone(), noop()).await.unwrap());
         }
         for transaction in [&held_back_execution, &held_back_transfer] {
             assert!(!consensus.admit_unconfirmed_transaction(transaction.clone(), noop()).await.unwrap());
         }
         let proof_carrying = || executions.iter().chain([&deployment, &held_back_execution]);
-        let proofless = || transfers.iter().chain([&held_back_transfer]);
-        assert!(proof_carrying().chain(proofless()).all(|transaction| is_seen(&consensus, &transaction.id())));
+        let signed_execution = || transfers.iter().chain([&held_back_transfer]);
+        assert!(proof_carrying().chain(signed_execution()).all(|transaction| is_seen(&consensus, &transaction.id())));
         {
             let queue = consensus.transactions_queue.read();
             assert_eq!((queue.deployments.len(), queue.executions.len()), (1, 12));
@@ -2744,23 +2744,23 @@ mod tests {
         {
             let queue = consensus.transactions_queue.read();
             assert_eq!((queue.deployments.len(), queue.executions.len()), (0, 6));
-            assert!(transfers.iter().all(|proofless| queue.contains(&proofless.id())));
+            assert!(transfers.iter().all(|signed_execution| queue.contains(&signed_execution.id())));
             let awaiting = consensus.awaiting_state_root.lock();
             assert_eq!((awaiting.entries.len(), awaiting.num_entries, awaiting.num_bytes), (1, 1, transfer_size));
             assert_eq!(awaiting.entries[0].0.transaction.id(), held_back_transfer.id());
         }
         assert!(proof_carrying().all(|transaction| !is_seen(&consensus, &transaction.id())));
         assert!(proof_carrying().all(|transaction| !consensus.contains_transaction(&transaction.id())));
-        assert!(proofless().all(|transaction| is_seen(&consensus, &transaction.id())));
-        // The proof-less executions leave the queue in the order they had: by priority fee, then by arrival.
+        assert!(signed_execution().all(|transaction| is_seen(&consensus, &transaction.id())));
+        // The signed executions leave the queue in the order they had: by priority fee, then by arrival.
         let mut expected = transfers.clone();
-        expected.sort_by_key(|proofless| {
-            std::cmp::Reverse(proofless.proofless_execution().unwrap().body.header.priority_fee)
+        expected.sort_by_key(|signed_execution| {
+            std::cmp::Reverse(signed_execution.signed_execution().unwrap().body.header.priority_fee)
         });
         let popped = consensus.transactions_queue.write().pop_interval(usize::MAX, usize::MAX);
         assert_eq!(
             popped.iter().map(|queued| queued.transaction.id()).collect_vec(),
-            expected.iter().map(|proofless| proofless.id()).collect_vec()
+            expected.iter().map(|signed_execution| signed_execution.id()).collect_vec()
         );
 
         // After an enable, the same transactions are admitted again, and the held-back one waits again.
@@ -2774,10 +2774,10 @@ mod tests {
         assert_eq!(consensus.awaiting_state_root.lock().num_entries, 2);
     }
 
-    /// While proofs are disabled, the memory pool admits a proof-less execution of each staking function and queues it
+    /// While proofs are disabled, the memory pool admits a signed execution of each staking function and queues it
     /// with the executions. The pass that drops the proof-carrying transactions keeps each of them.
     #[tokio::test]
-    async fn staking_proofless_executions_are_admitted_while_proofs_are_disabled() {
+    async fn staking_signed_executions_are_admitted_while_proofs_are_disabled() {
         let mut rng = TestRng::default();
         let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
         ledger.set_proof_switch(Some(DISABLED));
@@ -2790,27 +2790,27 @@ mod tests {
         for call in sample_staking_calls(&mut rng) {
             let genesis = Field::<CurrentNetwork>::rand(&mut rng).into();
             let state_root = Field::<CurrentNetwork>::rand(&mut rng).into();
-            let proofless = sample_proofless_execution_transaction_of(genesis, state_root, call, &mut rng);
-            assert!(consensus.admit_unconfirmed_transaction(proofless.clone(), noop()).await.unwrap());
-            staking.push(proofless);
+            let signed_execution = sample_signed_execution_transaction_of(genesis, state_root, call, &mut rng);
+            assert!(consensus.admit_unconfirmed_transaction(signed_execution.clone(), noop()).await.unwrap());
+            staking.push(signed_execution);
         }
         assert_eq!(staking.len(), 5);
         consensus.drop_refused_transactions();
-        assert!(staking.iter().all(|proofless| consensus.contains_transaction(&proofless.id())));
-        assert!(staking.iter().all(|proofless| is_seen(&consensus, &proofless.id())));
+        assert!(staking.iter().all(|signed_execution| consensus.contains_transaction(&signed_execution.id())));
+        assert!(staking.iter().all(|signed_execution| is_seen(&consensus, &signed_execution.id())));
         let queue = consensus.transactions_queue.read();
         assert_eq!((queue.deployments.len(), queue.executions.len(), queue.num_votes()), (0, 5, 0));
     }
 
     /// While proofs are disabled, a held-back execution whose root becomes known is not taken, and a
-    /// held-back proof-less execution is.
+    /// held-back signed execution is.
     #[tokio::test]
     async fn a_held_back_execution_is_not_taken_while_proofs_are_disabled() {
         let mut rng = TestRng::default();
         let execution = sample_execution_transaction(&mut rng);
         let execution_state_root = execution.fee_transition().unwrap().global_state_root();
-        let proofless = sample_proofless_execution_transaction(&mut rng);
-        let transfer_state_root = proofless.proofless_execution().unwrap().body.header.state_root;
+        let signed_execution = sample_signed_execution_transaction(&mut rng);
+        let transfer_state_root = signed_execution.signed_execution().unwrap().body.header.state_root;
         let ledger = Arc::new(
             MockLedgerService::new(sample_committee(&mut rng))
                 .with_unknown_state_roots([execution_state_root, transfer_state_root]),
@@ -2818,14 +2818,14 @@ mod tests {
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
 
         assert!(!consensus.admit_unconfirmed_transaction(execution.clone(), noop()).await.unwrap());
-        assert!(!consensus.admit_unconfirmed_transaction(proofless.clone(), noop()).await.unwrap());
-        // Their roots become known, but a disable has passed: only the proof-less execution is taken.
+        assert!(!consensus.admit_unconfirmed_transaction(signed_execution.clone(), noop()).await.unwrap());
+        // Their roots become known, but a disable has passed: only the signed execution is taken.
         ledger.learn_state_root(&execution_state_root);
         ledger.learn_state_root(&transfer_state_root);
         ledger.advance_height();
         ledger.set_proof_switch(Some(DISABLED));
         let ready = consensus.take_awaited_transactions(10);
-        assert_eq!(ready.iter().map(|queued| queued.transaction.id()).collect_vec(), vec![proofless.id()]);
+        assert_eq!(ready.iter().map(|queued| queued.transaction.id()).collect_vec(), vec![signed_execution.id()]);
         assert_eq!(consensus.awaiting_state_root.lock().resolved.len(), 1);
         // After an enable, the execution is taken.
         ledger.set_proof_switch(None);
@@ -2833,11 +2833,11 @@ mod tests {
         assert_eq!(ready.iter().map(|queued| queued.transaction.id()).collect_vec(), vec![execution.id()]);
     }
 
-    /// While proofs are disabled, the send loop hands the proof-less executions to the primary and drops the executions
+    /// While proofs are disabled, the send loop hands the signed executions to the primary and drops the executions
     /// that share their queue, whether they were queued before the vote or after the pass that drops the
     /// refused transactions. After an enable, the same execution reaches the primary.
     #[tokio::test]
-    async fn the_send_loop_sends_proofless_executions_and_drops_executions_while_proofs_are_disabled() {
+    async fn the_send_loop_sends_signed_executions_and_drops_executions_while_proofs_are_disabled() {
         let mut rng = TestRng::default();
         let (consensus, PrimaryReceiver { mut rx_unconfirmed_transaction, .. }, state_root, ledger) =
             sample_running_consensus_and_ledger(&mut rng).await;
@@ -2845,12 +2845,12 @@ mod tests {
         let execution = with_state_root(sample_execution_transaction(&mut rng), state_root);
         let sample_transfer = |rng: &mut TestRng| {
             let call = sample_transfer_public_call(Uniform::rand(rng), rng.random());
-            sample_proofless_execution_transaction_of(tip, state_root, call, rng)
+            sample_signed_execution_transaction_of(tip, state_root, call, rng)
         };
         let queued_transfer = sample_transfer(&mut rng);
-        let proofless = sample_transfer(&mut rng);
+        let signed_execution = sample_transfer(&mut rng);
 
-        // An execution and a proof-less execution are queued and seen before the vote. The execution pays more.
+        // An execution and a signed execution are queued and seen before the vote. The execution pays more.
         {
             let mut queue = consensus.transactions_queue.write();
             let priority_fee = queued_transfer.priority_fee_amount().unwrap();
@@ -2858,14 +2858,15 @@ mod tests {
             queue.insert(queued_transfer.id(), queued_transfer.clone(), priority_fee, noop()).unwrap();
             let mut seen = consensus.seen_transactions.lock();
             seen.insert(execution.id(), AdmissionClass::Proof);
-            seen.insert(queued_transfer.id(), AdmissionClass::Proofless);
+            seen.insert(queued_transfer.id(), AdmissionClass::Signed);
         }
 
-        // A disable passes. Both proof-less executions reach the primary, and the execution does not.
+        // A disable passes. Both signed executions reach the primary, and the execution does not.
         ledger.admission_policy_cache().set_policy_at(tip, AdmissionPolicy::proofs_disabled(DISABLED));
-        let admission = consensus.submit_unconfirmed_transaction(proofless.clone(), || {}).await.unwrap();
+        let admission = consensus.submit_unconfirmed_transaction(signed_execution.clone(), || {}).await.unwrap();
         assert_eq!(admission, TransactionAdmission::Inserted);
-        answer_hand_offs(&mut rx_unconfirmed_transaction, HashSet::from([queued_transfer.id(), proofless.id()])).await;
+        answer_hand_offs(&mut rx_unconfirmed_transaction, HashSet::from([queued_transfer.id(), signed_execution.id()]))
+            .await;
         assert!(!consensus.contains_transaction(&execution.id()));
         assert!(!is_seen(&consensus, &execution.id()));
         // A new submission of the execution is refused.
@@ -2903,7 +2904,7 @@ mod tests {
         ledger.set_vote_passes(second_message, true);
         fill_executions_queue(&consensus, 10, &mut rng).await;
 
-        // A proof-less execution without a priority fee is refused. The votes are held.
+        // A signed execution without a priority fee is refused. The votes are held.
         assert!(
             consensus
                 .admit_unconfirmed_transaction(sample_vote_transaction(&mut rng, sample_vote_message(2), 0), noop())
@@ -2941,7 +2942,7 @@ mod tests {
     }
 
     /// A vote that does not pass has no exemption: a full queue refuses it without a priority fee, and
-    /// a higher priority fee evicts it, as any proof-less execution.
+    /// a higher priority fee evicts it, as any signed execution.
     #[tokio::test]
     async fn a_vote_that_does_not_pass_competes_by_priority_fee() {
         let mut rng = TestRng::default();
@@ -2972,7 +2973,7 @@ mod tests {
     }
 
     /// The memory pool holds one vote for each vote message. Another vote with the same message, which
-    /// also passes, is not tallied, and is queued as any proof-less execution.
+    /// also passes, is not tallied, and is queued as any signed execution.
     #[tokio::test]
     async fn a_second_passing_vote_with_the_same_message_has_no_exemption() {
         let mut rng = TestRng::default();
@@ -3012,7 +3013,7 @@ mod tests {
 
     /// On one latest block, the memory pool sends one vote per vote message ahead of the other transactions and
     /// while the BFT workers are full. A copy that arrives after that vote was sent is not tallied: it is queued
-    /// as any proof-less execution, and a full queue refuses it. A vote with another message is sent, also if
+    /// as any signed execution, and a full queue refuses it. A vote with another message is sent, also if
     /// it is of another kind and agrees on every member that both messages have. After a block, one copy is sent
     /// again.
     #[tokio::test]
@@ -3085,7 +3086,7 @@ mod tests {
         ledger.set_vote_passes(stale_message, false);
         assert!(
             consensus
-                .admit_unconfirmed_transaction(sample_proofless_execution_transaction(&mut rng), noop())
+                .admit_unconfirmed_transaction(sample_signed_execution_transaction(&mut rng), noop())
                 .await
                 .unwrap()
         );
@@ -3108,7 +3109,7 @@ mod tests {
         let message = ProofSwitchVote { action: ProofSwitchVote::ACTION_ENABLE, ..sample_vote_message(1) };
         ledger.set_vote_passes(message, true);
         let vote = sample_vote_transaction(&mut rng, message, 0);
-        // The queue is full of executions, which a disable drops, and then of proof-less executions, which it keeps.
+        // The queue is full of executions, which a disable drops, and then of signed executions, which it keeps.
         fill_executions_queue(&consensus, 10, &mut rng).await;
         ledger.set_proof_switch(Some(DISABLED));
         consensus.drop_refused_transactions();
@@ -3116,7 +3117,7 @@ mod tests {
         for _ in 0..CAPACITY_FOR_EXECUTIONS {
             assert!(
                 consensus
-                    .admit_unconfirmed_transaction(sample_proofless_execution_transaction(&mut rng), noop())
+                    .admit_unconfirmed_transaction(sample_signed_execution_transaction(&mut rng), noop())
                     .await
                     .unwrap()
             );
@@ -3131,18 +3132,18 @@ mod tests {
         }
         let sending = consensus.take_interval(0).await.unwrap();
         assert_eq!(sending[0].transaction.id(), vote.id());
-        assert!(sending[1..].iter().all(|queued| queued.transaction.is_proofless_execution()));
+        assert!(sending[1..].iter().all(|queued| queued.transaction.is_signed_execution()));
     }
 
-    /// Before `PROOF_SWITCH_CONSENSUS_VERSION` (`V25`), which is also the version of the proof-less executions and of
+    /// Before `PROOF_SWITCH_CONSENSUS_VERSION` (`V25`), which is also the version of the signed executions and of
     /// the deployment freeze vote in a built-in transaction, a vote has no exemption and its check refuses it, as it
-    /// refuses a proof-less transfer. From `V25`, the transfer is admitted, and the vote is admitted, held and sent
+    /// refuses a signed transfer. From `V25`, the transfer is admitted, and the vote is admitted, held and sent
     /// first. This holds for a proof switch vote and for a deployment freeze vote, which the memory pool holds side
     /// by side. The mock ledger applies the versions of the VM.
     #[tokio::test]
     async fn a_vote_is_refused_before_v25_and_admitted_from_v25() {
         assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, ConsensusVersion::V25);
-        assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, PROOFLESS_EXECUTION_CONSENSUS_VERSION);
+        assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, SIGNED_EXECUTION_CONSENSUS_VERSION);
         assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION);
         let mut rng = TestRng::default();
         let ledger = Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()));
@@ -3153,7 +3154,7 @@ mod tests {
         }
         ledger.set_consensus_version(ConsensusVersion::V24);
 
-        // A full queue refuses each vote before its check, as any proof-less execution without a priority fee.
+        // A full queue refuses each vote before its check, as any signed execution without a priority fee.
         let votes = messages.map(|message| sample_vote_transaction(&mut rng, message, 0));
         for vote in &votes {
             assert!(consensus.check_vote(vote.clone(), Via::Gossip).await.unwrap().1.exempt.is_none());
@@ -3173,14 +3174,14 @@ mod tests {
             assert!(!consensus.contains_transaction(&vote.id()));
             assert!(!consensus.transactions_queue.read().holds_vote(message));
         }
-        // A proof-less transfer is refused at the same version.
+        // A signed transfer is refused at the same version.
         let error =
-            consensus.admit_unconfirmed_transaction(sample_proofless_execution_transaction(&mut rng), noop()).await;
-        assert!(error.unwrap_err().to_string().contains("Proof-less executions are inactive at V24"));
+            consensus.admit_unconfirmed_transaction(sample_signed_execution_transaction(&mut rng), noop()).await;
+        assert!(error.unwrap_err().to_string().contains("Signed executions are inactive at V24"));
 
-        // From `V25`, a proof-less transfer and the votes are admitted.
+        // From `V25`, a signed transfer and the votes are admitted.
         ledger.set_consensus_version(ConsensusVersion::V25);
-        let transfer = sample_proofless_execution_transaction(&mut rng);
+        let transfer = sample_signed_execution_transaction(&mut rng);
         assert!(consensus.admit_unconfirmed_transaction(transfer.clone(), noop()).await.unwrap());
         let votes = messages.map(|message| sample_vote_transaction(&mut rng, message, 0));
         for (vote, message) in votes.iter().zip_eq(&messages) {
@@ -3201,8 +3202,8 @@ mod tests {
 
     /// Of the transactions that carry one passing vote and are admitted at once, `MAX_PARALLEL_VOTE_TALLIES` take
     /// a tally slot. Each has its fee checked outside the limit of the pending fee checks, and is tallied. One of
-    /// them is held. The other is checked already, and is queued as any proof-less execution. The rest find every tally
-    /// slot taken, and take the path of any proof-less execution, where that limit rejects them.
+    /// them is held. The other is checked already, and is queued as any signed execution. The rest find every tally
+    /// slot taken, and take the path of any signed execution, where that limit rejects them.
     #[tokio::test]
     async fn copies_of_a_passing_vote_admitted_at_once_share_one_exemption() {
         let mut rng = TestRng::default();
@@ -3298,7 +3299,7 @@ mod tests {
     }
 
     /// A vote that arrives while `MAX_PARALLEL_VOTE_TALLIES` tallies run is not tallied, and has no exemption:
-    /// a full queue refuses it as any proof-less execution without a priority fee. Once a tally slot is free, the
+    /// a full queue refuses it as any signed execution without a priority fee. Once a tally slot is free, the
     /// vote is tallied and held.
     #[tokio::test]
     async fn a_vote_is_not_tallied_while_every_tally_slot_is_taken() {
@@ -3441,7 +3442,7 @@ mod tests {
     /// While a passing vote waits for its global state root, a copy whose root is also unknown is not tallied and
     /// has no exemption: a full queue refuses it, and with room it is held back as any other transaction. A copy
     /// whose root is known is held in the memory pool. Once the roots are known, the BFT workers are full, and
-    /// the memory pool sends one of the two passing votes. It queues the other one as any proof-less execution,
+    /// the memory pool sends one of the two passing votes. It queues the other one as any signed execution,
     /// and does not send the other copy.
     #[tokio::test]
     async fn copies_of_a_held_back_passing_vote_are_held_back_as_other_transactions_or_held() {
@@ -3537,7 +3538,7 @@ mod tests {
     /// this node reads no committee for it, gives it no tally slot, and verifies none of its signatures. Such are a
     /// vote on a nonce that a passing vote used, an expired vote, an enable while proofs are enabled, a disable
     /// while they are disabled, and a freeze with a duration that is not valid. A full queue refuses each as any
-    /// proof-less execution without a priority fee.
+    /// signed execution without a priority fee.
     #[tokio::test]
     async fn a_vote_that_cannot_pass_is_refused_before_its_signatures_are_verified() {
         let mut rng = TestRng::default();

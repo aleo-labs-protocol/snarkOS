@@ -34,7 +34,7 @@ use super::{
         payload_instructions,
         submit_protocol_vote,
     },
-    transfer_public::{DEFAULT_TRANSACTION_EXPIRES_IN, ProoflessOptions, ensure_transaction_expires_in},
+    transfer_public::{DEFAULT_TRANSACTION_EXPIRES_IN, SignedOptions, ensure_transaction_expires_in},
 };
 
 use snarkvm::{
@@ -275,7 +275,7 @@ fn submit<N: Network>(votes: &VoteArgs, options: ExecuteOptions, transaction_exp
 /// Returns the options of the `protocol_vote` built-in transaction that carries a submission: the key, fee
 /// and broadcast options of `options`, and the given expiry, in blocks from the latest block. Fails if
 /// `--record` is set, since a built-in transaction pays its fee from the public balance of its signer.
-fn builtin_options<N: Network>(options: &ExecuteOptions, expires_in: u32) -> Result<ProoflessOptions> {
+fn builtin_options<N: Network>(options: &ExecuteOptions, expires_in: u32) -> Result<SignedOptions> {
     // Every option is named, so that a new one is either carried over or refused here.
     let ExecuteOptions {
         private_key,
@@ -297,7 +297,7 @@ fn builtin_options<N: Network>(options: &ExecuteOptions, expires_in: u32) -> Res
         activation::<N>(DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION)
     );
     ensure_transaction_expires_in(expires_in, "--transaction-expires-in")?;
-    Ok(ProoflessOptions {
+    Ok(SignedOptions {
         expires_in,
         private_key: private_key.clone(),
         private_key_file: private_key_file.clone(),
