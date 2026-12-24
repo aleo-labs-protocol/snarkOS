@@ -618,13 +618,11 @@ impl<N: Network> Consensus<N> {
     /// Queues the given unconfirmed transaction, and returns what became of it.
     ///
     /// On the gossip path, returns `None` for a transaction seen recently, or held back until this node
-    /// knows its global state root. A transaction is seen only with the same bytes: a transaction ID does
-    /// not cover the proofs or the signature, so one with the same ID and other bytes is evaluated on its
-    /// own. Before any proof work, a transaction the full pool would reject is rejected and forgotten by
-    /// the seen cache, so it can be resubmitted. Then the fee is checked, so a transaction cannot displace
-    /// another from the queue on an invalid fee; a transaction that fails stays seen. A valid fee attached
-    /// to an invalid deployment or execution is still queued, and fails the BFT worker's full check when
-    /// it is dequeued.
+    /// knows its global state root. A transaction is seen only with the same bytes. Before any proof work,
+    /// a transaction the full pool would reject is rejected and forgotten by the seen cache, so it can be
+    /// resubmitted. Then the fee is checked, so a transaction cannot displace another from the queue on an
+    /// invalid fee; a transaction that fails stays seen. A valid fee attached to an invalid deployment or
+    /// execution is still queued, and fails the BFT worker's full check when it is dequeued.
     async fn queue_unconfirmed_transaction(
         &self,
         transaction: Transaction<N>,
@@ -1577,6 +1575,14 @@ mod tests {
         Box::new(|| {})
     }
 
+    /// Returns what became of the transaction, which arrives by gossip.
+    async fn arrive(
+        consensus: &Consensus<CurrentNetwork>,
+        transaction: &Transaction<CurrentNetwork>,
+    ) -> Option<TransactionAdmission> {
+        consensus.queue_unconfirmed_transaction(transaction.clone(), Via::Gossip, noop()).await.unwrap()
+    }
+
     fn is_seen(
         consensus: &Consensus<CurrentNetwork>,
         transaction_id: &<CurrentNetwork as Network>::TransactionID,
@@ -1631,8 +1637,7 @@ mod tests {
 
         // Each of the two is now recently seen.
         for transaction in [&valid, &invalid] {
-            let admission = consensus.queue_unconfirmed_transaction(transaction.clone(), Via::Gossip, noop()).await;
-            assert_eq!(admission.unwrap(), None);
+            assert_eq!(arrive(&consensus, transaction).await, None);
         }
         assert_eq!(ledger.num_fee_checks(), 2);
     }
@@ -1646,16 +1651,12 @@ mod tests {
         let (_, copy) = copies_with_other_proofs(&valid);
         let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
-        let arrive = |transaction: &Transaction<CurrentNetwork>| {
-            let (consensus, transaction) = (consensus.clone(), transaction.clone());
-            async move { consensus.queue_unconfirmed_transaction(transaction, Via::Gossip, noop()).await.unwrap() }
-        };
 
         // The copy passes its fee check, and holds the ID in the queue.
-        assert_eq!(arrive(&copy).await, Some(TransactionAdmission::Inserted));
+        assert_eq!(arrive(&consensus, &copy).await, Some(TransactionAdmission::Inserted));
         // The valid transaction is answered as already queued, without a fee check, each time it arrives.
         for _ in 0..2 {
-            assert_eq!(arrive(&valid).await, Some(TransactionAdmission::AlreadyQueued));
+            assert_eq!(arrive(&consensus, &valid).await, Some(TransactionAdmission::AlreadyQueued));
         }
         assert_eq!(ledger.num_fee_checks(), 1);
 
@@ -1664,10 +1665,10 @@ mod tests {
         assert!(queued.transaction == copy);
 
         // The valid transaction arrives again, and is checked and queued. The copy is still recently seen.
-        assert_eq!(arrive(&valid).await, Some(TransactionAdmission::Inserted));
+        assert_eq!(arrive(&consensus, &valid).await, Some(TransactionAdmission::Inserted));
         assert_eq!(ledger.num_fee_checks(), 2);
-        assert_eq!(arrive(&copy).await, None);
-        assert_eq!(arrive(&valid).await, None);
+        assert_eq!(arrive(&consensus, &copy).await, None);
+        assert_eq!(arrive(&consensus, &valid).await, None);
     }
 
     /// A transaction whose ID a copy with other bytes takes in the queue during its fee check is admitted when
@@ -1697,8 +1698,7 @@ mod tests {
 
         // The copy leaves the queue. The valid transaction arrives again, and is checked and queued.
         assert!(consensus.transactions_queue.write().executions.pop().is_some());
-        let admission = consensus.queue_unconfirmed_transaction(valid.clone(), Via::Gossip, noop()).await;
-        assert_eq!(admission.unwrap(), Some(TransactionAdmission::Inserted));
+        assert_eq!(arrive(&consensus, &valid).await, Some(TransactionAdmission::Inserted));
         assert_eq!(ledger.num_fee_checks(), 2);
     }
 

@@ -59,8 +59,7 @@ pub struct MockLedgerService<N: Network> {
     unwritable_block_hashes: HashSet<N::BlockHash>,
     /// The IDs of the transactions whose fee check fails.
     invalid_fee_transaction_ids: HashSet<N::TransactionID>,
-    /// The transactions whose fee check fails, compared in full: a transaction with the same ID and other
-    /// bytes is not one of them.
+    /// The transactions whose fee check fails, compared in full.
     invalid_fee_transactions: Vec<Transaction<N>>,
     /// The serial numbers the ledger contains.
     spent_serial_numbers: HashSet<Field<N>>,

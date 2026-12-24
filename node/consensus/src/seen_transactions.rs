@@ -57,10 +57,9 @@ impl<N: Network> SeenTransactions<N> {
         checksum: N::TransmissionChecksum,
         is_deploy: bool,
     ) -> bool {
-        let Some(copies) = self.seen.get_mut(&transaction_id) else {
-            self.seen.put(transaction_id, SeenCopies { is_deploy, checksums: vec![checksum] });
-            return false;
-        };
+        // Most transaction IDs are seen with one checksum.
+        let copies =
+            self.seen.get_or_insert_mut(transaction_id, || SeenCopies { is_deploy, checksums: Vec::with_capacity(1) });
         if copies.checksums.contains(&checksum) {
             return true;
         }
