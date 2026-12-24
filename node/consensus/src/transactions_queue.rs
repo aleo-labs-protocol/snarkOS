@@ -410,7 +410,7 @@ pub(crate) mod tests {
             *transition.scm(),
         )
         .unwrap();
-        let fee = Fee::from_unchecked(transition, fee.global_state_root(), fee.proof().cloned());
+        let fee = Fee::from_unchecked(transition, fee.global_state_root(), fee.authorization().clone());
 
         Transaction::from_execution(execution.as_ref().clone(), Some(fee)).unwrap()
     }

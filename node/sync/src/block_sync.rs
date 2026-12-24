@@ -4093,7 +4093,7 @@ mod tests {
         .unwrap();
         let one = Field::<CurrentNetwork>::from_u32(1);
         let subdag_root = subdag.as_ref().map_or(Field::zero(), |subdag| subdag.to_subdag_root().unwrap());
-        let header = Header::from(one.into(), one, one, one, g.solutions_root(), subdag_root, metadata).unwrap();
+        let header = Header::from(one.into(), one, one, one, g.solutions_root(), subdag_root, None, metadata).unwrap();
         let previous_hash = Field::<CurrentNetwork>::from_u32(height - 1).into();
         let (ratifications, solutions) = (Ratifications::try_from(vec![]).unwrap(), genesis.solutions().clone());
         let transactions = Transactions::from(&[]);
