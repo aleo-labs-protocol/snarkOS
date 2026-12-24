@@ -59,6 +59,9 @@ pub struct MockLedgerService<N: Network> {
     unwritable_block_hashes: HashSet<N::BlockHash>,
     /// The IDs of the transactions whose fee check fails.
     invalid_fee_transaction_ids: HashSet<N::TransactionID>,
+    /// The transactions whose fee check fails, compared in full: a transaction with the same ID and other
+    /// bytes is not one of them.
+    invalid_fee_transactions: Vec<Transaction<N>>,
     /// The serial numbers the ledger contains.
     spent_serial_numbers: HashSet<Field<N>>,
     /// The global state roots the ledger does not contain.
@@ -91,6 +94,7 @@ impl<N: Network> MockLedgerService<N> {
             valid_block_hashes: Default::default(),
             unwritable_block_hashes: Default::default(),
             invalid_fee_transaction_ids: Default::default(),
+            invalid_fee_transactions: Default::default(),
             spent_serial_numbers: Default::default(),
             unknown_state_roots: Default::default(),
             paused_state_root: Default::default(),
@@ -172,6 +176,13 @@ impl<N: Network> MockLedgerService<N> {
     /// Makes the fee check fail for the transactions with the given IDs.
     pub fn with_invalid_fees(mut self, transaction_ids: impl IntoIterator<Item = N::TransactionID>) -> Self {
         self.invalid_fee_transaction_ids.extend(transaction_ids);
+        self
+    }
+
+    /// Makes the fee check fail for exactly the given transactions. A transaction with the same ID and other
+    /// bytes, such as another proof, passes.
+    pub fn with_invalid_fee_copies(mut self, transactions: impl IntoIterator<Item = Transaction<N>>) -> Self {
+        self.invalid_fee_transactions.extend(transactions);
         self
     }
 
@@ -427,7 +438,9 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
             crate::check_deployment_not_frozen(self.deployment_freeze_policy())?;
         }
         self.num_fee_checks.fetch_add(1, Ordering::Relaxed);
-        if self.invalid_fee_transaction_ids.contains(&transaction.id()) {
+        if self.invalid_fee_transaction_ids.contains(&transaction.id())
+            || self.invalid_fee_transactions.contains(&transaction)
+        {
             bail!("[MockLedgerService] Invalid fee in transaction {}", fmt_id(transaction.id()));
         }
         trace!("[MockLedgerService] Check fee {:?} - Ok", fmt_id(transaction.id()));
