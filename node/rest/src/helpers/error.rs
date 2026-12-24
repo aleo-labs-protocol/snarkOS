@@ -47,6 +47,9 @@ pub mod codes {
     pub const DEPLOYMENTS_FROZEN: &str = "deployments_frozen";
     /// 429: too many verifications are in progress on this node.
     pub const VERIFICATION_BUSY: &str = "verification_busy";
+    /// 429: a signature authorizes the fee, and its payer has another such transaction pending on this node.
+    /// Retry after `Retry-After`, once the other transaction settles or expires.
+    pub const PAYER_PENDING: &str = "payer_pending";
     /// 503: the node is syncing and cannot verify against the latest state.
     pub const NODE_SYNCING: &str = "node_syncing";
     /// 503: the memory pool is full. Retry after `Retry-After`.

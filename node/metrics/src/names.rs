@@ -161,9 +161,9 @@ pub mod consensus {
     pub const DEPLOYMENTS_PRIORITY_QUEUE_SIZE: &str = "snarkos_consensus_deployments_priority_queue_size";
     /// The number of zero-fee deployment transactions in the fifo queue.
     pub const DEPLOYMENTS_ZERO_FEE_QUEUE_SIZE: &str = "snarkos_consensus_deployments_zero_fee_queue_size";
-    /// The number of execution transactions in the priority queue.
+    /// The number of executions and signed executions in the priority queue.
     pub const EXECUTIONS_PRIORITY_QUEUE_SIZE: &str = "snarkos_consensus_executions_priority_queue_size";
-    /// The number of zero-fee execution transactions in the fifo queue.
+    /// The number of zero-fee executions and signed executions in the fifo queue.
     pub const EXECUTIONS_ZERO_FEE_QUEUE_SIZE: &str = "snarkos_consensus_executions_zero_fee_queue_size";
     pub const VALIDATOR_CERTIFICATE_PARTICIPATION: &str = "snarkos_consensus_validator_certificate_participation";
     pub const VALIDATOR_SIGNATURE_PARTICIPATION: &str = "snarkos_consensus_validator_signature_participation";
@@ -174,8 +174,9 @@ pub mod consensus {
     /// The transactions offered to the memory pool, labeled by `kind` (`execute`, `deploy`, `signed_execution` or
     /// `fee`) and `outcome`: `accepted`, `recently_seen` (returns `Ok` without queuing), `in_ledger`,
     /// `already_queued`, `rejected_pool_full`, `rejected_fee_checks_busy`, `rejected_fee_transaction`,
-    /// `rejected_invalid_fee`, or `awaiting_state_root` (held back until the node knows the transaction's
-    /// global state root).
+    /// `rejected_invalid_fee`, `rejected_payer_pending` (a signature authorizes the fee, and its payer has
+    /// another such transaction pending), or `awaiting_state_root` (held back until the node knows the
+    /// transaction's global state root).
     pub const MEMPOOL_TRANSACTIONS: &str = "snarkos_consensus_mempool_transactions_total";
     /// The memory-pool entries evicted to make room for a transaction with a higher priority fee,
     /// labeled by `kind` (`execute` or `deploy`).

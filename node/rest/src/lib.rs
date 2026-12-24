@@ -871,9 +871,13 @@ mod route_tests {
             block::{Execution, Header, Transaction, Transactions},
             committee::test_helpers::sample_committee,
             store::{StorageMode, helpers::memory::ConsensusMemory},
-            test_helpers::sample_genesis_committee,
+            test_helpers::{
+                sample_genesis_committee,
+                sample_signed_execution_transaction_of,
+                sample_transfer_public_call,
+            },
         },
-        prelude::{Address, Identifier, MainnetV0, Plaintext, PrivateKey, Program, Value},
+        prelude::{Address, Identifier, MainnetV0, Plaintext, PrivateKey, Program, Uniform, Value},
         synthesizer::{
             process::aleo_protocol_controls::{FreezeWindow, PROTOCOL_CONTROLS_PROGRAM_ID},
             program::FinalizeStoreTrait,
@@ -1000,6 +1004,147 @@ mod route_tests {
         let (status, body) = post_json(&rest, "/transaction/broadcast", &deployment).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
+    }
+
+    /// A signed execution takes the executions' verification lane and is checked in full. Before `V25`
+    /// the VM refuses it; this ledger is at its genesis block, which is before `V25` on every network.
+    #[tokio::test]
+    async fn transaction_broadcast_checks_a_signed_execution_in_full() {
+        let rest = sample_rest().await;
+        let rng = &mut TestRng::default();
+        let call = sample_transfer_public_call(Uniform::rand(rng), 1);
+        let signed_execution = sample_signed_execution_transaction_of(
+            rest.ledger.latest_hash(),
+            rest.ledger.latest_state_root(),
+            call,
+            rng,
+        );
+
+        // A deployment freeze does not refuse it.
+        rest.deployment_freeze.set_policy_at(rest.ledger.latest_hash(), Some(FreezeWindow { start: 20, end: 30 }));
+        let executions_queued = rest.verification_slots.executions.queued.available_permits();
+        let deploys_queued = rest.verification_slots.deploys.queued.available_permits();
+        let (status, body) = post_json(&rest, "/transaction/broadcast", &signed_execution).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
+        assert!(body.contains("Signed executions are inactive at height 1"), "{body}");
+        // The lanes are given back.
+        assert_eq!(rest.verification_slots.executions.queued.available_permits(), executions_queued);
+        assert_eq!(rest.verification_slots.deploys.queued.available_permits(), deploys_queued);
+    }
+
+    /// On a validator whose ledger is at `V25`, a payer has one pending transaction whose fee a signature authorizes.
+    /// A transaction with an invalid signature that names the payer is rejected, and does not count as that one.
+    #[cfg(feature = "dev-network")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn transaction_broadcast_admits_one_signature_authorized_transaction_per_payer() {
+        use rand::RngExt;
+        use snarkos_node_bft_ledger_service::CoreLedgerService;
+        use snarkos_node_sync::Ping;
+        use snarkos_utilities::{NodeDataDir, SimpleStoppable};
+        use snarkvm::{
+            ledger::{
+                block::{Fee, FeeAuthorization, SignedExecution, SignedExecutionBody},
+                test_helpers::sample_genesis_block_and_components,
+            },
+            prelude::ConsensusVersion,
+        };
+
+        // Advance a ledger to `V25`. The key of its genesis block has a public balance.
+        let (ledger, key, execution) = tokio::task::spawn_blocking(|| {
+            let rng = &mut TestRng::default();
+            let (genesis, _, key) = sample_genesis_block_and_components(rng);
+            let storage_mode = StorageMode::new_test(None);
+            let ledger =
+                Ledger::<CurrentNetwork, ConsensusMemory<CurrentNetwork>>::load(genesis, storage_mode).unwrap();
+            while ledger.latest_height() < CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap() {
+                let block = ledger.prepare_advance_to_next_beacon_block(&key, vec![], vec![], vec![], rng).unwrap();
+                ledger.advance_to_next_block(&block).unwrap();
+            }
+            // An execution whose public fee the signature of the key authorizes.
+            let inputs = [Address::try_from(&key).unwrap().to_string(), "1u64".to_string()];
+            let inputs = inputs.iter().map(|input| Value::<CurrentNetwork>::from_str(input).unwrap());
+            let function = ("credits.aleo", "transfer_public");
+            let execution = ledger.vm().execute(&key, function, inputs, None, 0, None, rng).unwrap();
+            assert!(execution.fee_transition().unwrap().authorization().is_signature());
+            (ledger, key, execution)
+        })
+        .await
+        .unwrap();
+        let rng = &mut TestRng::default();
+        let sample_signed = |rng: &mut TestRng| {
+            let call = sample_transfer_public_call(Uniform::rand(rng), 1);
+            let (genesis, state_root) = (ledger.get_hash(0).unwrap(), ledger.latest_state_root());
+            let signer = Address::try_from(&key).unwrap();
+            let body = SignedExecutionBody::new(genesis, state_root, 1_000, 0, rng.random(), signer, call).unwrap();
+            SignedExecution::sign_legacy(body, &key, rng).unwrap()
+        };
+
+        // Run a validator over the ledger.
+        let mut rest = sample_rest_with(ledger.clone()).await;
+        let ledger_service = Arc::new(CoreLedgerService::new(ledger.clone(), SimpleStoppable::new()));
+        let consensus = Consensus::new(
+            PrivateKey::new(rng).unwrap().try_into().unwrap(),
+            ledger_service.clone(),
+            Arc::new(BlockSync::new(ledger_service, ConnectionMode::Gateway)),
+            Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            &[],
+            false,
+            StorageMode::new_test(None),
+            NodeDataDir::new_test(None),
+            Arc::new(Ping::new_nosync((*client(0, 10, rng).await).clone())),
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        consensus.start_consensus_handlers().await.unwrap();
+        rest.consensus = Some(consensus);
+        let post = |transaction: Transaction<CurrentNetwork>| {
+            let rest = &rest;
+            async move { post_json(rest, "/transaction/broadcast", &transaction).await }
+        };
+
+        // A signed execution with the signature of another body, and an execution with the fee signature of another
+        // fee. Both name the payer.
+        let (valid, mut invalid) = (sample_signed(rng), sample_signed(rng));
+        invalid.body = valid.body.clone();
+        let id = Transaction::from_signed_execution(valid).unwrap().id();
+        let (status, body) = post(Transaction::SignedExecution(id, Box::new(invalid))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let Transaction::Execute(_, _, inner, Some(fee)) = execution.clone() else { unreachable!() };
+        let (_, tvk) = fee.signature().unwrap();
+        let signature = key.sign(&[*tvk], rng).unwrap();
+        let authorization = FeeAuthorization::new_signature(signature, *tvk);
+        let invalid_fee = Fee::from_unchecked(fee.transition().clone(), fee.global_state_root(), authorization);
+        let (status, body) = post(Transaction::from_execution(*inner, Some(invalid_fee)).unwrap()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
+
+        // The payer is still free, and the first valid transaction takes it.
+        let first = Transaction::from_signed_execution(sample_signed(rng)).unwrap();
+        let (status, body) = post(first.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // Another one of either form is rejected.
+        for second in [Transaction::from_signed_execution(sample_signed(rng)).unwrap(), execution.clone()] {
+            let (status, body) = post(second).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+            assert_eq!(error_code(&body).as_deref(), Some(codes::PAYER_PENDING), "{body}");
+        }
+
+        // A block settles the first, and the payer is free again.
+        let first_id = first.id();
+        tokio::task::spawn_blocking(move || {
+            let rng = &mut TestRng::default();
+            let block = ledger.prepare_advance_to_next_beacon_block(&key, vec![], vec![], vec![first], rng).unwrap();
+            assert!(block.transaction_ids().any(|id| *id == first_id));
+            ledger.advance_to_next_block(&block).unwrap();
+        })
+        .await
+        .unwrap();
+        let (status, body) = post(execution).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        rest.consensus.as_ref().unwrap().shut_down().await;
     }
 
     #[tokio::test]
@@ -1922,6 +2067,68 @@ mod route_tests {
         let (status, headers, body) = pending.await.unwrap();
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(headers.get(routes::ADMISSION).unwrap(), "in_ledger");
+    }
+
+    /// A resend of a transaction that a block rejected or aborted is a conflict: a rejected execution gets
+    /// `already_rejected`, and an aborted one `already_aborted`. A resend of an accepted one is answered from the
+    /// ledger. A later block that aborts the ID of any of the three changes none of the answers.
+    #[tokio::test]
+    async fn broadcasting_a_rejected_or_aborted_transaction_is_a_conflict() {
+        use snarkvm::prelude::{Address, Identifier, Literal, Plaintext, ProgramID, U64, Value};
+
+        let (ledger, private_key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        let [accepted, rejected, aborted] = {
+            let ledger = ledger.clone();
+            tokio::task::spawn_blocking(move || {
+                let rng = &mut TestRng::default();
+                let payer = Address::try_from(&private_key).unwrap();
+                let recipient = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap();
+                let credits = ProgramID::<CurrentNetwork>::from_str("credits.aleo").unwrap();
+                let account = Identifier::<CurrentNetwork>::from_str("account").unwrap();
+                let key = Plaintext::<CurrentNetwork>::from_str(&payer.to_string()).unwrap();
+                let balance = match ledger.vm().finalize_store().get_value_confirmed(credits, account, &key).unwrap() {
+                    Some(Value::Plaintext(Plaintext::Literal(Literal::U64(balance), _))) => *balance,
+                    other => panic!("the payer has no public balance: {other:?}"),
+                };
+                let mut transfer = |amount: u64, priority_fee: u64| {
+                    let inputs =
+                        [Value::from(Literal::Address(recipient)), Value::from(Literal::U64(U64::new(amount)))];
+                    let locator = ("credits.aleo", "transfer_public");
+                    ledger
+                        .vm()
+                        .execute(&private_key, locator, inputs.into_iter(), None, priority_fee, None, rng)
+                        .unwrap()
+                };
+                // A transfer of more than the balance fails in its finalize, so the block rejects it and charges its
+                // fee. A fee of more than the balance cannot be paid, so the block aborts its transaction.
+                [transfer(1, 0), transfer(balance + 1, 0), transfer(1, balance + 1)]
+            })
+            .await
+            .expect("the ledger task panicked")
+        };
+        // Block 1 accepts, rejects and aborts. Block 2 gets the same transactions and aborts each of them, as the
+        // ledger holds their IDs.
+        for height in 1..=2 {
+            advance(&ledger, &private_key, vec![accepted.clone(), rejected.clone(), aborted.clone()]).await;
+            if height == 2 {
+                let block = ledger.get_block(height).unwrap();
+                for transaction in [&accepted, &rejected, &aborted] {
+                    assert!(block.aborted_transaction_ids().contains(&transaction.id()));
+                }
+            }
+
+            let (status, headers, body) = broadcast(&rest, "", serde_json::to_string(&accepted).unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(headers.get(routes::ADMISSION).unwrap(), "in_ledger");
+            for (transaction, code) in [(&rejected, codes::ALREADY_REJECTED), (&aborted, codes::ALREADY_ABORTED)] {
+                let (status, headers, body) = broadcast(&rest, "", serde_json::to_string(transaction).unwrap()).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                assert_eq!(error_code(&body).as_deref(), Some(code), "{body}");
+                assert!(body.contains(" in block 1 "), "{body}");
+                assert!(headers.get(routes::ADMISSION).is_none());
+            }
+        }
     }
 
     #[tokio::test]
