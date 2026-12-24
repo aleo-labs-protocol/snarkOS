@@ -2519,7 +2519,7 @@ mod tests {
     use snarkvm::{
         ledger::{
             Ledger,
-            block::{Fee, SignedExecution, SignedExecutionBody, Transition},
+            block::{BuiltinAction, BuiltinBody, Fee, SignedBuiltin, SignedExecution, SignedExecutionBody, Transition},
             committee::{Committee, MIN_VALIDATOR_STAKE},
             store::{StorageMode, helpers::memory::ConsensusMemory},
             test_helpers::{
@@ -2529,7 +2529,7 @@ mod tests {
             },
         },
         prelude::{Address, PrivateKey, Signature, ToBytes, Uniform},
-        synthesizer::process::aleo_protocol_controls::FreezeWindow,
+        synthesizer::process::aleo_protocol_controls::{FreezeWindow, ProofSwitchVote, ProofSystem, ProtocolVote},
     };
 
     use bytes::Bytes;
@@ -3437,6 +3437,77 @@ mod tests {
         *primary.proposed_batch.write() = Default::default();
         assert!(worker.reinsert(id, transmission));
         assert_eq!(propose_next().await, [third_id]);
+    }
+
+    /// Samples a built-in `protocol_vote` transaction with a vote to disable proofs at the given nonce, signed by
+    /// the given key, as a peer sends it. Nothing in these tests tallies it.
+    fn sample_vote_from(
+        key: &PrivateKey<CurrentNetwork>,
+        nonce: u64,
+        rng: &mut TestRng,
+    ) -> (TransmissionID<CurrentNetwork>, Transmission<CurrentNetwork>) {
+        let signer = Address::try_from(key).unwrap();
+        let message = ProofSwitchVote {
+            network_id: CurrentNetwork::ID,
+            system: ProofSystem::Varuna,
+            action: ProofSwitchVote::ACTION_DISABLE,
+            nonce,
+            expires: 1_000_000,
+        };
+        let signature = key.sign(&message.to_fields::<CurrentNetwork>().unwrap(), rng).unwrap();
+        let vote = ProtocolVote::new(message, vec![(signer, signature)]).unwrap();
+        let body = BuiltinBody::new(
+            Field::<CurrentNetwork>::rand(rng).into(),
+            Field::<CurrentNetwork>::rand(rng).into(),
+            u32::MAX,
+            0,
+            rng.random(),
+            signer,
+            BuiltinAction::ProtocolVote(Box::new(vote)),
+        )
+        .unwrap();
+        let transaction = Transaction::from_builtin(SignedBuiltin::sign_legacy(body, key, rng).unwrap()).unwrap();
+        let transaction_id = transaction.id();
+        let transaction = Data::Buffer(transaction.to_bytes_le().unwrap().into());
+        let checksum = transaction.to_checksum::<CurrentNetwork>().unwrap();
+        (TransmissionID::Transaction(transaction_id, checksum), Transmission::Transaction(transaction))
+    }
+
+    /// A vote counts for its signer as any transaction with a signature-authorized fee counts for its payer: a
+    /// batch has one vote per signer. A vote is proposed when no other transaction of its signer is, and a later
+    /// vote of the signer stays in the ready queue until a block settles the first.
+    #[test_log::test(tokio::test)]
+    async fn test_propose_batch_has_one_vote_per_signer() {
+        let mut rng = TestRng::default();
+        let (accounts, committee) = sample_committee(&mut rng);
+        let ledger = Arc::new(MockLedgerService::new(committee));
+        ledger.set_consensus_version(ConsensusVersion::V25);
+        let primary = primary_with_ledger(0, &accounts, ledger.clone());
+        let worker = &primary.workers()[0];
+        let (key, other_key) = (PrivateKey::new(&mut rng).unwrap(), PrivateKey::new(&mut rng).unwrap());
+
+        // The ready queue holds two votes of one signer, and one of another signer.
+        let (first_id, first) = sample_vote_from(&key, 1, &mut rng);
+        let (second_id, second) = sample_vote_from(&key, 2, &mut rng);
+        let (other_id, other) = sample_vote_from(&other_key, 3, &mut rng);
+        for (id, transmission) in [(first_id, first), (second_id, second), (other_id, other)] {
+            worker.process_transmission_from_peer(accounts[1].0, id, transmission);
+        }
+
+        let proposed = || -> Vec<_> {
+            primary.proposed_batch.read().as_proposal().unwrap().transmissions().keys().copied().collect()
+        };
+        assert!(primary.propose_batch().await.unwrap());
+        assert_eq!(proposed(), [first_id, other_id]);
+        assert_eq!(worker.transmissions().into_keys().collect::<Vec<_>>(), [second_id]);
+
+        // Once the first vote is in a block, the second is proposed.
+        ledger.add_transmission_id(first_id);
+        *primary.proposed_batch.write() = Default::default();
+        primary.own_proposal.write().await.latest_proposal = None;
+        assert!(primary.propose_batch().await.unwrap());
+        assert_eq!(proposed(), [second_id]);
+        assert_eq!(worker.num_transmissions(), 0);
     }
 
     /// Transactions of one payer whose fees a proof authorizes share a batch.

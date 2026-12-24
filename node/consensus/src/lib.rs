@@ -1939,6 +1939,7 @@ mod tests {
         sample_vote_committee,
         sample_vote_message,
         sample_vote_transaction,
+        sample_vote_transaction_of,
         sample_vote_transaction_with_entries,
         sign_vote,
         with_signature_fee,
@@ -3766,6 +3767,7 @@ mod tests {
         assert!(!consensus.contains_transaction(&stale_vote.id()));
         assert!(!is_seen(&consensus, &stale_vote.id()));
         assert!(is_seen(&consensus, &vote.id()));
+        assert!(!holds_payer(&consensus, &stale_vote) && holds_payer(&consensus, &vote));
         let queue = consensus.transactions_queue.read();
         assert_eq!((queue.num_votes(), queue.executions.len()), (0, 1));
     }
@@ -4173,8 +4175,10 @@ mod tests {
 
         ledger.advance_height();
         ledger.set_vote_panics(message);
+        assert!(holds_payer(&consensus, &vote));
         assert!(consensus.take_interval(0).await.is_err());
         assert!(!is_seen(&consensus, &vote.id()));
+        assert!(!holds_payer(&consensus, &vote));
         assert_eq!(consensus.transactions_queue.read().num_votes(), 0);
     }
 
@@ -4368,6 +4372,104 @@ mod tests {
         ledger.learn_state_root(&state_root);
         assert_eq!(ids(consensus.take_interval(0).await.unwrap()), vec![second.id(), waiting.id()]);
         assert_eq!(ledger.vote_tally_threads().len(), 5);
+    }
+
+    /// Samples a vote transaction that the given key signs, with a message that passes its tally.
+    fn sample_passing_vote_of(
+        ledger: &MockLedgerService<CurrentNetwork>,
+        key: &PrivateKey<CurrentNetwork>,
+        index: u32,
+        rng: &mut TestRng,
+    ) -> Transaction<CurrentNetwork> {
+        let message = sample_vote_message(index);
+        ledger.set_vote_passes(message, true);
+        let entries = sample_vote_committee().1.iter().map(|key| sign_vote(key, message, rng)).collect();
+        sample_vote_transaction_of(rng, key, message, entries, 0)
+    }
+
+    /// A vote obeys the payer limit as any signed transaction, and keeps its exemption. A full queue does not
+    /// refuse a passing vote whose signer has nothing else pending: the vote is held outside the queues, takes
+    /// the payer, and is sent while the workers are full. Until a block settles it, another vote of the signer is
+    /// refused before its fee check and its tally, and forgotten, and a client that sends the vote again learns
+    /// that it is queued.
+    #[tokio::test]
+    async fn a_vote_takes_the_payer_of_its_signer_and_keeps_its_exemption() {
+        let mut rng = TestRng::default();
+        let ledger = Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+        let (key, _) = sample_payer(&mut rng);
+        let [first, second] = [0, 1].map(|index| sample_passing_vote_of(&ledger, &key, index, &mut rng));
+        fill_executions_queue(&consensus, 10, &mut rng).await;
+        let ids =
+            |sending: Vec<Queued<CurrentNetwork>>| sending.iter().map(|queued| queued.transaction.id()).collect_vec();
+        let workers_are_full = Primary::<CurrentNetwork>::MAX_TRANSMISSIONS_TOLERANCE;
+
+        // The first vote is held, evicts nothing, and takes its payer.
+        assert_eq!(offer(&consensus, &first).await, Some(TransactionAdmission::Inserted));
+        assert!(holds_payer(&consensus, &first));
+        {
+            let queue = consensus.transactions_queue.read();
+            assert_eq!((queue.num_votes(), queue.executions.len()), (1, CAPACITY_FOR_EXECUTIONS));
+        }
+
+        // The second vote is refused and forgotten, without a fee check or a tally.
+        let checks = (ledger.num_fee_checks(), ledger.vote_tally_threads().len());
+        for _ in 0..2 {
+            assert_eq!(offer(&consensus, &second).await, Some(TransactionAdmission::PayerPending));
+            assert!(!is_seen(&consensus, &second.id()) && !consensus.contains_transaction(&second.id()));
+        }
+        let admission = consensus.submit_unconfirmed_transaction(first.clone(), || {}).await.unwrap();
+        assert_eq!(admission, TransactionAdmission::AlreadyQueued);
+        assert_eq!((ledger.num_fee_checks(), ledger.vote_tally_threads().len()), checks);
+        assert!(holds_payer(&consensus, &first));
+
+        // The first vote leaves for the BFT while the workers are full, and keeps its payer there.
+        assert_eq!(ids(consensus.take_interval(workers_are_full).await.unwrap()), vec![first.id()]);
+        assert_eq!(offer(&consensus, &second).await, Some(TransactionAdmission::PayerPending));
+
+        // A block settles the first vote. The second vote is held, and takes the payer.
+        consensus.settle_pending_payers([first.id()], ledger.latest_block_height());
+        assert_eq!(offer(&consensus, &second).await, Some(TransactionAdmission::Inserted));
+        assert!(holds_payer(&consensus, &second));
+        assert_eq!(consensus.transactions_queue.read().num_votes(), 1);
+        assert_eq!(ids(consensus.take_interval(workers_are_full).await.unwrap()), vec![second.id()]);
+        consensus.settle_pending_payers([second.id()], ledger.latest_block_height());
+        assert!(consensus.pending_payers.lock().is_empty());
+    }
+
+    /// The send loop sends a held vote, which holds the payer of its signer, without another fee check. A vote
+    /// that the worker rejects releases the payer. A vote that the worker accepts keeps the payer until a block
+    /// settles the vote, and the next vote of the signer is refused until then.
+    #[tokio::test]
+    async fn a_vote_keeps_the_payer_of_its_signer_in_the_bft_until_a_block_settles_it() {
+        let mut rng = TestRng::default();
+        let block = sample_genesis_block(&mut rng);
+        let ledger = Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()).with_block(block));
+        let (consensus, mut receiver) = sample_consensus_with_receiver(ledger.clone(), &mut rng).await;
+        let (key, _) = sample_payer(&mut rng);
+        let [rejected, accepted, next] = [0, 1, 2].map(|index| sample_passing_vote_of(&ledger, &key, index, &mut rng));
+
+        for (vote, answer) in [(&rejected, Err(anyhow::anyhow!("invalid"))), (&accepted, Ok(true))] {
+            let is_accepted = answer.is_ok();
+            assert_eq!(offer(&consensus, vote).await, Some(TransactionAdmission::Inserted));
+            let num_fee_checks = ledger.num_fee_checks();
+            let (result, _) = tokio::join!(consensus.process_unconfirmed_transactions(), async {
+                let (id, _, callback) = receiver.rx_unconfirmed_transaction.recv().await.unwrap();
+                assert_eq!(id, vote.id());
+                assert!(holds_payer(&consensus, vote));
+                callback.send(answer).ok();
+            });
+            result.unwrap();
+            assert_eq!(ledger.num_fee_checks(), num_fee_checks);
+            assert_eq!(holds_payer(&consensus, vote), is_accepted);
+        }
+
+        assert_eq!(offer(&consensus, &next).await, Some(TransactionAdmission::PayerPending));
+        assert!(!is_seen(&consensus, &next.id()));
+        consensus.settle_pending_payers([accepted.id()], ledger.latest_block_height());
+        assert!(consensus.pending_payers.lock().is_empty());
+        assert_eq!(offer(&consensus, &next).await, Some(TransactionAdmission::Inserted));
+        assert!(holds_payer(&consensus, &next));
     }
 
     fn queued(transaction: &Transaction<CurrentNetwork>) -> Queued<CurrentNetwork> {

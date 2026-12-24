@@ -725,7 +725,19 @@ pub(crate) mod tests {
         priority_fee: u64,
     ) -> Transaction<CurrentNetwork> {
         let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
-        let signer = Address::try_from(&key).unwrap();
+        sample_vote_transaction_of(rng, &key, message, entries, priority_fee)
+    }
+
+    /// Samples a built-in `protocol_vote` transaction that carries the given vote message and entries, with
+    /// the given priority fee. The given key signs the transaction.
+    pub(crate) fn sample_vote_transaction_of(
+        rng: &mut TestRng,
+        key: &PrivateKey<CurrentNetwork>,
+        message: ProofSwitchVote,
+        entries: Vec<(Address<CurrentNetwork>, Signature<CurrentNetwork>)>,
+        priority_fee: u64,
+    ) -> Transaction<CurrentNetwork> {
+        let signer = Address::try_from(key).unwrap();
         let vote = ProtocolVote::new(message, entries).unwrap();
         let body = BuiltinBody::new(
             Field::<CurrentNetwork>::rand(rng).into(),
@@ -737,7 +749,7 @@ pub(crate) mod tests {
             BuiltinAction::ProtocolVote(Box::new(vote)),
         )
         .unwrap();
-        Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap()
+        Transaction::from_builtin(SignedBuiltin::sign_legacy(body, key, rng).unwrap()).unwrap()
     }
 
     /// Returns a vote message to disable proofs, on nonce 0. The messages of two indices differ in their expiry
