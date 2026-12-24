@@ -24,7 +24,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
-use snarkos_node_bft_ledger_service::DeploymentsFrozen;
+use snarkos_node_bft_ledger_service::{DeploymentsFrozen, ProofsDisabled};
 use std::{fmt, time::Duration};
 
 /// The machine-readable `code` values of `SerializedRestError`.
@@ -45,6 +45,10 @@ pub mod codes {
     /// 422: the transaction is a deployment, and deployments are frozen by validator vote. Create the
     /// deployment transaction again once the freeze ends.
     pub const DEPLOYMENTS_FROZEN: &str = "deployments_frozen";
+    /// 422: the transaction carries a proof (a deployment, an execution or a fee transaction), and the
+    /// `varuna` proof system, which every proof is of, is disabled by validator vote. Send it again once
+    /// validators have enabled `varuna`.
+    pub const PROOFS_DISABLED: &str = "proofs_disabled";
     /// 429: too many verifications are in progress on this node.
     pub const VERIFICATION_BUSY: &str = "verification_busy";
     /// 429: a signature authorizes the fee, and its payer has another such transaction pending on this node.
@@ -255,6 +259,10 @@ impl From<anyhow::Error> for RestError {
         // A deployment refused because deployments are frozen is a policy refusal, not a server error.
         if DeploymentsFrozen::is_in(&err) {
             return Self::UnprocessableEntity(err).with_code(codes::DEPLOYMENTS_FROZEN);
+        }
+        // So is a transaction refused because proofs are disabled.
+        if ProofsDisabled::is_in(&err) {
+            return Self::UnprocessableEntity(err).with_code(codes::PROOFS_DISABLED);
         }
         // Default to 500 Internal Server Error
         Self::InternalServerError(err)

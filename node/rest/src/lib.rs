@@ -32,12 +32,7 @@ mod routes;
 
 mod version;
 
-use snarkos_node_bft_ledger_service::{
-    DeploymentFreezeCache,
-    DeploymentsFrozen,
-    check_deployment_not_frozen,
-    check_unless_frozen,
-};
+use snarkos_node_bft_ledger_service::{AdmissionClass, AdmissionPolicyCache, check_if_admissible, is_policy_refusal};
 use snarkos_node_cdn::CdnBlockSync;
 use snarkos_node_consensus::Consensus;
 use snarkos_node_router::{
@@ -282,7 +277,7 @@ pub struct Rest<N: Network, C: ConsensusStorage<N>, R: Routing<N>> {
     /// The upstream for the routes of the removed `history` feature, if `--history-compat-mode` is set.
     history_compat: Option<Arc<HistoryCompat>>,
     /// The deployment freeze policy, read at most once per block.
-    deployment_freeze: Arc<DeploymentFreezeCache<N>>,
+    admission_policy: Arc<AdmissionPolicyCache<N>>,
 }
 
 impl<N: Network, C: 'static + ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
@@ -298,7 +293,7 @@ impl<N: Network, C: 'static + ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> 
         cdn_sync: Option<Arc<CdnBlockSync>>,
         block_sync: Arc<BlockSync<N>>,
         rest_verification_limits: RestVerificationLimits,
-        deployment_freeze: Arc<DeploymentFreezeCache<N>>,
+        admission_policy: Arc<AdmissionPolicyCache<N>>,
     ) -> Result<Self> {
         let rest_verification_limits = RestVerificationLimits::new::<N, C>(
             rest_verification_limits.num_verifying_deploys,
@@ -323,7 +318,7 @@ impl<N: Network, C: 'static + ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> 
             block_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(BLOCK_CACHE_SIZE).unwrap()))),
             programs_summary: Default::default(),
             history_compat,
-            deployment_freeze,
+            admission_policy,
         };
         // Spawn the server.
         server.spawn_server(rest_ip, rest_rps).await?;
@@ -860,7 +855,7 @@ mod tests {
 #[cfg(test)]
 mod route_tests {
     use super::*;
-    use snarkos_node_bft_ledger_service::MockLedgerService;
+    use snarkos_node_bft_ledger_service::{AdmissionPolicy, MockLedgerService};
     use snarkos_node_network::ConnectionMode;
     use snarkos_node_router::{
         Outbound,
@@ -940,7 +935,7 @@ mod route_tests {
             block_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(BLOCK_CACHE_SIZE).unwrap()))),
             programs_summary: Default::default(),
             history_compat: None,
-            deployment_freeze: Default::default(),
+            admission_policy: Default::default(),
         }
     }
 
@@ -984,6 +979,50 @@ mod route_tests {
         (status, String::from_utf8_lossy(&body).to_string())
     }
 
+    const FREEZE: FreezeWindow = FreezeWindow { start: 20, end: 30 };
+    const DISABLED: FreezeWindow = FreezeWindow { start: 20, end: u32::MAX };
+
+    /// While proofs are disabled, the broadcast route refuses a deployment, an execution and a fee
+    /// transaction at once, with a code of its own. After an enable, the policy no longer refuses them.
+    #[tokio::test]
+    async fn transaction_broadcast_refuses_proof_carrying_transactions_while_proofs_are_disabled() {
+        use snarkvm::ledger::test_helpers::{
+            sample_deployment_transaction,
+            sample_execution_transaction_with_fee,
+            sample_fee_public_transaction,
+        };
+        let rest = sample_rest().await;
+        let rng = &mut TestRng::default();
+        let transactions = [
+            sample_deployment_transaction(2, 0, false, true, rng),
+            sample_execution_transaction_with_fee(true, rng, 0),
+            sample_fee_public_transaction(rng),
+        ];
+
+        // The refusal comes before the route takes a verification lane or waits for a global state root.
+        let disabled = AdmissionPolicy::proofs_disabled(DISABLED);
+        let disabled_and_frozen = AdmissionPolicy { deployments: Some(FREEZE), proofs: Some(DISABLED), votes: None };
+        for policy in [disabled, disabled_and_frozen] {
+            rest.admission_policy.set_policy_at(rest.ledger.latest_hash(), policy);
+            for transaction in &transactions {
+                let started = std::time::Instant::now();
+                let (status, body) = post_json(&rest, "/transaction/broadcast", transaction).await;
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+                assert_eq!(error_code(&body).as_deref(), Some(codes::PROOFS_DISABLED), "{body}");
+                assert!(body.contains("Proofs are disabled"), "{body}");
+                assert!(started.elapsed() < routes::STATE_ROOT_WAIT, "the route waited for a global state root");
+            }
+        }
+
+        // After an enable, the policy no longer refuses them. This ledger doesn't know the samples' global
+        // state root, so the route then refuses them for that reason.
+        rest.admission_policy.set_policy_at(rest.ledger.latest_hash(), AdmissionPolicy::default());
+        for transaction in &transactions {
+            let (_, body) = post_json(&rest, "/transaction/broadcast", transaction).await;
+            assert_ne!(error_code(&body).as_deref(), Some(codes::PROOFS_DISABLED), "{body}");
+        }
+    }
+
     #[tokio::test]
     async fn transaction_broadcast_refuses_deployments_while_frozen() {
         let rest = sample_rest().await;
@@ -992,7 +1031,7 @@ mod route_tests {
 
         // During a freeze, a deployment is refused at once, before the route waits for its global state root,
         // with the end height and its own code.
-        rest.deployment_freeze.set_policy_at(rest.ledger.latest_hash(), Some(FreezeWindow { start: 20, end: 30 }));
+        rest.admission_policy.set_policy_at(rest.ledger.latest_hash(), AdmissionPolicy::deployments_frozen(FREEZE));
         let (status, body) = post_json(&rest, "/transaction/broadcast", &deployment).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(error_code(&body).as_deref(), Some(codes::DEPLOYMENTS_FROZEN), "{body}");
@@ -1000,7 +1039,7 @@ mod route_tests {
 
         // After a thaw or expiry, the freeze no longer refuses it. This ledger doesn't know the sample's global
         // state root, so the route then refuses it as invalid, after waiting for that root.
-        rest.deployment_freeze.set_policy_at(rest.ledger.latest_hash(), None);
+        rest.admission_policy.set_policy_at(rest.ledger.latest_hash(), AdmissionPolicy::default());
         let (status, body) = post_json(&rest, "/transaction/broadcast", &deployment).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
@@ -1020,8 +1059,12 @@ mod route_tests {
             rng,
         );
 
-        // A deployment freeze does not refuse it.
-        rest.deployment_freeze.set_policy_at(rest.ledger.latest_hash(), Some(FreezeWindow { start: 20, end: 30 }));
+        // Neither a deployment freeze nor disabled proofs refuse it.
+        rest.admission_policy.set_policy_at(rest.ledger.latest_hash(), AdmissionPolicy {
+            deployments: Some(FREEZE),
+            proofs: Some(DISABLED),
+            votes: None,
+        });
         let executions_queued = rest.verification_slots.executions.queued.available_permits();
         let deploys_queued = rest.verification_slots.deploys.queued.available_permits();
         let (status, body) = post_json(&rest, "/transaction/broadcast", &signed_execution).await;

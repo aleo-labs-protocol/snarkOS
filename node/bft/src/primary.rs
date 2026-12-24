@@ -53,10 +53,9 @@ use crate::{
 use snarkos_account::Account;
 use snarkos_node_bft_events::PrimaryPing;
 use snarkos_node_bft_ledger_service::{
+    AdmissionClass,
     LedgerService,
-    check_deployment_not_frozen,
     deserialize_transaction_strict,
-    is_deployment,
     signature_fee_payer,
 };
 #[cfg(test)]
@@ -782,14 +781,14 @@ impl<N: Network> Primary<N> {
                     continue 'outer;
                 }
 
-                // Do not propose a deployment while deployments are frozen. It is dropped from the
-                // ready queue, before any other check and before its spend is computed (which would
-                // build its stack). Consensus forgets having seen it, so it can be sent again after the
-                // freeze. The policy is read for each deployment (it is cached per tip), so a freeze or
-                // thaw that commits while the proposal is built applies to the deployments after it.
+                // Do not propose a deployment while deployments are frozen, nor a transaction that carries
+                // a proof while proofs are disabled. It is dropped from the ready queue, before any other
+                // check and before its spend is computed (which would build its stack). Consensus forgets
+                // having seen it, so it can be sent again when the policy admits it. The policy is read for
+                // each such transaction (it is cached per tip), so a vote that commits while the proposal is
+                // built applies to the transactions after it.
                 if let Transmission::Transaction(transaction) = &transmission
-                    && is_deployment(transaction)
-                    && let Err(e) = check_deployment_not_frozen(self.ledger.deployment_freeze_policy())
+                    && let Err(e) = AdmissionClass::of_data(transaction).check(|| self.ledger.admission_policy())
                 {
                     trace!("Proposing - Skipping and discarding transaction '{}' - {e}", fmt_id(id));
                     continue;
@@ -2520,13 +2519,17 @@ mod tests {
     use snarkvm::{
         ledger::{
             Ledger,
-            block::{Fee, SignedExecution, SignedExecutionBody, Transition},
+            block::{BuiltinAction, BuiltinBody, Fee, SignedBuiltin, SignedExecution, SignedExecutionBody, Transition},
             committee::{Committee, MIN_VALIDATOR_STAKE},
             store::{StorageMode, helpers::memory::ConsensusMemory},
-            test_helpers::{sample_deployment_transaction, sample_transfer_public_call},
+            test_helpers::{
+                sample_deployment_transaction,
+                sample_signed_execution_transaction,
+                sample_transfer_public_call,
+            },
         },
         prelude::{Address, PrivateKey, Signature, ToBytes, Uniform},
-        synthesizer::process::aleo_protocol_controls::FreezeWindow,
+        synthesizer::process::aleo_protocol_controls::{FreezeWindow, ProofSwitchVote, ProofSystem, ProtocolVote},
     };
 
     use bytes::Bytes;
@@ -2969,6 +2972,113 @@ mod tests {
         assert!(primary.storage.get_transmission(deployment_transmission_id).is_some());
     }
 
+    /// While proofs are disabled, a deployment and an execution in the ready queue are dropped instead of
+    /// proposed, and a signed execution is proposed.
+    #[test_log::test(tokio::test)]
+    async fn test_propose_batch_drops_proof_carrying_transactions_while_proofs_are_disabled() {
+        let mut rng = TestRng::default();
+        let (accounts, committee) = sample_committee(&mut rng);
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V1).unwrap();
+        let ledger = MockLedgerService::new_at_height(committee, height);
+        ledger.set_proof_switch(Some(FreezeWindow { start: 20, end: u32::MAX }));
+        let primary = primary_with_ledger(0, &accounts, ledger);
+
+        // A peer's batch can bring a deployment and an execution into the ready queue while proofs are
+        // disabled, as can a transmission that consensus reinserts.
+        let deployment = sample_deployment_transaction(2, 0, false, true, &mut rng);
+        let id = deployment.id();
+        let deployment = Data::Object(deployment);
+        let deployment_id = TransmissionID::Transaction(id, deployment.to_checksum::<CurrentNetwork>().unwrap());
+        let (id, execution) = sample_unconfirmed_transaction(&mut rng);
+        let execution_id = TransmissionID::Transaction(id, execution.to_checksum::<CurrentNetwork>().unwrap());
+        for (transmission_id, transaction) in [(deployment_id, deployment), (execution_id, execution)] {
+            primary.workers()[0].process_transmission_from_peer(
+                accounts[1].0,
+                transmission_id,
+                Transmission::Transaction(transaction),
+            );
+        }
+        // A signed execution is admitted through the memory pool.
+        let signed_execution = sample_signed_execution_transaction(&mut rng);
+        let id = signed_execution.id();
+        let signed_execution = Data::Object(signed_execution);
+        let signed_execution_id =
+            TransmissionID::Transaction(id, signed_execution.to_checksum::<CurrentNetwork>().unwrap());
+        assert!(primary.workers()[0].process_unconfirmed_transaction(id, signed_execution).await.unwrap());
+        assert_eq!(primary.workers()[0].num_transmissions(), 3);
+
+        // The deployment and the execution are dropped from the ready queue and left out of the proposal.
+        assert!(primary.propose_batch().await.unwrap());
+        let proposed_batch = primary.proposed_batch.read();
+        let transmissions = proposed_batch.as_proposal().unwrap().transmissions();
+        assert_eq!(transmissions.keys().collect::<Vec<_>>(), vec![&signed_execution_id]);
+        assert_eq!(primary.workers()[0].num_transmissions(), 0);
+    }
+
+    /// While proofs are disabled, a peer's batch proposal that holds an execution is signed like any
+    /// other, for the reason `test_batch_propose_from_peer_with_frozen_deployment` gives. This node's own
+    /// next proposal leaves the execution out.
+    #[test_log::test(tokio::test)]
+    async fn test_batch_propose_from_peer_with_execution_while_proofs_are_disabled() {
+        let mut rng = TestRng::default();
+        let (accounts, committee) = sample_committee(&mut rng);
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V1).unwrap();
+        let ledger = MockLedgerService::new_at_height(committee.clone(), height);
+        ledger.set_proof_switch(Some(FreezeWindow { start: 20, end: u32::MAX }));
+        let primary = primary_with_ledger(0, &accounts, ledger);
+
+        // A proposal from a peer that holds an execution, serialized as it arrives over the network, and
+        // a signed execution.
+        let execution = sample_transaction(&mut rng);
+        let execution_id = execution.id();
+        let execution = Data::Buffer(execution.to_bytes_le().unwrap().into());
+        let execution_transmission_id =
+            TransmissionID::Transaction(execution_id, execution.to_checksum::<CurrentNetwork>().unwrap());
+        let signed_execution = sample_signed_execution_transaction(&mut rng);
+        let signed_execution_id = signed_execution.id();
+        let signed_execution = Data::Object(signed_execution);
+        let signed_execution_transmission_id =
+            TransmissionID::Transaction(signed_execution_id, signed_execution.to_checksum::<CurrentNetwork>().unwrap());
+        let transmissions = IndexMap::from([
+            (execution_transmission_id, Transmission::Transaction(execution)),
+            (signed_execution_transmission_id, Transmission::Transaction(signed_execution)),
+        ]);
+        let peer_account = &accounts[1];
+        let peer_ip = peer_account.0;
+        let timestamp = now() + MIN_BATCH_DELAY.as_secs() as i64;
+        let proposal = create_test_proposal_with(
+            &peer_account.1,
+            committee,
+            1,
+            Default::default(),
+            timestamp,
+            transmissions,
+            &mut rng,
+        );
+
+        // The primary holds the transmissions, as it would after fetching them from the author.
+        for (transmission_id, transmission) in proposal.transmissions() {
+            primary.workers()[0].process_transmission_from_peer(peer_ip, *transmission_id, transmission.clone())
+        }
+        // The author must be known to resolver to pass propose checks.
+        primary.gateway.resolver().write().insert_peer(peer_ip, peer_ip, Some(peer_account.1.address()));
+
+        // The primary signs the proposal, and keeps the execution.
+        primary.process_batch_propose_from_peer(peer_ip, (*proposal.batch_header()).clone().into()).await.unwrap();
+        assert!(primary.signed_proposals.read().get(&peer_account.1.address()).is_some());
+        assert!(primary.workers()[0].contains_transmission(execution_transmission_id));
+
+        // The primary's own proposal leaves the execution out, and drops it from the ready queue.
+        assert!(primary.propose_batch().await.unwrap());
+        {
+            let proposed_batch = primary.proposed_batch.read();
+            let transmissions = proposed_batch.as_proposal().unwrap().transmissions();
+            assert!(!transmissions.contains_key(&execution_transmission_id));
+            assert!(transmissions.contains_key(&signed_execution_transmission_id));
+        }
+        assert!(!primary.workers()[0].contains_transmission(execution_transmission_id));
+    }
+
     /// A transmission that storage only knows as aborted was already decided by a block, and storage
     /// has nothing to hand back for it at commit time, so it must be skipped when proposing -
     /// including when it is the first item drained from the worker, which used to bypass the storage
@@ -3327,6 +3437,77 @@ mod tests {
         *primary.proposed_batch.write() = Default::default();
         assert!(worker.reinsert(id, transmission));
         assert_eq!(propose_next().await, [third_id]);
+    }
+
+    /// Samples a built-in `protocol_vote` transaction with a vote to disable proofs at the given nonce, signed by
+    /// the given key, as a peer sends it. Nothing in these tests tallies it.
+    fn sample_vote_from(
+        key: &PrivateKey<CurrentNetwork>,
+        nonce: u64,
+        rng: &mut TestRng,
+    ) -> (TransmissionID<CurrentNetwork>, Transmission<CurrentNetwork>) {
+        let signer = Address::try_from(key).unwrap();
+        let message = ProofSwitchVote {
+            network_id: CurrentNetwork::ID,
+            system: ProofSystem::Varuna,
+            action: ProofSwitchVote::ACTION_DISABLE,
+            nonce,
+            expires: 1_000_000,
+        };
+        let signature = key.sign(&message.to_fields::<CurrentNetwork>().unwrap(), rng).unwrap();
+        let vote = ProtocolVote::new(message, vec![(signer, signature)]).unwrap();
+        let body = BuiltinBody::new(
+            Field::<CurrentNetwork>::rand(rng).into(),
+            Field::<CurrentNetwork>::rand(rng).into(),
+            u32::MAX,
+            0,
+            rng.random(),
+            signer,
+            BuiltinAction::ProtocolVote(Box::new(vote)),
+        )
+        .unwrap();
+        let transaction = Transaction::from_builtin(SignedBuiltin::sign_legacy(body, key, rng).unwrap()).unwrap();
+        let transaction_id = transaction.id();
+        let transaction = Data::Buffer(transaction.to_bytes_le().unwrap().into());
+        let checksum = transaction.to_checksum::<CurrentNetwork>().unwrap();
+        (TransmissionID::Transaction(transaction_id, checksum), Transmission::Transaction(transaction))
+    }
+
+    /// A vote counts for its signer as any transaction with a signature-authorized fee counts for its payer: a
+    /// batch has one vote per signer. A vote is proposed when no other transaction of its signer is, and a later
+    /// vote of the signer stays in the ready queue until a block settles the first.
+    #[test_log::test(tokio::test)]
+    async fn test_propose_batch_has_one_vote_per_signer() {
+        let mut rng = TestRng::default();
+        let (accounts, committee) = sample_committee(&mut rng);
+        let ledger = Arc::new(MockLedgerService::new(committee));
+        ledger.set_consensus_version(ConsensusVersion::V25);
+        let primary = primary_with_ledger(0, &accounts, ledger.clone());
+        let worker = &primary.workers()[0];
+        let (key, other_key) = (PrivateKey::new(&mut rng).unwrap(), PrivateKey::new(&mut rng).unwrap());
+
+        // The ready queue holds two votes of one signer, and one of another signer.
+        let (first_id, first) = sample_vote_from(&key, 1, &mut rng);
+        let (second_id, second) = sample_vote_from(&key, 2, &mut rng);
+        let (other_id, other) = sample_vote_from(&other_key, 3, &mut rng);
+        for (id, transmission) in [(first_id, first), (second_id, second), (other_id, other)] {
+            worker.process_transmission_from_peer(accounts[1].0, id, transmission);
+        }
+
+        let proposed = || -> Vec<_> {
+            primary.proposed_batch.read().as_proposal().unwrap().transmissions().keys().copied().collect()
+        };
+        assert!(primary.propose_batch().await.unwrap());
+        assert_eq!(proposed(), [first_id, other_id]);
+        assert_eq!(worker.transmissions().into_keys().collect::<Vec<_>>(), [second_id]);
+
+        // Once the first vote is in a block, the second is proposed.
+        ledger.add_transmission_id(first_id);
+        *primary.proposed_batch.write() = Default::default();
+        primary.own_proposal.write().await.latest_proposal = None;
+        assert!(primary.propose_batch().await.unwrap());
+        assert_eq!(proposed(), [second_id]);
+        assert_eq!(worker.num_transmissions(), 0);
     }
 
     /// Transactions of one payer whose fees a proof authorizes share a batch.
