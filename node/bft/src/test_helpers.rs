@@ -24,7 +24,15 @@ use snarkvm::{
         test_helpers::{self, sample_builtin_transaction_of},
     },
     prelude::{Address, Field, FromBytes, Network, PrivateKey, TestRng, ToBytes, Uniform},
-    synthesizer::process::aleo_protocol_controls::{ProofSwitchVote, ProofSystem, ProtocolVote},
+    synthesizer::process::aleo_protocol_controls::{
+        ACTION_FREEZE,
+        FREEZE_DELAY,
+        FreezeVote,
+        ProofSwitchVote,
+        ProofSystem,
+        ProtocolVote,
+        ProtocolVoteMessage,
+    },
 };
 
 use std::sync::OnceLock;
@@ -89,8 +97,6 @@ pub(crate) fn sample_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwor
 /// Samples a built-in `protocol_vote` transaction with a vote to disable proofs at the given nonce, signed
 /// by one random key. Nothing in these tests tallies it.
 pub(crate) fn sample_vote_transaction(rng: &mut TestRng, nonce: u64) -> Transaction<CurrentNetwork> {
-    let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
-    let signer = Address::try_from(&key).unwrap();
     let message = ProofSwitchVote {
         network_id: CurrentNetwork::ID,
         system: ProofSystem::Varuna,
@@ -98,6 +104,26 @@ pub(crate) fn sample_vote_transaction(rng: &mut TestRng, nonce: u64) -> Transact
         nonce,
         expires: 1_000_000,
     };
+    sample_vote_transaction_of(rng, message.into())
+}
+
+/// Samples a built-in `protocol_vote` transaction with a vote to freeze deployments at the given nonce, signed
+/// by one random key. Nothing in these tests tallies it.
+pub(crate) fn sample_freeze_vote_transaction(rng: &mut TestRng, nonce: u64) -> Transaction<CurrentNetwork> {
+    let message = FreezeVote {
+        network_id: CurrentNetwork::ID,
+        action: ACTION_FREEZE,
+        duration: FREEZE_DELAY + 1,
+        nonce,
+        expires: 1_000_000,
+    };
+    sample_vote_transaction_of(rng, message.into())
+}
+
+/// Samples a built-in `protocol_vote` transaction with the given vote message, signed by one random key.
+fn sample_vote_transaction_of(rng: &mut TestRng, message: ProtocolVoteMessage) -> Transaction<CurrentNetwork> {
+    let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+    let signer = Address::try_from(&key).unwrap();
     let signature = key.sign(&message.to_fields::<CurrentNetwork>().unwrap(), rng).unwrap();
     let vote = ProtocolVote::new(message, vec![(signer, signature)]).unwrap();
     let genesis = Field::<CurrentNetwork>::rand(rng).into();

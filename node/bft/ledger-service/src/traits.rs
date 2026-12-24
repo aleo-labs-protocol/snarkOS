@@ -206,7 +206,7 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
         AdmissionPolicy::default()
     }
 
-    /// Returns `true` if the proof switch vote would pass in the next block, given the committed state.
+    /// Returns `true` if the protocol vote would pass in the next block, given the committed state.
     /// This checks the vote only, not the built-in transaction that carries it.
     fn check_protocol_vote(&self, _vote: &ProtocolVote<N>) -> Result<bool> {
         Ok(false)

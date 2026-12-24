@@ -13,21 +13,42 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{DEFAULT_ENDPOINT, Developer, Execute, ExecuteOptions};
-use crate::commands::aleo_literal_to_fields;
+use super::{
+    Execute,
+    ExecuteOptions,
+    protocol_vote::{
+        DEFAULT_EXPIRES_IN,
+        EndpointArgs,
+        MIN_EXPIRES_IN,
+        SubmissionForm,
+        TRANSACTION_EXPIRES_IN_HELP,
+        Tally,
+        VoteArgs,
+        activation,
+        endpoint_uri,
+        fetch_committee,
+        fetch_height,
+        fetch_nonce,
+        get_mapping_value,
+        parse_signature_lines,
+        payload_instructions,
+        submit_protocol_vote,
+    },
+    transfer_public::{DEFAULT_TRANSACTION_EXPIRES_IN, SignedOptions, ensure_transaction_expires_in},
+};
 
 use snarkvm::{
     ledger::committee::Committee,
-    prelude::{Address, ConsensusVersion, Field, Literal, Network, Plaintext, Signature, Value},
+    prelude::{Address, Network, Signature},
     synthesizer::process::aleo_protocol_controls::{
         ACTION_FREEZE,
         ACTION_THAW,
         DEPLOYMENT_FREEZE_CONSENSUS_VERSION,
+        DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION,
         FREEZE_DELAY,
         FREEZE_MAPPING,
         FreezeVote,
         FreezeWindow,
-        NONCE_MAPPING,
         PROTOCOL_CONTROLS_PROGRAM_ID,
         SUBMIT_VOTES_FUNCTION,
         committee_list,
@@ -37,26 +58,21 @@ use snarkvm::{
     },
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use indexmap::IndexMap;
-use std::str::FromStr;
+use anyhow::{Context, Result, anyhow, ensure};
+use clap::{Parser, Subcommand, ValueEnum};
 use ureq::http::Uri;
 
 /// The default freeze duration, in blocks (about one day), counted from the block that passes the vote.
 pub const DEFAULT_FREEZE_DURATION: u32 = 28_800;
-/// The default number of blocks a signed vote stays valid for (about one day).
-pub const DEFAULT_EXPIRES_IN: u32 = 28_800;
-/// The smallest `--expires-in`, in blocks (a few minutes): the signatures have to be collected and
-/// submitted before the payload expires.
-pub const MIN_EXPIRES_IN: u32 = 100;
 
 /// Prepares, tallies and submits signed votes on the deployment freeze (`aleo_protocol_controls.aleo`),
 /// or shows it.
 ///
 /// Validators do not send transactions. Each signs the payload printed by `payload` with
 /// `snarkos account sign`; anyone collects the signatures, checks them with `tally`, and submits them
-/// in one transaction with `submit`, paying its fee.
+/// in one transaction with `submit`, paying its fee. The transaction is an execution of `submit_votes`
+/// while the next block is before consensus version V25. From V25 it is a `protocol_vote` built-in
+/// transaction, which carries no proof.
 #[derive(Debug, Parser)]
 pub struct DeploymentFreeze {
     #[clap(subcommand)]
@@ -70,25 +86,6 @@ enum Action {
     Freeze,
     /// End the current freeze.
     Thaw,
-}
-
-/// The node to query.
-#[derive(Debug, Args)]
-pub(super) struct EndpointArgs {
-    /// The base URL of the node to query.
-    #[clap(short, long, alias = "query", default_value = DEFAULT_ENDPOINT)]
-    pub(super) endpoint: String,
-}
-
-/// The collected votes.
-#[derive(Debug, Args)]
-pub(super) struct VoteArgs {
-    /// A file with one `<address> <signature>` per line, as validators returned them.
-    #[clap(long)]
-    pub(super) signatures: String,
-    /// The payload the validators signed, as `payload` printed it.
-    #[clap(long)]
-    pub(super) payload: String,
 }
 
 #[derive(Debug, Subcommand)]
@@ -121,10 +118,15 @@ enum DeploymentFreezeCommand {
         #[clap(flatten)]
         endpoint: EndpointArgs,
     },
-    /// Submit collected signatures that reach the quorum threshold, in one transaction you pay for.
+    /// Submit collected signatures that reach the quorum threshold, in one transaction you pay for: an
+    /// execution of `submit_votes` while the next block is before consensus version V25, and a built-in
+    /// transaction from V25.
+    #[command(mut_arg("record", |arg| arg.help("The record to spend the fee from. Refused from consensus version V25: a built-in transaction pays its fee from the public balance")))]
     Submit {
         #[clap(flatten)]
         votes: VoteArgs,
+        #[clap(long, default_value_t = DEFAULT_TRANSACTION_EXPIRES_IN, help = format!("{TRANSACTION_EXPIRES_IN_HELP}. It has no effect while the next block is before consensus version V25"))]
+        transaction_expires_in: u32,
         #[clap(flatten)]
         options: Box<ExecuteOptions>,
     },
@@ -139,28 +141,37 @@ impl DeploymentFreeze {
                 payload::<N>(&endpoint.endpoint, action, duration, expires_in)
             }
             DeploymentFreezeCommand::Tally { votes, endpoint } => {
-                Ok(tally_from_node::<N>(&endpoint.endpoint, &votes)?.report())
+                let (vote, entries) = read_votes::<N>(&votes)?;
+                let endpoint = endpoint_uri::<N>(&endpoint.endpoint)?;
+                let next_height = fetch_height::<N>(&endpoint)?.saturating_add(1);
+                let form = SubmissionForm::of_freeze_votes::<N>(next_height);
+                Ok(tally_from_node::<N>(&endpoint, vote, entries, next_height, form)?.report())
             }
-            DeploymentFreezeCommand::Submit { votes, options } => {
-                ensure_submissions_accepted::<N>(&options.endpoint)?;
-                let tally = tally_from_node::<N>(&options.endpoint, &votes)?;
-                let report = tally.report();
-                ensure!(
-                    tally.reaches_quorum(),
-                    "{report}\nThe signatures do not reach the quorum threshold; nothing was submitted"
-                );
-                let inputs = submission_inputs(&tally)?;
-                // With `--wait`, this fails if the vote was rejected and only its fee was paid (for
-                // example, when another vote changed the nonce first).
-                let execution = Execute::new(
-                    PROTOCOL_CONTROLS_PROGRAM_ID.to_string(),
-                    SUBMIT_VOTES_FUNCTION.to_string(),
-                    inputs,
-                    *options,
-                )
-                .parse::<N>()?;
-                Ok(format!("{report}\n{execution}"))
+            DeploymentFreezeCommand::Submit { votes, transaction_expires_in, options } => {
+                submit::<N>(&votes, *options, transaction_expires_in)
             }
+        }
+    }
+}
+
+impl SubmissionForm {
+    /// Returns the form of a submission of deployment freeze votes for the block at `next_height`: the
+    /// built-in transaction from `DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION`, and the execution before it.
+    /// The first block of that version accepts both forms, and no later block accepts the execution.
+    fn of_freeze_votes<N: Network>(next_height: u32) -> Self {
+        let carries_votes_in_builtin =
+            N::CONSENSUS_VERSION(next_height).is_ok_and(|version| version >= DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION);
+        match carries_votes_in_builtin {
+            true => Self::Builtin,
+            false => Self::Execution,
+        }
+    }
+
+    /// Names the transaction, for a report.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Execution => "an execution of `aleo_protocol_controls.aleo/submit_votes`",
+            Self::Builtin => "a `protocol_vote` built-in transaction",
         }
     }
 }
@@ -186,131 +197,120 @@ fn describe(vote: &FreezeVote) -> String {
     }
 }
 
-/// The result of checking collected signatures against a committee.
-#[derive(Debug)]
-struct Tally<N: Network> {
-    vote: FreezeVote,
-    committee: Committee<N>,
-    /// The valid signatures from committee members, with each member's stake.
-    signed: SignedStake<N>,
-    /// One line per signature that does not count, saying why.
-    problems: Vec<String>,
-}
-
-impl<N: Network> Tally<N> {
-    fn signed_stake(&self) -> u64 {
-        self.signed.values().map(|(_, stake)| *stake).sum()
-    }
-
-    fn reaches_quorum(&self) -> bool {
-        self.signed_stake() >= self.committee.quorum_threshold()
-    }
-
-    fn report(&self) -> String {
-        let mut lines = vec![format!(
-            "Vote: {} (nonce {}, valid before block {})",
-            describe(&self.vote),
-            self.vote.nonce,
-            self.vote.expires
-        )];
-        for (address, (_, stake)) in &self.signed {
-            lines.push(format!("  signed: {address} ({stake} microcredits)"));
-        }
-        for problem in &self.problems {
-            lines.push(format!("  ignored: {problem}"));
-        }
-        lines.push(format!(
-            "Signed stake: {} of {} (threshold {}): {}",
-            self.signed_stake(),
-            self.committee.total_stake(),
-            self.committee.quorum_threshold(),
-            if self.reaches_quorum() { "reaches the quorum threshold" } else { "below the quorum threshold" }
-        ));
-        lines.join("\n")
-    }
-}
-
-/// Parses `<address> <signature>` lines. Blank lines and lines starting with `#` are skipped.
-pub(super) fn parse_signature_lines<N: Network>(text: &str) -> Result<Vec<(Address<N>, Signature<N>)>> {
-    text.lines()
-        .map(str::trim)
-        .enumerate()
-        .filter(|(_, line)| !line.is_empty() && !line.starts_with('#'))
-        .map(|(index, line)| {
-            let mut words = line.split_whitespace();
-            let (Some(address), Some(signature), None) = (words.next(), words.next(), words.next()) else {
-                bail!("Line {}: expected `<address> <signature>`", index + 1);
-            };
-            let address = Address::from_str(address).map_err(|_| anyhow!("Line {}: invalid address", index + 1))?;
-            let signature =
-                Signature::from_str(signature).map_err(|_| anyhow!("Line {}: invalid signature", index + 1))?;
-            Ok((address, signature))
-        })
-        .collect()
-}
-
-/// Checks each signature over the vote against `committee`, as the program will: it must come from a
-/// committee member and verify; a member counts once.
+/// Checks each signature over the vote against `committee` (see [`Tally::new`]), for a submission in the
+/// given form.
 fn tally<N: Network>(
     committee: Committee<N>,
     vote: FreezeVote,
+    form: SubmissionForm,
     entries: Vec<(Address<N>, Signature<N>)>,
 ) -> Result<Tally<N>> {
-    // The fields `snarkos account sign --message` signs for the payload.
-    let fields = aleo_literal_to_fields::<N>(&vote.literal())?;
-    let (signed, problems) = check_signatures(&committee, &fields, entries);
-    Ok(Tally { vote, committee, signed, problems })
+    Tally::new(committee, vote, describe(&vote), form, entries)
 }
 
-/// The valid signatures from committee members, with each member's stake.
-pub(super) type SignedStake<N> = IndexMap<Address<N>, (Signature<N>, u64)>;
-
-/// Checks each signature over `fields` against `committee`: it must come from a committee member and
-/// verify; a member counts once. Returns the valid signatures, and one line per signature that does not
-/// count, saying why.
-pub(super) fn check_signatures<N: Network>(
-    committee: &Committee<N>,
-    fields: &[Field<N>],
-    entries: Vec<(Address<N>, Signature<N>)>,
-) -> (SignedStake<N>, Vec<String>) {
-    let mut signed = IndexMap::new();
-    let mut problems = vec![];
-    for (address, signature) in entries {
-        if signed.contains_key(&address) {
-            problems.push(format!("{address}: duplicate"));
-            continue;
-        }
-        let Some((stake, _, _)) = committee.members().get(&address) else {
-            problems.push(format!("{address}: not in the committee"));
-            continue;
-        };
-        if signature.verify(&address, fields) {
-            signed.insert(address, (signature, *stake));
-        } else {
-            problems.push(format!("{address}: the signature does not match the payload"));
-        }
-    }
-    (signed, problems)
-}
-
-/// Parses the payload, checks it against the node's nonce and height, reads the signatures file, and
-/// tallies it against the latest committee. Fails if the payload is not for the current nonce, or has
-/// expired by the next block.
-fn tally_from_node<N: Network>(endpoint: &str, votes: &VoteArgs) -> Result<Tally<N>> {
+/// Parses the payload of the collected votes, then reads their signatures file.
+#[allow(clippy::type_complexity)]
+fn read_votes<N: Network>(votes: &VoteArgs) -> Result<(FreezeVote, Vec<(Address<N>, Signature<N>)>)> {
     let vote = parse_vote::<N>(&votes.payload)?;
     let text =
         std::fs::read_to_string(&votes.signatures).with_context(|| format!("Failed to read {}", votes.signatures))?;
-    let entries = parse_signature_lines::<N>(&text)?;
-    let endpoint = endpoint_uri::<N>(endpoint)?;
-    let nonce = fetch_nonce::<N>(&endpoint, "0u8")?;
+    Ok((vote, parse_signature_lines::<N>(&text)?))
+}
+
+/// Checks the vote against the node's nonce and the height of the next block, and tallies the signatures
+/// against the latest committee, for a submission in the given form. Fails if the payload is not for the
+/// current nonce, or has expired by the next block.
+fn tally_from_node<N: Network>(
+    endpoint: &Uri,
+    vote: FreezeVote,
+    entries: Vec<(Address<N>, Signature<N>)>,
+    next_height: u32,
+    form: SubmissionForm,
+) -> Result<Tally<N>> {
+    let nonce = fetch_nonce::<N>(endpoint, "0u8")?;
     ensure!(vote.nonce == nonce, "The payload is for nonce {}, but the current nonce is {nonce}", vote.nonce);
-    let next_height = fetch_height::<N>(&endpoint)?.saturating_add(1);
     ensure!(
         next_height < vote.expires,
         "The payload expired: it is valid before block {}, and the next block is {next_height}",
         vote.expires
     );
-    tally(fetch_committee::<N>(&endpoint)?, vote, entries)
+    tally(fetch_committee::<N>(endpoint)?, vote, form, entries)
+}
+
+/// Tallies the signatures, and sends them in the transaction that the next block accepts for them (see
+/// [`SubmissionForm::of_freeze_votes`]). Refuses to send signatures short of the quorum threshold.
+fn submit<N: Network>(votes: &VoteArgs, options: ExecuteOptions, transaction_expires_in: u32) -> Result<String> {
+    let endpoint = endpoint_uri::<N>(&options.endpoint)?;
+    let height = fetch_height::<N>(&endpoint)?;
+    let next_height = height.saturating_add(1);
+    let form = SubmissionForm::of_freeze_votes::<N>(next_height);
+    match form {
+        SubmissionForm::Execution => {
+            ensure_submissions_accepted::<N>(height)?;
+            let (vote, entries) = read_votes::<N>(votes)?;
+            let tally = tally_from_node::<N>(&endpoint, vote, entries, next_height, form)?;
+            tally.ensure_quorum()?;
+            let report = tally.report();
+            let inputs = submission_inputs(&tally)?;
+            // With `--wait`, this fails if the vote was rejected and only its fee was paid (for
+            // example, when another vote changed the nonce first).
+            let execution = Execute::new(
+                PROTOCOL_CONTROLS_PROGRAM_ID.to_string(),
+                SUBMIT_VOTES_FUNCTION.to_string(),
+                inputs,
+                options,
+            )
+            .parse::<N>()?;
+            Ok(format!("{report}\n{execution}"))
+        }
+        SubmissionForm::Builtin => {
+            let options = builtin_options::<N>(&options, transaction_expires_in)?;
+            let (vote, entries) = read_votes::<N>(votes)?;
+            let tally = tally_from_node::<N>(&endpoint, vote, entries, next_height, form)?;
+            submit_protocol_vote(&tally, &options, &endpoint, height)
+        }
+    }
+}
+
+/// Returns the options of the `protocol_vote` built-in transaction that carries a submission: the key, fee
+/// and broadcast options of `options`, and the given expiry, in blocks from the latest block. Fails if
+/// `--record` is set, since a built-in transaction pays its fee from the public balance of its signer.
+fn builtin_options<N: Network>(options: &ExecuteOptions, expires_in: u32) -> Result<SignedOptions> {
+    // Every option is named, so that a new one is either carried over or refused here.
+    let ExecuteOptions {
+        private_key,
+        private_key_file,
+        dev_key,
+        endpoint,
+        priority_fee,
+        record,
+        broadcast,
+        dry_run,
+        store,
+        store_format,
+        wait,
+        timeout,
+    } = options;
+    ensure!(
+        record.is_none(),
+        "--record cannot pay for this submission: from consensus version {}, the votes go in a `protocol_vote` built-in transaction, which pays its fee from the public balance of the signer. Remove --record; nothing was submitted",
+        activation::<N>(DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION)
+    );
+    ensure_transaction_expires_in(expires_in, "--transaction-expires-in")?;
+    Ok(SignedOptions {
+        expires_in,
+        private_key: private_key.clone(),
+        private_key_file: private_key_file.clone(),
+        dev_key: *dev_key,
+        endpoint: endpoint.clone(),
+        priority_fee: *priority_fee,
+        broadcast: broadcast.clone(),
+        dry_run: *dry_run,
+        store: store.clone(),
+        store_format: *store_format,
+        wait: *wait,
+        timeout: *timeout,
+    })
 }
 
 /// Returns the inputs of `submit_votes` for the tallied signatures.
@@ -338,67 +338,18 @@ fn payload<N: Network>(endpoint: &str, action: Action, duration: u32, expires_in
     let height = fetch_height::<N>(&endpoint)?;
     let expires = height.checked_add(expires_in).ok_or_else(|| anyhow!("--expires-in is too large"))?;
     let vote = FreezeVote { network_id: N::ID, action, duration, nonce, expires };
-    Ok(payload_instructions(&vote.literal(), N::ID))
+    let form = SubmissionForm::of_freeze_votes::<N>(height.saturating_add(1));
+    Ok(format!(
+        "{}\nAt the next block, `submit` sends the signatures in {}.",
+        payload_instructions(&vote.literal(), N::ID),
+        form.name()
+    ))
 }
 
-/// The payload, and how a validator signs it. The sign command quotes the payload for a shell: a
-/// payload that holds a single quote goes inside double quotes.
-pub(super) fn payload_instructions(literal: &str, network: u16) -> String {
-    let quote = if literal.contains('\'') { '"' } else { '\'' };
-    [
-        "Payload:".to_string(),
-        format!("  {literal}"),
-        String::new(),
-        "Each validator signs it with its validator key:".to_string(),
-        format!(
-            "  snarkos account sign --network {network} --private-key-file <validator key file> --message {quote}{literal}{quote}"
-        ),
-        "and returns one line: `<validator address> <signature>`.".to_string(),
-    ]
-    .join("\n")
-}
-
-pub(super) fn endpoint_uri<N: Network>(endpoint: &str) -> Result<Uri> {
-    Developer::parse_query::<N>(endpoint)?.endpoint.context("The endpoint must be a node URL, not a static query")
-}
-
-pub(super) fn fetch_committee<N: Network>(endpoint: &Uri) -> Result<Committee<N>> {
-    Developer::http_get_json::<N, Committee<N>>(endpoint, "committee/latest")?
-        .ok_or_else(|| anyhow!("The node returned 404 for the latest committee"))
-}
-
-/// Reads `aleo_protocol_controls.aleo/{mapping}[{key}]`.
-pub(super) fn get_mapping_value<N: Network>(endpoint: &Uri, mapping: &str, key: &str) -> Result<Option<Value<N>>> {
-    Developer::get_mapping_value(endpoint, PROTOCOL_CONTROLS_PROGRAM_ID, mapping, key)
-}
-
-pub(super) fn fetch_height<N: Network>(endpoint: &Uri) -> Result<u32> {
-    Developer::http_get_json::<N, u32>(endpoint, "block/height/latest")?
-        .ok_or_else(|| anyhow!("The node returned 404 for the latest height"))
-}
-
-/// Reads `aleo_protocol_controls.aleo/nonce[key]`, the vote nonce of a control, which is 0 until a vote on
-/// that control passes.
-pub(super) fn fetch_nonce<N: Network>(endpoint: &Uri, key: &str) -> Result<u64> {
-    match get_mapping_value::<N>(endpoint, NONCE_MAPPING, key)? {
-        Some(Value::Plaintext(Plaintext::Literal(Literal::U64(nonce), _))) => Ok(*nonce),
-        Some(value) => bail!("Unexpected nonce value: {value}"),
-        None => Ok(0),
-    }
-}
-
-/// Describes when the given consensus version activates on this network.
-pub(super) fn activation<N: Network>(version: ConsensusVersion) -> String {
-    match N::CONSENSUS_HEIGHT(version) {
-        Ok(activation) if activation != u32::MAX => format!("{version:?}, block {activation}"),
-        _ => format!("{version:?}, once it is scheduled"),
-    }
-}
-
-/// Fails unless the network accepts a submission now. The program is built in, but nodes accept
-/// transactions that execute it only once the latest block is at the freeze version.
-fn ensure_submissions_accepted<N: Network>(endpoint: &str) -> Result<()> {
-    let height = fetch_height::<N>(&endpoint_uri::<N>(endpoint)?)?;
+/// Fails unless the network accepts a submission in an execution of `submit_votes` now, with the latest
+/// block at `height`. The program is built in, but nodes accept transactions that execute it only once the
+/// latest block is at the freeze version.
+fn ensure_submissions_accepted<N: Network>(height: u32) -> Result<()> {
     ensure!(
         is_deployment_freeze_enforced::<N>(height),
         "{PROTOCOL_CONTROLS_PROGRAM_ID} accepts submissions from the block after the freeze version activates ({}); the latest block is {height}",
@@ -442,18 +393,69 @@ fn status<N: Network>(endpoint: &str) -> Result<String> {
         committee.quorum_threshold()
     ));
     lines.push("Votes are signed off chain; check collected signatures with `tally`.".to_string());
+    lines.push(format!(
+        "At the next block, `submit` sends them in {}.",
+        SubmissionForm::of_freeze_votes::<N>(next_height).name()
+    ));
     Ok(lines.join("\n"))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        super::protocol_vote::tests::{UNIT, sample_committee, sample_submission, stub_node},
+        *,
+    };
+    use crate::commands::aleo_literal_to_fields;
+    use indexmap::IndexMap;
     use snarkvm::{
-        prelude::{MainnetV0, PrivateKey, TestRng},
-        synthesizer::process::aleo_protocol_controls::COMMITTEE_LIST_LENGTH,
+        ledger::block::{BuiltinAction, Transaction},
+        prelude::{ConsensusVersion, FromBytes, MainnetV0, Plaintext, PrivateKey, TestRng, ToBytes, Value},
+        synthesizer::process::aleo_protocol_controls::{COMMITTEE_LIST_LENGTH, NONCE_MAPPING, ProtocolVoteMessage},
     };
 
+    use std::{io::Write, str::FromStr};
+
     type CurrentNetwork = MainnetV0;
+
+    /// Returns the first height at which a `protocol_vote` built-in transaction carries the vote.
+    fn first_builtin_height() -> u32 {
+        CurrentNetwork::CONSENSUS_HEIGHT(DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION).unwrap()
+    }
+
+    /// Returns the routes of a node at the given height, with the given vote nonce of the freeze and the given
+    /// committee, and with no freeze window.
+    fn node_routes(height: u32, nonce: u64, committee: &Committee<CurrentNetwork>) -> Vec<(String, String)> {
+        let nonce = Value::<CurrentNetwork>::from_str(&format!("{nonce}u64")).unwrap();
+        vec![
+            ("block/height/latest".to_string(), height.to_string()),
+            (format!("mapping/{FREEZE_MAPPING}/0u8"), "null".to_string()),
+            (format!("mapping/{NONCE_MAPPING}/0u8"), serde_json::to_string(&nonce).unwrap()),
+            ("committee/latest".to_string(), serde_json::to_string(committee).unwrap()),
+        ]
+    }
+
+    /// Runs `snarkos developer deployment-freeze` with the given arguments, as the command line does.
+    fn run(args: &[&str]) -> Result<String> {
+        use crate::commands::CLI;
+        CLI::try_parse_from([&["snarkos", "developer", "deployment-freeze"], args].concat())?.command.parse()
+    }
+
+    /// Returns the options of `submit` that the command line gives for the given arguments, with a
+    /// developer key and `--dry-run`.
+    fn submit_options(args: &[&str]) -> (Box<ExecuteOptions>, u32) {
+        use crate::commands::{CLI, Command, DeveloperCommand};
+        let base = ["snarkos", "developer", "deployment-freeze", "submit", "--signatures", "v", "--payload", "{}"];
+        let cli = CLI::try_parse_from([&base[..], &["--dev-key", "0", "--dry-run"], args].concat()).unwrap();
+        let Command::Developer(developer) = cli.command else { panic!("expected a developer command") };
+        let DeveloperCommand::DeploymentFreeze(freeze) = developer.command else {
+            panic!("expected deployment-freeze")
+        };
+        let DeploymentFreezeCommand::Submit { options, transaction_expires_in, .. } = freeze.command else {
+            panic!("expected submit")
+        };
+        (options, transaction_expires_in)
+    }
 
     fn sample_vote() -> FreezeVote {
         FreezeVote {
@@ -542,7 +544,7 @@ mod tests {
             (addresses[4], keys[0].sign(&fields, rng).unwrap()),
             (outsider_address, outsider.sign(&fields, rng).unwrap()),
         ];
-        let result = tally(committee.clone(), vote, entries).unwrap();
+        let result = tally(committee.clone(), vote, SubmissionForm::Execution, entries).unwrap();
         assert_eq!(result.signed_stake(), 90 * unit);
         assert_eq!(result.problems.len(), 3, "{:?}", result.problems);
         assert!(!result.reaches_quorum());
@@ -550,7 +552,7 @@ mod tests {
 
         // Members 1, 2, 3 and 4 hold 140: the threshold is reached, and the inputs set their slots.
         let entries = (1..5).map(|index| sign(index, rng)).collect();
-        let result = tally(committee, vote, entries).unwrap();
+        let result = tally(committee, vote, SubmissionForm::Execution, entries).unwrap();
         assert_eq!(result.signed_stake(), 140 * unit);
         assert!(result.reaches_quorum());
         let inputs = submission_inputs(&result).unwrap();
@@ -620,5 +622,187 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("--expires-in"), "{error}");
+    }
+
+    /// A submission is a built-in transaction from the first block of the version of the vote, and an
+    /// execution of `submit_votes` in every block before it.
+    #[test]
+    fn test_submission_form_changes_at_the_vote_version() {
+        assert_eq!(DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION, ConsensusVersion::V25);
+        let form = SubmissionForm::of_freeze_votes::<CurrentNetwork>;
+        let first = first_builtin_height();
+        assert_eq!(form(0), SubmissionForm::Execution);
+        assert_eq!(form(first - 1), SubmissionForm::Execution);
+        assert_eq!(form(first), SubmissionForm::Builtin);
+        assert_eq!(form(first.saturating_add(1)), SubmissionForm::Builtin);
+        assert_eq!(form(u32::MAX), SubmissionForm::Builtin);
+    }
+
+    /// Before the version of the vote, `tally`, `status` and `payload` report a submission in an execution, and
+    /// `submit` takes `--record` and ignores `--transaction-expires-in`. `tally` reports as [`tally`] does.
+    #[test]
+    fn test_commands_before_the_vote_version() {
+        let rng = &mut TestRng::default();
+        let (keys, addresses, committee) = sample_committee(3, rng);
+        // The payload is valid in every block before the version of the vote.
+        let vote = FreezeVote { expires: first_builtin_height(), ..sample_vote() };
+        let literal = vote.literal();
+        let fields = vote.to_fields::<CurrentNetwork>().unwrap();
+        let entries: Vec<_> = (0..3).map(|index| (addresses[index], keys[index].sign(&fields, rng).unwrap())).collect();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for (address, signature) in &entries {
+            writeln!(file, "{address} {signature}").unwrap();
+        }
+        let signatures = file.path().to_str().unwrap();
+        // The next block is the last one before the version of the vote.
+        let height = first_builtin_height() - 2;
+        let stub = || stub_node(node_routes(height, vote.nonce, &committee)).0;
+        let execution = "an execution of `aleo_protocol_controls.aleo/submit_votes`";
+
+        let output = run(&["tally", "--signatures", signatures, "--payload", &literal, "--endpoint", &stub()]).unwrap();
+        let expected = tally(committee.clone(), vote, SubmissionForm::Execution, entries.clone()).unwrap();
+        assert_eq!(output, expected.report());
+        assert!(output.ends_with("reaches the quorum threshold"), "{output}");
+
+        let output = run(&["status", "--endpoint", &stub()]).unwrap();
+        assert_eq!(
+            output.lines().last(),
+            Some(format!("At the next block, `submit` sends them in {execution}.").as_str())
+        );
+        let (url, _) = stub_node(node_routes(height - 100, vote.nonce, &committee));
+        let output = run(&["payload", "--action", "thaw", "--expires-in", "100", "--endpoint", &url]).unwrap();
+        let last = format!("At the next block, `submit` sends the signatures in {execution}.");
+        assert_eq!(output.lines().last(), Some(last.as_str()), "{output}");
+        let thaw = FreezeVote { action: ACTION_THAW, duration: 0, expires: height, ..vote };
+        assert_eq!(output.lines().nth(1), Some(format!("  {}", thaw.literal()).as_str()), "{output}");
+
+        // `submit` refuses neither option, and reads the signatures file next.
+        let args = ["submit", "--signatures", "no-such-file", "--payload", &literal, "--dev-key", "0", "--dry-run"];
+        let options = ["--record", "{}", "--transaction-expires-in", "1", "--endpoint", &stub()];
+        let error = run(&[&args[..], &options[..]].concat()).unwrap_err();
+        assert!(error.to_string().contains("Failed to read no-such-file"), "{error:#}");
+    }
+
+    /// From the version of the vote, `status` reports a submission in a built-in transaction, and `submit`
+    /// refuses `--record` and a `--transaction-expires-in` below the minimum, before it reads the votes. The
+    /// first block of the version takes the built-in transaction.
+    #[test]
+    fn test_commands_from_the_vote_version() {
+        let (_, _, committee) = sample_committee(3, &mut TestRng::default());
+        let literal = sample_vote().literal();
+        // The next block is the first one of the version of the vote.
+        let height = first_builtin_height() - 1;
+        let stub = || stub_node(node_routes(height, 3, &committee));
+
+        let output = run(&["status", "--endpoint", &stub().0]).unwrap();
+        let last = "At the next block, `submit` sends them in a `protocol_vote` built-in transaction.";
+        assert_eq!(output.lines().last(), Some(last), "{output}");
+
+        let args = ["submit", "--signatures", "no-such-file", "--payload", &literal, "--dev-key", "0", "--dry-run"];
+        let (url, requested) = stub();
+        let error = run(&[&args[..], &["--record", "{}", "--endpoint", &url]].concat()).unwrap_err().to_string();
+        assert!(error.contains("--record cannot pay for this submission"), "{error}");
+        assert!(error.contains("`protocol_vote` built-in transaction"), "{error}");
+        // The node is asked for its height only.
+        let requested: Vec<_> = requested.try_iter().collect();
+        assert!(requested.len() == 1 && requested[0].ends_with("block/height/latest"), "{requested:?}");
+        let error =
+            run(&[&args[..], &["--transaction-expires-in", "1", "--endpoint", &stub().0]].concat()).unwrap_err();
+        assert!(error.to_string().contains("--transaction-expires-in must be at least 2 blocks"), "{error}");
+        // Without them, `submit` reads the signatures file next.
+        let error = run(&[&args[..], &["--endpoint", &stub().0]].concat()).unwrap_err();
+        assert!(error.to_string().contains("Failed to read no-such-file"), "{error:#}");
+    }
+
+    /// The options of the built-in transaction are the key, fee and broadcast options of `submit`, with the
+    /// expiry of the transaction.
+    #[test]
+    fn test_builtin_options() {
+        let (options, expires_in) = submit_options(&["--priority-fee", "7", "--endpoint", "http://localhost:3030"]);
+        assert_eq!(expires_in, DEFAULT_TRANSACTION_EXPIRES_IN);
+        let builtin = builtin_options::<CurrentNetwork>(&options, expires_in).unwrap();
+        assert_eq!(builtin.expires_in, DEFAULT_TRANSACTION_EXPIRES_IN);
+        assert_eq!((builtin.dev_key, builtin.priority_fee, builtin.dry_run), (Some(0), 7, true));
+        assert_eq!(builtin.endpoint, "http://localhost:3030");
+        assert!(builtin.broadcast.is_none() && builtin.store.is_none() && !builtin.wait);
+        assert_eq!(
+            builtin.private_key::<CurrentNetwork>().unwrap(),
+            crate::helpers::dev::get_development_key::<CurrentNetwork>(0).unwrap()
+        );
+
+        let (options, expires_in) = submit_options(&["--transaction-expires-in", "2"]);
+        assert_eq!(builtin_options::<CurrentNetwork>(&options, expires_in).unwrap().expires_in, 2);
+    }
+
+    /// The help of `submit` says which transaction carries the submission, and what `--record` and
+    /// `--transaction-expires-in` do in each.
+    #[test]
+    fn test_submit_help_names_both_forms() {
+        use crate::commands::CLI;
+        use clap::CommandFactory;
+        let mut cli = CLI::command();
+        let freeze = cli.find_subcommand_mut("developer").unwrap().find_subcommand_mut("deployment-freeze").unwrap();
+        let help = freeze.find_subcommand_mut("submit").unwrap().render_long_help().to_string();
+        // The help is wrapped, so compare without whitespace.
+        let squeezed: String = help.split_whitespace().collect();
+        for text in [
+            "an execution of `submit_votes` while the next block is before consensus version V25, and a built-in transaction from V25",
+            "Refused from consensus version V25",
+            "The submission never outlives the payload. It has no effect while the next block is before consensus version V25",
+            "[default: 300]",
+        ] {
+            assert!(squeezed.contains(&text.split_whitespace().collect::<String>()), "{text}: {help}");
+        }
+    }
+
+    /// The built-in transaction carries the vote message and the signatures that count: valid, of committee
+    /// members, each once, largest stake first. The node verifies them over the fields of the vote message.
+    #[test]
+    fn test_builtin_submission_carries_the_counted_signatures() {
+        let rng = &mut TestRng::default();
+        // Five members with stakes 10, 20, 30, 40, 50: total 150, threshold 101.
+        let (keys, addresses, committee) = sample_committee(5, rng);
+        let vote = sample_vote();
+        let fields = vote.to_fields::<CurrentNetwork>().unwrap();
+        assert_eq!(fields, aleo_literal_to_fields::<CurrentNetwork>(&vote.literal()).unwrap());
+        let sign = |index: usize, rng: &mut TestRng| (addresses[index], keys[index].sign(&fields, rng).unwrap());
+        let outsider = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+        // Every member signs. A duplicate, a signature by the wrong key, and a non-member do not count.
+        let entries = vec![
+            sign(1, rng),
+            sign(3, rng),
+            sign(1, rng),
+            (addresses[4], keys[0].sign(&fields, rng).unwrap()),
+            sign(2, rng),
+            (Address::try_from(&outsider).unwrap(), outsider.sign(&fields, rng).unwrap()),
+            sign(0, rng),
+            sign(4, rng),
+        ];
+        let result = tally(committee, vote, SubmissionForm::Builtin, entries).unwrap();
+        assert_eq!(result.signed_stake(), 150 * UNIT);
+        let payer = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+        let transaction = sample_submission(&result, &payer, rng);
+        // The submission survives its byte and JSON forms.
+        let wire = transaction.to_bytes_le().unwrap();
+        assert_eq!(Transaction::<CurrentNetwork>::from_bytes_le(&wire).unwrap(), transaction);
+        assert_eq!(serde_json::from_str::<Transaction<CurrentNetwork>>(&transaction.to_string()).unwrap(), transaction);
+        let signed = transaction.builtin().unwrap();
+        signed.verify().unwrap();
+        assert_eq!(signed.body.header.signer, Address::try_from(&payer).unwrap());
+        assert_eq!(signed.body.header.base_fee, signed.body.minimum_base_fee().unwrap());
+        assert_eq!(signed.body.action.function_name(), "protocol_vote");
+        let BuiltinAction::ProtocolVote(protocol_vote) = &signed.body.action;
+        assert_eq!(protocol_vote.vote, ProtocolVoteMessage::DeploymentFreeze(vote));
+        assert_eq!(protocol_vote.vote.control_key(), 0);
+        // It lists the signers only, each once, by stake.
+        let listed: Vec<_> = protocol_vote.entries.iter().map(|(address, _)| *address).collect();
+        assert_eq!(listed, vec![addresses[4], addresses[3], addresses[2], addresses[1], addresses[0]]);
+        let carried_fields = protocol_vote.vote.to_fields::<CurrentNetwork>().unwrap();
+        assert_eq!(carried_fields, fields);
+        assert!(protocol_vote.entries.iter().all(|(address, signature)| signature.verify(address, &carried_fields)));
+        // A signature does not verify over another vote.
+        let thaw = FreezeVote { action: ACTION_THAW, duration: 0, ..vote };
+        let (address, signature) = protocol_vote.entries[0];
+        assert!(!signature.verify(&address, &thaw.to_fields::<CurrentNetwork>().unwrap()));
     }
 }

@@ -14,14 +14,15 @@
 // limitations under the License.
 
 use super::{
-    deployment_freeze::{
+    protocol_vote::{
         DEFAULT_EXPIRES_IN,
         EndpointArgs,
         MIN_EXPIRES_IN,
-        SignedStake,
+        SubmissionForm,
+        TRANSACTION_EXPIRES_IN_HELP,
+        Tally,
         VoteArgs,
         activation,
-        check_signatures,
         endpoint_uri,
         fetch_committee,
         fetch_height,
@@ -29,25 +30,21 @@ use super::{
         get_mapping_value,
         parse_signature_lines,
         payload_instructions,
+        submit_protocol_vote,
     },
-    transfer_public::{MIN_TRANSACTION_EXPIRES_IN, SignedOptions},
+    transfer_public::{SignedOptions, ensure_transaction_expires_in},
 };
 
 use snarkvm::{
-    ledger::{
-        block::{BuiltinAction, PROOF_SWITCH_CONSENSUS_VERSION},
-        committee::Committee,
-    },
+    ledger::{block::PROOF_SWITCH_CONSENSUS_VERSION, committee::Committee},
     prelude::{Address, Network, Signature},
     synthesizer::process::aleo_protocol_controls::{
         FREEZE_MAPPING,
         FreezeWindow,
-        MAX_PROTOCOL_VOTE_ENTRIES,
         NONCE_MAPPING,
         PROTOCOL_CONTROLS_PROGRAM_ID,
         ProofSwitchVote,
         ProofSystem,
-        ProtocolVote,
         control_key,
         is_proof_switch_enforced,
     },
@@ -57,13 +54,9 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use ureq::http::Uri;
 
-/// The name the submission is reported under.
-const OPERATION: &str = "aleo_protocol_controls.aleo/protocol_vote";
 /// The help of `--payload`. A payload holds the name of its proof system in single quotes, so a shell
 /// takes it whole only inside double quotes.
 const PAYLOAD_HELP: &str = "The payload the validators signed, as `payload` printed it. Put it inside double quotes, because it holds the name of the proof system in single quotes: \"{ aleo_proof_switch: true, network_id: 0u16, system: 'varuna', action: 1u8, nonce: 0u64, expires: 25000000u32 }\"";
-/// The help of `--transaction-expires-in`, which `submit` gives the `--expires-in` of the options it shares.
-const TRANSACTION_EXPIRES_IN_HELP: &str = "The number of blocks, from the latest block, after which the submission can no longer be included. The submission never outlives the payload";
 
 /// Prepares, tallies and submits signed votes on the switch of one proof system, or shows the switch of
 /// every proof system. A disable that passes stops the acceptance of every proof of that system from
@@ -202,96 +195,14 @@ fn describe(vote: &ProofSwitchVote) -> String {
     }
 }
 
-/// The result of checking collected signatures against a committee.
-#[derive(Debug)]
-struct Tally<N: Network> {
-    vote: ProofSwitchVote,
-    committee: Committee<N>,
-    /// The valid signatures from committee members, with each member's stake.
-    signed: SignedStake<N>,
-    /// One line per signature that does not count, saying why.
-    problems: Vec<String>,
-}
-
-impl<N: Network> Tally<N> {
-    /// Returns the entries a submission carries: the valid signatures, largest stake first, and at
-    /// most `MAX_PROTOCOL_VOTE_ENTRIES` of them. The node rejects a submission in which one entry is
-    /// a duplicate, not a member, or does not verify, so the signatures that do not count are left out.
-    fn entries(&self) -> Vec<(Address<N>, Signature<N>, u64)> {
-        let mut entries: Vec<_> =
-            self.signed.iter().map(|(address, (signature, stake))| (*address, *signature, *stake)).collect();
-        // The sort is stable, so members with equal stake keep the order of the signatures file.
-        entries.sort_by_key(|(_, _, stake)| std::cmp::Reverse(*stake));
-        entries.truncate(MAX_PROTOCOL_VOTE_ENTRIES);
-        entries
-    }
-
-    /// Returns the stake of the entries a submission carries, summed as the node sums it.
-    fn signed_stake(&self) -> u64 {
-        self.entries().iter().fold(0u64, |sum, (_, _, stake)| sum.saturating_add(*stake))
-    }
-
-    fn reaches_quorum(&self) -> bool {
-        self.signed_stake() >= self.committee.quorum_threshold()
-    }
-
-    fn report(&self) -> String {
-        let mut lines = vec![format!(
-            "Vote: {} (nonce {}, valid before block {})",
-            describe(&self.vote),
-            self.vote.nonce,
-            self.vote.expires
-        )];
-        for (address, (_, stake)) in &self.signed {
-            lines.push(format!("  signed: {address} ({stake} microcredits)"));
-        }
-        for problem in &self.problems {
-            lines.push(format!("  ignored: {problem}"));
-        }
-        if self.signed.len() > MAX_PROTOCOL_VOTE_ENTRIES {
-            lines.push(format!(
-                "  A submission carries at most {MAX_PROTOCOL_VOTE_ENTRIES} signatures: the {MAX_PROTOCOL_VOTE_ENTRIES} with the largest stake are counted"
-            ));
-        }
-        lines.push(format!(
-            "Signed stake: {} of {} (threshold {}): {}",
-            self.signed_stake(),
-            self.committee.total_stake(),
-            self.committee.quorum_threshold(),
-            if self.reaches_quorum() { "reaches the quorum threshold" } else { "below the quorum threshold" }
-        ));
-        lines.join("\n")
-    }
-
-    /// Fails, with the report, unless the signatures reach the quorum threshold.
-    fn ensure_quorum(&self) -> Result<()> {
-        ensure!(
-            self.reaches_quorum(),
-            "{}\nThe signatures do not reach the quorum threshold; nothing was submitted",
-            self.report()
-        );
-        Ok(())
-    }
-
-    /// Returns the built-in action that submits the counted signatures.
-    fn action(&self) -> Result<BuiltinAction<N>> {
-        let entries = self.entries().into_iter().map(|(address, signature, _)| (address, signature)).collect();
-        Ok(BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(self.vote, entries)?)))
-    }
-}
-
-/// Checks each signature over the vote against `committee`, as the node will: it must come from a
-/// committee member and verify over the fields of the vote message; a member counts once, with the
-/// stake the committee gives it.
+/// Checks each signature over the vote against `committee` (see [`Tally::new`]), for a submission in a
+/// `protocol_vote` built-in transaction.
 fn tally<N: Network>(
     committee: Committee<N>,
     vote: ProofSwitchVote,
     entries: Vec<(Address<N>, Signature<N>)>,
 ) -> Result<Tally<N>> {
-    // The fields `snarkos account sign --message` signs for the payload.
-    let fields = vote.to_fields::<N>()?;
-    let (signed, problems) = check_signatures(&committee, &fields, entries);
-    Ok(Tally { vote, committee, signed, problems })
+    Tally::new(committee, vote, describe(&vote), SubmissionForm::Builtin, entries)
 }
 
 /// Checks the vote against the state of its proof system's switch that a node reported, as the node
@@ -348,27 +259,12 @@ fn payload<N: Network>(endpoint: &str, system: ProofSystem, action: Action, expi
 /// Tallies the signatures, refuses to send them short of the quorum threshold or before the switch
 /// version, and sends them in one `protocol_vote` built-in transaction.
 fn submit<N: Network>(votes: &VoteArgs, options: &SignedOptions) -> Result<String> {
-    ensure!(
-        options.expires_in >= MIN_TRANSACTION_EXPIRES_IN,
-        "--transaction-expires-in must be at least {MIN_TRANSACTION_EXPIRES_IN} blocks"
-    );
+    ensure_transaction_expires_in(options.expires_in, "--transaction-expires-in")?;
     let endpoint = endpoint_uri::<N>(&options.endpoint)?;
     let height = fetch_height::<N>(&endpoint)?;
     ensure_votes_accepted::<N>(height)?;
     let tally = tally_from_node::<N>(&endpoint, votes)?;
-    tally.ensure_quorum()?;
-    let report = tally.report();
-
-    let private_key = options.private_key::<N>()?;
-    // The submission expires with the payload at the latest: the node rejects the vote from that block.
-    let expires_at = height
-        .checked_add(options.expires_in)
-        .ok_or_else(|| anyhow!("--transaction-expires-in is too large"))?
-        .min(tally.vote.expires);
-    // With `--wait`, this fails if the vote was rejected and only its fee was paid (for example, when
-    // another vote changed the nonce first).
-    let result = options.sign_and_send(&endpoint, &private_key, tally.action()?, expires_at, OPERATION.to_string())?;
-    Ok(format!("{report}\n{result}"))
+    submit_protocol_vote(&tally, options, &endpoint, height)
 }
 
 /// Returns `k`, the key of the proof system in the mappings of `aleo_protocol_controls.aleo`: its control key.
@@ -461,25 +357,20 @@ fn status_report<N: Network>(
 
 #[cfg(test)]
 mod tests {
-    use super::{super::transfer_public::build_transaction, *};
+    use super::{
+        super::protocol_vote::tests::{UNIT, sample_committee, sample_submission, stub_node},
+        *,
+    };
     use crate::helpers::dev::get_development_key;
-    use indexmap::IndexMap;
     use snarkvm::{
-        ledger::block::Transaction,
-        prelude::{Field, FromBytes, MainnetV0, PrivateKey, TestRng, ToBytes, Value},
+        ledger::block::{BuiltinAction, Transaction},
+        prelude::{FromBytes, MainnetV0, PrivateKey, TestRng, ToBytes, Value},
     };
 
-    use std::{
-        io::{BufRead, BufReader, Write},
-        net::TcpListener,
-        str::FromStr,
-        sync::mpsc::{Receiver, channel},
-    };
+    use std::{io::Write, str::FromStr};
 
     type CurrentNetwork = MainnetV0;
 
-    /// The stake unit of the sample committees.
-    const UNIT: u64 = 1_000_000_000_000;
     /// The vote message of ARC-53: a disable of `varuna` on mainnet, at nonce 0.
     const ARC_LITERAL: &str = "{ aleo_proof_switch: true, network_id: 0u16, system: 'varuna', action: 1u8, nonce: 0u64, expires: 25000000u32 }";
 
@@ -491,36 +382,6 @@ mod tests {
             nonce: 3,
             expires: 1_000_000,
         }
-    }
-
-    /// Starts a node stub that answers GET requests as the REST API of a node does. A request whose path
-    /// ends with a route gets the JSON body of that route; another path gets 404. Returns the base URL
-    /// of the stub, and the paths that it is asked for.
-    fn stub_node(routes: Vec<(String, String)>) -> (String, Receiver<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let (sender, requested) = channel();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let Ok(read_half) = stream.try_clone() else { continue };
-                let mut lines = BufReader::new(read_half).lines().map_while(Result::ok);
-                let request_line = lines.next().unwrap_or_default();
-                // Read the headers, up to the empty line that ends them.
-                lines.by_ref().take_while(|line| !line.is_empty()).for_each(drop);
-                let path = request_line.split_whitespace().nth(1).unwrap_or_default().to_string();
-                let response = match routes.iter().find(|(route, _)| path.ends_with(route.as_str())) {
-                    Some((_, body)) => format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    ),
-                    None => "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
-                };
-                let _ = sender.send(path);
-                let _ = stream.write_all(response.as_bytes());
-            }
-        });
-        (url, requested)
     }
 
     /// Returns the routes of a node at the given height, with the given switch window and nonce of
@@ -547,43 +408,6 @@ mod tests {
     fn run(args: &[&str]) -> Result<String> {
         use crate::commands::CLI;
         CLI::try_parse_from([&["snarkos", "developer", "proof-switch"], args].concat())?.command.parse()
-    }
-
-    /// Samples keys, and a committee in which member `i` holds `(i + 1) * 10` units of stake.
-    fn sample_committee(
-        num_members: usize,
-        rng: &mut TestRng,
-    ) -> (Vec<PrivateKey<CurrentNetwork>>, Vec<Address<CurrentNetwork>>, Committee<CurrentNetwork>) {
-        let keys: Vec<_> = (0..num_members).map(|_| PrivateKey::<CurrentNetwork>::new(rng).unwrap()).collect();
-        let addresses: Vec<_> = keys.iter().map(|key| Address::try_from(key).unwrap()).collect();
-        let members: IndexMap<_, _> = addresses
-            .iter()
-            .enumerate()
-            .map(|(index, address)| (*address, ((index as u64 + 1) * 10 * UNIT, true, 0u8)))
-            .collect();
-        let committee = Committee::<CurrentNetwork>::new(1, members).unwrap();
-        (keys, addresses, committee)
-    }
-
-    /// Builds the submission of a tally with fixed chain inputs.
-    fn sample_submission(
-        tally: &Tally<CurrentNetwork>,
-        payer: &PrivateKey<CurrentNetwork>,
-        rng: &mut TestRng,
-    ) -> Transaction<CurrentNetwork> {
-        let genesis = Field::<CurrentNetwork>::from_u64(1).into();
-        let state_root = Field::<CurrentNetwork>::from_u64(2).into();
-        build_transaction::<CurrentNetwork, _>(
-            payer,
-            tally.action().unwrap(),
-            0,
-            genesis,
-            state_root,
-            420,
-            [9; 32],
-            rng,
-        )
-        .unwrap()
     }
 
     #[test]
@@ -756,7 +580,7 @@ mod tests {
         let (url, requested) = stub_node(node_routes(700, vote.system, None, Some(vote.nonce), &committee));
         let from_node =
             tally_from_node::<CurrentNetwork>(&endpoint_uri::<CurrentNetwork>(&url).unwrap(), &votes).unwrap();
-        assert_eq!((from_node.vote, from_node.signed_stake()), (vote, result.signed_stake()));
+        assert_eq!((from_node.vote, from_node.signed_stake()), (vote.into(), result.signed_stake()));
         assert_eq!(from_node.report(), result.report());
         assert!(from_node.report().contains("Vote: disable the proof system `varuna`"), "{}", from_node.report());
         let requested: Vec<_> = requested.try_iter().collect();
@@ -782,8 +606,8 @@ mod tests {
         assert_eq!(signed.body.header.base_fee, signed.body.minimum_base_fee().unwrap());
         assert_eq!(signed.body.action.function_name(), "protocol_vote");
         let BuiltinAction::ProtocolVote(protocol_vote) = &signed.body.action;
-        assert_eq!(protocol_vote.vote, vote);
-        assert_eq!(protocol_vote.vote.system, ProofSystem::Varuna);
+        assert_eq!(protocol_vote.vote, vote.into());
+        assert_eq!(protocol_vote.vote.control_key(), ProofSystem::Varuna.control_key());
         // The entries are listed by stake, largest first.
         entries.reverse();
         assert_eq!(protocol_vote.entries, entries);
