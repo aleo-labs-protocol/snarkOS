@@ -153,9 +153,7 @@ impl<N: Network> Message<N> {
     ///
     /// A row of `VERSIONS` with this number turns links on: once the row's consensus version has
     /// a height, every client and validator accepts links and serves blocks over them. The
-    /// number is kept for the consensus version that turns links on; until its row exists, no
-    /// row may hold this number or a higher one. If a network schedules its next consensus
-    /// version in a build that does not accept links, this number moves to the version after.
+    /// number is kept for the consensus version that turns links on.
     pub const LINK_MESSAGE_VERSION: u32 = 37;
     /// The oldest message version that receives `BlockResponse` status replies and `Ping` floors.
     pub const STATUS_MESSAGE_VERSION: u32 = 34;
@@ -184,6 +182,7 @@ impl<N: Network> Message<N> {
         (ConsensusVersion::V23, Self::STATUS_MESSAGE_VERSION),
         (ConsensusVersion::V24, 35),
         (ConsensusVersion::V25, 36),
+        (ConsensusVersion::V26, Self::LINK_MESSAGE_VERSION),
     ];
 
     /// Returns the latest message version whose consensus upgrade has a scheduled block height.
@@ -445,12 +444,25 @@ mod tests {
         assert_eq!(Versions::message_version_of(version_at(v23_height)), status_version);
     }
 
-    /// Tests that no row reaches the link message version: a row at that number or above turns
-    /// links on for every client and validator once its consensus version has a height.
+    /// Tests that the link message version takes effect with `ConsensusVersion::V26`, under
+    /// snarkVM's test heights: a node advertises it once V26 is scheduled, and requires it from
+    /// the V26 height on.
     #[test]
-    fn test_no_row_reaches_the_link_message_version() {
+    fn test_link_message_version_follows_v26() {
         type Versions = Message<MainnetV0>;
-        assert!(Versions::VERSIONS.iter().all(|(_, version)| *version < Versions::LINK_MESSAGE_VERSION));
+        let link_version = Versions::LINK_MESSAGE_VERSION;
+        assert!(Versions::VERSIONS.contains(&(ConsensusVersion::V26, link_version)));
+
+        let heights = snarkvm::console::network::TEST_CONSENSUS_VERSION_HEIGHTS;
+        let height_of = |version| heights.iter().find(|(v, _)| *v == version).map(|(_, height)| *height);
+        let version_at = |height| heights.iter().rev().find(|(_, start)| *start <= height).unwrap().0;
+        let v26_height = height_of(ConsensusVersion::V26).unwrap();
+
+        let up_to = |last| move |version| (version <= last).then(|| height_of(version)).flatten();
+        assert_eq!(Versions::latest_message_version_with(up_to(ConsensusVersion::V25)), link_version - 1);
+        assert_eq!(Versions::latest_message_version_with(up_to(ConsensusVersion::V26)), link_version);
+        assert_eq!(Versions::message_version_of(version_at(v26_height - 1)), link_version - 1);
+        assert_eq!(Versions::message_version_of(version_at(v26_height)), link_version);
     }
 
     #[test]
