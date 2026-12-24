@@ -26,7 +26,7 @@ use crate::{
 use snarkvm::{
     circuit::{Aleo, AleoTestnetV0, AleoV0},
     console::network::{MainnetV0, Network, TestnetV0},
-    ledger::block::{Block, ProoflessBody, ProoflessCall, ProoflessExecution, ProoflessFunction, Transaction},
+    ledger::block::{Block, SignedCall, SignedExecution, SignedExecutionBody, SignedFunction, Transaction},
     prelude::{Address, Identifier, Literal, Plaintext, PrivateKey, Process, ProgramID, U64},
     synthesizer::program::StackTrait,
 };
@@ -47,7 +47,7 @@ const MIN_EXPIRES_IN: u32 = 2;
 /// The edition of `credits.aleo` that the commands call.
 const CREDITS_EDITION: u16 = 0;
 
-/// Transfers public credits with a proof-less execution of `credits.aleo/transfer_public`: one account
+/// Transfers public credits with a signed execution of `credits.aleo/transfer_public`: one account
 /// signature, no proof.
 #[derive(Debug, Parser)]
 pub struct TransferPublic {
@@ -58,30 +58,30 @@ pub struct TransferPublic {
     #[clap(long)]
     amount: u64,
     #[clap(flatten)]
-    options: ProoflessOptions,
+    options: SignedOptions,
 }
 
 impl TransferPublic {
     /// Returns the call of the command.
-    fn call<N: Network>(&self) -> Result<ProoflessCall<N>> {
+    fn call<N: Network>(&self) -> Result<SignedCall<N>> {
         let recipient = parse_address::<N>(&self.recipient, "recipient")?;
         let inputs = vec![Literal::Address(recipient), Literal::U64(U64::new(self.amount))];
-        credits_call(ProoflessFunction::TransferPublic, inputs)
+        credits_call(SignedFunction::TransferPublic, inputs)
     }
 
-    /// Builds, and broadcasts or prints, a proof-less execution of `transfer_public`.
+    /// Builds, and broadcasts or prints, a signed execution of `transfer_public`.
     pub fn parse<N: Network>(self) -> Result<String> {
         self.options.send(self.call::<N>()?)
     }
 }
 
-/// The key, fee, expiry and broadcast options of each command that sends a proof-less execution.
+/// The key, fee, expiry and broadcast options of each command that sends a signed execution.
 #[derive(Debug, Args)]
 #[command(
     group(clap::ArgGroup::new("mode").required(true).multiple(false)),
     group(clap::ArgGroup::new("key").required(true).multiple(false))
 )]
-pub(super) struct ProoflessOptions {
+pub(super) struct SignedOptions {
     /// The number of blocks, from the latest block, after which the transaction can no longer be included.
     #[clap(long, default_value_t = DEFAULT_EXPIRES_IN)]
     pub(super) expires_in: u32,
@@ -126,7 +126,7 @@ pub(super) struct ProoflessOptions {
     pub(super) timeout: u64,
 }
 
-impl Drop for ProoflessOptions {
+impl Drop for SignedOptions {
     /// Zeroize the private key when the options go out of scope.
     fn drop(&mut self) {
         if let Some(mut pk) = self.private_key.take() {
@@ -135,7 +135,7 @@ impl Drop for ProoflessOptions {
     }
 }
 
-impl ProoflessOptions {
+impl SignedOptions {
     /// Returns the key that signs the transaction. Unlike [`parse_private_key`], this prints no key.
     fn private_key<N: Network>(&self) -> Result<PrivateKey<N>> {
         match self.dev_key {
@@ -144,12 +144,12 @@ impl ProoflessOptions {
         }
     }
 
-    /// Builds and signs a proof-less execution of `call` with the minimum base fee, and stores, prints
+    /// Builds a signed execution of `call` with the minimum base fee, and stores, prints
     /// or broadcasts it.
     ///
     /// The command refuses a call that the network refuses for this signer whatever the ledger state
     /// is. It does so before it queries the node.
-    pub(super) fn send<N: Network>(&self, call: ProoflessCall<N>) -> Result<String> {
+    pub(super) fn send<N: Network>(&self, call: SignedCall<N>) -> Result<String> {
         ensure!(self.expires_in >= MIN_EXPIRES_IN, "--expires-in must be at least {MIN_EXPIRES_IN} blocks");
         let endpoint = endpoint_uri::<N>(&self.endpoint)?;
         let private_key = self.private_key::<N>()?;
@@ -159,13 +159,13 @@ impl ProoflessOptions {
 
         // Read the latest height, the genesis hash and the latest global state root.
         let height = fetch_height::<N>(&endpoint)?;
-        ensure_proofless_executions_accepted(&call, height)?;
+        ensure_signed_executions_accepted(&call, height)?;
         let expires_at = height.checked_add(self.expires_in).ok_or_else(|| anyhow!("--expires-in is too large"))?;
         let genesis = fetch_genesis_hash::<N>(&endpoint)?;
         let state_root = Developer::http_get_json::<N, N::StateRoot>(&endpoint, "stateRoot/latest")?
             .ok_or_else(|| anyhow!("The node returned 404 for the latest state root"))?;
 
-        println!("📦 Creating proof-less execution for '{}'...\n", operation.bold());
+        println!("📦 Creating signed execution for '{}'...\n", operation.bold());
         let debit = debit_of(&call)?;
         let transaction = build_transaction::<N, _>(
             &private_key,
@@ -191,7 +191,7 @@ impl ProoflessOptions {
         ensure_balance_covers(debit, total_fee, public_balance)?;
 
         println!(
-            "✅ Created proof-less execution {} (fee {total_fee} microcredits, valid before block {expires_at})",
+            "✅ Created signed execution {} (fee {total_fee} microcredits, valid before block {expires_at})",
             transaction.id()
         );
         Developer::handle_transaction(
@@ -214,18 +214,15 @@ pub(super) fn parse_address<N: Network>(address: &str, name: &str) -> Result<Add
 }
 
 /// Returns the call of a `credits.aleo` function with the given inputs, in the order of the function.
-pub(super) fn credits_call<N: Network>(
-    function: ProoflessFunction,
-    inputs: Vec<Literal<N>>,
-) -> Result<ProoflessCall<N>> {
+pub(super) fn credits_call<N: Network>(function: SignedFunction, inputs: Vec<Literal<N>>) -> Result<SignedCall<N>> {
     let inputs = inputs.into_iter().map(Plaintext::from).collect();
-    ProoflessCall::new(ProgramID::credits(), CREDITS_EDITION, Identifier::from_str(function.name())?, inputs)
+    SignedCall::new(ProgramID::credits(), CREDITS_EDITION, Identifier::from_str(function.name())?, inputs)
 }
 
 /// Fails if the network refuses the call for this signer whatever the ledger state is: the call is not
-/// one that a proof-less execution may make, or the body of the function refuses the inputs. The node
+/// one that a signed execution may make, or the body of the function refuses the inputs. The node
 /// evaluates the same body before it admits the transaction.
-pub(super) fn ensure_call_is_valid<N: Network>(call: &ProoflessCall<N>, signer: &Address<N>) -> Result<()> {
+pub(super) fn ensure_call_is_valid<N: Network>(call: &SignedCall<N>, signer: &Address<N>) -> Result<()> {
     let result = match N::ID {
         MainnetV0::ID => evaluate_call::<MainnetV0, AleoV0>(call, signer),
         TestnetV0::ID => evaluate_call::<TestnetV0, AleoTestnetV0>(call, signer),
@@ -237,11 +234,10 @@ pub(super) fn ensure_call_is_valid<N: Network>(call: &ProoflessCall<N>, signer: 
     Ok(())
 }
 
-/// Evaluates the body of the function that `call`, a `ProoflessCall<N>`, names, for a call by `signer`,
+/// Evaluates the body of the function that `call`, a `SignedCall<N>`, names, for a call by `signer`,
 /// an `Address<N>`. The process holds `credits.aleo` at the edition that this version of snarkVM ships.
 fn evaluate_call<N: Network, A: Aleo<Network = N>>(call: &dyn Any, signer: &dyn Any) -> Result<()> {
-    let (Some(call), Some(signer)) = (call.downcast_ref::<ProoflessCall<N>>(), signer.downcast_ref::<Address<N>>())
-    else {
+    let (Some(call), Some(signer)) = (call.downcast_ref::<SignedCall<N>>(), signer.downcast_ref::<Address<N>>()) else {
         bail!("The call and the signer are not of network {}", N::ID);
     };
     call.function()?;
@@ -261,14 +257,14 @@ fn evaluate_call<N: Network, A: Aleo<Network = N>>(call: &dyn Any, signer: &dyn 
 }
 
 /// Returns the microcredits that the call takes from the public balance of the signer, without the fee.
-pub(super) fn debit_of<N: Network>(call: &ProoflessCall<N>) -> Result<u64> {
+pub(super) fn debit_of<N: Network>(call: &SignedCall<N>) -> Result<u64> {
     // The position of the amount in the inputs of each function that debits the signer.
     let amount_index = match call.function()? {
-        ProoflessFunction::BondValidator | ProoflessFunction::TransferPublic => 1,
-        ProoflessFunction::BondPublic => 2,
-        ProoflessFunction::UnbondPublic
-        | ProoflessFunction::ClaimUnbondPublic
-        | ProoflessFunction::SetValidatorState => return Ok(0),
+        SignedFunction::BondValidator | SignedFunction::TransferPublic => 1,
+        SignedFunction::BondPublic => 2,
+        SignedFunction::UnbondPublic | SignedFunction::ClaimUnbondPublic | SignedFunction::SetValidatorState => {
+            return Ok(0);
+        }
     };
     match call.inputs.get(amount_index) {
         Some(Plaintext::Literal(Literal::U64(amount), _)) => Ok(**amount),
@@ -287,11 +283,11 @@ pub(super) fn ensure_balance_covers(debit: u64, total_fee: u64, public_balance: 
     Ok(())
 }
 
-/// Builds and signs a proof-less execution of the given call, with the minimum base fee.
+/// Builds a signed execution of the given call, with the minimum base fee.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_transaction<N: Network, R: Rng + CryptoRng>(
     private_key: &PrivateKey<N>,
-    call: ProoflessCall<N>,
+    call: SignedCall<N>,
     priority_fee: u64,
     genesis: N::BlockHash,
     state_root: N::StateRoot,
@@ -299,9 +295,16 @@ pub(super) fn build_transaction<N: Network, R: Rng + CryptoRng>(
     salt: [u8; 32],
     rng: &mut R,
 ) -> Result<Transaction<N>> {
-    let body =
-        ProoflessBody::new(genesis, state_root, expires_at, priority_fee, salt, Address::try_from(private_key)?, call)?;
-    Transaction::from_proofless_execution(ProoflessExecution::sign_legacy(body, private_key, rng)?)
+    let body = SignedExecutionBody::new(
+        genesis,
+        state_root,
+        expires_at,
+        priority_fee,
+        salt,
+        Address::try_from(private_key)?,
+        call,
+    )?;
+    Transaction::from_signed_execution(SignedExecution::sign_legacy(body, private_key, rng)?)
 }
 
 fn fetch_genesis_hash<N: Network>(endpoint: &Uri) -> Result<N::BlockHash> {
@@ -310,14 +313,14 @@ fn fetch_genesis_hash<N: Network>(endpoint: &Uri) -> Result<N::BlockHash> {
         .ok_or_else(|| anyhow!("The node did not return the genesis block"))
 }
 
-/// Fails unless the block after the latest one, at `height`, accepts a proof-less execution of this call.
-fn ensure_proofless_executions_accepted<N: Network>(call: &ProoflessCall<N>, height: u32) -> Result<()> {
+/// Fails unless the block after the latest one, at `height`, accepts a signed execution of this call.
+fn ensure_signed_executions_accepted<N: Network>(call: &SignedCall<N>, height: u32) -> Result<()> {
     let next_height = height.saturating_add(1);
     let version = N::CONSENSUS_VERSION(next_height)?;
     let accepted_from = call.function()?.consensus_version();
     ensure!(
         version >= accepted_from,
-        "Proof-less executions are accepted from {}; block {next_height} is at {version:?}",
+        "Signed executions are accepted from {}; block {next_height} is at {version:?}",
         activation::<N>(accepted_from)
     );
     Ok(())
@@ -327,7 +330,7 @@ fn ensure_proofless_executions_accepted<N: Network>(call: &ProoflessCall<N>, hei
 mod tests {
     use super::*;
     use snarkvm::{
-        ledger::block::{ConfirmedTransaction, PROOFLESS_EXECUTION_CONSENSUS_VERSION},
+        ledger::block::{ConfirmedTransaction, SIGNED_EXECUTION_CONSENSUS_VERSION},
         prelude::{Field, FromBytes, MainnetV0, TestRng, ToBytes, Uniform},
         synthesizer::program::FinalizeOperation,
     };
@@ -335,7 +338,7 @@ mod tests {
     type CurrentNetwork = MainnetV0;
 
     /// The inputs, the ID and the wire bytes of snarkVM's test vector
-    /// `ledger/block/tests/fixtures/proofless_transfer_public_v1.json`.
+    /// `ledger/block/tests/fixtures/signed_transfer_public_v1.json`.
     const SIGNER_KEY_SEED: u64 = 3;
     const SIGNATURE_RNG_SEED: u64 = 1097622895;
     const RECIPIENT: &str = "aleo15l76x7yla35rx7hmj89dse3t8e5at0j56f8cxmun9qyd5cqvqvzs7r96lc";
@@ -343,13 +346,13 @@ mod tests {
     const PRIORITY_FEE: u64 = 7;
     const BASE_FEE: u64 = 2_730;
     const EXPIRES_AT: u32 = 420;
-    const TRANSACTION_ID: &str = "at15shvqha4akhaw0hhsfykntk6hwhcnls8kw80jms7yyzfnxjncvrskl29gk";
-    const WIRE_HEX: &str = "0104a42ec05fb5edafd73ef7824969aedabbaf89fe07b38ef96e1e2104999a53c3070100000100000000000000000000000000000000000000000000000000000000000000076372656469747304616c656f00000f7472616e736665725f7075626c696302000000a7fda3789fec68337afb91cad8662b3e69d5be54d24f836f932808da600c0305000c0000e1f50500000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0200000000000000000000000000000000000000000000000000000000000000a4010000aa0a000000000000070000000000000000dde8930c41b61c7c010bf37c24af9b3c25acb86f1d24aae6ede2a691e97d520200dde8930c41b61c7c010bf37c24af9b3c25acb86f1d24aae6ede2a691e97d52026920cd6c284f82a86bf2839135d09d73c188a980ec8dbe3603a59dc214c7e10160ec03b7e2a5321682b7077717347a1a2a55ce3a78e298751928d4443161db03249e2bdf76894c1d1c08e234b2ae811a0f4d1cd9e248d3740f769805b1828f009c6086985865ff21d74e338de2d33f1d25b7fc04b6e7afc734352d3cbdc92b00";
+    const TRANSACTION_ID: &str = "at1r25hg4h882xuy6gkznz6reycnadh6jfetxf6g962vkauwnz47s8s9hlxwp";
+    const WIRE_HEX: &str = "01041aa97456e73a8dc2691614c5a1e4989f5b7d49395993a4174a65bbc74c55f40f0100000100000000000000000000000000000000000000000000000000000000000000076372656469747304616c656f00000f7472616e736665725f7075626c696302000000a7fda3789fec68337afb91cad8662b3e69d5be54d24f836f932808da600c0305000c0000e1f50500000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0200000000000000000000000000000000000000000000000000000000000000a4010000aa0a000000000000070000000000000000dde8930c41b61c7c010bf37c24af9b3c25acb86f1d24aae6ede2a691e97d520200dde8930c41b61c7c010bf37c24af9b3c25acb86f1d24aae6ede2a691e97d5202cb64465b7314f637958f39424325e7ec1e6e0c42f7c380f0855cafc80ae63f00c8028b37ed5ee7f534f7431c2ae244de80804f7aedc5015024374ff9040ea402249e2bdf76894c1d1c08e234b2ae811a0f4d1cd9e248d3740f769805b1828f009c6086985865ff21d74e338de2d33f1d25b7fc04b6e7afc734352d3cbdc92b00";
 
     /// Returns the call that transfers `amount` microcredits to `recipient`.
-    fn transfer_call(recipient: Address<CurrentNetwork>, amount: u64) -> ProoflessCall<CurrentNetwork> {
+    fn transfer_call(recipient: Address<CurrentNetwork>, amount: u64) -> SignedCall<CurrentNetwork> {
         let inputs = vec![Literal::Address(recipient), Literal::U64(U64::new(amount))];
-        credits_call(ProoflessFunction::TransferPublic, inputs).unwrap()
+        credits_call(SignedFunction::TransferPublic, inputs).unwrap()
     }
 
     fn hex(bytes: &[u8]) -> String {
@@ -381,7 +384,7 @@ mod tests {
             &mut TestRng::from_seed(SIGNATURE_RNG_SEED),
         )
         .unwrap();
-        let signed = transaction.proofless_execution().unwrap();
+        let signed = transaction.signed_execution().unwrap();
         signed.verify().unwrap();
         assert_eq!(signed.body.header.signer, Address::try_from(&private_key).unwrap());
         assert_eq!(signed.body.call, transfer_call(recipient, AMOUNT));
@@ -400,7 +403,7 @@ mod tests {
             let mut tampered = wire.clone();
             tampered[index] ^= 1;
             if let Ok(transaction) = Transaction::<CurrentNetwork>::from_bytes_le(&tampered) {
-                assert!(transaction.proofless_execution().unwrap().verify().is_err());
+                assert!(transaction.signed_execution().unwrap().verify().is_err());
             }
         }
     }
@@ -476,18 +479,16 @@ mod tests {
         };
 
         let operations = vec![operation(), operation(), operation()];
-        let accepted = from_response(
-            ConfirmedTransaction::accepted_proofless_execution(0, transaction.clone(), operations).unwrap(),
-        );
+        let accepted =
+            from_response(ConfirmedTransaction::accepted_signed_execution(0, transaction.clone(), operations).unwrap());
         assert_eq!(accepted.id(), id);
         Developer::ensure_accepted(&accepted, &id).unwrap();
 
-        let rejected = from_response(
-            ConfirmedTransaction::rejected_proofless_execution(0, transaction, vec![operation()]).unwrap(),
-        );
+        let rejected =
+            from_response(ConfirmedTransaction::rejected_signed_execution(0, transaction, vec![operation()]).unwrap());
         assert_eq!(rejected.id(), id);
         let error = Developer::ensure_accepted(&rejected, &id).unwrap_err();
-        assert_eq!(error.to_string(), format!("❌ Proof-less execution {id} was rejected, and only its fee was paid"));
+        assert_eq!(error.to_string(), format!("❌ Signed execution {id} was rejected, and only its fee was paid"));
     }
 
     #[test]
@@ -569,20 +570,20 @@ mod tests {
 
     /// Before `V25`, the command refuses to build a transaction the network would refuse.
     #[test]
-    fn test_proofless_executions_refused_before_v25() {
-        assert_eq!(PROOFLESS_EXECUTION_CONSENSUS_VERSION, snarkvm::prelude::ConsensusVersion::V25);
+    fn test_signed_executions_refused_before_v25() {
+        assert_eq!(SIGNED_EXECUTION_CONSENSUS_VERSION, snarkvm::prelude::ConsensusVersion::V25);
         let recipient = Address::from_str(RECIPIENT).unwrap();
         let transfer = transfer_call(recipient, 1);
-        assert_eq!(transfer.function().unwrap().consensus_version(), PROOFLESS_EXECUTION_CONSENSUS_VERSION);
-        let v25_height = <CurrentNetwork as Network>::CONSENSUS_HEIGHT(PROOFLESS_EXECUTION_CONSENSUS_VERSION).unwrap();
-        let error = ensure_proofless_executions_accepted(&transfer, 0).unwrap_err();
+        assert_eq!(transfer.function().unwrap().consensus_version(), SIGNED_EXECUTION_CONSENSUS_VERSION);
+        let v25_height = <CurrentNetwork as Network>::CONSENSUS_HEIGHT(SIGNED_EXECUTION_CONSENSUS_VERSION).unwrap();
+        let error = ensure_signed_executions_accepted(&transfer, 0).unwrap_err();
         assert!(error.to_string().contains("accepted from V25"), "{error}");
         match v25_height {
             u32::MAX => assert!(error.to_string().contains("once it is scheduled"), "{error}"),
             activation => {
-                assert!(ensure_proofless_executions_accepted(&transfer, activation - 2).is_err());
-                assert!(ensure_proofless_executions_accepted(&transfer, activation - 1).is_ok());
-                assert!(ensure_proofless_executions_accepted(&transfer, activation).is_ok());
+                assert!(ensure_signed_executions_accepted(&transfer, activation - 2).is_err());
+                assert!(ensure_signed_executions_accepted(&transfer, activation - 1).is_ok());
+                assert!(ensure_signed_executions_accepted(&transfer, activation).is_ok());
             }
         }
     }

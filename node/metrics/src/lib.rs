@@ -180,25 +180,25 @@ pub fn update_block_metrics<N: Network>(block: &Block<N>) {
 
     // Hazard: the ledger calls this while it holds its update lock, so `rayon` work here would
     // wait for `rayon` with that lock held.
-    let (mut accepted_deploy, mut accepted_execute, mut accepted_proofless) = (0usize, 0usize, 0usize);
-    let (mut rejected_deploy, mut rejected_execute, mut rejected_proofless) = (0usize, 0usize, 0usize);
+    let (mut accepted_deploy, mut accepted_execute, mut accepted_signed_execution) = (0usize, 0usize, 0usize);
+    let (mut rejected_deploy, mut rejected_execute, mut rejected_signed_execution) = (0usize, 0usize, 0usize);
     for transaction in block.transactions().iter() {
         match transaction {
             ConfirmedTransaction::AcceptedDeploy(..) => accepted_deploy += 1,
             ConfirmedTransaction::AcceptedExecute(..) => accepted_execute += 1,
-            ConfirmedTransaction::AcceptedProoflessExecution(..) => accepted_proofless += 1,
+            ConfirmedTransaction::AcceptedSignedExecution(..) => accepted_signed_execution += 1,
             ConfirmedTransaction::RejectedDeploy(..) => rejected_deploy += 1,
             ConfirmedTransaction::RejectedExecute(..) => rejected_execute += 1,
-            ConfirmedTransaction::RejectedProoflessExecution(..) => rejected_proofless += 1,
+            ConfirmedTransaction::RejectedSignedExecution(..) => rejected_signed_execution += 1,
         }
     }
 
     increment_gauge(blocks::ACCEPTED_DEPLOY, accepted_deploy as f64);
     increment_gauge(blocks::ACCEPTED_EXECUTE, accepted_execute as f64);
-    increment_gauge(blocks::ACCEPTED_PROOFLESS, accepted_proofless as f64);
+    increment_gauge(blocks::ACCEPTED_SIGNED_EXECUTION, accepted_signed_execution as f64);
     increment_gauge(blocks::REJECTED_DEPLOY, rejected_deploy as f64);
     increment_gauge(blocks::REJECTED_EXECUTE, rejected_execute as f64);
-    increment_gauge(blocks::REJECTED_PROOFLESS, rejected_proofless as f64);
+    increment_gauge(blocks::REJECTED_SIGNED_EXECUTION, rejected_signed_execution as f64);
 
     // Update aborted transactions and solutions.
     increment_gauge(blocks::ABORTED_TRANSACTIONS, block.aborted_transaction_ids().len() as f64);
@@ -384,7 +384,7 @@ pub fn transaction_kind<N: Network>(transaction: &Transaction<N>) -> &'static st
         Transaction::Deploy(..) => "deploy",
         Transaction::Execute(..) => "execute",
         Transaction::Fee(..) => "fee",
-        Transaction::ProoflessExecution(..) => "proofless",
+        Transaction::SignedExecution(..) => "signed_execution",
     }
 }
 
