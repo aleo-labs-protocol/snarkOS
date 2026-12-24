@@ -18,7 +18,7 @@ use crate::{ValidatorAccount, spawn_blocking};
 use snarkos_node_bft_events::DisconnectReason;
 use snarkos_node_tcp::ConnectError;
 use snarkvm::{
-    console::account::{Address, Signature, ValidatorIdentity, ValidatorSignature, ValidatorSigningContext},
+    console::account::{AccountSignature, Address, Identity, Signature, ValidatorSigningContext},
     prelude::{FromBytes, IoResult, Network, Result, ToBytes, ensure, error},
 };
 use std::net::SocketAddr;
@@ -27,7 +27,7 @@ use std::net::SocketAddr;
 struct ValidatorProof<N: Network> {
     transport: Address<N>,
     transport_signature: Signature<N>,
-    validator_signature: ValidatorSignature<N>,
+    validator_signature: AccountSignature<N>,
 }
 
 impl<N: Network> ValidatorProof<N> {
@@ -43,19 +43,13 @@ impl<N: Network> ValidatorProof<N> {
         Ok(Self { transport, transport_signature, validator_signature })
     }
 
-    fn identity(&self) -> Result<ValidatorIdentity<N>> {
+    fn identity(&self) -> Result<Identity<N>> {
         let identity = self.validator_signature.identity()?;
-        ensure!(matches!(identity, ValidatorIdentity::Transparent(_)), "Expected a transparent proof");
+        ensure!(matches!(identity, Identity::New(_)), "Expected a short identity proof");
         Ok(identity)
     }
 
-    fn verify(
-        &self,
-        genesis: N::BlockHash,
-        transcript: &[u8],
-        metadata: &[u8],
-        identity: &ValidatorIdentity<N>,
-    ) -> Result<()> {
+    fn verify(&self, genesis: N::BlockHash, transcript: &[u8], metadata: &[u8], identity: &Identity<N>) -> Result<()> {
         let mut binding = validator_binding::<N>(genesis, transcript, metadata, self.transport)?;
         self.validator_signature.write_le(&mut binding)?;
         ensure!(self.transport_signature.verify_bytes(&self.transport, &binding), "Invalid transport binding");
@@ -92,7 +86,7 @@ impl<N: Network> ValidatorProof<N> {
     fn decode(mut bytes: &[u8]) -> IoResult<Self> {
         let transport = Address::read_le(&mut bytes)?;
         let transport_signature = Signature::read_le(&mut bytes)?;
-        let validator_signature = ValidatorSignature::read_le(&mut bytes)?;
+        let validator_signature = AccountSignature::read_le(&mut bytes)?;
         if !bytes.is_empty() {
             return Err(error("Trailing validator proof bytes"));
         }
@@ -125,7 +119,7 @@ impl<N: Network> Gateway<N> {
         transcript: Vec<u8>,
         metadata: Vec<u8>,
         proof: Vec<u8>,
-    ) -> Result<ValidatorIdentity<N>, DisconnectReason> {
+    ) -> Result<Identity<N>, DisconnectReason> {
         let reason = DisconnectReason::InvalidChallengeResponse;
         let genesis = N::BlockHash::from_bytes_le(&genesis).map_err(|_| reason)?;
         let proof = ValidatorProof::<N>::decode(&proof).map_err(|_| reason)?;
@@ -158,7 +152,7 @@ mod tests {
     use std::{sync::Arc, time::Duration};
 
     #[test]
-    fn transparent_proof_authenticates_the_transport_and_full_metadata() -> Result<()> {
+    fn short_identity_proof_authenticates_the_transport_and_full_metadata() -> Result<()> {
         type N = TestnetV0;
         let rng = &mut TestRng::default();
         let mut scalar = [0; 66];
@@ -166,18 +160,18 @@ mod tests {
         let signers = [
             ValidatorSigningKey::P521(
                 Box::new(P521SigningKey::from_slice(&scalar)?),
-                snarkvm::console::account::KemBinding::ml_kem_768([53; 64]),
+                snarkvm::console::account::ReceiveHash::from_digest([53; 64]),
             ),
             ValidatorSigningKey::MlDsa65(
                 Box::new(MlDsa65SigningKey::from_seed(&[4; 32])),
-                snarkvm::console::account::KemBinding::ml_kem_768([53; 64]),
+                snarkvm::console::account::ReceiveHash::from_digest([53; 64]),
             ),
         ];
         let genesis = <N as Network>::BlockHash::from(Field::<N>::from_u64(7));
         let binding = b"initiator transcript";
         let metadata = b"claimed consensus identity, version, schedule and listener port";
         for signer in signers {
-            let account = ValidatorAccount::<N>::new_transparent(Account::new(rng)?, signer);
+            let account = ValidatorAccount::<N>::with_identity(Account::new(rng)?, signer);
             if !N::identities_active(u32::MAX) {
                 assert!(account.is_err());
                 continue;
@@ -198,11 +192,7 @@ mod tests {
             assert!(proof.verify(genesis, b"responder transcript", metadata, &identity).is_err());
             assert!(proof.verify(genesis, binding, b"modified metadata", &identity).is_err());
             assert!(proof.verify(Default::default(), binding, metadata, &identity).is_err());
-            assert!(
-                proof
-                    .verify(genesis, binding, metadata, &ValidatorIdentity::Legacy(account.transport().address()))
-                    .is_err()
-            );
+            assert!(proof.verify(genesis, binding, metadata, &Identity::Old(account.transport().address())).is_err());
 
             // A transport signature must cover the validator proof as well as the metadata.
             let other = Account::new(rng)?;
@@ -211,14 +201,14 @@ mod tests {
             proof.transport_signature = other.sign_bytes(&other_binding, rng)?;
             assert!(proof.verify(genesis, binding, metadata, &identity).is_err());
 
-            proof.validator_signature = ValidatorSignature::Legacy(proof.transport_signature);
+            proof.validator_signature = AccountSignature::Old(proof.transport_signature);
             assert!(proof.identity().is_err());
         }
         Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn transparent_validators_complete_the_gateway_handshake() -> Result<()> {
+    async fn short_identity_validators_complete_the_gateway_handshake() -> Result<()> {
         type N = TestnetV0;
         let rng = &mut TestRng::default();
         let mut scalar = [0; 66];
@@ -229,21 +219,21 @@ mod tests {
             match index {
                 0 | 1 => {
                     let signer = MlDsa65SigningKey::from_seed(&[4 + index as u8; 32]);
-                    ValidatorAccount::new_transparent(
+                    ValidatorAccount::with_identity(
                         transport,
                         ValidatorSigningKey::MlDsa65(
                             Box::new(signer),
-                            snarkvm::console::account::KemBinding::ml_kem_768([53; 64]),
+                            snarkvm::console::account::ReceiveHash::from_digest([53; 64]),
                         ),
                     )
                 }
                 2 => {
                     let signer = P521SigningKey::from_slice(&scalar)?;
-                    ValidatorAccount::new_transparent(
+                    ValidatorAccount::with_identity(
                         transport,
                         ValidatorSigningKey::P521(
                             Box::new(signer),
-                            snarkvm::console::account::KemBinding::ml_kem_768([53; 64]),
+                            snarkvm::console::account::ReceiveHash::from_digest([53; 64]),
                         ),
                     )
                 }

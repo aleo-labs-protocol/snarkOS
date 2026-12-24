@@ -17,7 +17,7 @@
 use snarkvm::prelude::Address;
 use snarkvm::{
     console::{
-        account::{ValidatorIdentity, ValidatorSignature},
+        account::{AccountSignature, Identity},
         network::Network,
         types::Field,
     },
@@ -49,17 +49,17 @@ pub struct Proposal<N: Network> {
     transmissions: IndexMap<TransmissionID<N>, Transmission<N>>,
     /// The set of endorsing signatures accumulated so far from other validators
     /// (excludes the signature of the proposal author, which is in the `batch_header` component).
-    signatures: IndexSet<ValidatorSignature<N>>,
+    signatures: IndexSet<AccountSignature<N>>,
     /// The addresses of the author and of the `signatures`.
     /// Only [`Proposal::from_parts`] and [`Proposal::add_signature`] write `signatures` and `signers`.
-    signers: HashSet<ValidatorIdentity<N>>,
+    signers: HashSet<Identity<N>>,
 }
 
 impl<N: Network> Proposal<N> {
     fn from_parts(
         batch_header: BatchHeader<N>,
         transmissions: IndexMap<TransmissionID<N>, Transmission<N>>,
-        signatures: IndexSet<ValidatorSignature<N>>,
+        signatures: IndexSet<AccountSignature<N>>,
     ) -> Result<Self> {
         let mut signers = HashSet::with_capacity(signatures.len() + 1);
         signers.insert(batch_header.author());
@@ -130,12 +130,12 @@ impl<N: Network> Proposal<N> {
     }
 
     /// Returns all the signers, including author and endorsers.
-    pub const fn signers(&self) -> &HashSet<ValidatorIdentity<N>> {
+    pub const fn signers(&self) -> &HashSet<Identity<N>> {
         &self.signers
     }
 
     /// Returns the non-signers, i.e. the committee members that have not signed the proposal.
-    pub fn nonsigners(&self, committee: &Committee<N>) -> HashSet<ValidatorIdentity<N>> {
+    pub fn nonsigners(&self, committee: &Committee<N>) -> HashSet<Identity<N>> {
         committee.members().keys().filter(|address| !self.signers.contains(*address)).copied().collect()
     }
 
@@ -166,12 +166,12 @@ impl<N: Network> Proposal<N> {
     ///  - `Err(err)` for invalid signatures and other errors.
     pub fn add_signature(
         &mut self,
-        signer: ValidatorIdentity<N>,
-        signature: ValidatorSignature<N>,
+        signer: Identity<N>,
+        signature: AccountSignature<N>,
         committee: &Committee<N>,
         genesis: N::BlockHash,
     ) -> Result<bool> {
-        if committee.has_transparent_members() {
+        if committee.has_short_identity_members() {
             ensure!(self.batch_header.committee_id() == committee.id(), "Proposal has a different committee ID");
         }
         let identity = signature.identity()?;
@@ -292,9 +292,9 @@ impl<N: Network> FromBytes for Proposal<N> {
         let mut signatures = IndexSet::default();
         for _ in 0..num_signatures {
             let signature = if typed {
-                ValidatorSignature::read_le(&mut reader)?
+                AccountSignature::read_le(&mut reader)?
             } else {
-                ValidatorSignature::Legacy(FromBytes::read_le(&mut reader)?)
+                AccountSignature::Old(FromBytes::read_le(&mut reader)?)
             };
             if !signatures.insert(signature) {
                 return Err(error("Duplicate signature in the proposal"));
@@ -362,7 +362,7 @@ pub(crate) mod tests {
     }
 
     /// Derives the signers from the author's signature and the endorsing signatures.
-    fn derive_signers(proposal: &Proposal<CurrentNetwork>) -> HashSet<ValidatorIdentity<CurrentNetwork>> {
+    fn derive_signers(proposal: &Proposal<CurrentNetwork>) -> HashSet<Identity<CurrentNetwork>> {
         proposal
             .signatures
             .iter()
@@ -412,7 +412,7 @@ pub(crate) mod tests {
                 proposal
                     .add_signature(
                         Address::try_from(private_key).unwrap().into(),
-                        ValidatorSignature::Legacy(signature),
+                        AccountSignature::Old(signature),
                         &committee,
                         Default::default()
                     )
@@ -439,42 +439,40 @@ pub(crate) mod tests {
         let rng = &mut TestRng::default();
 
         let (committee, private_keys, mut proposal) = sample_empty_proposal(10, rng);
-        let author = ValidatorIdentity::Legacy(Address::try_from(&private_keys[0]).unwrap());
+        let author = Identity::Old(Address::try_from(&private_keys[0]).unwrap());
         assert_eq!(*proposal.signers(), HashSet::from([author]));
         check_signers(&proposal, &committee);
 
         // The author is already a signer.
         let signature = private_keys[0].sign(&[proposal.batch_id()], rng).unwrap();
         assert!(
-            !proposal
-                .add_signature(author, ValidatorSignature::Legacy(signature), &committee, Default::default())
-                .unwrap()
+            !proposal.add_signature(author, AccountSignature::Old(signature), &committee, Default::default()).unwrap()
         );
         assert!(proposal.signatures.is_empty());
         check_signers(&proposal, &committee);
 
         for private_key in &private_keys[1..] {
-            let signer = ValidatorIdentity::Legacy(Address::try_from(private_key).unwrap());
+            let signer = Identity::Old(Address::try_from(private_key).unwrap());
             let signature = private_key.sign(&[proposal.batch_id()], rng).unwrap();
             assert!(
                 proposal
-                    .add_signature(signer, ValidatorSignature::Legacy(signature), &committee, Default::default())
+                    .add_signature(signer, AccountSignature::Old(signature), &committee, Default::default())
                     .unwrap()
             );
-            assert!(proposal.signatures.contains(&ValidatorSignature::Legacy(signature)));
+            assert!(proposal.signatures.contains(&AccountSignature::Old(signature)));
             check_signers(&proposal, &committee);
 
             // A second signature by the same signer is not added, whether it is the same signature or a new one.
             let num_signatures = proposal.signatures.len();
             assert!(
                 !proposal
-                    .add_signature(signer, ValidatorSignature::Legacy(signature), &committee, Default::default())
+                    .add_signature(signer, AccountSignature::Old(signature), &committee, Default::default())
                     .unwrap()
             );
             let other_signature = private_key.sign(&[proposal.batch_id()], rng).unwrap();
             assert!(
                 !proposal
-                    .add_signature(signer, ValidatorSignature::Legacy(other_signature), &committee, Default::default())
+                    .add_signature(signer, AccountSignature::Old(other_signature), &committee, Default::default())
                     .unwrap()
             );
             assert_eq!(proposal.signatures.len(), num_signatures);
@@ -495,41 +493,33 @@ pub(crate) mod tests {
 
         let (committee, private_keys, mut proposal) = sample_empty_proposal(4, rng);
         let batch_id = proposal.batch_id();
-        let signer = ValidatorIdentity::Legacy(Address::try_from(&private_keys[1]).unwrap());
-        let other = ValidatorIdentity::Legacy(Address::try_from(&private_keys[2]).unwrap());
+        let signer = Identity::Old(Address::try_from(&private_keys[1]).unwrap());
+        let other = Identity::Old(Address::try_from(&private_keys[2]).unwrap());
 
         // A signature by a non-member.
         let outsider_key = PrivateKey::new(rng).unwrap();
-        let outsider = ValidatorIdentity::Legacy(Address::try_from(&outsider_key).unwrap());
+        let outsider = Identity::Old(Address::try_from(&outsider_key).unwrap());
         let signature = outsider_key.sign(&[batch_id], rng).unwrap();
         assert!(
-            proposal
-                .add_signature(outsider, ValidatorSignature::Legacy(signature), &committee, Default::default())
-                .is_err()
+            proposal.add_signature(outsider, AccountSignature::Old(signature), &committee, Default::default()).is_err()
         );
 
         // A signature over another message.
         let signature = private_keys[1].sign(&[batch_id + Field::from_u8(1)], rng).unwrap();
         assert!(
-            proposal
-                .add_signature(signer, ValidatorSignature::Legacy(signature), &committee, Default::default())
-                .is_err()
+            proposal.add_signature(signer, AccountSignature::Old(signature), &committee, Default::default()).is_err()
         );
 
         // A signature by a member other than the claimed signer.
         let signature = private_keys[1].sign(&[batch_id], rng).unwrap();
         assert!(
-            proposal
-                .add_signature(other, ValidatorSignature::Legacy(signature), &committee, Default::default())
-                .is_err()
+            proposal.add_signature(other, AccountSignature::Old(signature), &committee, Default::default()).is_err()
         );
 
         // A signature by a non-member, claimed for a member.
         let signature = outsider_key.sign(&[batch_id], rng).unwrap();
         assert!(
-            proposal
-                .add_signature(signer, ValidatorSignature::Legacy(signature), &committee, Default::default())
-                .is_err()
+            proposal.add_signature(signer, AccountSignature::Old(signature), &committee, Default::default()).is_err()
         );
 
         // None of the rejected signatures changes the proposal.
@@ -544,7 +534,7 @@ pub(crate) mod tests {
                 proposal
                     .add_signature(
                         Address::try_from(private_key).unwrap().into(),
-                        ValidatorSignature::Legacy(signature),
+                        AccountSignature::Old(signature),
                         &committee,
                         Default::default()
                     )

@@ -122,7 +122,7 @@ mod tests {
             let address = Address::try_from(private_key).unwrap();
 
             // Construct the ciphertext.
-            let owner = Owner::Private(Plaintext::from(Literal::Address(address)));
+            let owner = Owner::Private(Plaintext::from(Literal::from(address)));
             let ciphertext = construct_ciphertext(view_key, owner, &mut rng).unwrap();
 
             // Decrypt the ciphertext.
@@ -151,7 +151,7 @@ mod tests {
             let address = Address::try_from(private_key).unwrap();
 
             // Construct the ciphertext.
-            let owner = Owner::Private(Plaintext::from(Literal::Address(address)));
+            let owner = Owner::Private(Plaintext::from(Literal::from(address)));
             let ciphertext = construct_ciphertext::<CurrentNetwork>(view_key, owner, &mut rng).unwrap();
 
             // Enforce that the decryption fails.

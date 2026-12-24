@@ -95,13 +95,13 @@ struct ParsedQuery<N: Network> {
 /// Commands to deploy and execute transactions
 #[derive(Debug, Parser)]
 pub enum DeveloperCommand {
-    /// Bond credits to a validator with a proof-less execution: one signature, no proof. Runs the finalize of
+    /// Bond credits to a validator with a signed execution: one signature, no proof. Runs the finalize of
     /// `credits.aleo/bond_public`.
     BondPublic(BondPublic),
-    /// Bond credits as a validator with a proof-less execution: one signature, no proof. Runs the finalize of
+    /// Bond credits as a validator with a signed execution: one signature, no proof. Runs the finalize of
     /// `credits.aleo/bond_validator`.
     BondValidator(BondValidator),
-    /// Claim unbonded credits with a proof-less execution: one signature, no proof. Runs the finalize of
+    /// Claim unbonded credits with a signed execution: one signature, no proof. Runs the finalize of
     /// `credits.aleo/claim_unbond_public`.
     ClaimUnbondPublic(ClaimUnbondPublic),
     /// Decrypt a ciphertext.
@@ -117,14 +117,14 @@ pub enum DeveloperCommand {
     ProofSwitch(ProofSwitch),
     /// Scan the node for records.
     Scan(Scan),
-    /// Open or close a validator to new stakers with a proof-less execution: one signature, no proof. Runs
+    /// Open or close a validator to new stakers with a signed execution: one signature, no proof. Runs
     /// the finalize of `credits.aleo/set_validator_state`.
     SetValidatorState(SetValidatorState),
     /// Execute the `credits.aleo/transfer_private` function.
     TransferPrivate(TransferPrivate),
-    /// Transfer public credits with a proof-less execution: one signature, no proof.
+    /// Transfer public credits with a signed execution: one signature, no proof.
     TransferPublic(TransferPublic),
-    /// Unbond credits with a proof-less execution: one signature, no proof. Runs the finalize of
+    /// Unbond credits with a signed execution: one signature, no proof. Runs the finalize of
     /// `credits.aleo/unbond_public`.
     UnbondPublic(UnbondPublic),
 }
@@ -219,6 +219,9 @@ struct RestError {
     error_type: String,
     /// The top-level error message.
     message: String,
+    /// A machine-readable refinement of the type of error, if the node gave one.
+    #[serde(default)]
+    code: Option<String>,
     /// The chain of errors that led to the top-level error.
     /// Default to an empty vector if no error chain was given.
     #[serde(default)]
@@ -237,7 +240,10 @@ impl RestError {
             }
         }
 
-        let toplevel = format!("{}: {}", self.error_type, self.message);
+        let toplevel = match self.code {
+            Some(code) => format!("{} ({code}): {}", self.error_type, self.message),
+            None => format!("{}: {}", self.error_type, self.message),
+        };
         if let Some(error) = error { error.context(toplevel) } else { anyhow!(toplevel) }
     }
 }
@@ -522,7 +528,7 @@ impl Developer {
         match confirmed {
             ConfirmedTransaction::AcceptedDeploy(..)
             | ConfirmedTransaction::AcceptedExecute(..)
-            | ConfirmedTransaction::AcceptedProoflessExecution(..)
+            | ConfirmedTransaction::AcceptedSignedExecution(..)
             | ConfirmedTransaction::AcceptedBuiltin(..) => Ok(()),
             ConfirmedTransaction::RejectedDeploy(..) => {
                 bail!("❌ Deployment {transaction_id} was rejected, and only its fee was paid")
@@ -530,8 +536,8 @@ impl Developer {
             ConfirmedTransaction::RejectedExecute(..) => {
                 bail!("❌ Execution {transaction_id} was rejected, and only its fee was paid")
             }
-            ConfirmedTransaction::RejectedProoflessExecution(..) => {
-                bail!("❌ Proof-less execution {transaction_id} was rejected, and only its fee was paid")
+            ConfirmedTransaction::RejectedSignedExecution(..) => {
+                bail!("❌ Signed execution {transaction_id} was rejected, and only its fee was paid")
             }
             ConfirmedTransaction::RejectedBuiltin(..) => {
                 bail!("❌ Built-in transaction {transaction_id} was rejected, and only its fee was paid")
@@ -664,9 +670,9 @@ impl Developer {
                                 broadcast_endpoint
                             )
                         }
-                        Transaction::ProoflessExecution(..) => {
+                        Transaction::SignedExecution(..) => {
                             println!(
-                                "⌛ Proof-less execution {transaction_id} ('{}') has been broadcast to {}.",
+                                "⌛ Signed execution {transaction_id} ('{}') has been broadcast to {}.",
                                 operation.bold(),
                                 broadcast_endpoint
                             )
@@ -697,8 +703,8 @@ impl Developer {
                             Transaction::Execute(..) => {
                                 println!("✅ Execution {transaction_id} ('{}') confirmed!", operation.bold())
                             }
-                            Transaction::ProoflessExecution(..) => {
-                                println!("✅ Proof-less execution {transaction_id} ('{}') confirmed!", operation.bold())
+                            Transaction::SignedExecution(..) => {
+                                println!("✅ Signed execution {transaction_id} ('{}') confirmed!", operation.bold())
                             }
                             Transaction::Builtin(..) => {
                                 println!("✅ Built-in transaction {transaction_id} ('{}') confirmed!", operation.bold())
@@ -720,9 +726,9 @@ impl Developer {
                             op = operation.bold()
                         )));
                     }
-                    Transaction::ProoflessExecution(..) => {
+                    Transaction::SignedExecution(..) => {
                         return Err(error.context(anyhow!(
-                            "Failed to broadcast proof-less execution '{op}' to {broadcast_endpoint}",
+                            "Failed to broadcast signed execution '{op}' to {broadcast_endpoint}",
                             op = operation.bold()
                         )));
                     }

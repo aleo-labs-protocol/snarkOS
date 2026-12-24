@@ -16,7 +16,7 @@
 use crate::{AdmissionClass, AdmissionPolicy};
 
 use snarkvm::{
-    console::account::ValidatorIdentity,
+    console::account::Identity,
     ledger::{
         Block,
         CheckBlockError,
@@ -129,10 +129,10 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     fn latest_restrictions_id(&self) -> Field<N>;
 
     /// Returns the latest cached leader and its associated round.
-    fn latest_leader(&self) -> Option<(u64, ValidatorIdentity<N>)>;
+    fn latest_leader(&self) -> Option<(u64, Identity<N>)>;
 
     /// Updates the latest cached leader and its associated round.
-    fn update_latest_leader(&self, round: u64, leader: ValidatorIdentity<N>);
+    fn update_latest_leader(&self, round: u64, leader: Identity<N>);
 
     /// Returns `true` if the given block height exists in the ledger.
     fn contains_block_height(&self, height: u32) -> bool;
@@ -227,7 +227,7 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     ///
     /// A transaction without a fee transition is checked in full, as by [`Self::check_transaction_basic`]:
     /// the VM decides whether an execution is exempt from the fee, and checks the signature and the call of a
-    /// proof-less execution.
+    /// signed execution.
     ///
     /// Only the memory pool's admission uses this. A deployment is refused, unchecked, if deployments are
     /// frozen when the check is about to start.

@@ -79,7 +79,7 @@ pub struct ConnectedPeer<N: Network> {
     /// The Aleo address of the peer.
     pub aleo_addr: Address<N>,
     /// The validator authenticated alongside the transport key on this connection.
-    pub validator: Option<snarkvm::console::account::ValidatorIdentity<N>>,
+    pub validator: Option<snarkvm::console::account::Identity<N>>,
     /// The node type of the peer.
     pub node_type: NodeType,
     /// The message version of the peer.

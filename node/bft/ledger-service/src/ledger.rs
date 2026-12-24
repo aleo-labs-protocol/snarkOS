@@ -39,7 +39,7 @@ use snarkos_utilities::{
 #[cfg(feature = "dev-committee-override")]
 use snarkvm::ledger::DevCommitteeOptions;
 use snarkvm::{
-    console::account::ValidatorIdentity,
+    console::account::Identity,
     ledger::{
         Block,
         CheckBlockError,
@@ -74,7 +74,7 @@ use std::{fmt, ops::Range, sync::Arc};
 #[allow(clippy::type_complexity)]
 pub struct CoreLedgerService<N: Network, C: ConsensusStorage<N>> {
     ledger: Ledger<N, C>,
-    latest_leader: Arc<RwLock<Option<(u64, ValidatorIdentity<N>)>>>,
+    latest_leader: Arc<RwLock<Option<(u64, Identity<N>)>>>,
     stoppable: Arc<dyn Stoppable>,
     /// Serializes the updates of the ledger. A [`LedgerUpdate`] holds it.
     ///
@@ -304,12 +304,12 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
     }
 
     /// Returns the latest cached leader and its associated round.
-    fn latest_leader(&self) -> Option<(u64, ValidatorIdentity<N>)> {
+    fn latest_leader(&self) -> Option<(u64, Identity<N>)> {
         *self.latest_leader.read()
     }
 
     /// Updates the latest cached leader and its associated round.
-    fn update_latest_leader(&self, round: u64, leader: ValidatorIdentity<N>) {
+    fn update_latest_leader(&self, round: u64, leader: Identity<N>) {
         *self.latest_leader.write() = Some((round, leader));
     }
 
@@ -579,7 +579,7 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
                 || admission_policy.policy(&ledger),
                 || match transaction.fee_transition() {
                     // A transaction without a fee transition is checked in full: the VM applies its own fee
-                    // exemption to an execution, and checks the signature and the call of a proof-less execution.
+                    // exemption to an execution, and checks the signature and the call of a signed execution.
                     None => ledger.check_transaction_basic(&transaction, None, &mut rand::rng()),
                     Some(_) => ledger.vm().check_fee(&transaction, None, false),
                 },

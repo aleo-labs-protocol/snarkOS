@@ -18,7 +18,7 @@ use snarkos_utilities::locks::parking_lot::Mutex;
 #[cfg(test)]
 use snarkvm::prelude::Address;
 use snarkvm::{
-    console::{account::ValidatorIdentity, network::Network},
+    console::{account::Identity, network::Network},
     ledger::committee::Committee,
     prelude::{FromBytes, IoResult, Read, Result, ToBytes, Write},
 };
@@ -207,7 +207,7 @@ struct State<N: Network> {
     ///
     /// The steps of a validator that disconnects are kept: its schedule is fixed by its build, and
     /// dropping it could hide a required upgrade at the moment its height is reached.
-    schedules: HashMap<ValidatorIdentity<N>, Steps>,
+    schedules: HashMap<Identity<N>, Steps>,
     /// The required upgrade that a previous run recorded, until connected validators refute it.
     recorded: Option<RequiredUpgrade>,
     /// When the monitor last asked for the scheduled upgrade to be logged.
@@ -222,7 +222,7 @@ struct State<N: Network> {
 /// [`Self::record_path`] before it stops, so that the requirement outlives the process.
 pub struct UpgradeMonitor<N: Network> {
     /// The address of this validator.
-    address: ValidatorIdentity<N>,
+    address: Identity<N>,
     /// The steps of this build's schedule.
     own: Steps,
     /// The file that records a required upgrade.
@@ -239,7 +239,7 @@ impl<N: Network> UpgradeMonitor<N> {
     /// A record of an upgrade that this build schedules is removed. Any other record holds back the
     /// blocks from its stop height until connected validators refute it, and one that cannot be
     /// read holds back every block.
-    pub fn new(address: ValidatorIdentity<N>, record_path: PathBuf) -> Self {
+    pub fn new(address: Identity<N>, record_path: PathBuf) -> Self {
         let own = Steps::new(&ConsensusSchedule::of::<N>());
         let recorded = match read_record(&record_path) {
             Ok(None) => None,
@@ -273,7 +273,7 @@ impl<N: Network> UpgradeMonitor<N> {
 
     /// Records the schedule that the validator at `address` disclosed in a completed handshake, or
     /// forgets its previous one if it disclosed none.
-    pub fn record_schedule(&self, address: ValidatorIdentity<N>, schedule: Option<&ConsensusSchedule>) {
+    pub fn record_schedule(&self, address: Identity<N>, schedule: Option<&ConsensusSchedule>) {
         let mut state = self.state.lock();
         match schedule {
             Some(schedule) => state.schedules.insert(address, Steps::new(schedule)),
@@ -289,7 +289,7 @@ impl<N: Network> UpgradeMonitor<N> {
     pub fn update(
         &self,
         committee: &Committee<N>,
-        connected: &HashSet<ValidatorIdentity<N>>,
+        connected: &HashSet<Identity<N>>,
         next_height: u32,
     ) -> UpgradeStatus {
         self.update_locked(&mut self.state.lock(), committee, connected, next_height)
@@ -300,7 +300,7 @@ impl<N: Network> UpgradeMonitor<N> {
         &self,
         state: &mut State<N>,
         committee: &Committee<N>,
-        connected: &HashSet<ValidatorIdentity<N>>,
+        connected: &HashSet<Identity<N>>,
         next_height: u32,
     ) -> UpgradeStatus {
         if let UpgradeStatus::Required(required) = self.status() {
@@ -369,7 +369,7 @@ impl<N: Network> UpgradeMonitor<N> {
     pub fn ensure_block_may_be_built(
         &self,
         committee: &Committee<N>,
-        connected: &HashSet<ValidatorIdentity<N>>,
+        connected: &HashSet<Identity<N>>,
         height: u32,
     ) -> Result<()> {
         let mut state = self.state.lock();
@@ -409,7 +409,7 @@ impl<N: Network> UpgradeMonitor<N> {
         &self,
         state: &State<N>,
         committee: &Committee<N>,
-        connected: &HashSet<ValidatorIdentity<N>>,
+        connected: &HashSet<Identity<N>>,
         height: Option<u32>,
     ) -> bool {
         let is_ahead = |steps: &Steps| match height {
@@ -530,7 +530,7 @@ mod tests {
     /// Returns a committee of four validators with equal stake, so that one validator is below the
     /// availability threshold, two reach it, and three reach the quorum threshold. The monitor runs
     /// as the last one.
-    fn sample_committee() -> (Committee<CurrentNetwork>, Vec<ValidatorIdentity<CurrentNetwork>>) {
+    fn sample_committee() -> (Committee<CurrentNetwork>, Vec<Identity<CurrentNetwork>>) {
         let rng = &mut TestRng::default();
         let addresses: Vec<_> = (0..4).map(|_| Address::new(rng.random())).collect();
         (
@@ -560,14 +560,14 @@ mod tests {
         }
     }
 
-    fn monitor(addresses: &[ValidatorIdentity<CurrentNetwork>], dir: &RecordDir) -> UpgradeMonitor<CurrentNetwork> {
+    fn monitor(addresses: &[Identity<CurrentNetwork>], dir: &RecordDir) -> UpgradeMonitor<CurrentNetwork> {
         UpgradeMonitor::new(*addresses.last().unwrap(), dir.record_path())
     }
 
     /// A monitor running as the last of the validators of [`sample_committee`].
     struct Fixture {
         committee: Committee<CurrentNetwork>,
-        addresses: Vec<ValidatorIdentity<CurrentNetwork>>,
+        addresses: Vec<Identity<CurrentNetwork>>,
         /// Removes the record when dropped, so it must outlive `monitor`.
         dir: RecordDir,
         monitor: UpgradeMonitor<CurrentNetwork>,
@@ -582,11 +582,7 @@ mod tests {
 
     /// Has validators 0 and 1, which reach the availability threshold, disclose a version beyond this
     /// build's at `height`.
-    fn two_ahead_at(
-        monitor: &UpgradeMonitor<CurrentNetwork>,
-        addresses: &[ValidatorIdentity<CurrentNetwork>],
-        height: u32,
-    ) {
+    fn two_ahead_at(monitor: &UpgradeMonitor<CurrentNetwork>, addresses: &[Identity<CurrentNetwork>], height: u32) {
         monitor.record_schedule(addresses[0], Some(&ahead_at(height)));
         monitor.record_schedule(addresses[1], Some(&ahead_at(height)));
     }
@@ -607,7 +603,7 @@ mod tests {
         ConsensusSchedule::new(heights).unwrap()
     }
 
-    fn connected(addresses: &[ValidatorIdentity<CurrentNetwork>]) -> HashSet<ValidatorIdentity<CurrentNetwork>> {
+    fn connected(addresses: &[Identity<CurrentNetwork>]) -> HashSet<Identity<CurrentNetwork>> {
         addresses.iter().copied().collect()
     }
 

@@ -70,7 +70,7 @@
 
 use snarkos_utilities::cfg_iter;
 use snarkvm::{
-    console::account::ValidatorIdentity,
+    console::account::Identity,
     ledger::{
         committee::Committee,
         narwhal::{BatchCertificate, BatchHeader, Subdag},
@@ -130,7 +130,7 @@ const DROPPED_WARNING_INTERVAL_IN_SECS: i64 = 10;
 #[derive(Clone, Debug)]
 struct ScoreSnapshot<N: Network> {
     /// The participation scores as of the last recomputation.
-    scores: IndexMap<ValidatorIdentity<N>, ParticipationScores>,
+    scores: IndexMap<Identity<N>, ParticipationScores>,
     /// The garbage collection round the state machine had reached when these scores were
     /// computed. Used by [`Telemetry::is_complete`] to decide whether dropped updates can
     /// still be affecting the scores; see the module documentation.
@@ -156,9 +156,9 @@ pub struct CertificateMetadata<N: Network> {
     /// The ID of the certificate.
     id: Field<N>,
     /// The author of the certificate.
-    author: ValidatorIdentity<N>,
+    author: Identity<N>,
     /// The author of the certificate, followed by the address of each of its signers.
-    signers: Vec<ValidatorIdentity<N>>,
+    signers: Vec<Identity<N>>,
 }
 
 impl<N: Network> CertificateMetadata<N> {
@@ -292,7 +292,7 @@ impl<N: Network> Telemetry<N> {
     /// Returns a map of `address` to `(certificate_score, signature_score)`.
     ///
     /// This reads the most recently published snapshot, and never blocks a writer.
-    pub fn get_participation_scores(&self, committee: &Committee<N>) -> IndexMap<ValidatorIdentity<N>, (f64, f64)> {
+    pub fn get_participation_scores(&self, committee: &Committee<N>) -> IndexMap<Identity<N>, (f64, f64)> {
         // Clone the Arc out of the watch channel, then drop the borrow immediately, so that
         // the projection below happens outside of it.
         let snapshot: Arc<ScoreSnapshot<N>> = self.scores.borrow().clone();
@@ -491,14 +491,14 @@ pub struct TelemetryState<N: Network> {
 
     /// The total number of signatures seen for a validator, including for their own certificates.
     /// A mapping of `address` to a mapping of `round` to `count`.
-    validator_signatures: IndexMap<ValidatorIdentity<N>, IndexMap<u64, u32>>,
+    validator_signatures: IndexMap<Identity<N>, IndexMap<u64, u32>>,
 
     /// The total number of certificates seen for a validator.
     /// A mapping of `address` to a list of rounds.
-    validator_certificates: IndexMap<ValidatorIdentity<N>, IndexSet<u64>>,
+    validator_certificates: IndexMap<Identity<N>, IndexSet<u64>>,
 
     /// The certificate, signature, and participation scores for each validator.
-    participation_scores: IndexMap<ValidatorIdentity<N>, ParticipationScores>,
+    participation_scores: IndexMap<Identity<N>, ParticipationScores>,
 }
 
 impl<N: Network> Default for TelemetryState<N> {
@@ -520,7 +520,7 @@ impl<N: Network> TelemetryState<N> {
     }
 
     /// Returns the participation scores as of the last call to [`Self::update_participation_scores`].
-    pub fn participation_scores(&self) -> &IndexMap<ValidatorIdentity<N>, ParticipationScores> {
+    pub fn participation_scores(&self) -> &IndexMap<Identity<N>, ParticipationScores> {
         &self.participation_scores
     }
 
@@ -638,9 +638,9 @@ impl<N: Network> TelemetryState<N> {
 ///
 /// Validators that are not present in the snapshot are reported as `(0.0, 0.0)`.
 fn scores_for_committee<N: Network>(
-    snapshot: &IndexMap<ValidatorIdentity<N>, ParticipationScores>,
+    snapshot: &IndexMap<Identity<N>, ParticipationScores>,
     committee: &Committee<N>,
-) -> IndexMap<ValidatorIdentity<N>, (f64, f64)> {
+) -> IndexMap<Identity<N>, (f64, f64)> {
     committee
         .members()
         .iter()

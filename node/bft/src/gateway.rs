@@ -100,7 +100,7 @@ use snarkos_utilities::{
     locks::parking_lot::{Mutex, RwLock},
 };
 use snarkvm::{
-    console::{account::ValidatorIdentity, prelude::*},
+    console::{account::Identity, prelude::*},
     ledger::{
         committee::Committee,
         narwhal::{BatchHeader, Data},
@@ -127,7 +127,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// The first gateway handshake version carrying the transparent validator proof.
+/// The first gateway handshake version carrying the short identity validator proof.
 const VALIDATOR_PROOF_VERSION: u32 = 17;
 /// Bounds encrypted proof and verdict frames while the validator's identity is still unverified.
 const MAX_VALIDATOR_AUTH_FRAME_LEN: usize = 8 * 1024;
@@ -138,7 +138,7 @@ const VALIDATOR_RESPONDER_PROOF: u8 = 2;
 
 enum InitiatorBinding<'a, N: Network> {
     Legacy(Data<Signature<N>>),
-    Transparent { metadata: &'a [u8], proof: &'a [u8] },
+    ShortIdentity { metadata: &'a [u8], proof: &'a [u8] },
 }
 
 /// The maximum interval of events to cache.
@@ -294,8 +294,8 @@ impl<N: Network> Gateway<N> {
     ) -> Result<Self> {
         let account = account.into();
         ensure!(
-            !account.is_transparent() || N::identities_active(ledger.latest_block_height().saturating_add(1)),
-            "Transparent validators require V25 for the next block. Sync the ledger as a client first"
+            !account.uses_short_identity() || N::identities_active(ledger.latest_block_height().saturating_add(1)),
+            "Short identity validators require V25 for the next block. Sync the ledger as a client first"
         );
 
         // Initialize the gateway IP.
@@ -482,7 +482,7 @@ impl<N: Network> Gateway<N> {
     }
 
     /// Returns the local validator address used for consensus.
-    pub fn validator_address(&self) -> ValidatorIdentity<N> {
+    pub fn validator_address(&self) -> Identity<N> {
         self.account.address()
     }
 
@@ -511,7 +511,7 @@ impl<N: Network> Gateway<N> {
     ///
     /// The committee is the lookback committee for the current round, which certifies the blocks
     /// this validator builds next.
-    fn upgrade_evidence(&self) -> Result<(Committee<N>, HashSet<ValidatorIdentity<N>>)> {
+    fn upgrade_evidence(&self) -> Result<(Committee<N>, HashSet<Identity<N>>)> {
         let committee = self.ledger.get_committee_lookback_for_round(self.storage.current_round())?;
         Ok((committee, self.connected_addresses()))
     }
@@ -586,19 +586,19 @@ impl<N: Network> Gateway<N> {
     }
 
     /// Returns `true` if the given address is an authorized validator.
-    pub fn is_authorized_validator_address(&self, address: impl Into<ValidatorIdentity<N>>) -> bool {
+    pub fn is_authorized_validator_address(&self, address: impl Into<Identity<N>>) -> bool {
         let address = address.into();
         self.matches_recent_committee(|committee| committee.is_committee_member(address))
     }
 
-    pub(crate) fn resolve_validator(&self, listener: SocketAddr) -> Option<ValidatorIdentity<N>> {
+    pub(crate) fn resolve_validator(&self, listener: SocketAddr) -> Option<Identity<N>> {
         match self.peer_pool.read().get(&listener) {
             Some(Peer::Connected(peer)) => Some(peer.validator.unwrap_or_else(|| peer.aleo_addr.into())),
             _ => None,
         }
     }
 
-    pub(crate) fn validator_listener(&self, identity: ValidatorIdentity<N>) -> Option<SocketAddr> {
+    pub(crate) fn validator_listener(&self, identity: Identity<N>) -> Option<SocketAddr> {
         self.peer_pool.read().iter().find_map(|(listener, peer)| match peer {
             Peer::Connected(peer) if peer.validator.unwrap_or_else(|| peer.aleo_addr.into()) == identity => {
                 Some(*listener)
@@ -627,10 +627,8 @@ impl<N: Network> Gateway<N> {
         }
     }
 
-    fn accepts_peer_identity(&self, listener_addr: SocketAddr, identity: &ValidatorIdentity<N>) -> bool {
-        if matches!(identity, ValidatorIdentity::Legacy(_))
-            && bootstrap_peers::<N>(self.is_dev()).contains(&listener_addr)
-        {
+    fn accepts_peer_identity(&self, listener_addr: SocketAddr, identity: &Identity<N>) -> bool {
+        if matches!(identity, Identity::Old(_)) && bootstrap_peers::<N>(self.is_dev()).contains(&listener_addr) {
             return true;
         }
         self.matches_recent_committee(|committee| committee.contains_validator_identity(identity).unwrap_or(false))
@@ -641,7 +639,7 @@ impl<N: Network> Gateway<N> {
     }
 
     /// Returns the list of connected addresses.
-    pub fn connected_addresses(&self) -> HashSet<ValidatorIdentity<N>> {
+    pub fn connected_addresses(&self) -> HashSet<Identity<N>> {
         self.get_connected_peers()
             .into_iter()
             .map(|peer| peer.validator.unwrap_or_else(|| peer.aleo_addr.into()))
@@ -791,7 +789,7 @@ impl<N: Network> Gateway<N> {
                             && self
                                 .get_connected_peer(peer_ip)
                                 .is_some_and(|peer| peer.version >= VALIDATOR_PROOF_VERSION)),
-                    "Transparent endorsement requires a V25 validator connection"
+                    "Endorsement by a short identity requires a V25 validator connection"
                 );
                 // Send the batch signature to the primary.
                 let _ = self.primary_sender().tx_batch_signature.send((peer_ip, batch_signature)).await;
@@ -1926,8 +1924,7 @@ impl<N: Network> Gateway<N> {
         restrictions_id: Field<N>,
         genesis_hash: [u8; 32],
         stream: &'a mut TcpStream,
-    ) -> Result<(PeerInfo<N>, ValidatorIdentity<N>, Option<ConsensusSchedule>, ConnectingPeerGuard<'a, N>), ConnectError>
-    {
+    ) -> Result<(PeerInfo<N>, Identity<N>, Option<ConsensusSchedule>, ConnectingPeerGuard<'a, N>), ConnectError> {
         // Introduce the peer into the peer pool.
         let connecting = self.add_connecting_peer(peer_addr)?;
 
@@ -1960,7 +1957,7 @@ impl<N: Network> Gateway<N> {
             decode_responder_info(our_info.version, peer_addr, &peer_metadata)?;
         let validator_proof =
             our_info.version >= VALIDATOR_PROOF_VERSION && peer_info.version >= VALIDATOR_PROOF_VERSION;
-        if self.account.is_transparent() && !validator_proof {
+        if self.account.uses_short_identity() && !validator_proof {
             return Err(DisconnectReason::OutdatedClientVersion.into_connect_error(peer_addr));
         }
 
@@ -1990,7 +1987,7 @@ impl<N: Network> Gateway<N> {
 
         let schedule = ConsensusSchedule::of::<N>();
         let mut deferred_proof = None;
-        let our_message = if self.account.is_transparent() {
+        let our_message = if self.account.uses_short_identity() {
             let metadata = encode_responder_info(peer_info.version, our_info, schedule, genesis_hash)?;
             let proof = self.sign_validator_proof(genesis_hash, &binding, &metadata)?;
             let mut message = VALIDATOR_INITIATOR_PROOF.to_vec();
@@ -2048,7 +2045,7 @@ impl<N: Network> Gateway<N> {
                 .await
                 .map_err(|reason| reason.into_connect_error(peer_addr))?;
             // A node that previously authenticated as the legacy account can keep that
-            // transport key when it switches to a transparent validator.
+            // transport key when it switches to a validator with a short identity.
             if expected_address.is_some_and(|expected| expected != peer_info.address) {
                 return Err(DisconnectReason::InvalidChallengeResponse.into_connect_error(peer_addr));
             }
@@ -2061,7 +2058,7 @@ impl<N: Network> Gateway<N> {
                     }
                     let listener = SocketAddr::new(peer_addr.ip(), peer_info.listener_port);
                     if self.supports_validator_proofs()
-                        && !self.accepts_peer_identity(listener, &ValidatorIdentity::Legacy(peer_info.address))
+                        && !self.accepts_peer_identity(listener, &Identity::Old(peer_info.address))
                     {
                         return Err(DisconnectReason::UnauthorizedValidator.into_connect_error(peer_addr));
                     }
@@ -2077,7 +2074,7 @@ impl<N: Network> Gateway<N> {
             {
                 return Err(reason.into_connect_error(peer_addr));
             }
-            ValidatorIdentity::Legacy(peer_info.address)
+            Identity::Old(peer_info.address)
         };
 
         Ok((peer_info, identity, peer_trailer.schedule, connecting))
@@ -2099,8 +2096,7 @@ impl<N: Network> Gateway<N> {
         restrictions_id: Field<N>,
         genesis_hash: [u8; 32],
         stream: &'a mut TcpStream,
-    ) -> Result<(PeerInfo<N>, ValidatorIdentity<N>, Option<ConsensusSchedule>, ConnectingPeerGuard<'a, N>), ConnectError>
-    {
+    ) -> Result<(PeerInfo<N>, Identity<N>, Option<ConsensusSchedule>, ConnectingPeerGuard<'a, N>), ConnectError> {
         /* Message 1: the peer's cleartext hint. Everything it claims is re-checked in message 3. */
 
         // The first message is read without deriving any keys, so that everything below costs the
@@ -2109,7 +2105,7 @@ impl<N: Network> Gateway<N> {
         let pending = PendingSession::accept(stream).await?;
         let hint: HandshakeHint<N> = decode_payload(peer_addr, pending.first_payload()?)?;
         let validator_proof = self.supports_validator_proofs() && hint.version >= VALIDATOR_PROOF_VERSION;
-        if self.account.is_transparent() && !validator_proof {
+        if self.account.uses_short_identity() && !validator_proof {
             return Err(DisconnectReason::OutdatedClientVersion.into_connect_error(peer_addr));
         }
         let listener_addr = SocketAddr::new(peer_addr.ip(), hint.listener_port);
@@ -2159,7 +2155,7 @@ impl<N: Network> Gateway<N> {
                 |(peer_metadata, proof)| {
                     let ResponderInfo { info, trailer } =
                         decode_responder_info(our_info.version, peer_addr, peer_metadata)?;
-                    Ok((info, trailer, InitiatorBinding::Transparent { metadata: peer_metadata, proof }))
+                    Ok((info, trailer, InitiatorBinding::ShortIdentity { metadata: peer_metadata, proof }))
                 },
             )
         } else {
@@ -2193,7 +2189,7 @@ impl<N: Network> Gateway<N> {
         /* Transport: verify the initiator's proof before sending the verdict. */
 
         let identity = match proof {
-            InitiatorBinding::Transparent { metadata, proof } => {
+            InitiatorBinding::ShortIdentity { metadata, proof } => {
                 let proof = if proof.is_empty() && hint.version >= VALIDATOR_PROOF_VERSION {
                     noise.recv_bounded(MAX_VALIDATOR_AUTH_FRAME_LEN).await?
                 } else {
@@ -2216,7 +2212,7 @@ impl<N: Network> Gateway<N> {
             }
             InitiatorBinding::Legacy(peer_signature) => {
                 if self.supports_validator_proofs()
-                    && !self.accepts_peer_identity(listener_addr, &ValidatorIdentity::Legacy(peer_info.address))
+                    && !self.accepts_peer_identity(listener_addr, &Identity::Old(peer_info.address))
                 {
                     return Err(self
                         .reject_noise_handshake(peer_addr, noise, DisconnectReason::UnauthorizedValidator)
@@ -2227,10 +2223,10 @@ impl<N: Network> Gateway<N> {
                 {
                     return Err(self.reject_noise_handshake(peer_addr, noise, reason).await);
                 }
-                ValidatorIdentity::Legacy(peer_info.address)
+                Identity::Old(peer_info.address)
             }
         };
-        let accepted = if self.account.is_transparent() {
+        let accepted = if self.account.uses_short_identity() {
             let mut accepted = vec![VALIDATOR_RESPONDER_PROOF];
             accepted.extend(self.sign_validator_proof(genesis_hash, &binding, &metadata)?);
             accepted

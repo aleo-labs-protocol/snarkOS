@@ -180,6 +180,15 @@ fn pruned_error(start: u32, pruned_below: u32) -> RestError {
     ))
 }
 
+/// Returns the `429 Too Many Requests` for a transaction whose fee payer has another transaction pending on this node.
+fn payer_pending_error<N: Network>(transaction_id: &N::TransactionID) -> RestError {
+    RestError::too_many_requests(anyhow!(
+        "The fee payer of transaction '{transaction_id}' has another transaction pending on this node"
+    ))
+    .with_code(codes::PAYER_PENDING)
+    .with_retry_after(PAYER_PENDING_RETRY_AFTER)
+}
+
 /// Deserialize a CSV string into a vector of strings.
 fn de_csv<'de, D>(de: D) -> std::result::Result<Vec<String>, D::Error>
 where
@@ -302,6 +311,8 @@ const ADMISSION_IN_LEDGER: &str = "in_ledger";
 
 /// How long a submitter should wait after a full memory pool before retrying.
 const POOL_FULL_RETRY_AFTER: Duration = Duration::from_secs(5);
+/// How long a submitter should wait before retrying while the payer has another transaction pending.
+const PAYER_PENDING_RETRY_AFTER: Duration = Duration::from_secs(5);
 
 /// How long `transaction_broadcast` waits for this node to learn a transaction's global state root
 /// before verifying it. A node one block behind typically receives the block within a few seconds.
@@ -1344,7 +1355,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// GET /<network>/delegators/{validator}
     pub(crate) async fn get_delegators_for_validator(
         State(rest): State<Self>,
-        Path(validator): Path<snarkvm::console::account::ValidatorIdentity<N>>,
+        Path(validator): Path<snarkvm::console::account::Identity<N>>,
     ) -> Result<ErasedJson, RestError> {
         // Do not process the request if the node is too far behind to avoid sending outdated data.
         if !rest.routing.is_within_sync_leniency() {
@@ -1625,7 +1636,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// POST /<network>/transaction/broadcast
     ///
     /// The route checks each transaction's fee, as gossip does; a validator's BFT worker checks the transaction
-    /// in full before it enters a batch. A transaction without a fee transition (a proof-less execution, or an
+    /// in full before it enters a batch. A transaction without a fee transition (a signed execution, or an
     /// execution without a fee) is checked in full. A transaction whose global state root this node still does not know
     /// after the wait below is rejected. The `check_transaction` query
     /// parameter only selects the 203 below.
@@ -1648,7 +1659,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// | 400    | `malformed_body`, `too_large`           |
     /// | 409    | `already_rejected`, `already_aborted`   |
     /// | 422    | `invalid_transaction`, `deployments_frozen`, `proofs_disabled` |
-    /// | 429    | `verification_busy`                     |
+    /// | 429    | `verification_busy`, `payer_pending` (with `Retry-After`) |
     /// | 503    | `node_syncing`, `pool_full` (with `Retry-After`), `no_peers` |
     ///
     /// If this node does not know the transaction's global state root yet, the route waits up to
@@ -1690,14 +1701,14 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
 
         // A transaction in the ledger cannot be verified again, since its inputs are spent, so
         // answer from the ledger first.
-        let is_proofless = tx.is_proofless_execution() || tx.is_builtin();
-        if let Some(admission) = rest.transaction_in_ledger(&tx_id, is_proofless)? {
+        let is_signed_transaction = tx.is_signed_execution() || tx.is_builtin();
+        if let Some(admission) = rest.transaction_in_ledger(&tx_id)? {
             return Ok(admission);
         }
 
         // Take a place in the verification queue before anything waits, so the broadcasts waiting for a global
         // state root or a verifier are bounded.
-        let queued = match tx.is_execute() || is_proofless {
+        let queued = match tx.is_execute() || is_signed_transaction {
             true => rest.verification_slots.executions.reserve()?,
             false => rest.verification_slots.deploys.reserve()?,
         };
@@ -1720,7 +1731,6 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         check_transaction: bool,
         queued: QueuedVerification,
     ) -> Result<BroadcastResponse<N>, RestError> {
-        let is_proofless = tx.is_proofless_execution() || tx.is_builtin();
         // Wait a little for a global state root this node does not know yet; the check fails without it.
         let knows_state_roots = || -> anyhow::Result<bool> {
             for root in tx.global_state_roots() {
@@ -1770,7 +1780,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                                     })
                                     .and_then(|()| ledger.vm().check_fee(&tx, None, false)),
                                 // The full check applies the VM's fee exemption, and checks the signature and the
-                                // call of a proof-less execution.
+                                // call of a signed execution.
                                 None => ledger.check_transaction_basic(&tx, None, &mut rand::rng()),
                             };
                             #[cfg(feature = "metrics")]
@@ -1791,7 +1801,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             Err(err) => {
                 // A block may have taken the transaction while it waited; its inputs are then spent, and the check
                 // fails for that reason alone.
-                if let Some(response) = self.transaction_in_ledger(&tx_id, is_proofless)? {
+                if let Some(response) = self.transaction_in_ledger(&tx_id)? {
                     return Ok(response);
                 }
                 return match is_within_sync_leniency {
@@ -1832,7 +1842,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                     TransactionAdmission::InLedger => {
                         // The transaction reached the ledger after the check above.
                         return self
-                            .transaction_in_ledger(&tx_id, is_proofless)?
+                            .transaction_in_ledger(&tx_id)?
                             .ok_or_else(|| anyhow!("Transaction '{tx_id}' left the ledger").into());
                     }
                     TransactionAdmission::PoolFull => {
@@ -1842,6 +1852,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                         .with_code(codes::POOL_FULL)
                         .with_retry_after(POOL_FULL_RETRY_AFTER));
                     }
+                    TransactionAdmission::PayerPending => return Err(payer_pending_error::<N>(&tx_id)),
                 }
             }
             // A client relays the transaction, and must write it to at least one peer.
@@ -1869,12 +1880,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
 
     /// Returns the broadcast response for a transaction that is already in the ledger: a 200 if it
     /// was accepted, or a 409 if it was rejected or aborted. Returns `None` if it is not in the ledger.
-    /// `is_proofless` is whether the transaction is a proof-less execution or a built-in.
-    fn transaction_in_ledger(
-        &self,
-        tx_id: &N::TransactionID,
-        is_proofless: bool,
-    ) -> Result<Option<BroadcastResponse<N>>, RestError> {
+    fn transaction_in_ledger(&self, tx_id: &N::TransactionID) -> Result<Option<BroadcastResponse<N>>, RestError> {
         // Look the ID up first, then classify it: the ID index also holds rejected and aborted IDs, so a block that
         // commits between the lookups cannot turn a rejection into an acceptance. Once the ID is in the ledger, its
         // confirmed transaction does not change.
@@ -1882,32 +1888,34 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             return Ok(None);
         }
         let block_store = self.ledger.vm().block_store();
-        let is_in_index = block_store.contains_rejected_or_aborted_transaction_id(tx_id)?;
-        if is_rejected_or_aborted(is_in_index, is_proofless, || {
-            // Looking up an abort through the block store returns an error. Only a confirmed ID has a stored transaction.
-            if !block_store.transaction_store().contains_transaction_id(tx_id)? {
-                return Ok(None);
-            }
-            block_store.get_confirmed_transaction(tx_id)
-        })? {
-            let block_hash = block_store
-                .find_block_hash(tx_id)?
-                .ok_or_else(|| anyhow!("The block of transaction '{tx_id}' is missing"))?;
-            let height = self.ledger.get_height(&block_hash)?;
-            let aborted =
-                block_store.get_block_aborted_transaction_ids(&block_hash)?.unwrap_or_default().contains(tx_id);
-            return Err(match aborted {
-                true => {
-                    RestError::conflict(anyhow!("Transaction '{tx_id}' was aborted in block {height} ({block_hash})"))
-                        .with_code(codes::ALREADY_ABORTED)
-                }
-                false => RestError::conflict(anyhow!(
-                    "Transaction '{tx_id}' was rejected in block {height} ({block_hash}), and its fee was charged"
-                ))
-                .with_code(codes::ALREADY_REJECTED),
-            });
+        let is_rejected_or_aborted_id = block_store.contains_rejected_or_aborted_transaction_id(tx_id)?;
+        // For an ID that no transaction has, the block store looks for a confirmed transaction in the block that the
+        // index of rejected and aborted IDs names, and fails if that block aborted the ID. So the transaction store
+        // tells first whether a transaction has the ID.
+        let read_confirmed = || match block_store.transaction_store().contains_transaction_id(tx_id)? {
+            true => block_store.get_confirmed_transaction(tx_id),
+            false => Ok(None),
+        };
+        let outcome = in_ledger_outcome(is_rejected_or_aborted_id, read_confirmed)?;
+        if outcome == InLedgerOutcome::Accepted {
+            let (status, admission) = (StatusCode::OK, ADMISSION_IN_LEDGER);
+            return Ok(Some(BroadcastResponse { status, admission, transaction_id: *tx_id }));
         }
-        Ok(Some(BroadcastResponse { status: StatusCode::OK, admission: ADMISSION_IN_LEDGER, transaction_id: *tx_id }))
+        // The block of the confirmed transaction of this ID, or else the first block that rejected or aborted the ID.
+        let block_hash = block_store
+            .find_block_hash(tx_id)?
+            .ok_or_else(|| anyhow!("The block of transaction '{tx_id}' is missing"))?;
+        let height = self.ledger.get_height(&block_hash)?;
+        let aborted = outcome == InLedgerOutcome::RejectedOrAborted
+            && block_store.get_block_aborted_transaction_ids(&block_hash)?.unwrap_or_default().contains(tx_id);
+        Err(match aborted {
+            true => RestError::conflict(anyhow!("Transaction '{tx_id}' was aborted in block {height} ({block_hash})"))
+                .with_code(codes::ALREADY_ABORTED),
+            false => RestError::conflict(anyhow!(
+                "Transaction '{tx_id}' was rejected in block {height} ({block_hash}), and its fee was charged"
+            ))
+            .with_code(codes::ALREADY_REJECTED),
+        })
     }
 
     /// POST /<network>/solution/broadcast
@@ -2219,21 +2227,35 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     }
 }
 
-/// Classifies an ID already in the ledger. A later abort can put a confirmed ID in the index.
-/// The confirmation determines the outcome in the block returned by `find_block_hash`.
-fn is_rejected_or_aborted<N: Network>(
-    is_in_index: bool,
-    is_proofless: bool,
+/// What the ledger did with a transaction whose ID it holds.
+#[derive(Debug, PartialEq, Eq)]
+enum InLedgerOutcome {
+    /// A block accepted the transaction.
+    Accepted,
+    /// The confirmed transaction of this ID is a rejected one.
+    Rejected,
+    /// No confirmed transaction has the ID: a block aborted the transaction, or rejected it as a deployment or an
+    /// execution, whose confirmed transaction is a fee transaction of another ID.
+    RejectedOrAborted,
+}
+
+/// Returns what the ledger did with a transaction whose ID it holds. `is_rejected_or_aborted_id` is the answer of the
+/// block store: `true` for each aborted ID, for the ID of each rejected deployment or execution, and for a rejected
+/// signed execution or built-in, which keeps its ID. A later block can abort the ID of a transaction that an
+/// earlier block confirmed, so that answer alone does not tell: `read_confirmed` reads the confirmed transaction of
+/// this ID, if there is one, and that transaction decides. The confirmed transaction of any other ID is not read.
+fn in_ledger_outcome<N: Network>(
+    is_rejected_or_aborted_id: bool,
     read_confirmed: impl FnOnce() -> anyhow::Result<Option<ConfirmedTransaction<N>>>,
-) -> anyhow::Result<bool> {
-    if !is_in_index && !is_proofless {
-        return Ok(false);
+) -> anyhow::Result<InLedgerOutcome> {
+    if !is_rejected_or_aborted_id {
+        return Ok(InLedgerOutcome::Accepted);
     }
-    match read_confirmed()? {
-        Some(confirmed) => Ok(confirmed.is_rejected()),
-        None if is_in_index => Ok(true),
-        None => Err(anyhow!("The confirmed transaction of a proof-less transaction in the ledger is missing")),
-    }
+    Ok(match read_confirmed()? {
+        Some(confirmed) if confirmed.is_rejected() => InLedgerOutcome::Rejected,
+        Some(_) => InLedgerOutcome::Accepted,
+        None => InLedgerOutcome::RejectedOrAborted,
+    })
 }
 
 #[cfg(test)]
@@ -2241,41 +2263,41 @@ mod tests {
     use super::*;
     use snarkvm::prelude::MainnetV0;
 
+    /// The confirmed transaction of an ID decides what the ledger did with it, also when a later block aborted the
+    /// ID. An ID without a confirmed transaction is a rejected or an aborted one. The confirmed transaction is read
+    /// only for an ID that the block store reports as rejected or aborted.
     #[test]
-    fn a_rejected_proofless_execution_is_told_from_its_confirmed_transaction() {
+    fn the_confirmed_transaction_of_an_id_decides_its_outcome() {
+        type Confirmed = ConfirmedTransaction<MainnetV0>;
         let rng = &mut snarkvm::prelude::TestRng::default();
-        let proofless = snarkvm::ledger::test_helpers::sample_proofless_execution_transaction(rng);
-        let rejected =
-            || Ok(Some(ConfirmedTransaction::<MainnetV0>::RejectedProoflessExecution(0, proofless.clone(), vec![])));
-        let accepted =
-            || Ok(Some(ConfirmedTransaction::<MainnetV0>::AcceptedProoflessExecution(0, proofless.clone(), vec![])));
-        let unread = || -> anyhow::Result<Option<ConfirmedTransaction<MainnetV0>>> {
-            panic!("the confirmed transaction is read")
-        };
+        let execution = snarkvm::ledger::test_helpers::sample_execution_transaction_with_fee(false, rng, 0);
+        let signed_execution = snarkvm::ledger::test_helpers::sample_signed_execution_transaction(rng);
+        let builtin = snarkvm::ledger::test_helpers::sample_builtin_transaction(rng);
+        let accepted = [
+            Confirmed::AcceptedExecute(0, execution, vec![]),
+            Confirmed::AcceptedSignedExecution(0, signed_execution.clone(), vec![]),
+            Confirmed::AcceptedBuiltin(0, builtin.clone(), vec![]),
+        ];
+        let rejected = [
+            Confirmed::RejectedSignedExecution(0, signed_execution, vec![]),
+            Confirmed::RejectedBuiltin(0, builtin, vec![]),
+        ];
+        let unread = || -> anyhow::Result<Option<Confirmed>> { panic!("the confirmed transaction is read") };
 
-        assert!(is_rejected_or_aborted(false, true, rejected).unwrap());
-        assert!(!is_rejected_or_aborted(false, true, accepted).unwrap());
-        // A later abort can put the ID of an accepted or rejected transaction in the index.
-        assert!(!is_rejected_or_aborted(true, true, accepted).unwrap());
-        assert!(is_rejected_or_aborted(true, true, rejected).unwrap());
-        // An abort or the original ID of a rejected deployment or execution has no confirmation under that ID.
-        assert!(is_rejected_or_aborted::<MainnetV0>(true, true, || Ok(None)).unwrap());
-        assert!(is_rejected_or_aborted::<MainnetV0>(true, false, || Ok(None)).unwrap());
-        // An accepted deployment or execution is not in the index.
-        assert!(!is_rejected_or_aborted(false, false, unread).unwrap());
-        // A proof-less execution outside the index must have a confirmed transaction.
-        assert!(is_rejected_or_aborted::<MainnetV0>(false, true, || Ok(None)).is_err());
-    }
-
-    #[test]
-    fn a_later_abort_does_not_change_the_proofless_vote_result() {
-        let rng = &mut snarkvm::prelude::TestRng::default();
-        let vote = snarkvm::ledger::test_helpers::sample_builtin_transaction(rng);
-        let accepted = ConfirmedTransaction::<MainnetV0>::AcceptedBuiltin(0, vote.clone(), vec![]);
-        let rejected = ConfirmedTransaction::<MainnetV0>::RejectedBuiltin(0, vote, vec![]);
-        assert!(!is_rejected_or_aborted(true, true, || Ok(Some(accepted))).unwrap());
-        assert!(is_rejected_or_aborted(true, true, || Ok(Some(rejected))).unwrap());
-        assert!(is_rejected_or_aborted::<MainnetV0>(true, true, || anyhow::bail!("read failed")).is_err());
+        // The ID of an accepted transaction that a later block aborted.
+        for accepted in accepted {
+            assert_eq!(in_ledger_outcome(true, || Ok(Some(accepted))).unwrap(), InLedgerOutcome::Accepted);
+        }
+        // A rejected signed execution or built-in, with or without a later abort of its ID.
+        for rejected in rejected {
+            assert_eq!(in_ledger_outcome(true, || Ok(Some(rejected))).unwrap(), InLedgerOutcome::Rejected);
+        }
+        // An aborted transaction, or the ID of a rejected deployment or execution.
+        assert_eq!(in_ledger_outcome::<MainnetV0>(true, || Ok(None)).unwrap(), InLedgerOutcome::RejectedOrAborted);
+        // An accepted transaction whose ID no block rejected or aborted.
+        assert_eq!(in_ledger_outcome(false, unread).unwrap(), InLedgerOutcome::Accepted);
+        // A failed read is an error, not an outcome.
+        assert!(in_ledger_outcome::<MainnetV0>(true, || Err(anyhow!("the read failed"))).is_err());
     }
 
     #[test]
@@ -2362,6 +2384,20 @@ mod route_error_tests {
         let err = map_missing_resource_error(anyhow::anyhow!(message));
         assert_eq!(err, StatusCode::NOT_FOUND);
         assert_eq!(err.to_string(), message);
+    }
+
+    #[tokio::test]
+    async fn a_pending_payer_is_too_many_requests_with_a_code_and_retry_after() {
+        use axum::{body::to_bytes, http::header::RETRY_AFTER, response::IntoResponse};
+
+        let transaction_id: <snarkvm::prelude::MainnetV0 as Network>::TransactionID = Default::default();
+        let response = payer_pending_error::<snarkvm::prelude::MainnetV0>(&transaction_id).into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers().get(RETRY_AFTER).unwrap(), "5");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: crate::helpers::SerializedRestError = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body.code.as_deref(), Some(codes::PAYER_PENDING));
+        assert!(body.message.contains(&transaction_id.to_string()), "{}", body.message);
     }
 
     /// A deployment refused because deployments are frozen is answered with 422 when the error is

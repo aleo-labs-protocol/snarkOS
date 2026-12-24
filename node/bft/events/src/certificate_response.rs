@@ -117,9 +117,9 @@ pub mod prop_tests {
 
                 // Remove the author from the validator set passed to create the batch
                 // certificate, the author should not sign their own batch.
-                validator_set.0.retain(|v| {
-                    snarkvm::console::account::ValidatorIdentity::Legacy(v.address) != batch_header.author()
-                });
+                validator_set
+                    .0
+                    .retain(|v| snarkvm::console::account::Identity::Old(v.address) != batch_header.author());
                 BatchCertificate::from(batch_header.clone(), sign_batch_header(&validator_set, &batch_header, &mut rng))
                     .unwrap()
             })

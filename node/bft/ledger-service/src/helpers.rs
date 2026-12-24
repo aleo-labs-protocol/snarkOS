@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use snarkvm::{
+    console::account::Identity,
     ledger::{Transaction, narwhal::Data, puzzle::Solution},
     prelude::{FromBytes, Network, Result},
 };
@@ -68,6 +69,19 @@ pub fn deserialize_solution_strict<N: Network>(solution: Data<Solution<N>>) -> R
             Ok(solution)
         }
     }
+}
+
+/// Returns the address that pays the fee of the given transaction, if an account signature authorizes the fee:
+/// the signer of a signed execution, or the payer of a public fee with a signature in place of a proof.
+pub fn signature_fee_payer<N: Network>(transaction: &Transaction<N>) -> Option<Identity<N>> {
+    if let Some(header) = transaction.intent_header() {
+        return Some(header.signer);
+    }
+    transaction
+        .fee_transition()
+        .filter(|fee| fee.authorization().is_signature())
+        .and_then(|fee| fee.payer())
+        .map(Into::into)
 }
 
 #[cfg(test)]

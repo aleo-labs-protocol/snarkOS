@@ -22,7 +22,7 @@ use snarkos_utilities::{
     locks::parking_lot::{Mutex, MutexGuard, RwLock},
 };
 use snarkvm::{
-    console::account::ValidatorIdentity,
+    console::account::Identity,
     ledger::{
         block::{Block, Transaction},
         narwhal::{BatchCertificate, BatchHeader, Transmission, TransmissionID},
@@ -158,7 +158,7 @@ pub struct StorageInner<N: Network> {
     /// An update holds the write lock of this map until `certificates` and `batch_ids` are
     /// updated as well. A reader that finds a certificate ID here finds it in those maps too, for
     /// as long as it holds the read lock.
-    rounds: RwLock<IndexMap<u64, IndexSet<(Field<N>, ValidatorIdentity<N>)>>>,
+    rounds: RwLock<IndexMap<u64, IndexSet<(Field<N>, Identity<N>)>>>,
     /// A cache of `certificate ID` to unprocessed `certificate`.
     unprocessed_certificates: RwLock<LruCache<Field<N>, BatchCertificate<N>>>,
     /// The map of `certificate ID` to `certificate`.
@@ -416,12 +416,12 @@ impl<N: Network> Storage<N> {
     }
 
     /// Returns `true` if the storage contains a certificate from the specified `author` in the given `round`.
-    pub fn contains_certificate_in_round_from(&self, round: u64, author: ValidatorIdentity<N>) -> bool {
+    pub fn contains_certificate_in_round_from(&self, round: u64, author: Identity<N>) -> bool {
         self.rounds.read().get(&round).is_some_and(|set| set.iter().any(|(_, a)| a == &author))
     }
 
     /// Returns the ID of the certificate from the specified `author` in the given `round`, if there is one.
-    fn certificate_id_in_round_from(&self, round: u64, author: ValidatorIdentity<N>) -> Option<Field<N>> {
+    fn certificate_id_in_round_from(&self, round: u64, author: Identity<N>) -> Option<Field<N>> {
         self.rounds.read().get(&round)?.iter().find(|(_, a)| a == &author).map(|(id, _)| *id)
     }
 
@@ -486,7 +486,7 @@ impl<N: Network> Storage<N> {
     pub fn get_certificate_for_round_with_author(
         &self,
         round: u64,
-        author: ValidatorIdentity<N>,
+        author: Identity<N>,
     ) -> Option<BatchCertificate<N>> {
         // Retrieve the certificates.
         if let Some(entries) = self.rounds.read().get(&round) {
@@ -532,7 +532,7 @@ impl<N: Network> Storage<N> {
 
     /// Returns the certificate authors for the given `round`.
     /// If the round does not exist in storage, an empty set is returned.
-    pub fn get_certificate_authors_for_round(&self, round: u64) -> HashSet<ValidatorIdentity<N>> {
+    pub fn get_certificate_authors_for_round(&self, round: u64) -> HashSet<Identity<N>> {
         // The genesis round does not have batch certificates.
         if round == 0 {
             return Default::default();
@@ -642,7 +642,7 @@ impl<N: Network> Storage<N> {
         if let Some(genesis) = batch_header.genesis_hash() {
             ensure!(genesis == self.ledger.get_block_hash(0)?, "Batch is for a different genesis");
         }
-        if batch_header.genesis_hash().is_some() || committee_lookback.has_transparent_members() {
+        if batch_header.genesis_hash().is_some() || committee_lookback.has_short_identity_members() {
             ensure!(batch_header.committee_id() == committee_lookback.id(), "Batch has a different committee ID");
         }
 
@@ -757,7 +757,7 @@ impl<N: Network> Storage<N> {
         if let Some(genesis) = certificate.genesis_hash() {
             ensure!(genesis == self.ledger.get_block_hash(0)?, "Certificate is for a different genesis");
         }
-        if certificate.genesis_hash().is_some() || committee.has_transparent_members() {
+        if certificate.genesis_hash().is_some() || committee.has_short_identity_members() {
             ensure!(certificate.committee_id() == committee.id(), "Certificate has a different committee ID");
         }
 
@@ -1296,7 +1296,7 @@ impl<N: Network> Storage<N> {
     }
 
     /// Returns an iterator over the `(round, (certificate ID, batch ID, author))` entries.
-    pub fn rounds_iter(&self) -> impl Iterator<Item = (u64, IndexSet<(Field<N>, ValidatorIdentity<N>)>)> {
+    pub fn rounds_iter(&self) -> impl Iterator<Item = (u64, IndexSet<(Field<N>, Identity<N>)>)> {
         self.rounds.read().clone().into_iter()
     }
 
@@ -1362,7 +1362,7 @@ pub(crate) mod tests {
     /// Asserts that the storage matches the expected layout.
     pub fn assert_storage<N: Network>(
         storage: &Storage<N>,
-        rounds: &[(u64, IndexSet<(Field<N>, ValidatorIdentity<N>)>)],
+        rounds: &[(u64, IndexSet<(Field<N>, Identity<N>)>)],
         certificates: &[(Field<N>, BatchCertificate<N>)],
         batch_ids: &[(Field<N>, u64)],
         transmissions: &HashMap<TransmissionID<N>, (Transmission<N>, IndexSet<Field<N>>)>,

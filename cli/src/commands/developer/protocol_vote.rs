@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{DEFAULT_ENDPOINT, Developer, transfer_public::ProoflessOptions};
+use super::{DEFAULT_ENDPOINT, Developer, transfer_public::SignedOptions};
 
 use snarkvm::{
     ledger::{block::BuiltinAction, committee::Committee},
@@ -86,9 +86,9 @@ const fn nonce_and_expiry(message: &ProtocolVoteMessage) -> (u64, u32) {
 pub(super) struct Tally<N: Network> {
     pub(super) vote: ProtocolVoteMessage,
     /// What the vote does, for the report.
-    pub(super) description: String,
+    description: String,
     /// The transaction that carries the submission. It decides which of the valid signatures count.
-    pub(super) form: SubmissionForm,
+    form: SubmissionForm,
     pub(super) committee: Committee<N>,
     /// The valid signatures from committee members, with each member's stake.
     pub(super) signed: SignedStake<N>,
@@ -118,7 +118,7 @@ impl<N: Network> Tally<N> {
     /// valid signature. A built-in transaction carries the entries that it counts, and at most
     /// `MAX_PROTOCOL_VOTE_ENTRIES` of them. The node rejects a built-in transaction in which one entry is
     /// a duplicate, not a member, or does not verify, so the signatures that do not count are left out.
-    pub(super) fn entries(&self) -> Vec<(Address<N>, Signature<N>, u64)> {
+    fn entries(&self) -> Vec<(Address<N>, Signature<N>, u64)> {
         let mut entries: Vec<_> =
             self.signed.iter().map(|(address, (signature, stake))| (*address, *signature, *stake)).collect();
         // The sort is stable, so members with equal stake keep the order of the signatures file.
@@ -198,7 +198,7 @@ pub(super) fn parse_signature_lines<N: Network>(text: &str) -> Result<Vec<(Addre
 }
 
 /// The valid signatures from committee members, with each member's stake.
-pub(super) type SignedStake<N> = IndexMap<Address<N>, (Signature<N>, u64)>;
+type SignedStake<N> = IndexMap<Address<N>, (Signature<N>, u64)>;
 
 /// Checks each signature over `fields` against `committee`: it must come from a committee member and
 /// verify; a member counts once. Returns the valid signatures, and one line per signature that does not
@@ -215,9 +215,7 @@ fn check_signatures<N: Network>(
             problems.push(format!("{address}: duplicate"));
             continue;
         }
-        let Some((stake, _, _)) =
-            committee.members().get(&snarkvm::console::account::ValidatorIdentity::Legacy(address))
-        else {
+        let Some((stake, _, _)) = committee.members().get(&snarkvm::console::account::Identity::Old(address)) else {
             problems.push(format!("{address}: not in the committee"));
             continue;
         };
@@ -235,7 +233,7 @@ fn check_signatures<N: Network>(
 /// signatures short of the quorum threshold. Returns the report of the tally and the result of the submission.
 pub(super) fn submit_protocol_vote<N: Network>(
     tally: &Tally<N>,
-    options: &ProoflessOptions,
+    options: &SignedOptions,
     endpoint: &Uri,
     height: u32,
 ) -> Result<String> {
@@ -313,14 +311,18 @@ pub(super) fn activation<N: Network>(version: ConsensusVersion) -> String {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::{super::transfer_public::build_transaction, *};
+    use super::{
+        super::{StoreFormat, transfer_public::build_transaction},
+        *,
+    };
     use snarkvm::{
         ledger::block::Transaction,
-        prelude::{MainnetV0, PrivateKey, TestRng},
+        prelude::{MainnetV0, PrivateKey, TestRng, Uniform},
+        synthesizer::process::aleo_protocol_controls::{ProofSwitchVote, ProofSystem, filler_signature},
     };
 
     use std::{
-        io::{BufRead, BufReader, Write},
+        io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
         sync::mpsc::{Receiver, channel},
     };
@@ -395,5 +397,115 @@ pub(super) mod tests {
             rng,
         )
         .unwrap()
+    }
+
+    /// A vote message for the tests of `Tally`.
+    fn sample_vote() -> ProtocolVoteMessage {
+        let (system, action) = (ProofSystem::Varuna, ProofSwitchVote::ACTION_DISABLE);
+        ProofSwitchVote { network_id: CurrentNetwork::ID, system, action, nonce: 3, expires: 1_000_000 }.into()
+    }
+
+    /// An execution counts every valid signature. A built-in transaction counts and carries the
+    /// `MAX_PROTOCOL_VOTE_ENTRIES` with the largest stake, and the report says so.
+    #[test]
+    fn test_tally_counts_as_the_form_of_the_submission() {
+        let rng = &mut TestRng::default();
+        let (_, _, committee) = sample_committee(3, rng);
+        // One signer more than a built-in transaction carries. Signer `i` holds `i + 1` microcredits. No
+        // committee of the network is that large, so the tally is put together here.
+        let num_signers = MAX_PROTOCOL_VOTE_ENTRIES + 1;
+        let signature = filler_signature::<CurrentNetwork>().unwrap();
+        let signed: SignedStake<CurrentNetwork> =
+            (1..=num_signers as u64).map(|stake| (Address::rand(rng), (signature, stake))).collect();
+        let total: u64 = (1..=num_signers as u64).sum();
+        let of_form = |form| Tally {
+            vote: sample_vote(),
+            description: "a sample vote".to_string(),
+            form,
+            committee: committee.clone(),
+            signed: signed.clone(),
+            problems: vec![],
+        };
+        let limit = "A submission carries at most 64 signatures: the 64 with the largest stake are counted";
+
+        let execution = of_form(SubmissionForm::Execution);
+        assert_eq!((execution.entries().len(), execution.signed_stake()), (num_signers, total));
+        assert!(!execution.report().contains(limit), "{}", execution.report());
+
+        let builtin = of_form(SubmissionForm::Builtin);
+        let entries = builtin.entries();
+        assert_eq!((entries.len(), builtin.signed_stake()), (MAX_PROTOCOL_VOTE_ENTRIES, total - 1));
+        assert!(entries.windows(2).all(|pair| pair[0].2 > pair[1].2));
+        assert!(builtin.report().contains(limit), "{}", builtin.report());
+        assert!(builtin.report().contains(&format!("Signed stake: {} of", total - 1)), "{}", builtin.report());
+        let BuiltinAction::ProtocolVote(protocol_vote) = builtin.action().unwrap();
+        let carried: Vec<_> = entries.iter().map(|(address, signature, _)| (*address, *signature)).collect();
+        assert_eq!(
+            protocol_vote
+                .entries
+                .iter()
+                .map(|(address, signature)| (address.legacy().unwrap(), *signature.as_legacy().unwrap()))
+                .collect::<Vec<_>>(),
+            carried
+        );
+    }
+
+    /// A node on which the paying account has another signed transaction pending answers the broadcast of a
+    /// vote with 429 and the code `payer_pending`. The submission fails with an error that shows the type of
+    /// error, the code and the message of the node.
+    #[test]
+    fn test_submission_reports_a_pending_payer() {
+        let rng = &mut TestRng::default();
+        let (keys, addresses, committee) = sample_committee(3, rng);
+        let vote = sample_vote();
+        let fields = vote.to_fields::<CurrentNetwork>().unwrap();
+        let entries = keys.iter().zip(&addresses).map(|(key, address)| (*address, key.sign(&fields, rng).unwrap()));
+        let description = "a sample vote".to_string();
+        let tally = Tally::new(committee, vote, description, SubmissionForm::Builtin, entries.collect()).unwrap();
+        let transaction = sample_submission(&tally, &keys[0], rng);
+
+        // The node answers the broadcast as the REST API does for a pending payer.
+        let message = format!("The fee payer of transaction '{}' has another transaction pending", transaction.id());
+        let body =
+            serde_json::json!({ "message": message, "error_type": "too_many_requests", "code": "payer_pending" });
+        let body = body.to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/transaction/broadcast", listener.local_addr().unwrap());
+        let length = body.len();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            // Read the headers, up to the empty line that ends them, then the body that they announce.
+            let headers: Vec<_> =
+                reader.by_ref().lines().map_while(Result::ok).take_while(|line| !line.is_empty()).collect();
+            let announced = headers.iter().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().ok())?
+            });
+            let mut request_body = vec![0; announced.unwrap_or(0)];
+            let _ = reader.read_exact(&mut request_body);
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\nretry-after: 5\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+
+        let broadcast = Some(Some(Uri::from_str(&url).unwrap()));
+        let operation = PROTOCOL_VOTE_OPERATION.to_string();
+        let error = Developer::handle_transaction::<CurrentNetwork>(
+            None,
+            &broadcast,
+            false,
+            &None,
+            StoreFormat::String,
+            false,
+            0,
+            transaction,
+            operation,
+        )
+        .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("Failed to broadcast built-in transaction"), "{error}");
+        assert!(error.contains(&format!("too_many_requests (payer_pending): {message}")), "{error}");
     }
 }

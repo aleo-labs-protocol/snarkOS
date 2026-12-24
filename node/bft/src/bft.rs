@@ -29,7 +29,7 @@ use snarkos_utilities::{
 };
 
 use snarkvm::{
-    console::account::ValidatorIdentity,
+    console::account::Identity,
     ledger::{
         block::Transaction,
         committee::Committee,
@@ -166,7 +166,7 @@ impl<N: Network> BFT<N> {
     }
 
     /// Returns the leader of the current even round, if one was present.
-    pub fn leader(&self) -> Option<ValidatorIdentity<N>> {
+    pub fn leader(&self) -> Option<Identity<N>> {
         self.leader_certificate.read().as_ref().map(|certificate| certificate.author())
     }
 

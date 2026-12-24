@@ -21,7 +21,7 @@ use snarkvm::{
 };
 
 use snarkvm::console::{
-    account::{PrivateKey, ValidatorSignature, ValidatorSigningContext, ValidatorSigningKey},
+    account::{AccountSignature, PrivateKey, ValidatorSigningContext, ValidatorSigningKey},
     prelude::{CryptoRng, Rng},
 };
 use std::{borrow::Cow, io::Read};
@@ -32,7 +32,7 @@ pub struct ChallengeResponse<N: Network> {
     pub restrictions_id: Field<N>,
     pub signature: Data<Signature<N>>,
     pub nonce: u64,
-    pub validator_signature: Option<ValidatorSignature<N>>,
+    pub validator_signature: Option<AccountSignature<N>>,
 }
 
 impl<N: Network> ChallengeResponse<N> {
@@ -71,7 +71,7 @@ impl<N: Network> ChallengeResponse<N> {
     pub fn verify(&self, transport: Address<N>, challenge: u64, signature: &Signature<N>) -> bool {
         let mut data = [challenge.to_le_bytes(), self.nonce.to_le_bytes()].concat();
         if let Some(proof) = &self.validator_signature
-            && (!matches!(proof, ValidatorSignature::Transparent(_))
+            && (!matches!(proof, AccountSignature::New(_))
                 || proof.verify(&ValidatorSigningContext::P2pPeer { binding: &data }).is_err()
                 || transport.write_le(&mut data).is_err()
                 || self.genesis_header.write_le(&mut data).is_err()
@@ -113,8 +113,8 @@ impl<N: Network> FromBytes for ChallengeResponse<N> {
             // A syncing client can authenticate an active peer before its local tip reaches V25.
             // Only the BFT gateway grants committee privileges.
             2 if N::identities_active(u32::MAX) => {
-                let proof = ValidatorSignature::read_le(&mut reader)?;
-                if !matches!(proof, ValidatorSignature::Transparent(_)) {
+                let proof = AccountSignature::read_le(&mut reader)?;
+                if !matches!(proof, AccountSignature::New(_)) {
                     return Err(error("Expected a validator identity"));
                 }
                 (Header::read_le(&mut reader)?, Some(proof))
@@ -150,16 +150,17 @@ pub mod prop_tests {
 
     #[cfg(test)]
     #[test]
-    fn transparent_p2p_proof_binds_transport_and_nonces() -> snarkvm::prelude::Result<()> {
+    fn short_identity_p2p_proof_binds_transport_and_nonces() -> snarkvm::prelude::Result<()> {
         use snarkvm::{
-            console::account::{KemBinding, MlDsa65SigningKey, ValidatorSigningKey},
+            console::account::{MlDsa65SigningKey, ReceiveHash, ValidatorSigningKey},
             prelude::{Address, Network},
         };
         type N = CurrentNetwork;
         let rng = &mut TestRng::fixed(4055);
         let key = PrivateKey::<N>::new(rng)?;
         let transport = Address::try_from(&key)?;
-        let voter = ValidatorSigningKey::MlDsa65(Box::new(MlDsa65SigningKey::from_seed(&[53; 32])), KemBinding::NONE);
+        let voter =
+            ValidatorSigningKey::MlDsa65(Box::new(MlDsa65SigningKey::from_seed(&[53; 32])), ReceiveHash::ZERO_TAG);
         let header = *sample_genesis_block(rng).header();
         let response = ChallengeResponse::signed(&key, Some(&voter), header, Field::from_u64(3), 11, 12, rng)?;
         let bytes = response.to_bytes_le()?;

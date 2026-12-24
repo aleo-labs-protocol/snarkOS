@@ -23,7 +23,7 @@ use crate::{
     fmt_id,
 };
 use snarkvm::{
-    console::account::ValidatorIdentity,
+    console::account::Identity,
     ledger::{
         Block,
         CheckBlockError,
@@ -101,7 +101,7 @@ pub struct MockLedgerService<N: Network> {
     unreadable_certificate_ids: HashSet<Field<N>>,
     /// The transmission IDs the ledger knows without being able to produce a transmission for them,
     /// as is the case for the ones it recorded as aborted.
-    known_transmission_ids: HashSet<TransmissionID<N>>,
+    known_transmission_ids: Mutex<HashSet<TransmissionID<N>>>,
     /// The transmission IDs for which the containment check returns an error, as a failed ledger read would.
     unreadable_transmission_ids: HashSet<TransmissionID<N>>,
     /// The hashes of the blocks that `check_next_block` accepts.
@@ -111,6 +111,8 @@ pub struct MockLedgerService<N: Network> {
     unwritable_block_hashes: HashSet<N::BlockHash>,
     /// The IDs of the transactions whose fee check fails.
     invalid_fee_transaction_ids: HashSet<N::TransactionID>,
+    /// The block that the ledger returns as its latest one, and prepares as the next one for any subdag.
+    block: Option<Block<N>>,
     /// The serial numbers the ledger contains.
     spent_serial_numbers: HashSet<Field<N>>,
     /// The global state roots the ledger does not contain.
@@ -126,7 +128,7 @@ pub struct MockLedgerService<N: Network> {
     passing_votes: Mutex<HashSet<ProtocolVoteMessage>>,
     /// The vote messages on which `check_protocol_vote` panics.
     panicking_votes: Mutex<HashSet<ProtocolVoteMessage>>,
-    /// The consensus version of the next block. As the VM does, the checks refuse a proof-less execution
+    /// The consensus version of the next block. As the VM does, the checks refuse a signed execution
     /// before the consensus version of the function that it calls, and a built-in transaction before the
     /// consensus version of its action. No vote passes before the consensus version of its message.
     consensus_version: Mutex<ConsensusVersion>,
@@ -161,6 +163,7 @@ impl<N: Network> MockLedgerService<N> {
             valid_block_hashes: Default::default(),
             unwritable_block_hashes: Default::default(),
             invalid_fee_transaction_ids: Default::default(),
+            block: None,
             spent_serial_numbers: Default::default(),
             unknown_state_roots: Default::default(),
             paused_state_root: Default::default(),
@@ -195,7 +198,7 @@ impl<N: Network> MockLedgerService<N> {
         committee: Committee<N>,
         known_transmission_ids: HashSet<TransmissionID<N>>,
     ) -> Self {
-        Self { known_transmission_ids, ..Self::new(committee) }
+        Self { known_transmission_ids: Mutex::new(known_transmission_ids), ..Self::new(committee) }
     }
 
     /// Makes the mock report the solution cutoff as reached and the prover puzzle as not yet
@@ -245,6 +248,18 @@ impl<N: Network> MockLedgerService<N> {
     ) -> Self {
         self.unreadable_transmission_ids.extend(unreadable_transmission_ids);
         self
+    }
+
+    /// Makes the ledger return the given block as its latest one, and prepare and accept it as the next one.
+    pub fn with_block(mut self, block: Block<N>) -> Self {
+        self.valid_block_hashes.insert(block.hash());
+        self.block = Some(block);
+        self
+    }
+
+    /// Makes the ledger contain the given transmission ID.
+    pub fn add_transmission_id(&self, transmission_id: TransmissionID<N>) {
+        self.known_transmission_ids.lock().insert(transmission_id);
     }
 
     /// Makes the fee check fail for the transactions with the given IDs.
@@ -351,14 +366,14 @@ impl<N: Network> MockLedgerService<N> {
         *self.consensus_version.lock() = version;
     }
 
-    /// Fails for a proof-less execution or a built-in transaction that the VM refuses at the consensus version
+    /// Fails for a signed execution or a built-in transaction that the VM refuses at the consensus version
     /// of the next block.
-    fn check_proofless_transaction_is_active(&self, transaction: &Transaction<N>) -> Result<()> {
+    fn check_signed_transaction_is_active(&self, transaction: &Transaction<N>) -> Result<()> {
         let version = *self.consensus_version.lock();
-        if let Some(signed) = transaction.proofless_execution()
+        if let Some(signed) = transaction.signed_execution()
             && version < signed.body.call.function()?.consensus_version()
         {
-            bail!("[MockLedgerService] Proof-less executions are inactive at {version:?}");
+            bail!("[MockLedgerService] Signed executions are inactive at {version:?}");
         }
         if let Some(signed) = transaction.builtin()
             && version < signed.body.action.consensus_version()
@@ -400,9 +415,9 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         self.is_solution_cutoff_reached
     }
 
-    /// Returns the latest block in the ledger.
+    /// Returns the configured block.
     fn latest_block(&self) -> Block<N> {
-        unreachable!("MockLedgerService does not support latest_block")
+        self.block.clone().expect("the mock ledger has no block")
     }
 
     /// Returns the latest restrictions ID in the ledger.
@@ -411,12 +426,12 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
     }
 
     /// Returns the latest cached leader and its associated round.
-    fn latest_leader(&self) -> Option<(u64, ValidatorIdentity<N>)> {
+    fn latest_leader(&self) -> Option<(u64, Identity<N>)> {
         None
     }
 
     /// Updates the latest cached leader and its associated round.
-    fn update_latest_leader(&self, _round: u64, _leader: ValidatorIdentity<N>) {}
+    fn update_latest_leader(&self, _round: u64, _leader: Identity<N>) {}
 
     /// Returns `true` if the given block height exists in the canonical ledger.
     fn contains_block_height(&self, height: u32) -> bool {
@@ -462,10 +477,10 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         unreachable!("MockLedgerService does not support get_block")
     }
 
-    /// Returns the blocks in the given block range.
+    /// Returns the configured block if its height is in the given range.
     /// The range is inclusive of the start and exclusive of the end.
-    fn get_blocks(&self, _heights: Range<u32>) -> Result<Vec<Block<N>>> {
-        unreachable!("MockLedgerService does not support get_blocks")
+    fn get_blocks(&self, heights: Range<u32>) -> Result<Vec<Block<N>>> {
+        Ok(self.block.iter().filter(|block| heights.contains(&block.height())).cloned().collect())
     }
 
     /// Returns `None`: the mock ledger prunes nothing.
@@ -521,7 +536,7 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         if self.unreadable_transmission_ids.contains(transmission_id) {
             bail!("[MockLedgerService] Unable to read transmission ID {}", fmt_id(transmission_id));
         }
-        let contains = self.known_transmission_ids.contains(transmission_id);
+        let contains = self.known_transmission_ids.lock().contains(transmission_id);
         trace!(
             "[MockLedgerService] Contains transmission ID {}.{} - {contains}",
             fmt_id(transmission_id),
@@ -567,28 +582,32 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         Ok(())
     }
 
-    /// Checks the given transaction is well-formed and unique.
+    /// Accepts the transaction, unless the mock was configured to fail its fee check, or it is a signed execution
+    /// or a built-in transaction that the consensus version of the next block refuses.
     async fn check_transaction_basic(
         &self,
         transaction_id: N::TransactionID,
         transaction: Transaction<N>,
     ) -> Result<()> {
-        self.check_proofless_transaction_is_active(&transaction)?;
+        self.check_signed_transaction_is_active(&transaction)?;
+        if self.invalid_fee_transaction_ids.contains(&transaction_id) {
+            bail!("[MockLedgerService] Invalid fee in transaction {}", fmt_id(transaction_id));
+        }
         trace!("[MockLedgerService] Check transaction basic {:?} - Ok", fmt_id(transaction_id));
         Ok(())
     }
 
-    /// Returns the transaction, unless the mock was configured to fail its fee check, or it is a proof-less
+    /// Returns the transaction, unless the mock was configured to fail its fee check, or it is a signed
     /// execution or a built-in transaction that the consensus version of the next block refuses or whose
     /// signature does not verify.
     async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
         // As the core ledger does, refuse a transaction that the admission policy turns away before the check.
         self.admission_policy().check(AdmissionClass::of(&transaction))?;
         self.num_fee_checks.fetch_add(1, Ordering::Relaxed);
-        // The ledger checks a proof-less execution or a built-in transaction in full in place of a fee check,
+        // The ledger checks a signed execution or a built-in transaction in full in place of a fee check,
         // including its signature.
-        self.check_proofless_transaction_is_active(&transaction)?;
-        if let Some(signed) = transaction.proofless_execution() {
+        self.check_signed_transaction_is_active(&transaction)?;
+        if let Some(signed) = transaction.signed_execution() {
             signed.verify()?;
         }
         if let Some(signed) = transaction.builtin() {
@@ -701,7 +720,7 @@ impl<N: Network> LedgerUpdateService<N> for MockLedgerUpdate<'_, N> {
         _subdag: Subdag<N>,
         _transmissions: IndexMap<TransmissionID<N>, Transmission<N>>,
     ) -> Result<Block<N>, CheckBlockError<N>> {
-        unimplemented!();
+        Ok(self.ledger.block.clone().expect("the mock ledger has no block"))
     }
 
     fn advance_to_next_block(&self, block: &Block<N>) -> Result<()> {

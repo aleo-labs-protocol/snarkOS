@@ -524,7 +524,7 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
                 tokio::time::sleep(Duration::from_millis(500)).await;
 
                 // Prepare the inputs.
-                let inputs = [Value::from(Literal::Address(self_.address())), Value::from(Literal::U64(U64::new(1)))];
+                let inputs = [Value::from(Literal::from(self_.address())), Value::from(Literal::U64(U64::new(1)))];
                 // Execute the transaction.
                 let self__ = self_.clone();
                 let transaction = match tokio::task::spawn_blocking(move || {

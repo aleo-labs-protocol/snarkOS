@@ -436,7 +436,7 @@ mod tests {
         assert_eq!(Versions::message_version_of(version_at(v23_height)), status_version);
     }
 
-    /// Tests that the message version of the proof-less executions and the proof switch (ARC-53) takes
+    /// Tests that the message version of the signed executions and the proof switch (ARC-53) takes
     /// effect with `ConsensusVersion::V25`, under snarkVM's test heights: a node advertises it once V25 is
     /// scheduled, and requires it from the V25 height on.
     #[test]

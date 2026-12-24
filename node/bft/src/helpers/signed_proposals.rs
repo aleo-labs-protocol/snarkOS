@@ -16,7 +16,7 @@
 use snarkos_node_sync::locators::NUM_RECENT_BLOCKS;
 use snarkvm::{
     console::{
-        account::{Address, Signature, ValidatorIdentity, ValidatorSignature},
+        account::{AccountSignature, Address, Identity, Signature},
         network::Network,
         types::Field,
     },
@@ -30,22 +30,22 @@ use std::{collections::HashMap, ops::Deref};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CachedEndorsement<N: Network> {
     Legacy(Signature<N>),
-    WithHeader(Box<(BatchHeader<N>, ValidatorSignature<N>)>),
+    WithHeader(Box<(BatchHeader<N>, AccountSignature<N>)>),
 }
 
 impl<N: Network> CachedEndorsement<N> {
-    pub(crate) fn new(header: BatchHeader<N>, signature: ValidatorSignature<N>, mixed_roster: bool) -> Self {
+    pub(crate) fn new(header: BatchHeader<N>, signature: AccountSignature<N>, mixed_roster: bool) -> Self {
         match signature {
-            ValidatorSignature::Legacy(signature) if !mixed_roster && header.genesis_hash().is_none() => {
+            AccountSignature::Old(signature) if !mixed_roster && header.genesis_hash().is_none() => {
                 Self::Legacy(signature)
             }
             signature => Self::WithHeader(Box::new((header, signature))),
         }
     }
 
-    pub(crate) fn signature(&self) -> ValidatorSignature<N> {
+    pub(crate) fn signature(&self) -> AccountSignature<N> {
         match self {
-            Self::Legacy(signature) => ValidatorSignature::Legacy(*signature),
+            Self::Legacy(signature) => AccountSignature::Old(*signature),
             Self::WithHeader(batch) => batch.1.clone(),
         }
     }
@@ -59,7 +59,7 @@ impl<N: Network> CachedEndorsement<N> {
 
     pub(crate) fn validate(
         &self,
-        expected_signer: &ValidatorIdentity<N>,
+        expected_signer: &Identity<N>,
         committee: &Committee<N>,
         header: &BatchHeader<N>,
         genesis: N::BlockHash,
@@ -88,7 +88,7 @@ impl<N: Network> CachedEndorsement<N> {
     }
 }
 
-type Endorsements<N> = HashMap<ValidatorIdentity<N>, (u64, Field<N>, CachedEndorsement<N>)>;
+type Endorsements<N> = HashMap<Identity<N>, (u64, Field<N>, CachedEndorsement<N>)>;
 
 /// The recently signed proposals, indexed by author.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,7 +96,7 @@ pub struct SignedProposals<N: Network>(pub Endorsements<N>);
 
 impl<N: Network> SignedProposals<N> {
     /// Ensures the cached votes are associated with the local validator address.
-    pub fn is_valid(&self, expected_signer: ValidatorIdentity<N>) -> bool {
+    pub fn is_valid(&self, expected_signer: Identity<N>) -> bool {
         self.0.iter().all(|(author, (round, batch_id, vote))| {
             vote.header().is_none_or(|header| {
                 (header.author(), header.round(), header.batch_id()) == (*author, *round, *batch_id)
@@ -156,18 +156,15 @@ impl<N: Network> FromBytes for SignedProposals<N> {
         let mut signed_proposals = HashMap::with_capacity(num_signed_proposals as usize);
         for _ in 0..num_signed_proposals {
             // Read the address.
-            let address = if typed {
-                ValidatorIdentity::read_le(&mut reader)?
-            } else {
-                ValidatorIdentity::Legacy(Address::read_le(&mut reader)?)
-            };
+            let address =
+                if typed { Identity::read_le(&mut reader)? } else { Identity::Old(Address::read_le(&mut reader)?) };
             // Read the round.
             let round = FromBytes::read_le(&mut reader)?;
             // Read the batch id.
             let batch_id = FromBytes::read_le(&mut reader)?;
             let vote = if typed && bool::read_le(&mut reader)? {
                 let header = BatchHeader::read_le(&mut reader)?;
-                let signature = ValidatorSignature::read_le(&mut reader)?;
+                let signature = AccountSignature::read_le(&mut reader)?;
                 CachedEndorsement::WithHeader(Box::new((header, signature)))
             } else {
                 CachedEndorsement::Legacy(FromBytes::read_le(&mut reader)?)
@@ -246,13 +243,13 @@ pub(crate) mod tests {
 
     #[cfg(feature = "dev-network")]
     #[test]
-    fn transparent_cached_vote_roundtrip() -> Result<()> {
-        use snarkvm::console::account::{KemBinding, MlDsa65SigningKey, ValidatorSigningKey};
+    fn short_identity_cached_vote_roundtrip() -> Result<()> {
+        use snarkvm::console::account::{MlDsa65SigningKey, ReceiveHash, ValidatorSigningKey};
         let rng = &mut TestRng::fixed(4055);
         let key = |seed| {
             ValidatorSigningKey::<CurrentNetwork>::MlDsa65(
                 Box::new(MlDsa65SigningKey::from_seed(&[seed; 32])),
-                KemBinding::ml_kem_768([seed; 64]),
+                ReceiveHash::from_digest([seed; 64]),
             )
         };
         let author = key(51);

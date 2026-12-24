@@ -14,30 +14,30 @@
 // limitations under the License.
 
 use super::*;
-use snarkvm::console::account::ValidatorSignature;
+use snarkvm::console::account::AccountSignature;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchSignature<N: Network> {
     pub batch_id: Field<N>,
-    pub signature: ValidatorSignature<N>,
+    pub signature: AccountSignature<N>,
 }
 
 impl<N: Network> BatchSignature<N> {
     /// Initializes a new batch signature event.
     pub fn new(batch_id: Field<N>, signature: Signature<N>) -> Self {
-        Self { batch_id, signature: ValidatorSignature::Legacy(signature) }
+        Self { batch_id, signature: AccountSignature::Old(signature) }
     }
 
-    pub(crate) fn write_transparent<W: Write>(&self, mut writer: W) -> IoResult<()> {
+    pub(crate) fn write_short_identity<W: Write>(&self, mut writer: W) -> IoResult<()> {
         self.batch_id.write_le(&mut writer)?;
         self.signature.write_le(&mut writer)
     }
 
-    pub(crate) fn read_transparent<R: Read>(mut reader: R) -> IoResult<Self> {
+    pub(crate) fn read_short_identity<R: Read>(mut reader: R) -> IoResult<Self> {
         let batch_id = Field::read_le(&mut reader)?;
-        let signature = ValidatorSignature::read_le(&mut reader)?;
+        let signature = AccountSignature::read_le(&mut reader)?;
         if signature.as_legacy().is_some() {
-            return Err(error("Legacy signature in a transparent endorsement event"));
+            return Err(error("Legacy signature in a short identity endorsement event"));
         }
         Ok(Self { batch_id, signature })
     }

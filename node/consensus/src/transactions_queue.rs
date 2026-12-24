@@ -15,7 +15,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     num::NonZeroUsize,
 };
 
@@ -62,13 +62,17 @@ pub struct HeldVote<N: Network> {
 
 pub struct TransactionsQueue<N: Network> {
     pub deployments: TransactionsQueueInner<N>,
-    /// The executions and the proof-less executions, which compete by priority fee alone.
+    /// The executions and the signed executions, which compete by priority fee alone.
     pub executions: TransactionsQueueInner<N>,
     /// The protocol votes that pass on the committed state, at most one per vote message. The
     /// message names its control, so votes on two controls do not share a place. They are
     /// outside the queues: no priority fee evicts them, a full queue does not refuse them, and
     /// [`Self::take_votes`] gives them before any other transaction.
     votes: IndexMap<ProtocolVoteMessage, HeldVote<N>>,
+    /// The hash of a latest block, and the messages of the votes that [`Self::first_votes_on`] gave on it, one vote
+    /// per message. Each of those votes passed a tally, so the set holds only messages that a quorum of the
+    /// committee signed and that pass on one state. The first call for another block empties it.
+    sent_votes: (N::BlockHash, HashSet<ProtocolVoteMessage>),
 }
 
 impl<N: Network> Default for TransactionsQueue<N> {
@@ -77,6 +81,7 @@ impl<N: Network> Default for TransactionsQueue<N> {
             deployments: TransactionsQueueInner::new(CAPACITY_FOR_DEPLOYMENTS),
             executions: TransactionsQueueInner::new(CAPACITY_FOR_EXECUTIONS),
             votes: Default::default(),
+            sent_votes: Default::default(),
         }
     }
 }
@@ -93,6 +98,11 @@ impl<N: Network> TransactionsQueue<N> {
         self.votes.contains_key(message)
     }
 
+    /// Returns `true` if [`Self::first_votes_on`] gave a vote with the given message on `tip`.
+    pub fn sent_vote_on(&self, message: &ProtocolVoteMessage, tip: N::BlockHash) -> bool {
+        self.sent_votes.0 == tip && self.sent_votes.1.contains(message)
+    }
+
     /// The number of votes held outside the queues.
     #[cfg(test)]
     pub fn num_votes(&self) -> usize {
@@ -100,8 +110,9 @@ impl<N: Network> TransactionsQueue<N> {
     }
 
     /// Holds the transaction, which carries a vote with the given message, outside the queues, unless the
-    /// transaction is in the memory pool already. If a vote with the message is held already, it gives the
-    /// transaction back, for the caller to queue it as any proof-less execution.
+    /// transaction is in the memory pool already. If a vote with the message is held already, or was sent on the
+    /// block of this vote's tally (see [`Self::sent_vote_on`]), it gives the transaction back, for the caller to
+    /// queue it as any signed execution.
     pub fn try_insert_vote(
         &mut self,
         message: ProtocolVoteMessage,
@@ -109,6 +120,9 @@ impl<N: Network> TransactionsQueue<N> {
     ) -> Result<QueueInsertion<N::TransactionID>, Queued<N>> {
         if self.contains(&vote.transaction_id) {
             return Ok(QueueInsertion::Duplicate);
+        }
+        if self.sent_vote_on(&message, vote.tallied_on) {
+            return Err(vote.queued);
         }
         match self.votes.entry(message) {
             indexmap::map::Entry::Vacant(entry) => {
@@ -143,7 +157,22 @@ impl<N: Network> TransactionsQueue<N> {
         (passing, dropped)
     }
 
-    /// Returns `true` if [`Self::insert`] would now admit a new deployment, or a new execution or proof-less
+    /// Splits the votes that pass, in their order: returns the ones to send on `tip`, the latest block, then the
+    /// others. On one latest block, one vote per vote message is sent: the signatures of a vote do not cover the
+    /// transaction that carries it, so any account can send copies of a vote that passes. A vote is not sent if
+    /// an earlier call with the same `tip` gave a vote with its message.
+    pub fn first_votes_on(&mut self, tip: N::BlockHash, passing: Vec<Queued<N>>) -> (Vec<Queued<N>>, Vec<Queued<N>>) {
+        if self.sent_votes.0 != tip {
+            self.sent_votes = (tip, HashSet::new());
+        }
+        let sent = &mut self.sent_votes.1;
+        passing.into_iter().partition(|queued| match queued.transaction.protocol_vote() {
+            Some(vote) => sent.insert(vote.vote),
+            None => true,
+        })
+    }
+
+    /// Returns `true` if [`Self::insert`] would now admit a new deployment, or a new execution or signed
     /// execution, of the given priority fee: the queue has room, or the priority fee is at least the lowest
     /// queued one, which it evicts.
     pub fn would_admit(&self, is_deploy: bool, priority_fee: U64<N>) -> bool {
@@ -179,7 +208,7 @@ impl<N: Network> TransactionsQueue<N> {
     }
 
     /// Pops the transactions to send in one interval, `capacity` at most: up to `max_deployments`
-    /// deployments, then executions and proof-less executions in the capacity that remains.
+    /// deployments, then executions and signed executions in the capacity that remains.
     /// Each queue gives its transactions in its own order, and the two queues are interleaved.
     /// Note: interleaving ensures we will never have consecutive invalid deployments blocking the queue.
     pub fn pop_interval(&mut self, capacity: usize, max_deployments: usize) -> Vec<Queued<N>> {
@@ -368,6 +397,11 @@ impl<N: Network> TransactionsQueueInner<N> {
         transaction_ids
     }
 
+    /// Removes the given transaction, and returns `true` if it was queued.
+    pub fn remove(&mut self, transaction_id: &N::TransactionID) -> bool {
+        self.fifo_queue.pop(transaction_id).is_some() || self.priority_queue.remove(transaction_id)
+    }
+
     /// Removes every transaction, and returns the IDs of those removed.
     pub fn clear(&mut self) -> Vec<N::TransactionID> {
         let mut transaction_ids: Vec<_> = self.fifo_queue.iter().map(|(transaction_id, _)| *transaction_id).collect();
@@ -464,6 +498,14 @@ impl<N: Network> PriorityQueue<N> {
         Ok(Some(id))
     }
 
+    fn remove(&mut self, transaction_id: &N::TransactionID) -> bool {
+        if self.transactions.remove(transaction_id).is_none() {
+            return false;
+        }
+        self.transaction_ids.retain(|_, id| id != transaction_id);
+        true
+    }
+
     fn pop(&mut self) -> Option<(N::TransactionID, Queued<N>)> {
         let (_, transaction_id) = self.transaction_ids.pop_first()?;
         self.transactions.remove(&transaction_id).map(|queued| (transaction_id, queued))
@@ -477,9 +519,21 @@ pub(crate) mod tests {
     use snarkos_utilities::test_fixture::cached_fixture;
     use snarkvm::{
         ledger::{
-            block::{BuiltinAction, BuiltinBody, Fee, Input, ProoflessCall, SignedBuiltin, Transition},
+            block::{
+                BuiltinAction,
+                BuiltinBody,
+                Fee,
+                FeeAuthorization,
+                Input,
+                Output,
+                SignedBuiltin,
+                SignedCall,
+                SignedExecution,
+                SignedExecutionBody,
+                Transition,
+            },
             committee::{Committee, test_helpers::sample_committee_and_keys_for_round},
-            test_helpers::{self, sample_proofless_execution_transaction, sample_proofless_execution_transaction_of},
+            test_helpers::{self, sample_signed_execution_transaction, sample_signed_execution_transaction_of},
         },
         prelude::{Address, MainnetV0, PrivateKey, Signature, TestRng, Uniform},
         synthesizer::process::aleo_protocol_controls::{
@@ -567,9 +621,70 @@ pub(crate) mod tests {
         samples(rng).1.clone()
     }
 
+    /// Returns the given execution or deployment transaction with a signature in place of the proof of its public
+    /// fee, and the given fee payer. The signature is not made for that fee and does not verify, which the queue
+    /// and the mock ledger never check.
+    pub(crate) fn with_signature_fee(
+        transaction: Transaction<CurrentNetwork>,
+        payer: Address<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Transaction<CurrentNetwork> {
+        let fee = transaction.fee_transition().expect("the sample has a fee");
+        let transition = fee.transition();
+        // The payer is the first argument of the future that a public fee outputs last.
+        let mut outputs = transition.outputs().to_vec();
+        let Some(Output::Future(future_id, Some(future))) = outputs.pop() else {
+            unreachable!("a public fee outputs a future last")
+        };
+        let mut arguments = future.arguments().to_vec();
+        arguments[0] = Argument::Plaintext(Plaintext::from(Literal::from(payer)));
+        let future = Future::new(*future.program_id(), *future.function_name(), arguments);
+        outputs.push(Output::Future(future_id, Some(future)));
+        let transition = Transition::new(
+            *transition.program_id(),
+            *transition.function_name(),
+            transition.inputs().to_vec(),
+            outputs,
+            *transition.tpk(),
+            Field::rand(rng),
+            *transition.scm(),
+        )
+        .unwrap();
+        let signature = PrivateKey::new(rng).unwrap().sign(&[Field::rand(rng)], rng).unwrap();
+        let authorization = FeeAuthorization::new_signature(signature, Field::rand(rng));
+        let fee = Fee::from_unchecked(transition, fee.global_state_root(), authorization);
+        match transaction {
+            Transaction::Deploy(_, _, owner, deployment, _) => {
+                Transaction::from_deployment(owner, *deployment, fee).unwrap()
+            }
+            Transaction::Execute(_, _, execution, _) => Transaction::from_execution(*execution, Some(fee)).unwrap(),
+            _ => unreachable!("the sample is a deployment or an execution"),
+        }
+    }
+
+    /// Samples a signed execution of a transfer from the account of the given key, which expires at the given height.
+    pub(crate) fn sample_signed_execution_from(
+        key: &PrivateKey<CurrentNetwork>,
+        expires_at: u32,
+        state_root: <CurrentNetwork as Network>::StateRoot,
+        rng: &mut TestRng,
+    ) -> Transaction<CurrentNetwork> {
+        let body = SignedExecutionBody::new(
+            Field::<CurrentNetwork>::rand(rng).into(),
+            state_root,
+            expires_at,
+            0,
+            rng.random(),
+            Address::try_from(key).unwrap(),
+            test_helpers::sample_transfer_public_call(Uniform::rand(rng), 1),
+        )
+        .unwrap();
+        Transaction::from_signed_execution(SignedExecution::sign_legacy(body, key, rng).unwrap()).unwrap()
+    }
+
     /// Samples one call of each staking function, with inputs that the body of the function accepts from
     /// a random signer.
-    pub(crate) fn sample_staking_calls(rng: &mut TestRng) -> [ProoflessCall<CurrentNetwork>; 5] {
+    pub(crate) fn sample_staking_calls(rng: &mut TestRng) -> [SignedCall<CurrentNetwork>; 5] {
         [
             test_helpers::sample_bond_validator_call(Uniform::rand(rng), 1_000_000, 5),
             test_helpers::sample_bond_public_call(Uniform::rand(rng), Uniform::rand(rng), 1_000_000),
@@ -617,7 +732,19 @@ pub(crate) mod tests {
         priority_fee: u64,
     ) -> Transaction<CurrentNetwork> {
         let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
-        let signer = Address::try_from(&key).unwrap();
+        sample_vote_transaction_of(rng, &key, message, entries, priority_fee)
+    }
+
+    /// Samples a built-in `protocol_vote` transaction that carries the given vote message and entries, with
+    /// the given priority fee. The given key signs the transaction.
+    pub(crate) fn sample_vote_transaction_of(
+        rng: &mut TestRng,
+        key: &PrivateKey<CurrentNetwork>,
+        message: impl Into<ProtocolVoteMessage>,
+        entries: Vec<(Address<CurrentNetwork>, Signature<CurrentNetwork>)>,
+        priority_fee: u64,
+    ) -> Transaction<CurrentNetwork> {
+        let signer = Address::try_from(key).unwrap();
         let vote = ProtocolVote::new_legacy(message, entries).unwrap();
         let body = BuiltinBody::new(
             Field::<CurrentNetwork>::rand(rng).into(),
@@ -629,7 +756,7 @@ pub(crate) mod tests {
             BuiltinAction::ProtocolVote(Box::new(vote)),
         )
         .unwrap();
-        Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap()
+        Transaction::from_builtin(SignedBuiltin::sign_legacy(body, key, rng).unwrap()).unwrap()
     }
 
     /// Returns a vote message to disable proofs, on nonce 0. The messages of two indices differ in their expiry
@@ -934,7 +1061,7 @@ pub(crate) mod tests {
         check(&mut queue, 6, 300);
         assert_eq!(queue.len(), 3);
 
-        // The outer queue routes by kind: a full queue of executions and proof-less executions does not reject a
+        // The outer queue routes by kind: a full queue of executions and signed executions does not reject a
         // deployment.
         let transactions_queue = TransactionsQueue::<CurrentNetwork> { executions: queue, ..Default::default() };
         assert!(!transactions_queue.would_admit(false, U64::new(0)));
@@ -991,15 +1118,33 @@ pub(crate) mod tests {
         (id, queue.insert(id, transaction, U64::new(priority_fee), noop()))
     }
 
+    #[test]
+    fn remove_takes_a_transaction_out_of_either_queue() {
+        let mut rng = TestRng::default();
+        let mut queue = TransactionsQueueInner::new(4);
+        let transactions: Vec<_> = (0..3).map(|_| sample_execution_transaction(&mut rng)).collect();
+        for (transaction, fee) in transactions.iter().zip([0, 5, 5]) {
+            queue.insert(transaction.id(), transaction.clone(), U64::new(fee), noop()).unwrap();
+        }
+
+        for transaction in &transactions[..2] {
+            assert!(queue.remove(&transaction.id()));
+            assert!(!queue.remove(&transaction.id()));
+            assert!(!queue.contains(&transaction.id()));
+        }
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.pop_transaction().unwrap().1, transactions[2]);
+        assert!(queue.pop_transaction().is_none());
+    }
+
     /// One interval takes at most the given number of deployments, and fills the capacity that remains
-    /// from the queue the executions and the proof-less executions share.
+    /// from the queue the executions and the signed executions share.
     #[test]
     fn pop_interval_keeps_the_deployment_budget_and_the_capacity() {
         let mut rng = TestRng::default();
         let mut queue = TransactionsQueue::<CurrentNetwork>::default();
         for priority_fee in 1..=4 {
-            let (_, result) =
-                insert_with_fee(&mut queue, sample_proofless_execution_transaction(&mut rng), priority_fee);
+            let (_, result) = insert_with_fee(&mut queue, sample_signed_execution_transaction(&mut rng), priority_fee);
             assert_eq!(result.unwrap(), QueueInsertion::Inserted);
             let (_, result) = insert_with_fee(&mut queue, sample_execution_transaction(&mut rng), priority_fee);
             assert_eq!(result.unwrap(), QueueInsertion::Inserted);
@@ -1011,12 +1156,12 @@ pub(crate) mod tests {
             let count = |is_kind: fn(&Transaction<CurrentNetwork>) -> bool| {
                 popped.iter().filter(|queued| is_kind(&queued.transaction)).count()
             };
-            (count(Transaction::is_deploy), count(Transaction::is_execute), count(Transaction::is_proofless_execution))
+            (count(Transaction::is_deploy), count(Transaction::is_execute), count(Transaction::is_signed_execution))
         };
 
         // No capacity, no transactions.
         assert!(queue.pop_interval(0, 1).is_empty());
-        // A zero budget sends no deployment. The two highest fees are a proof-less execution's and an execution's.
+        // A zero budget sends no deployment. The two highest fees are a signed execution's and an execution's.
         assert_eq!(kinds(&queue.pop_interval(2, 0)), (0, 1, 1));
         // The budget bounds the deployments; the shared queue takes the rest, with no bound per kind.
         assert_eq!(kinds(&queue.pop_interval(5, 1)), (1, 2, 2));
@@ -1024,10 +1169,10 @@ pub(crate) mod tests {
         assert_eq!((queue.deployments.len(), queue.executions.len()), (0, 0));
     }
 
-    /// A staking proof-less execution is queued as a proof-less transfer is: whatever function it calls, it
+    /// A staking signed execution is queued as a signed transfer is: whatever function it calls, it
     /// shares the queue of the executions.
     #[test]
-    fn staking_proofless_executions_are_queued_with_the_executions() {
+    fn staking_signed_executions_are_queued_with_the_executions() {
         let mut rng = TestRng::default();
         let mut queue = TransactionsQueue::<CurrentNetwork>::default();
         let mut functions = vec![];
@@ -1035,8 +1180,8 @@ pub(crate) mod tests {
             functions.push(call.function_name.to_string());
             let genesis = Field::<CurrentNetwork>::rand(&mut rng).into();
             let state_root = Field::<CurrentNetwork>::rand(&mut rng).into();
-            let transaction = sample_proofless_execution_transaction_of(genesis, state_root, call, &mut rng);
-            assert!(transaction.is_proofless_execution());
+            let transaction = sample_signed_execution_transaction_of(genesis, state_root, call, &mut rng);
+            assert!(transaction.is_signed_execution());
             assert_eq!(insert_with_fee(&mut queue, transaction, 7).1.unwrap(), QueueInsertion::Inserted);
             assert_eq!((queue.deployments.len(), queue.executions.len()), (0, index + 1));
         }
@@ -1048,51 +1193,54 @@ pub(crate) mod tests {
             "set_validator_state"
         ]);
         let popped = queue.pop_interval(usize::MAX, 0);
-        assert!(popped.len() == 5 && popped.iter().all(|queued| queued.transaction.is_proofless_execution()));
+        assert!(popped.len() == 5 && popped.iter().all(|queued| queued.transaction.is_signed_execution()));
     }
 
-    /// A proof-less execution is queued with the executions, and leaves the queue in the order of the
+    /// A signed execution is queued with the executions, and leaves the queue in the order of the
     /// priority fees, whichever kind pays more.
     #[test]
-    fn proofless_executions_and_executions_pop_in_priority_fee_order() {
+    fn signed_executions_and_executions_pop_in_priority_fee_order() {
         let mut rng = TestRng::default();
-        let proofless = sample_proofless_execution_transaction(&mut rng);
+        let signed_execution = sample_signed_execution_transaction(&mut rng);
         let execution = sample_execution_transaction(&mut rng);
         let deployment = sample_deployment_transaction(&mut rng);
-        assert!(proofless.is_proofless_execution() && execution.is_execute() && deployment.is_deploy());
+        assert!(signed_execution.is_signed_execution() && execution.is_execute() && deployment.is_deploy());
 
         let mut queue = TransactionsQueue::<CurrentNetwork>::default();
         assert!(queue.would_admit(false, U64::new(7)));
-        assert_eq!(insert_with_fee(&mut queue, proofless.clone(), 7).1.unwrap(), QueueInsertion::Inserted);
-        assert_eq!(insert_with_fee(&mut queue, proofless.clone(), 7).1.unwrap(), QueueInsertion::Duplicate);
-        assert!(queue.contains(&proofless.id()));
+        assert_eq!(insert_with_fee(&mut queue, signed_execution.clone(), 7).1.unwrap(), QueueInsertion::Inserted);
+        assert_eq!(insert_with_fee(&mut queue, signed_execution.clone(), 7).1.unwrap(), QueueInsertion::Duplicate);
+        assert!(queue.contains(&signed_execution.id()));
         assert_eq!((queue.deployments.len(), queue.executions.len()), (0, 1));
-        assert_eq!(queue.transactions().map(|(id, _)| id).collect::<Vec<_>>(), vec![proofless.id()]);
+        assert_eq!(queue.transactions().map(|(id, _)| id).collect::<Vec<_>>(), vec![signed_execution.id()]);
         assert!(queue.deployments.pop().is_none());
-        assert_eq!(queue.executions.pop_transaction().unwrap(), (proofless.id(), proofless.clone()));
-        assert!(!queue.contains(&proofless.id()));
+        assert_eq!(queue.executions.pop_transaction().unwrap(), (signed_execution.id(), signed_execution.clone()));
+        assert!(!queue.contains(&signed_execution.id()));
 
         // Each kind pays more in turn, and is inserted first in turn.
-        for (proofless_fee, execution_fee) in [(5, 3), (3, 5), (0, 3), (3, 0)] {
-            for proofless_first in [true, false] {
+        for (signed_execution_fee, execution_fee) in [(5, 3), (3, 5), (0, 3), (3, 0)] {
+            for signed_execution_first in [true, false] {
                 let mut queue = TransactionsQueue::<CurrentNetwork>::default();
-                match proofless_first {
+                match signed_execution_first {
                     true => {
-                        insert_with_fee(&mut queue, proofless.clone(), proofless_fee).1.unwrap();
+                        insert_with_fee(&mut queue, signed_execution.clone(), signed_execution_fee).1.unwrap();
                         insert_with_fee(&mut queue, execution.clone(), execution_fee).1.unwrap();
                     }
                     false => {
                         insert_with_fee(&mut queue, execution.clone(), execution_fee).1.unwrap();
-                        insert_with_fee(&mut queue, proofless.clone(), proofless_fee).1.unwrap();
+                        insert_with_fee(&mut queue, signed_execution.clone(), signed_execution_fee).1.unwrap();
                     }
                 }
                 let popped: Vec<_> =
                     queue.pop_interval(usize::MAX, 0).into_iter().map(|queued| queued.transaction.id()).collect();
-                let expected = match proofless_fee > execution_fee {
-                    true => vec![proofless.id(), execution.id()],
-                    false => vec![execution.id(), proofless.id()],
+                let expected = match signed_execution_fee > execution_fee {
+                    true => vec![signed_execution.id(), execution.id()],
+                    false => vec![execution.id(), signed_execution.id()],
                 };
-                assert_eq!(popped, expected, "proof-less fee {proofless_fee}, execution fee {execution_fee}");
+                assert_eq!(
+                    popped, expected,
+                    "signed execution fee {signed_execution_fee}, execution fee {execution_fee}"
+                );
             }
         }
 
@@ -1100,10 +1248,10 @@ pub(crate) mod tests {
         for fee in [0, 3] {
             let mut queue = TransactionsQueue::<CurrentNetwork>::default();
             insert_with_fee(&mut queue, execution.clone(), fee).1.unwrap();
-            insert_with_fee(&mut queue, proofless.clone(), fee).1.unwrap();
+            insert_with_fee(&mut queue, signed_execution.clone(), fee).1.unwrap();
             let popped: Vec<_> =
                 queue.pop_interval(usize::MAX, 0).into_iter().map(|queued| queued.transaction.id()).collect();
-            assert_eq!(popped, vec![execution.id(), proofless.id()]);
+            assert_eq!(popped, vec![execution.id(), signed_execution.id()]);
         }
     }
 
@@ -1166,17 +1314,61 @@ pub(crate) mod tests {
         assert_eq!((passing.len(), dropped.len()), (1, 0));
     }
 
+    /// `first_votes_on` gives one vote per vote message on one latest block, over all its calls with that block,
+    /// and the other votes apart. A freeze vote and a proof switch vote that agree on every member that both
+    /// messages have are two messages. A vote tallied on that block, whose message was given, is not held. A
+    /// call with another block forgets the messages.
+    #[test]
+    fn one_vote_per_message_is_given_on_one_block() {
+        let mut rng = TestRng::default();
+        let mut queue = TransactionsQueue::<CurrentNetwork>::default();
+        let [tip, next_tip]: [<CurrentNetwork as Network>::BlockHash; 2] =
+            [1, 2].map(|i| Field::<CurrentNetwork>::from_u32(i).into());
+        let queued = |transaction: &Transaction<CurrentNetwork>| Queued {
+            transaction: transaction.clone(),
+            on_verified: noop(),
+        };
+        let ids = |(first, others): (Vec<Queued<CurrentNetwork>>, Vec<Queued<CurrentNetwork>>)| {
+            [first, others].map(|votes| votes.iter().map(|queued| queued.transaction.id()).collect::<Vec<_>>())
+        };
+        let [message, other_message]: [ProtocolVoteMessage; 2] =
+            [sample_freeze_vote_message().into(), sample_vote_message(0).into()];
+        let [first, second, third, fourth] = std::array::from_fn(|_| sample_vote_transaction(&mut rng, message, 0));
+        let other = sample_vote_transaction(&mut rng, other_message, 0);
+
+        assert!(!queue.sent_vote_on(&message, tip));
+        let split = queue.first_votes_on(tip, vec![queued(&first), queued(&second), queued(&other)]);
+        assert_eq!(ids(split), [vec![first.id(), other.id()], vec![second.id()]]);
+        assert!(queue.sent_vote_on(&message, tip) && queue.sent_vote_on(&other_message, tip));
+        assert!(!queue.sent_vote_on(&message, next_tip));
+        assert_eq!(ids(queue.first_votes_on(tip, vec![queued(&third)])), [vec![], vec![third.id()]]);
+
+        // A vote tallied on the block is given back. A vote tallied on another block is held.
+        let held = |transaction: &Transaction<CurrentNetwork>, tallied_on| HeldVote {
+            transaction_id: transaction.id(),
+            queued: queued(transaction),
+            tallied_on,
+        };
+        let given_back = queue.try_insert_vote(message, held(&third, tip)).err().unwrap();
+        assert_eq!(given_back.transaction.id(), third.id());
+        assert_eq!(queue.try_insert_vote(message, held(&third, next_tip)).ok(), Some(QueueInsertion::Inserted));
+
+        // A call with another block forgets the messages, even if it gives no vote.
+        assert!(ids(queue.first_votes_on(next_tip, Vec::new())).iter().all(Vec::is_empty));
+        assert!(!queue.sent_vote_on(&message, tip) && !queue.sent_vote_on(&message, next_tip));
+        assert_eq!(ids(queue.first_votes_on(tip, vec![queued(&fourth)])), [vec![fourth.id()], vec![]]);
+    }
+
     /// `remove_where` removes the selected transactions from both the priority and the zero-fee queue, and
     /// the transactions that stay leave in the order they had.
     #[test]
     fn remove_where_keeps_the_order_of_the_rest() {
         let mut rng = TestRng::default();
         let mut queue = TransactionsQueue::<CurrentNetwork>::default();
-        // Proof-less executions and executions alternate, with the fees 3, 2, 1, 0, 0 for each kind.
+        // Signed executions and executions alternate, with the fees 3, 2, 1, 0, 0 for each kind.
         let (mut transfers, mut executions) = (vec![], vec![]);
         for priority_fee in [3, 2, 1, 0, 0] {
-            transfers
-                .push(insert_with_fee(&mut queue, sample_proofless_execution_transaction(&mut rng), priority_fee).0);
+            transfers.push(insert_with_fee(&mut queue, sample_signed_execution_transaction(&mut rng), priority_fee).0);
             executions.push(insert_with_fee(&mut queue, sample_execution_transaction(&mut rng), priority_fee).0);
         }
         assert_eq!(queue.executions.len(), 10);
@@ -1186,7 +1378,7 @@ pub(crate) mod tests {
         assert!(executions.iter().all(|id| removed.contains(id)));
         assert!(executions.iter().all(|id| !queue.contains(id)));
         assert_eq!(queue.executions.len(), 5);
-        // The proof-less executions leave by priority fee, then in the order of arrival.
+        // The signed executions leave by priority fee, then in the order of arrival.
         let popped: Vec<_> = std::iter::from_fn(|| queue.executions.pop_transaction()).map(|(id, _)| id).collect();
         assert_eq!(popped, transfers);
         // Nothing is left behind in either queue.
@@ -1194,20 +1386,20 @@ pub(crate) mod tests {
         assert!(queue.executions.would_admit(U64::new(0)));
     }
 
-    /// A full queue of executions and proof-less executions evicts and refuses by priority fee, whatever the kinds
+    /// A full queue of executions and signed executions evicts and refuses by priority fee, whatever the kinds
     /// of the transaction that arrives and of the one that leaves.
     #[test]
     fn a_full_executions_queue_evicts_and_refuses_by_fee_regardless_of_kind() {
         let mut rng = TestRng::default();
-        // Each entry is whether the transaction is a proof-less execution, and its priority fee.
+        // Each entry is whether the transaction is a signed execution, and its priority fee.
         let full_queue = |rng: &mut TestRng, fees: [(bool, u64); 2]| {
             let mut queue = TransactionsQueue::<CurrentNetwork> {
                 executions: TransactionsQueueInner::new(2),
                 ..Default::default()
             };
-            let ids = fees.map(|(is_proofless, fee)| {
-                let transaction = match is_proofless {
-                    true => sample_proofless_execution_transaction(rng),
+            let ids = fees.map(|(is_signed_execution, fee)| {
+                let transaction = match is_signed_execution {
+                    true => sample_signed_execution_transaction(rng),
                     false => sample_execution_transaction(rng),
                 };
                 let (id, result) = insert_with_fee(&mut queue, transaction, fee);
@@ -1216,22 +1408,22 @@ pub(crate) mod tests {
             });
             (queue, ids)
         };
-        let (proofless, execution) = (true, false);
+        let (signed_execution, execution) = (true, false);
 
-        // A higher fee evicts the lowest fee: a proof-less execution evicts an execution, and an execution a
-        // proof-less execution.
-        for (low, high) in [(execution, proofless), (proofless, execution)] {
+        // A higher fee evicts the lowest fee: a signed execution evicts an execution, and an execution a
+        // signed execution.
+        for (low, high) in [(execution, signed_execution), (signed_execution, execution)] {
             let (mut queue, [low_id, high_id]) = full_queue(&mut rng, [(low, 10), (high, 20)]);
             assert!(queue.would_admit(false, U64::new(15)));
             assert!(!queue.would_admit(false, U64::new(9)));
             assert!(!queue.would_admit(false, U64::new(0)));
             // A lower fee is refused, and nothing leaves.
-            assert!(insert_with_fee(&mut queue, sample_proofless_execution_transaction(&mut rng), 9).1.is_err());
+            assert!(insert_with_fee(&mut queue, sample_signed_execution_transaction(&mut rng), 9).1.is_err());
             assert!(insert_with_fee(&mut queue, sample_execution_transaction(&mut rng), 0).1.is_err());
             assert!(queue.contains(&low_id) && queue.contains(&high_id));
             // The transaction of the kind that holds the higher fee arrives, and evicts the other kind.
             let arriving = match high {
-                true => sample_proofless_execution_transaction(&mut rng),
+                true => sample_signed_execution_transaction(&mut rng),
                 false => sample_execution_transaction(&mut rng),
             };
             let (id, result) = insert_with_fee(&mut queue, arriving, 15);
@@ -1241,10 +1433,10 @@ pub(crate) mod tests {
         }
 
         // A priority fee evicts a zero-fee transaction of either kind; a zero fee is refused.
-        for zero_fee in [execution, proofless] {
+        for zero_fee in [execution, signed_execution] {
             let (mut queue, [zero_id, _]) = full_queue(&mut rng, [(zero_fee, 0), (execution, 0)]);
-            assert!(insert_with_fee(&mut queue, sample_proofless_execution_transaction(&mut rng), 0).1.is_err());
-            let (_, result) = insert_with_fee(&mut queue, sample_proofless_execution_transaction(&mut rng), 1);
+            assert!(insert_with_fee(&mut queue, sample_signed_execution_transaction(&mut rng), 0).1.is_err());
+            let (_, result) = insert_with_fee(&mut queue, sample_signed_execution_transaction(&mut rng), 1);
             assert_eq!(result.unwrap(), QueueInsertion::InsertedWithEviction(zero_id));
         }
     }

@@ -31,7 +31,7 @@ use snarkos_utilities::{
     time::timeout,
 };
 #[cfg(test)]
-use snarkvm::console::account::ValidatorIdentity;
+use snarkvm::console::account::Identity;
 use snarkvm::{
     console::prelude::*,
     ledger::{
@@ -39,13 +39,14 @@ use snarkvm::{
         narwhal::{BatchHeader, Data, Transmission, TransmissionID},
         puzzle::{Solution, SolutionID},
     },
+    synthesizer::process::aleo_protocol_controls::ProtocolVoteMessage,
 };
 
 use anyhow::Context;
 use indexmap::{IndexMap, IndexSet};
 use rand::seq::IteratorRandom;
 
-use std::{future::Future, net::SocketAddr, sync::Arc};
+use std::{collections::HashSet, future::Future, net::SocketAddr, sync::Arc};
 use tokio::{sync::oneshot, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
@@ -78,6 +79,11 @@ pub struct Worker<N: Network> {
     proposed_batch: Arc<ProposedBatch<N>>,
     /// The ready queue.
     ready: Arc<RwLock<Ready<N>>>,
+    /// The hash of a latest block, and the messages of the votes that went to the front of the ready queue on it,
+    /// one vote per message (see [`Self::takes_front_place`]). Each of those votes passed a tally, so the set
+    /// holds only messages that a quorum of the committee signed and that pass on one state. The first vote
+    /// that passes on another block empties it.
+    front_votes: Arc<Mutex<(N::BlockHash, HashSet<ProtocolVoteMessage>)>>,
     /// The pending transmissions queue.
     pending: Arc<Pending<TransmissionID<N>, Transmission<N>>>,
     /// The spawned handles.
@@ -106,6 +112,7 @@ impl<N: Network> Worker<N> {
             ledger,
             proposed_batch,
             ready: Default::default(),
+            front_votes: Default::default(),
             pending: Default::default(),
             handles: Default::default(),
             shutdown: Default::default(),
@@ -257,6 +264,22 @@ impl<N: Network> Worker<N> {
     /// Inserts the transmission at the front of the ready queue.
     pub(crate) fn insert_front(&self, key: TransmissionID<N>, value: Transmission<N>) {
         self.ready.write().insert_front(key, value);
+    }
+
+    /// Returns `true` if a vote with the given message went to the front of the ready queue on `tip`.
+    fn has_front_vote(&self, message: &ProtocolVoteMessage, tip: N::BlockHash) -> bool {
+        let front_votes = self.front_votes.lock();
+        front_votes.0 == tip && front_votes.1.contains(message)
+    }
+
+    /// Records that a vote with the given message goes to the front of the ready queue on `tip`, the latest
+    /// block read before the tally of the vote. Returns `false` if one did already on `tip`.
+    fn takes_front_place(&self, message: ProtocolVoteMessage, tip: N::BlockHash) -> bool {
+        let mut front_votes = self.front_votes.lock();
+        if front_votes.0 != tip {
+            *front_votes = (tip, HashSet::new());
+        }
+        front_votes.1.insert(message)
     }
 
     /// Removes and returns the transmission at the front of the ready queue.
@@ -415,10 +438,10 @@ impl<N: Network> Worker<N> {
         // not filtered here, so this node never refuses to sign over such a transaction.
         let class = match &transmission {
             Transmission::Transaction(transaction) => AdmissionClass::of_data(transaction),
-            _ => AdmissionClass::Proofless,
+            _ => AdmissionClass::Signed,
         };
         let policy = match class {
-            AdmissionClass::Proofless => Default::default(),
+            AdmissionClass::Signed => Default::default(),
             _ => self.ledger.admission_policy(),
         };
         if source == TransmissionSource::Ping
@@ -566,7 +589,8 @@ impl<N: Network> Worker<N> {
         class.check(|| self.ledger.admission_policy())?;
         // Deserialize the transaction. If the transaction exceeds the maximum size, then return an error.
         let transaction = spawn_blocking!(deserialize_transaction_strict(transaction))?;
-        // A protocol vote goes to the front of the ready queue if it passes on the committed state.
+        // A protocol vote goes to the front of the ready queue if it passes on the committed state, and is the
+        // first one with its message to do so on the latest block.
         let vote = transaction.protocol_vote().cloned();
 
         // Check that the transaction is well-formed and unique.
@@ -581,16 +605,23 @@ impl<N: Network> Worker<N> {
         // A vote can also pass during the check. Read the policy again before the transaction can be proposed.
         class.check(|| self.ledger.admission_policy())?;
         // Adds the transaction to the ready queue: a vote that passes at the front, so that the next batch
-        // of this node proposes it first, and every other transaction at the back. The vote is tallied on a
-        // blocking thread, and a vote that this node cannot tally goes to the back.
-        let is_passing_vote = match vote {
+        // of this node proposes it first, and every other transaction at the back. On one latest block, one
+        // vote per vote message goes to the front: the signatures of a vote do not cover the transaction that
+        // carries it, so any account can send copies of a vote that passes. A copy is not tallied. The vote is
+        // tallied on a blocking thread, and a vote that this node cannot tally goes to the back.
+        let is_first_passing_vote = match vote {
             Some(vote) => {
+                let message = vote.vote;
+                // The latest block is read before the tally, so that the tally reads its state or a later one.
+                let tip = self.ledger.latest_block_hash();
                 let ledger = self.ledger.clone();
-                spawn_blocking!(ledger.check_protocol_vote(&vote)).unwrap_or(false)
+                !self.has_front_vote(&message, tip)
+                    && spawn_blocking!(ledger.check_protocol_vote(&vote)).unwrap_or(false)
+                    && self.takes_front_place(message, tip)
             }
             None => false,
         };
-        let inserted = match is_passing_vote {
+        let inserted = match is_first_passing_vote {
             true => self.ready.write().insert_front(transmission_id, transmission),
             false => self.ready.write().insert(transmission_id, transmission),
         };
@@ -783,7 +814,7 @@ mod tests {
     use super::*;
     use crate::{
         helpers::CALLBACK_EXPIRATION_IN_SECS,
-        test_helpers::{sample_transaction, sample_vote_transaction},
+        test_helpers::{sample_freeze_vote_transaction, sample_transaction, sample_vote_transaction},
     };
     use snarkos_node_bft_ledger_service::{
         AdmissionPolicy,
@@ -804,7 +835,7 @@ mod tests {
             PendingBlock,
             committee::Committee,
             narwhal::{BatchCertificate, Transmission, TransmissionID},
-            test_helpers::{sample_deployment_transaction, sample_proofless_execution_transaction},
+            test_helpers::{sample_deployment_transaction, sample_signed_execution_transaction},
         },
         prelude::ToBytes,
         synthesizer::process::aleo_protocol_controls::{FreezeWindow, ProtocolVote},
@@ -844,8 +875,8 @@ mod tests {
             fn is_solution_cutoff_reached(&self) -> bool;
             fn latest_block(&self) -> Block<N>;
             fn latest_restrictions_id(&self) -> Field<N>;
-            fn latest_leader(&self) -> Option<(u64, ValidatorIdentity<N>)>;
-            fn update_latest_leader(&self, round: u64, leader: ValidatorIdentity<N>);
+            fn latest_leader(&self) -> Option<(u64, Identity<N>)>;
+            fn update_latest_leader(&self, round: u64, leader: Identity<N>);
             fn contains_block_height(&self, height: u32) -> bool;
             fn get_block_height(&self, hash: &N::BlockHash) -> Result<u32>;
             fn get_block_hash(&self, height: u32) -> Result<N::BlockHash>;
@@ -1441,10 +1472,10 @@ mod tests {
         assert!(!worker.process_unconfirmed_transaction(transaction_id, deployment).await.unwrap());
     }
 
-    /// A proof-less execution is not a deployment: the worker admits it during a deployment freeze, on
+    /// A signed execution is not a deployment: the worker admits it during a deployment freeze, on
     /// the ledger's check, from the memory pool and from a worker ping.
     #[cfg_attr(not(shuttle), tokio::test)]
-    async fn test_proofless_executions_are_admitted_during_a_deployment_freeze() {
+    async fn test_signed_executions_are_admitted_during_a_deployment_freeze() {
         let rng = &mut TestRng::default();
         // Sample a committee.
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
@@ -1463,25 +1494,25 @@ mod tests {
 
         // Create the Worker.
         let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
-        let proofless = sample_proofless_execution_transaction(rng);
-        let transaction_id = proofless.id();
+        let signed_execution = sample_signed_execution_transaction(rng);
+        let transaction_id = signed_execution.id();
         // Use the serialized form, as a transaction arrives from a peer.
-        let proofless = Data::Buffer(proofless.to_bytes_le().unwrap().into());
-        assert!(!is_deployment(&proofless));
-        let checksum = proofless.to_checksum::<CurrentNetwork>().unwrap();
+        let signed_execution = Data::Buffer(signed_execution.to_bytes_le().unwrap().into());
+        assert!(!is_deployment(&signed_execution));
+        let checksum = signed_execution.to_checksum::<CurrentNetwork>().unwrap();
         let transmission_id = TransmissionID::Transaction(transaction_id, checksum);
         let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
 
         // The node's own memory pool admits it, on the ledger's check.
-        assert!(worker.process_unconfirmed_transaction(transaction_id, proofless.clone()).await.unwrap());
+        assert!(worker.process_unconfirmed_transaction(transaction_id, signed_execution.clone()).await.unwrap());
         assert!(worker.ready.read().contains(transmission_id));
         // Submitted again, it is reported as already held.
-        assert!(!worker.process_unconfirmed_transaction(transaction_id, proofless.clone()).await.unwrap());
+        assert!(!worker.process_unconfirmed_transaction(transaction_id, signed_execution.clone()).await.unwrap());
 
-        // A proof-less execution fetched after a worker ping is kept.
+        // A signed execution fetched after a worker ping is kept.
         assert_eq!(worker.remove_front().map(|(id, _)| id), Some(transmission_id));
         assert!(!worker.ready.read().contains(transmission_id));
-        worker.process_transmission_from_ping(peer_ip, transmission_id, Transmission::Transaction(proofless));
+        worker.process_transmission_from_ping(peer_ip, transmission_id, Transmission::Transaction(signed_execution));
         assert!(worker.ready.read().contains(transmission_id));
     }
 
@@ -1625,10 +1656,10 @@ mod tests {
         assert!(worker.ready.read().contains(transmission_id));
     }
 
-    /// A proof-less execution carries no proof: the worker admits it while proofs are disabled, on the
+    /// A signed execution carries no proof: the worker admits it while proofs are disabled, on the
     /// ledger's check, from the memory pool and from a worker ping, and does not read the policy for it.
     #[cfg_attr(not(shuttle), tokio::test)]
-    async fn test_proofless_executions_are_admitted_while_proofs_are_disabled() {
+    async fn test_signed_executions_are_admitted_while_proofs_are_disabled() {
         let rng = &mut TestRng::default();
         // Sample a committee.
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
@@ -1647,28 +1678,29 @@ mod tests {
 
         // Create the Worker.
         let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
-        let proofless = sample_proofless_execution_transaction(rng);
-        let transaction_id = proofless.id();
+        let signed_execution = sample_signed_execution_transaction(rng);
+        let transaction_id = signed_execution.id();
         // Use the serialized form, as a transaction arrives from a peer.
-        let proofless = Data::Buffer(proofless.to_bytes_le().unwrap().into());
-        assert!(!carries_proof(&proofless));
-        let checksum = proofless.to_checksum::<CurrentNetwork>().unwrap();
+        let signed_execution = Data::Buffer(signed_execution.to_bytes_le().unwrap().into());
+        assert!(!carries_proof(&signed_execution));
+        let checksum = signed_execution.to_checksum::<CurrentNetwork>().unwrap();
         let transmission_id = TransmissionID::Transaction(transaction_id, checksum);
         let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
 
         // The node's own memory pool admits it, on the ledger's check.
-        assert!(worker.process_unconfirmed_transaction(transaction_id, proofless.clone()).await.unwrap());
+        assert!(worker.process_unconfirmed_transaction(transaction_id, signed_execution.clone()).await.unwrap());
         assert!(worker.ready.read().contains(transmission_id));
 
-        // A proof-less execution fetched after a worker ping is kept.
+        // A signed execution fetched after a worker ping is kept.
         assert_eq!(worker.remove_front().map(|(id, _)| id), Some(transmission_id));
         assert!(!worker.ready.read().contains(transmission_id));
-        worker.process_transmission_from_ping(peer_ip, transmission_id, Transmission::Transaction(proofless));
+        worker.process_transmission_from_ping(peer_ip, transmission_id, Transmission::Transaction(signed_execution));
         assert!(worker.ready.read().contains(transmission_id));
     }
 
-    /// A protocol vote that passes on the committed state goes to the front of the ready queue. A vote
-    /// that does not pass goes to the back, as any proof-less execution does. The policy is not read for either.
+    /// A proof switch vote that passes on the committed state, the first with its message, goes to the front of
+    /// the ready queue. A vote that does not pass goes to the back, as any signed execution does. The policy
+    /// is not read for either.
     /// The votes are tallied on a thread other than the one that admits them.
     #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_passing_votes_go_to_the_front_of_the_ready_queue() {
@@ -1684,6 +1716,7 @@ mod tests {
         mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
         mock_ledger.expect_admission_policy().never().returning(|| AdmissionPolicy::proofs_disabled(DISABLED));
         mock_ledger.expect_check_transaction_basic().times(4).returning(|_, _| Ok(()));
+        mock_ledger.expect_latest_block_hash().returning(Default::default);
         let tally_threads = Arc::new(Mutex::new(Vec::new()));
         let tally_threads_clone = tally_threads.clone();
         mock_ledger.expect_check_protocol_vote().times(2).returning(move |vote| {
@@ -1707,9 +1740,9 @@ mod tests {
             }
         };
 
-        let first = add(sample_proofless_execution_transaction(rng)).await;
+        let first = add(sample_signed_execution_transaction(rng)).await;
         let failing_vote = add(sample_vote_transaction(rng, 0)).await;
-        let second = add(sample_proofless_execution_transaction(rng)).await;
+        let second = add(sample_signed_execution_transaction(rng)).await;
         let passing_vote = add(sample_vote_transaction(rng, 1)).await;
         let order: Vec<_> = std::iter::from_fn(|| worker.remove_front()).map(|(id, _)| id).collect();
         assert_eq!(order, vec![passing_vote, first, failing_vote, second]);
@@ -1720,6 +1753,65 @@ mod tests {
             let tally_threads = tally_threads.lock().clone();
             assert!(tally_threads.iter().all(|thread| *thread != std::thread::current().id()), "{tally_threads:?}");
         }
+    }
+
+    /// On one latest block, one passing vote per vote message goes to the front of the ready queue. A copy is not
+    /// tallied and goes to the back, as any signed execution does, even after the first vote left the queue.
+    /// A vote with another message goes to the front, also if it is of another kind and has the same nonce.
+    /// After a block, one copy goes to the front again.
+    #[cfg_attr(not(shuttle), tokio::test)]
+    async fn test_one_vote_per_message_goes_to_the_front_on_one_block() {
+        let rng = &mut TestRng::default();
+        // Sample a committee.
+        let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+        let committee_clone = committee.clone();
+        // Setup the mock gateway and a ledger that accepts every check, and passes every vote.
+        let gateway = MockGateway::default();
+        let mut mock_ledger = MockLedger::default();
+        mock_ledger.expect_current_committee().returning(move || Ok(committee.clone()));
+        mock_ledger.expect_get_committee_lookback_for_round().returning(move |_| Ok(committee_clone.clone()));
+        mock_ledger.expect_contains_transmission().returning(|_| Ok(false));
+        mock_ledger.expect_check_transaction_basic().returning(|_, _| Ok(()));
+        let tip = Arc::new(Mutex::new(<CurrentNetwork as Network>::BlockHash::default()));
+        let tip_clone = tip.clone();
+        mock_ledger.expect_latest_block_hash().returning(move || *tip_clone.lock());
+        // The tallies are the ones of the first vote, of the vote with another message, and of the copy after the
+        // block.
+        mock_ledger.expect_check_protocol_vote().times(3).returning(|_| Ok(true));
+        let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
+        // Initialize the storage.
+        let storage = Storage::<CurrentNetwork>::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 1).unwrap();
+
+        // Create the Worker.
+        let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
+        let add = |transaction: Transaction<CurrentNetwork>| {
+            let worker = worker.clone();
+            async move {
+                let transaction_id = transaction.id();
+                let data = Data::Buffer(transaction.to_bytes_le().unwrap().into());
+                let checksum = data.to_checksum::<CurrentNetwork>().unwrap();
+                assert!(worker.process_unconfirmed_transaction(transaction_id, data).await.unwrap());
+                TransmissionID::Transaction(transaction_id, checksum)
+            }
+        };
+        let drain = || std::iter::from_fn(|| worker.remove_front()).map(|(id, _)| id).collect::<Vec<_>>();
+
+        let plain = add(sample_signed_execution_transaction(rng)).await;
+        let first = add(sample_freeze_vote_transaction(rng, 1)).await;
+        let copy = add(sample_freeze_vote_transaction(rng, 1)).await;
+        let other = add(sample_vote_transaction(rng, 1)).await;
+        assert_eq!(drain(), vec![other, first, plain, copy]);
+
+        // The first vote left the ready queue, as it does for a proposal. The latest block is the same.
+        let plain = add(sample_signed_execution_transaction(rng)).await;
+        let copy = add(sample_freeze_vote_transaction(rng, 1)).await;
+        assert_eq!(drain(), vec![plain, copy]);
+
+        *tip.lock() = Field::<CurrentNetwork>::from_u32(1).into();
+        let plain = add(sample_signed_execution_transaction(rng)).await;
+        let later = add(sample_freeze_vote_transaction(rng, 1)).await;
+        let copy = add(sample_freeze_vote_transaction(rng, 1)).await;
+        assert_eq!(drain(), vec![later, plain, copy]);
     }
 
     /// Checks that a disable that passes after `admitting_reads` reads of the policy turns an execution away.
@@ -2069,8 +2161,8 @@ mod tests {
         }
 
         #[test]
-        fn test_proofless_executions_are_admitted_during_a_deployment_freeze() {
-            check_async(ITERATIONS, super::test_proofless_executions_are_admitted_during_a_deployment_freeze);
+        fn test_signed_executions_are_admitted_during_a_deployment_freeze() {
+            check_async(ITERATIONS, super::test_signed_executions_are_admitted_during_a_deployment_freeze);
         }
 
         #[test]
@@ -2089,13 +2181,18 @@ mod tests {
         }
 
         #[test]
-        fn test_proofless_executions_are_admitted_while_proofs_are_disabled() {
-            check_async(ITERATIONS, super::test_proofless_executions_are_admitted_while_proofs_are_disabled);
+        fn test_signed_executions_are_admitted_while_proofs_are_disabled() {
+            check_async(ITERATIONS, super::test_signed_executions_are_admitted_while_proofs_are_disabled);
         }
 
         #[test]
         fn test_passing_votes_go_to_the_front_of_the_ready_queue() {
             check_async(ITERATIONS, super::test_passing_votes_go_to_the_front_of_the_ready_queue);
+        }
+
+        #[test]
+        fn test_one_vote_per_message_goes_to_the_front_on_one_block() {
+            check_async(ITERATIONS, super::test_one_vote_per_message_goes_to_the_front_on_one_block);
         }
 
         #[test]

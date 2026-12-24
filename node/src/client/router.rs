@@ -342,9 +342,7 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Client<N, C> {
                     deploy_queue.put(transaction.id(), (peer_ip, serialized, transaction, 0));
                 }
             }
-            Transaction::<N>::Execute(..)
-            | Transaction::<N>::ProoflessExecution(..)
-            | Transaction::<N>::Builtin(..) => {
+            Transaction::<N>::Execute(..) | Transaction::<N>::SignedExecution(..) | Transaction::<N>::Builtin(..) => {
                 let mut execute_queue = self.execute_queue.lock();
                 if !execute_queue.contains(&transaction.id()) {
                     execute_queue.put(transaction.id(), (peer_ip, serialized, transaction, 0));
@@ -367,7 +365,7 @@ mod tests {
         ledger::{
             block::Block,
             store::{StorageMode, helpers::memory::ConsensusMemory},
-            test_helpers::sample_proofless_execution_transaction,
+            test_helpers::sample_signed_execution_transaction,
         },
         prelude::{FromBytes, MainnetV0, TestRng},
         synthesizer::process::aleo_protocol_controls::FreezeWindow,
@@ -433,7 +431,7 @@ mod tests {
     }
 
     /// While proofs are disabled, a client neither queues nor propagates a deployment or an execution
-    /// from a peer, and it queues a proof-less execution. After an enable, it queues the execution.
+    /// from a peer, and it queues a signed execution. After an enable, it queues the execution.
     #[tokio::test]
     async fn test_client_ignores_proof_carrying_transactions_from_peers_while_proofs_are_disabled() {
         use snarkvm::ledger::test_helpers::{sample_deployment_transaction, sample_execution_transaction_with_fee};
@@ -441,7 +439,7 @@ mod tests {
         let rng = &mut TestRng::default();
         let deployment = sample_deployment_transaction(2, 0, false, true, rng);
         let execution = sample_execution_transaction_with_fee(true, rng, 0);
-        let proofless = sample_proofless_execution_transaction(rng);
+        let signed_execution = sample_signed_execution_transaction(rng);
         let peer_ip = SocketAddr::from(([127, 0, 0, 1], 4130));
         let send = |transaction: &Transaction<CurrentNetwork>| {
             client.unconfirmed_transaction(
@@ -456,9 +454,9 @@ mod tests {
         assert!(send(&execution).await);
         assert!(client.deploy_queue.lock().is_empty());
         assert!(client.execute_queue.lock().is_empty());
-        // A proof-less execution is queued for verification and propagation.
-        assert!(send(&proofless).await);
-        assert!(client.execute_queue.lock().contains(&proofless.id()));
+        // A signed execution is queued for verification and propagation.
+        assert!(send(&signed_execution).await);
+        assert!(client.execute_queue.lock().contains(&signed_execution.id()));
 
         // After an enable, the deployment and the execution are queued.
         client.admission_policy.set_policy_at(client.ledger.latest_hash(), AdmissionPolicy::default());
@@ -472,7 +470,7 @@ mod tests {
 
     /// While proofs are disabled, the router drops an unconfirmed transaction whose bytes begin as a
     /// deployment, an execution or a fee transaction before it deserializes it, and does not record it as
-    /// seen. It deserializes and dispatches a proof-less execution.
+    /// seen. It deserializes and dispatches a signed execution.
     #[tokio::test]
     async fn test_router_drops_proof_carrying_transactions_from_peers_without_deserializing() {
         use snarkos_node_network::PeerPoolHandling;
@@ -494,7 +492,7 @@ mod tests {
         // Bytes that begin as each proof-carrying variant, and do not deserialize.
         let malformed = |variant: u8| [vec![1, variant], vec![0xff; 64]].concat();
         let execution = sample_execution_transaction_with_fee(true, rng, 0);
-        let proofless = sample_proofless_execution_transaction(rng);
+        let signed_execution = sample_signed_execution_transaction(rng);
 
         client.admission_policy.set_policy_at(client.ledger.latest_hash(), AdmissionPolicy::proofs_disabled(DISABLED));
         for variant in 0..=2 {
@@ -503,9 +501,14 @@ mod tests {
         }
         assert!(client.inbound(peer_addr, message(execution.id(), execution.to_bytes_le().unwrap())).await.unwrap());
         assert!(client.execute_queue.lock().is_empty());
-        // A proof-less execution is deserialized and queued.
-        assert!(client.inbound(peer_addr, message(proofless.id(), proofless.to_bytes_le().unwrap())).await.unwrap());
-        assert!(client.execute_queue.lock().contains(&proofless.id()));
+        // A signed execution is deserialized and queued.
+        assert!(
+            client
+                .inbound(peer_addr, message(signed_execution.id(), signed_execution.to_bytes_le().unwrap()))
+                .await
+                .unwrap()
+        );
+        assert!(client.execute_queue.lock().contains(&signed_execution.id()));
 
         // After an enable, the execution dropped above is queued: it was not recorded as seen.
         client.admission_policy.set_policy_at(client.ledger.latest_hash(), AdmissionPolicy::default());

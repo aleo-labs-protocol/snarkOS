@@ -192,9 +192,9 @@ To start a validator, you can also run the following command from the `snarkOS` 
 ./scripts/run-validator.sh
 ```
 
-#### Transparent validator keys at V25
+#### Validator keys for short identities at V25
 
-The command above uses the same legacy account for transport and consensus. To sign as a transparent validator,
+The command above uses the same legacy account for transport and consensus. To sign as a validator with a short identity,
 keep `--private-key-file` for transport and add these options to the command.
 
 ```sh
@@ -208,7 +208,7 @@ Keep the key offline when you make a backup. Do not put the signing key on the c
 Use the same binding you used when you bonded the validator.
 
 - For a public-only identity, supply the 64-byte hex tag with `--validator-public-tag`. The default tag is all zeros.
-- For a receiving identity, supply the public long address with `--validator-receiving-address-file`. The node checks that the signing key matches the address.
+- For a receiving identity, supply the wallet’s 64-byte hex `recv_hash` with `--validator-receive-hash`. The node uses these bytes directly. This flag and `--validator-public-tag` are mutually exclusive.
 
 Back up the binding with the key. Check the public validator identity in the startup log against the bonded address.
 Changing the key or binding selects a different identity. It does not move stake or delegations.
@@ -216,7 +216,7 @@ Run only one signer for that identity and retain its proposal cache across resta
 
 The network must schedule V25 and the next block on the local ledger must use V25 or later.
 If the ledger is behind, sync it as a client first. The node refuses an early start or an invalid key.
-It never switches a configured transparent validator to legacy consensus signing.
+The node never falls back to the transport key for consensus signing.
 Neither mainnet nor testnet has an activation height in the pinned VM. These options cannot schedule an upgrade.
 
 ### 3.2.1 Validator Telemetry Metrics
@@ -379,7 +379,7 @@ The following are the options for the `snarkos start` command:
           Specify the path to a file containing the account private key of the node
 
       --validator-scheme <VALIDATOR_SCHEME>
-          Choose a transparent validator consensus signer (ml-dsa-65 or p521)
+          Choose the consensus signer for a validator with a short identity on a V25 network.
 
       --validator-key-file <VALIDATOR_KEY_FILE>
           Read the validator seed or scalar from a hex file. Requires --validator-scheme
@@ -387,8 +387,8 @@ The following are the options for the `snarkos start` command:
       --validator-public-tag <VALIDATOR_PUBLIC_TAG>
           Set a 64-byte hex tag for a public-only validator
 
-      --validator-receiving-address-file <VALIDATOR_RECEIVING_ADDRESS_FILE>
-          Use a matching public long address instead of a public tag
+      --validator-receive-hash <VALIDATOR_RECEIVE_HASH>
+          Supply the 64-byte hex receive hash from the wallet
 
       --node <NODE>
           Set the IP address and port used for P2P communication

@@ -19,7 +19,7 @@ use snarkos_utilities::NodeDataDir;
 #[cfg(test)]
 use snarkvm::prelude::Address;
 use snarkvm::{
-    console::{account::ValidatorIdentity, network::Network, program::SUBDAG_CERTIFICATES_DEPTH},
+    console::{account::Identity, network::Network, program::SUBDAG_CERTIFICATES_DEPTH},
     ledger::narwhal::BatchCertificate,
     prelude::{FromBytes, IoResult, Read, Result, ToBytes, Write, anyhow, bail, error},
 };
@@ -52,7 +52,7 @@ impl<N: Network> ProposalCache<N> {
     }
 
     /// Ensure that the proposal and every signed proposal is associated with the `expected_signer`.
-    pub fn is_valid(&self, expected_signer: ValidatorIdentity<N>) -> bool {
+    pub fn is_valid(&self, expected_signer: Identity<N>) -> bool {
         self.proposal
             .as_ref()
             .map(|proposal| {
@@ -68,7 +68,7 @@ impl<N: Network> ProposalCache<N> {
     }
 
     /// Load the proposal cache from the file system and ensure that the proposal cache is valid.
-    pub fn load(expected_signer: ValidatorIdentity<N>, node_data_dir: &NodeDataDir) -> Result<Self> {
+    pub fn load(expected_signer: Identity<N>, node_data_dir: &NodeDataDir) -> Result<Self> {
         // Construct the proposal cache file system path.
         let path = node_data_dir.current_proposal_cache_path();
 
@@ -249,11 +249,11 @@ mod tests {
         scalar[65] = 1;
         let p521 = ValidatorSigningKey::P521(
             Box::new(P521SigningKey::from_slice(&scalar)?),
-            snarkvm::console::account::KemBinding::ml_kem_768([53; 64]),
+            snarkvm::console::account::ReceiveHash::from_digest([53; 64]),
         );
         let ml_dsa = ValidatorSigningKey::MlDsa65(
             Box::new(MlDsa65SigningKey::from_seed(&[3; 32])),
-            snarkvm::console::account::KemBinding::ml_kem_768([53; 64]),
+            snarkvm::console::account::ReceiveHash::from_digest([53; 64]),
         );
         let legacy = ValidatorSigningKey::Legacy(PrivateKey::new(rng)?);
         let extra = ValidatorSigningKey::Legacy(PrivateKey::new(rng)?);

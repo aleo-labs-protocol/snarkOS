@@ -15,7 +15,7 @@
 
 use snarkos_account::Account;
 use snarkvm::console::{
-    account::{ValidatorIdentity, ValidatorSigningKey},
+    account::{Identity, ValidatorSigningKey},
     network::Network,
     prelude::{Result, ensure},
 };
@@ -26,23 +26,23 @@ use std::sync::Arc;
 pub struct ValidatorAccount<N: Network> {
     transport: Account<N>,
     signer: Arc<ValidatorSigningKey<N>>,
-    identity: ValidatorIdentity<N>,
+    identity: Identity<N>,
 }
 
 impl<N: Network> From<Account<N>> for ValidatorAccount<N> {
     fn from(transport: Account<N>) -> Self {
         let address = transport.address();
         let signer = Arc::new(ValidatorSigningKey::Legacy(*transport.private_key()));
-        Self { transport, signer, identity: ValidatorIdentity::Legacy(address) }
+        Self { transport, signer, identity: Identity::Old(address) }
     }
 }
 
 impl<N: Network> ValidatorAccount<N> {
-    /// Pairs a node transport account with a transparent validator key.
-    pub fn new_transparent(transport: Account<N>, signer: ValidatorSigningKey<N>) -> Result<Self> {
-        ensure!(N::identities_active(u32::MAX), "Transparent validator keys require a scheduled V25 on {}", N::NAME);
+    /// Pairs a node transport account with a validator with a short identity key.
+    pub fn with_identity(transport: Account<N>, signer: ValidatorSigningKey<N>) -> Result<Self> {
+        ensure!(N::identities_active(u32::MAX), "Short identity validator keys require a scheduled V25 on {}", N::NAME);
         let identity = signer.identity()?;
-        ensure!(matches!(identity, ValidatorIdentity::Transparent(_)), "Expected a transparent validator key");
+        ensure!(matches!(identity, Identity::New(_)), "Expected a validator with a short identity key");
         Ok(Self { transport, signer: Arc::new(signer), identity })
     }
 
@@ -56,15 +56,15 @@ impl<N: Network> ValidatorAccount<N> {
     }
 
     /// Returns the public identity used for committee membership.
-    pub const fn identity(&self) -> &ValidatorIdentity<N> {
+    pub const fn identity(&self) -> &Identity<N> {
         &self.identity
     }
 
-    pub(crate) const fn address(&self) -> ValidatorIdentity<N> {
+    pub(crate) const fn address(&self) -> Identity<N> {
         self.identity
     }
 
-    pub(crate) const fn is_transparent(&self) -> bool {
-        matches!(self.identity, ValidatorIdentity::Transparent(_))
+    pub(crate) const fn uses_short_identity(&self) -> bool {
+        matches!(self.identity, Identity::New(_))
     }
 }
