@@ -15,8 +15,10 @@
 
 #![forbid(unsafe_code)]
 
+mod pending_payers;
 mod seen_transactions;
 mod transactions_queue;
+use pending_payers::PendingPayers;
 use seen_transactions::SeenTransactions;
 use transactions_queue::{OnVerified, QueueInsertion, Queued, TransactionsQueue};
 
@@ -43,7 +45,12 @@ use snarkos_node_bft::{
     },
     spawn_blocking,
 };
-use snarkos_node_bft_ledger_service::{DeploymentsFrozen, LedgerService, check_deployment_not_frozen};
+use snarkos_node_bft_ledger_service::{
+    DeploymentsFrozen,
+    LedgerService,
+    check_deployment_not_frozen,
+    signature_fee_payer,
+};
 use snarkos_node_bft_storage_service::BFTPersistentStorage;
 use snarkos_node_sync::{BlockSync, Ping};
 use snarkos_utilities::{
@@ -109,6 +116,8 @@ pub enum TransactionAdmission {
     InLedger,
     /// The memory pool is full, and the transaction's priority fee is too low to evict another.
     PoolFull,
+    /// The fee is authorized by a signature, and its payer has another such transaction pending on this node.
+    PayerPending,
 }
 
 /// Where an unconfirmed transaction came from.
@@ -204,6 +213,9 @@ pub struct Consensus<N: Network> {
     seen_transactions: Arc<Mutex<SeenTransactions<N>>>,
     /// The transactions held back until this node learns their global state root.
     awaiting_state_root: Arc<Mutex<AwaitingStateRoot<N>>>,
+    /// The payers with a pending transaction whose fee a signature authorizes: it is in the memory pool or the BFT,
+    /// and no block has settled it. When both are locked, the transactions queue is locked first.
+    pending_payers: Arc<Mutex<PendingPayers<N>>>,
     /// Bounds the fee checks that run at once.
     fee_check_slots: Arc<Semaphore>,
     /// Bounds the transactions that wait for a fee check or run one.
@@ -274,6 +286,7 @@ impl<N: Network> Consensus<N> {
             seen_solutions: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(1 << 16).unwrap()))),
             seen_transactions: Arc::new(Mutex::new(SeenTransactions::new(NonZeroUsize::new(1 << 16).unwrap()))),
             awaiting_state_root: Default::default(),
+            pending_payers: Default::default(),
             fee_check_slots: Arc::new(Semaphore::new(MAX_PARALLEL_FEE_CHECKS)),
             pending_fee_checks: Arc::new(Semaphore::new(MAX_PENDING_FEE_CHECKS)),
             #[cfg(feature = "metrics")]
@@ -521,15 +534,17 @@ impl<N: Network> Consensus<N> {
     ///
     /// The fee is checked before the transaction is queued, so a transaction cannot displace another
     /// from the queue on an invalid fee. A valid fee attached to an invalid deployment or execution is
-    /// still queued, and fails the BFT worker's full check when it is dequeued.
+    /// still queued, and fails the BFT worker's full check when it is dequeued. A payer has at most one
+    /// pending transaction whose fee a signature authorizes (see [`signature_fee_payer`]).
     ///
     /// The callback runs once the BFT worker has checked the transaction and added it to its ready
     /// queue, so the caller may propagate the transaction. It is dropped if the transaction was
     /// recently seen, is rejected or evicted by the queue, finds too many transactions waiting for a fee
-    /// check, fails a check, or its global state root stays unknown to this node, and for a deployment
-    /// that a freeze drops. A transaction that is rejected or evicted before a check, whose global state
-    /// root stays unknown, or that a freeze drops, is forgotten by the seen cache, so it can be
-    /// resubmitted; one that fails a check stays seen.
+    /// check, finds another transaction of its payer pending, expires, fails a check, or its global state
+    /// root stays unknown to this node, and for a deployment that a freeze drops. A transaction that is
+    /// rejected or evicted before a check, whose payer has another one pending, whose global state root
+    /// stays unknown, or that a freeze drops, is forgotten by the seen cache, so it can be resubmitted; one
+    /// that expires or fails a check stays seen.
     pub async fn add_unconfirmed_transaction(
         &self,
         transaction: Transaction<N>,
@@ -576,6 +591,9 @@ impl<N: Network> Consensus<N> {
                 bail!("Transaction '{}' exists in the ledger (skipping)", fmt_id(transaction_id))
             }
             TransactionAdmission::PoolFull => bail!("The memory pool is full"),
+            TransactionAdmission::PayerPending => {
+                bail!("The fee payer of transaction '{}' has another transaction pending", fmt_id(transaction_id))
+            }
         }
     }
 
@@ -588,8 +606,9 @@ impl<N: Network> Consensus<N> {
     /// again when it is resubmitted. It also reports a transaction that has already left the memory
     /// pool for the BFT as `AlreadyQueued`.
     ///
-    /// The caller must have checked the transaction's fee; it is not checked again here. The BFT worker checks
-    /// the transaction in full before it enters a batch. The callback runs once that check passes, as for
+    /// The caller must have checked the transaction's fee, as the transaction takes its payer (see
+    /// [`PendingPayers`]); it is not checked again here. The BFT worker checks the transaction in full
+    /// before it enters a batch. The callback runs once that check passes, as for
     /// `add_unconfirmed_transaction`; it is dropped unless the transaction is inserted.
     pub async fn submit_unconfirmed_transaction(
         &self,
@@ -618,11 +637,13 @@ impl<N: Network> Consensus<N> {
     /// Queues the given unconfirmed transaction, and returns what became of it.
     ///
     /// On the gossip path, returns `None` for a transaction seen recently, or held back until this node
-    /// knows its global state root. Before any proof work, a transaction the full pool would reject is
-    /// rejected and forgotten by the seen cache, so it can be resubmitted. Then the fee is checked, so a
-    /// transaction cannot displace another from the queue on an invalid fee; a transaction that fails
-    /// stays seen. A valid fee attached to an invalid deployment or execution is still queued, and fails
-    /// the BFT worker's full check when it is dequeued.
+    /// knows its global state root. Before any proof work, a transaction the full pool would reject, or
+    /// whose payer has another pending transaction (see [`PendingPayers`]), is rejected and forgotten by
+    /// the seen cache, so it can be resubmitted. Then the fee is checked, so a transaction cannot displace
+    /// another from the queue on an invalid fee; a transaction that fails stays seen. A valid fee attached
+    /// to an invalid deployment or execution is still queued, and fails the BFT worker's full check when it
+    /// is dequeued. A transaction takes its payer as it enters the queue, after its fee check: here on the
+    /// gossip path, and by the caller for a client.
     async fn queue_unconfirmed_transaction(
         &self,
         transaction: Transaction<N>,
@@ -676,6 +697,28 @@ impl<N: Network> Consensus<N> {
             metrics::record_mempool_transaction(kind, "already_queued");
             return Ok(Some(TransactionAdmission::AlreadyQueued));
         }
+        // Before any proof work, check that the payer of a signature-authorized fee has no other pending transaction.
+        let payer = signature_fee_payer(&transaction);
+        let expires_at = transaction.intent_header().map(|header| header.expires_at);
+        let reject_payer_pending = || {
+            if via == Via::Gossip {
+                self.seen_transactions.lock().forget([&transaction_id]);
+            }
+            #[cfg(feature = "metrics")]
+            metrics::record_mempool_transaction(kind, "rejected_payer_pending");
+            Ok(Some(TransactionAdmission::PayerPending))
+        };
+        if let Some(payer) = &payer
+            && let Some(pending) = self.pending_transaction_of(payer, &transmission_id)?
+        {
+            // A copy with another signature has the same transaction ID.
+            if pending.transaction() == Some(transaction_id) {
+                #[cfg(feature = "metrics")]
+                metrics::record_mempool_transaction(kind, "already_queued");
+                return Ok(Some(TransactionAdmission::AlreadyQueued));
+            }
+            return reject_payer_pending();
+        }
         let priority_fee = transaction.priority_fee_amount()?;
         let transaction = match via {
             Via::Client => transaction,
@@ -724,8 +767,30 @@ impl<N: Network> Consensus<N> {
                 }
             }
         };
-        // Add the transaction to the memory pool, with its callback. The queue decides capacity again.
-        let insertion = self.transactions_queue.write().insert(transaction_id, transaction, priority_fee, on_verified);
+        // Add the transaction to the memory pool, with its callback, and take its payer. The queue decides capacity
+        // again, and another transaction may have taken the payer since the check above.
+        let insertion = {
+            let height = self.ledger.latest_block_height();
+            let mut queue = self.transactions_queue.write();
+            let mut pending_payers = self.pending_payers.lock();
+            if let Some(payer) = &payer
+                && pending_payers.conflict(payer, &transmission_id).is_some()
+            {
+                None
+            } else {
+                let insertion = queue.insert(transaction_id, transaction, priority_fee, on_verified);
+                if let Ok(QueueInsertion::InsertedWithEviction(evicted_id)) = &insertion {
+                    pending_payers.release_id(evicted_id);
+                }
+                if let Ok(QueueInsertion::Inserted | QueueInsertion::InsertedWithEviction(_)) = &insertion
+                    && let Some(payer) = payer
+                {
+                    pending_payers.take(payer, transmission_id, expires_at, height);
+                }
+                Some(insertion)
+            }
+        };
+        let Some(insertion) = insertion else { return reject_payer_pending() };
         #[cfg(feature = "metrics")]
         metrics::record_mempool_transaction(kind, match insertion {
             Ok(QueueInsertion::Inserted | QueueInsertion::InsertedWithEviction(_)) => "accepted",
@@ -766,6 +831,102 @@ impl<N: Network> Consensus<N> {
         }
     }
 
+    /// Returns the pending transaction of the given payer, unless it is the given one. First expires the pending
+    /// transactions if the block height moved, and releases the payer if the ledger contains its transaction, as block
+    /// sync can add a block without [`Self::settle_pending_payers`].
+    fn pending_transaction_of(
+        &self,
+        payer: &Address<N>,
+        transmission_id: &TransmissionID<N>,
+    ) -> Result<Option<TransmissionID<N>>> {
+        let height = self.ledger.latest_block_height();
+        if self.pending_payers.lock().must_expire(height) {
+            self.expire_pending_payers(height);
+        }
+        let Some(pending) = self.pending_payers.lock().conflict(payer, transmission_id) else { return Ok(None) };
+        if self.ledger.contains_transmission(&pending)? {
+            self.pending_payers.lock().release(&pending);
+            return Ok(None);
+        }
+        Ok(Some(pending))
+    }
+
+    /// Releases the payers whose transaction expired by the given block height, and drops the transactions that no later
+    /// block can include from the queue.
+    fn expire_pending_payers(&self, height: u32) {
+        let mut queue = self.transactions_queue.write();
+        let mut expired = self.pending_payers.lock().expire(height, |transaction_id| queue.contains(transaction_id));
+        // Only a signed execution has an expiry height.
+        expired.retain(|transaction_id| queue.executions.remove(transaction_id));
+        if expired.is_empty() {
+            return;
+        }
+        #[cfg(feature = "metrics")]
+        {
+            queue.update_metrics();
+            metrics::untrack_transmissions(
+                &self.transmissions_tracker,
+                expired.iter().map(|transaction_id| metrics::TrackedId::Transaction(*transaction_id)),
+            );
+        }
+        debug!("Dropped {} queued transactions that expired by block {height}", expired.len());
+    }
+
+    /// Releases the payers of the given transactions, which the block at the given height settled, and expires the
+    /// pending transactions at that height.
+    fn settle_pending_payers(&self, transaction_ids: impl IntoIterator<Item = N::TransactionID>, height: u32) {
+        {
+            let mut pending_payers = self.pending_payers.lock();
+            for transaction_id in transaction_ids {
+                pending_payers.release_id(&transaction_id);
+            }
+        }
+        self.expire_pending_payers(height);
+    }
+
+    /// Makes the given transaction the pending one of its payer before it leaves for the BFT, and returns it with its
+    /// transmission ID. A transaction from the queue has its payer already. A transaction that was held back does not,
+    /// as nothing checked its fee yet: its fee is checked here, and then it takes its payer. A transaction whose fee no
+    /// signature authorizes is returned without a transmission ID.
+    ///
+    /// Returns `None` if the transaction is dropped. If another transaction of its payer is pending, or deployments are
+    /// frozen, the seen cache forgets it, so it can be resubmitted; if its fee is invalid, it stays seen.
+    async fn hold_payer(&self, transaction: Transaction<N>) -> Option<(Transaction<N>, Option<TransmissionID<N>>)> {
+        let Some(payer) = signature_fee_payer(&transaction) else { return Some((transaction, None)) };
+        let transaction_id = transaction.id();
+        let expires_at = transaction.intent_header().map(|header| header.expires_at);
+        let checked = async {
+            let checksum = Data::<Transaction<N>>::Buffer(transaction.to_bytes_le()?.into()).to_checksum::<N>()?;
+            let transmission_id = TransmissionID::Transaction(transaction_id, checksum);
+            if self.pending_payers.lock().holds(&payer, &transmission_id) {
+                return Ok((transaction, transmission_id, true));
+            }
+            let is_free = self.pending_transaction_of(&payer, &transmission_id)?.is_none();
+            let transaction = match is_free {
+                true => self.check_fee(transaction).await?,
+                false => transaction,
+            };
+            anyhow::Ok((transaction, transmission_id, is_free))
+        };
+        match checked.await {
+            Ok((transaction, transmission_id, is_free)) => {
+                let height = self.ledger.latest_block_height();
+                if is_free && self.pending_payers.lock().take(payer, transmission_id, expires_at, height) {
+                    return Some((transaction, Some(transmission_id)));
+                }
+                self.forget_unchecked_transaction(transaction_id);
+                debug!("Dropping transaction '{}': its payer has another one pending", fmt_id(transaction_id));
+            }
+            Err(err) => {
+                if DeploymentsFrozen::is_in(&err) {
+                    self.forget_unchecked_transaction(transaction_id);
+                }
+                debug!("Dropping transaction '{}': {}", fmt_id(transaction_id), flatten_error(err));
+            }
+        }
+        None
+    }
+
     /// Processes unconfirmed transactions in the mempool, and passes them to the BFT layer
     /// (if sufficient space is available).
     async fn process_unconfirmed_transactions(&self) -> Result<()> {
@@ -784,6 +945,7 @@ impl<N: Network> Consensus<N> {
         // Held-back deployments count against the interval's deployment budget.
         let deployment_budget = MAX_DEPLOYMENTS_PER_INTERVAL
             .saturating_sub(transactions.iter().filter(|queued| queued.transaction.is_deploy()).count());
+        let height = self.ledger.latest_block_height();
         transactions.extend({
             // Acquire the lock on the transactions queue.
             let mut tx_queue = self.transactions_queue.write();
@@ -798,6 +960,8 @@ impl<N: Network> Consensus<N> {
                 None => deployment_budget,
             };
             let queued = tx_queue.pop_interval(capacity, max_deployments);
+            // The age of a pending transaction counts from here.
+            self.pending_payers.lock().left_queue(queued.iter().map(|queued| queued.transaction.id()), height);
             #[cfg(feature = "metrics")]
             tx_queue.update_metrics();
             queued
@@ -809,10 +973,19 @@ impl<N: Network> Consensus<N> {
             if !self.knows_state_roots(&queued.transaction) {
                 // A transaction that cannot be serialized counts as too large to hold back.
                 let size = queued.transaction.to_bytes_le().map_or(usize::MAX, |bytes| bytes.len());
+                // A held-back transaction does not hold its payer.
+                self.pending_payers.lock().release_id(&queued.transaction.id());
                 self.await_state_root(queued, size);
                 continue;
             }
             let Queued { transaction, on_verified } = queued;
+            let Some((transaction, payer_holder)) = self.hold_payer(transaction).await else { continue };
+            // Releases the payer of a transaction that the BFT does not keep.
+            let release_payer = || {
+                if let Some(transmission_id) = &payer_holder {
+                    self.pending_payers.lock().release(transmission_id);
+                }
+            };
             let transaction_id = transaction.id();
             let is_deploy = transaction.is_deploy();
             // Determine the type of the transaction. The fee type is technically not possible here.
@@ -833,6 +1006,7 @@ impl<N: Network> Consensus<N> {
                     if is_deploy
                         && let Err(err) = check_deployment_not_frozen(self.ledger.deployment_freeze_policy()) =>
                 {
+                    release_payer();
                     self.seen_transactions.lock().forget([&transaction_id]);
                     debug!("Not relaying unconfirmed deployment '{}' - {err}", fmt_id(transaction_id))
                 }
@@ -845,10 +1019,12 @@ impl<N: Network> Consensus<N> {
                 // the freeze's one pass over the seen cache may have run already, so its owner can send it
                 // again after the thaw.
                 Err(err) if DeploymentsFrozen::is_in(&err) => {
+                    release_payer();
                     self.forget_unchecked_transaction(transaction_id);
                     debug!("Not adding unconfirmed deployment '{}' - {err}", fmt_id(transaction_id))
                 }
                 Err(err) => {
+                    release_payer();
                     // If the BFT is synced, then log the warning.
                     if self.bft.is_synced() {
                         let err = err.context(format!(
@@ -886,8 +1062,15 @@ impl<N: Network> Consensus<N> {
     /// them again after the freeze. The worker also refuses them.
     fn drop_frozen_deployments(&self) {
         if let Some(freeze) = self.ledger.deployment_freeze_policy() {
-            // Drop the deployments. Each lock is released before the next is taken.
-            let mut dropped = self.transactions_queue.write().deployments.clear();
+            // Drop the deployments, and release their payers. The queue is unlocked before the held-back transactions
+            // are locked.
+            let mut dropped = {
+                let mut queue = self.transactions_queue.write();
+                let dropped = queue.deployments.clear();
+                let mut pending_payers = self.pending_payers.lock();
+                dropped.iter().for_each(|transaction_id| pending_payers.release_id(transaction_id));
+                dropped
+            };
             dropped.extend(self.awaiting_state_root.lock().drop_deployments());
             // Forget the deployments seen so far (once per freeze), including those dropped from the
             // BFT's ready queue, and the ones just dropped, which may have been recorded after the
@@ -1209,6 +1392,17 @@ impl<N: Network> Consensus<N> {
         let Some(block) = result? else { return Ok(false) };
         let block_height = block.height();
 
+        // Release the payers of the transactions that the block settled, as accepted, rejected or aborted.
+        if !self.pending_payers.lock().is_empty() {
+            let confirmed = block.transactions().iter().filter_map(|transaction| {
+                transaction
+                    .to_unconfirmed_transaction_id()
+                    .inspect_err(|err| warn!("Unable to release the payer of a settled transaction: {err}"))
+                    .ok()
+            });
+            self.settle_pending_payers(confirmed.chain(block.aborted_transaction_ids().iter().copied()), block_height);
+        }
+
         #[cfg(feature = "metrics")]
         // Fetch the committee lookback for the latest round.
         // Note: Do not abort here if this returns an error, because the committee is only needed for telemetry,
@@ -1328,6 +1522,8 @@ impl<N: Network> Consensus<N> {
                     fmt_id(transmission_id.checksum().unwrap_or_default())
                 ),
                 Err(err) => {
+                    // The BFT does not keep the transmission.
+                    self.pending_payers.lock().release(&transmission_id);
                     let is_frozen = DeploymentsFrozen::is_in(&err);
                     let err = err.context(format!(
                         "Unable to reinsert transmission {}.{} into the memory pool",
@@ -1396,6 +1592,8 @@ mod tests {
         sample_deployment_transaction,
         sample_execution_transaction,
         sample_execution_transaction_with_priority_fee,
+        sample_signed_execution_from,
+        with_signature_fee,
     };
 
     use snarkos_node_bft_ledger_service::{CoreLedgerService, MockLedgerService};
@@ -2132,6 +2330,402 @@ mod tests {
         let seen = sample_execution_transaction_with_priority_fee(&mut rng, Some(0));
         assert!(consensus.admit_unconfirmed_transaction(seen.clone(), noop()).await.unwrap());
         consensus.add_unconfirmed_transaction(seen, || {}).await.unwrap();
+    }
+
+    /// The height at which the signed executions of the payer tests expire, unless a test needs another.
+    const EXPIRES_AT: u32 = 1_000;
+
+    /// Returns the transmission ID of the given transaction.
+    fn transmission_id_of(transaction: &Transaction<CurrentNetwork>) -> TransmissionID<CurrentNetwork> {
+        let checksum = Data::Object(transaction.clone()).to_checksum::<CurrentNetwork>().unwrap();
+        TransmissionID::Transaction(transaction.id(), checksum)
+    }
+
+    /// Returns `true` if the given transaction is the pending one of its payer.
+    fn holds_payer(consensus: &Consensus<CurrentNetwork>, transaction: &Transaction<CurrentNetwork>) -> bool {
+        let payer = signature_fee_payer(transaction).expect("a signature authorizes the fee");
+        consensus.pending_payers.lock().holds(&payer, &transmission_id_of(transaction))
+    }
+
+    /// Samples a signed execution from the account of the given key, for a random global state root.
+    fn sample_signed(key: &PrivateKey<CurrentNetwork>, rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+        let state_root = Field::<CurrentNetwork>::rand(rng).into();
+        sample_signed_execution_from(key, EXPIRES_AT, state_root, rng)
+    }
+
+    /// Samples an execution whose public fee a signature authorizes, with the given payer.
+    fn sample_signature_fee(payer: Address<CurrentNetwork>, rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+        with_signature_fee(sample_execution_transaction(rng), payer, rng)
+    }
+
+    /// Samples an account, and returns its private key and its address.
+    fn sample_payer(rng: &mut TestRng) -> (PrivateKey<CurrentNetwork>, Address<CurrentNetwork>) {
+        let key = PrivateKey::new(rng).unwrap();
+        (key, Address::try_from(&key).unwrap())
+    }
+
+    /// Returns the given signed execution with the signature of another one of the same key. Both have the same ID.
+    fn with_invalid_signature(
+        transaction: &Transaction<CurrentNetwork>,
+        key: &PrivateKey<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Transaction<CurrentNetwork> {
+        let mut invalid = sample_signed(key, rng).signed_execution().unwrap().clone();
+        invalid.body = transaction.signed_execution().unwrap().body.clone();
+        assert!(invalid.verify().is_err());
+        Transaction::SignedExecution(transaction.id(), Box::new(invalid))
+    }
+
+    /// Offers the transaction to the memory pool on the gossip path, and returns what became of it.
+    async fn offer(
+        consensus: &Consensus<CurrentNetwork>,
+        transaction: &Transaction<CurrentNetwork>,
+    ) -> Option<TransactionAdmission> {
+        consensus.queue_unconfirmed_transaction(transaction.clone(), Via::Gossip, noop()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_payer_has_one_pending_signature_authorized_transaction() {
+        let mut rng = TestRng::default();
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        // Two signed executions, two signature-authorized fees, and one of each in both orders.
+        for (is_first_signed, is_second_signed) in [(true, true), (false, false), (true, false), (false, true)] {
+            let (key, payer) = sample_payer(&mut rng);
+            let mut sample = |is_signed| match is_signed {
+                true => sample_signed(&key, &mut rng),
+                false => sample_signature_fee(payer, &mut rng),
+            };
+            let (first, second) = (sample(is_first_signed), sample(is_second_signed));
+            let num_fee_checks = ledger.num_fee_checks();
+            assert_eq!(offer(&consensus, &first).await, Some(TransactionAdmission::Inserted));
+            assert!(holds_payer(&consensus, &first));
+
+            // The second is rejected before its fee check, and forgotten.
+            for _ in 0..2 {
+                assert_eq!(offer(&consensus, &second).await, Some(TransactionAdmission::PayerPending));
+                assert!(!is_seen(&consensus, &second.id()) && !consensus.contains_transaction(&second.id()));
+            }
+            assert_eq!(ledger.num_fee_checks(), num_fee_checks + 1);
+
+            // A block that settles another transaction changes nothing; one that settles the first frees the payer.
+            consensus.settle_pending_payers([Field::<CurrentNetwork>::rand(&mut rng).into()], 0);
+            assert_eq!(offer(&consensus, &second).await, Some(TransactionAdmission::PayerPending));
+            consensus.settle_pending_payers([first.id()], 0);
+            assert_eq!(offer(&consensus, &second).await, Some(TransactionAdmission::Inserted));
+            assert!(holds_payer(&consensus, &second));
+        }
+    }
+
+    #[tokio::test]
+    async fn two_payers_do_not_conflict() {
+        let mut rng = TestRng::default();
+        let consensus = sample_consensus(Arc::new(MockLedgerService::new(sample_committee(&mut rng))), &mut rng).await;
+        for _ in 0..2 {
+            let signed = sample_signed(&sample_payer(&mut rng).0, &mut rng);
+            let signature_fee = sample_signature_fee(sample_payer(&mut rng).1, &mut rng);
+            for transaction in [&signed, &signature_fee] {
+                assert_eq!(offer(&consensus, transaction).await, Some(TransactionAdmission::Inserted));
+                assert!(holds_payer(&consensus, transaction));
+            }
+        }
+    }
+
+    /// A proof authorizes each fee, so the transactions of one payer are not limited, whether or not the payer also
+    /// has a signature-authorized transaction pending. Nor are those with a private fee.
+    #[tokio::test]
+    async fn proof_authorized_fees_are_not_limited() {
+        let mut rng = TestRng::default();
+        let consensus = sample_consensus(Arc::new(MockLedgerService::new(sample_committee(&mut rng))), &mut rng).await;
+        let (first, second) = (sample_execution_transaction(&mut rng), sample_execution_transaction(&mut rng));
+        let payer_of = |transaction: &Transaction<CurrentNetwork>| transaction.fee_transition().unwrap().payer();
+        let payer = payer_of(&first).unwrap();
+        assert_eq!(payer_of(&second), Some(payer));
+
+        assert_eq!(offer(&consensus, &first).await, Some(TransactionAdmission::Inserted));
+        assert_eq!(offer(&consensus, &second).await, Some(TransactionAdmission::Inserted));
+        assert!(consensus.pending_payers.lock().is_empty());
+
+        let signature_fee = sample_signature_fee(payer, &mut rng);
+        assert_eq!(offer(&consensus, &signature_fee).await, Some(TransactionAdmission::Inserted));
+        let third = sample_execution_transaction(&mut rng);
+        assert_eq!(offer(&consensus, &third).await, Some(TransactionAdmission::Inserted));
+        let private_fee = sample_execution_transaction_with_fee(true, &mut rng, 0);
+        assert_eq!(signature_fee_payer(&private_fee), None);
+        assert_eq!(offer(&consensus, &private_fee).await, Some(TransactionAdmission::Inserted));
+    }
+
+    #[tokio::test]
+    async fn a_transaction_that_fails_its_fee_check_does_not_take_its_payer() {
+        let mut rng = TestRng::default();
+        let (key, payer) = sample_payer(&mut rng);
+        let valid = sample_signed(&key, &mut rng);
+        let invalid_signed = with_invalid_signature(&sample_signed(&key, &mut rng), &key, &mut rng);
+        let invalid_fee = sample_signature_fee(payer, &mut rng);
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_invalid_fees([invalid_fee.id()]));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        for invalid in [&invalid_signed, &invalid_fee] {
+            assert!(consensus.queue_unconfirmed_transaction(invalid.clone(), Via::Gossip, noop()).await.is_err());
+            assert!(consensus.pending_payers.lock().is_empty());
+        }
+        assert_eq!(ledger.num_fee_checks(), 2);
+        assert_eq!(offer(&consensus, &valid).await, Some(TransactionAdmission::Inserted));
+    }
+
+    #[tokio::test]
+    async fn concurrent_admissions_of_one_payer_admit_one() {
+        let mut rng = TestRng::default();
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+        let (key, payer) = sample_payer(&mut rng);
+        let transactions = [sample_signed(&key, &mut rng), sample_signature_fee(payer, &mut rng)];
+
+        // Hold every fee check slot, so that both admissions find the payer free and wait in the fee check.
+        let slots = consensus.fee_check_slots.acquire_many(MAX_PARALLEL_FEE_CHECKS as u32).await.unwrap();
+        let admissions = transactions.clone().map(|transaction| {
+            let consensus = consensus.clone();
+            tokio::spawn(async move { offer(&consensus, &transaction).await })
+        });
+        wait_until(|| consensus.pending_fee_checks.available_permits() == MAX_PENDING_FEE_CHECKS - 2).await;
+        drop(slots);
+
+        let mut num_inserted = 0;
+        for (transaction, admission) in transactions.iter().zip(admissions) {
+            let is_inserted = match admission.await.unwrap() {
+                Some(TransactionAdmission::Inserted) => true,
+                Some(TransactionAdmission::PayerPending) => false,
+                admission => panic!("unexpected admission {admission:?}"),
+            };
+            num_inserted += usize::from(is_inserted);
+            assert_eq!(consensus.contains_transaction(&transaction.id()), is_inserted);
+            assert_eq!(is_seen(&consensus, &transaction.id()), is_inserted);
+            assert_eq!(holds_payer(&consensus, transaction), is_inserted);
+        }
+        assert_eq!((num_inserted, ledger.num_fee_checks()), (1, 2));
+    }
+
+    #[tokio::test]
+    async fn a_pending_transaction_in_the_ledger_releases_its_payer() {
+        let mut rng = TestRng::default();
+        let (key, _) = sample_payer(&mut rng);
+        let (first, second) = (sample_signed(&key, &mut rng), sample_signed(&key, &mut rng));
+        // Block sync put the first transaction in the ledger while its payer was held.
+        let ledger = Arc::new(MockLedgerService::new_with_known_transmission_ids(
+            sample_committee(&mut rng),
+            [transmission_id_of(&first)].into_iter().collect(),
+        ));
+        let consensus = sample_consensus(ledger, &mut rng).await;
+        let payer = signature_fee_payer(&first).unwrap();
+        assert!(consensus.pending_payers.lock().take(payer, transmission_id_of(&first), None, 0));
+
+        assert_eq!(offer(&consensus, &second).await, Some(TransactionAdmission::Inserted));
+        assert!(holds_payer(&consensus, &second));
+    }
+
+    #[tokio::test]
+    async fn an_evicted_transaction_releases_its_payer() {
+        let mut rng = TestRng::default();
+        let consensus = sample_consensus(Arc::new(MockLedgerService::new(sample_committee(&mut rng))), &mut rng).await;
+        let (key, _) = sample_payer(&mut rng);
+        let (evicted, second) = (sample_signed(&key, &mut rng), sample_signed(&key, &mut rng));
+
+        // Fill the execution queue with transactions without a priority fee, the signed execution first.
+        assert_eq!(offer(&consensus, &evicted).await, Some(TransactionAdmission::Inserted));
+        for _ in 1..CAPACITY_FOR_EXECUTIONS {
+            let filler = sample_execution_transaction_with_priority_fee(&mut rng, Some(0));
+            consensus.transactions_queue.write().insert(filler.id(), filler, U64::new(0), noop()).unwrap();
+        }
+        assert_eq!(offer(&consensus, &second).await, Some(TransactionAdmission::PayerPending));
+
+        let priority = sample_execution_transaction_with_priority_fee(&mut rng, Some(1));
+        assert_eq!(offer(&consensus, &priority).await, Some(TransactionAdmission::Inserted));
+        assert!(!consensus.contains_transaction(&evicted.id()));
+        assert!(consensus.pending_payers.lock().is_empty());
+        // The payer is free, so the full queue decides about the second.
+        assert_eq!(offer(&consensus, &second).await, Some(TransactionAdmission::PoolFull));
+    }
+
+    #[tokio::test]
+    async fn a_transaction_that_the_full_queue_rejects_does_not_take_its_payer() {
+        let mut rng = TestRng::default();
+        let (consensus, _primary_receiver, state_root) = sample_running_consensus(&mut rng).await;
+        for _ in 0..CAPACITY_FOR_EXECUTIONS {
+            let filler = sample_execution_transaction(&mut rng);
+            consensus.transactions_queue.write().insert(filler.id(), filler, U64::new(5), noop()).unwrap();
+        }
+        let signed = sample_signed_execution_from(&sample_payer(&mut rng).0, EXPIRES_AT, state_root, &mut rng);
+        let admission = consensus.submit_unconfirmed_transaction(signed, || {}).await.unwrap();
+        assert_eq!(admission, TransactionAdmission::PoolFull);
+        assert!(consensus.pending_payers.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_signed_execution_releases_its_payer_and_leaves_the_queue_when_it_expires() {
+        let mut rng = TestRng::default();
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+        let (key, _) = sample_payer(&mut rng);
+        let first = sample_signed_execution_from(&key, 3, Field::<CurrentNetwork>::rand(&mut rng).into(), &mut rng);
+        let second = sample_signed(&key, &mut rng);
+        assert_eq!(offer(&consensus, &first).await, Some(TransactionAdmission::Inserted));
+
+        // At height 1, the next block can include the first transaction.
+        ledger.advance_height();
+        assert_eq!(ledger.latest_block_height(), 1);
+        assert_eq!(offer(&consensus, &second).await, Some(TransactionAdmission::PayerPending));
+        assert!(consensus.contains_transaction(&first.id()));
+
+        // At height 2, the next block is at its expiry height.
+        ledger.advance_height();
+        assert_eq!(offer(&consensus, &second).await, Some(TransactionAdmission::Inserted));
+        assert!(!consensus.contains_transaction(&first.id()));
+        assert!(holds_payer(&consensus, &second));
+    }
+
+    #[tokio::test]
+    async fn the_age_limit_does_not_apply_in_the_queue() {
+        let mut rng = TestRng::default();
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+        let (key, _) = sample_payer(&mut rng);
+        let (first, second) = (sample_signed(&key, &mut rng), sample_signed(&key, &mut rng));
+        assert_eq!(offer(&consensus, &first).await, Some(TransactionAdmission::Inserted));
+
+        let max_age = PendingPayers::<CurrentNetwork>::MAX_AGE;
+        (0..max_age).for_each(|_| ledger.advance_height());
+        assert_eq!(offer(&consensus, &second).await, Some(TransactionAdmission::PayerPending));
+
+        // The age counts from the moment the transaction leaves the queue for the BFT.
+        let left = consensus.transactions_queue.write().executions.pop().unwrap().1.transaction;
+        consensus.pending_payers.lock().left_queue([left.id()], ledger.latest_block_height());
+        consensus.expire_pending_payers(ledger.latest_block_height());
+        assert!(holds_payer(&consensus, &first));
+        assert!(consensus.hold_payer(left).await.is_some());
+        (1..max_age).for_each(|_| ledger.advance_height());
+        assert_eq!(offer(&consensus, &second).await, Some(TransactionAdmission::PayerPending));
+        ledger.advance_height();
+        assert_eq!(offer(&consensus, &second).await, Some(TransactionAdmission::Inserted));
+    }
+
+    #[tokio::test]
+    async fn a_held_back_transaction_takes_its_payer_after_its_fee_check() {
+        let mut rng = TestRng::default();
+        let state_root = Field::<CurrentNetwork>::rand(&mut rng).into();
+        let (key, _) = sample_payer(&mut rng);
+        let [invalid, first, second, late] =
+            std::array::from_fn(|_| sample_signed_execution_from(&key, EXPIRES_AT, state_root, &mut rng));
+        let invalid = with_invalid_signature(&invalid, &key, &mut rng);
+        let ledger =
+            Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        // Held back, a transaction does not take its payer, as nothing checked its signature.
+        for transaction in [&invalid, &first, &second] {
+            assert_eq!(offer(&consensus, transaction).await, None);
+        }
+        assert!(consensus.pending_payers.lock().is_empty());
+        assert_eq!(ledger.num_fee_checks(), 0);
+
+        ledger.learn_state_root(&state_root);
+        ledger.advance_height();
+        let ready = consensus.take_awaited_transactions(10);
+        assert_eq!(ready.len(), 3);
+        let mut ready = ready.into_iter().map(|queued| queued.transaction);
+        // The invalid one is dropped, does not take the payer, and stays seen.
+        assert!(consensus.hold_payer(ready.next().unwrap()).await.is_none());
+        assert!(consensus.pending_payers.lock().is_empty());
+        assert!(is_seen(&consensus, &invalid.id()));
+        // The first valid one takes the payer.
+        let (held, transmission_id) = consensus.hold_payer(ready.next().unwrap()).await.unwrap();
+        assert_eq!((held.id(), transmission_id), (first.id(), Some(transmission_id_of(&first))));
+        assert!(holds_payer(&consensus, &first));
+        assert_eq!(ledger.num_fee_checks(), 2);
+        // The second is dropped without a fee check, and forgotten.
+        assert!(consensus.hold_payer(ready.next().unwrap()).await.is_none());
+        assert!(!is_seen(&consensus, &second.id()));
+        assert_eq!(ledger.num_fee_checks(), 2);
+        // The holder is not checked again.
+        assert!(consensus.hold_payer(held).await.is_some());
+        assert_eq!(ledger.num_fee_checks(), 2);
+        // A transaction whose payer has a pending one is rejected, not held back.
+        assert_eq!(offer(&consensus, &late).await, Some(TransactionAdmission::PayerPending));
+    }
+
+    /// A copy of a transaction with an invalid signature has the same ID. It neither passes as the pending transaction
+    /// nor releases its payer.
+    #[tokio::test]
+    async fn a_copy_with_an_invalid_signature_leaves_the_payer_to_the_valid_transaction() {
+        let mut rng = TestRng::default();
+        let consensus = sample_consensus(Arc::new(MockLedgerService::new(sample_committee(&mut rng))), &mut rng).await;
+        let (key, _) = sample_payer(&mut rng);
+        let valid = sample_signed(&key, &mut rng);
+        let copy = with_invalid_signature(&valid, &key, &mut rng);
+        assert_eq!(copy.id(), valid.id());
+
+        assert_eq!(offer(&consensus, &valid).await, Some(TransactionAdmission::Inserted));
+        assert!(consensus.hold_payer(copy.clone()).await.is_none());
+        assert!(holds_payer(&consensus, &valid));
+        consensus.pending_payers.lock().release(&transmission_id_of(&copy));
+        assert!(holds_payer(&consensus, &valid));
+
+        // The copy is the same transaction, also after the valid one left the queue.
+        let left = consensus.transactions_queue.write().executions.pop().unwrap().1.transaction;
+        assert!(consensus.hold_payer(left).await.is_some());
+        assert_eq!(offer(&consensus, &copy).await, Some(TransactionAdmission::AlreadyQueued));
+    }
+
+    #[tokio::test]
+    async fn a_failed_worker_check_releases_the_payer() {
+        let mut rng = TestRng::default();
+        let (consensus, PrimaryReceiver { mut rx_unconfirmed_transaction, .. }, state_root) =
+            sample_running_consensus(&mut rng).await;
+        let samples: [_; 3] = std::array::from_fn(|_| {
+            let (key, _) = sample_payer(&mut rng);
+            [(); 2].map(|_| sample_signed_execution_from(&key, EXPIRES_AT, state_root, &mut rng))
+        });
+
+        // The worker rejects the first transaction, accepts the second, and already has the third.
+        for ([transaction, next], (answer, is_released)) in
+            samples.iter().zip([(Err(anyhow::anyhow!("invalid")), true), (Ok(true), false), (Ok(false), false)])
+        {
+            let (sender, verified) = oneshot::channel();
+            let on_verified = move || {
+                let _ = sender.send(());
+            };
+            let admission = consensus.submit_unconfirmed_transaction(transaction.clone(), on_verified).await.unwrap();
+            assert_eq!(admission, TransactionAdmission::Inserted);
+            let (id, _, callback) = tokio::time::timeout(Duration::from_secs(10), rx_unconfirmed_transaction.recv())
+                .await
+                .expect("the submission never reached the primary")
+                .expect("the channel is open");
+            assert_eq!(id, transaction.id());
+            assert!(holds_payer(&consensus, transaction));
+            callback.send(answer).ok();
+            // The callback runs or is dropped after consensus read the answer.
+            let _ = tokio::time::timeout(Duration::from_secs(10), verified).await.expect("the answer was not read");
+            assert_eq!(holds_payer(&consensus, transaction), !is_released);
+            if !is_released {
+                let admission = consensus.submit_unconfirmed_transaction(next.clone(), || {}).await.unwrap();
+                assert_eq!(admission, TransactionAdmission::PayerPending);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_freeze_releases_the_payers_of_the_deployments_it_drops() {
+        let mut rng = TestRng::default();
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+        let (_, payer) = sample_payer(&mut rng);
+        let deployment = with_signature_fee(sample_deployment_transaction(&mut rng), payer, &mut rng);
+        assert_eq!(offer(&consensus, &deployment).await, Some(TransactionAdmission::Inserted));
+        assert!(holds_payer(&consensus, &deployment));
+
+        ledger.set_deployment_freeze(Some(FREEZE));
+        consensus.drop_frozen_deployments();
+        assert!(consensus.pending_payers.lock().is_empty());
     }
 
     /// Waits up to 10 s for the condition to hold.

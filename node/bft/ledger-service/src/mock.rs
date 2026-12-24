@@ -49,7 +49,7 @@ pub struct MockLedgerService<N: Network> {
     unreadable_certificate_ids: HashSet<Field<N>>,
     /// The transmission IDs the ledger knows without being able to produce a transmission for them,
     /// as is the case for the ones it recorded as aborted.
-    known_transmission_ids: HashSet<TransmissionID<N>>,
+    known_transmission_ids: Mutex<HashSet<TransmissionID<N>>>,
     /// The transmission IDs for which the containment check returns an error, as a failed ledger read would.
     unreadable_transmission_ids: HashSet<TransmissionID<N>>,
     /// The hashes of the blocks that `check_next_block` accepts.
@@ -121,7 +121,7 @@ impl<N: Network> MockLedgerService<N> {
         committee: Committee<N>,
         known_transmission_ids: HashSet<TransmissionID<N>>,
     ) -> Self {
-        Self { known_transmission_ids, ..Self::new(committee) }
+        Self { known_transmission_ids: Mutex::new(known_transmission_ids), ..Self::new(committee) }
     }
 
     /// Makes the mock report the solution cutoff as reached and the prover puzzle as not yet
@@ -171,6 +171,11 @@ impl<N: Network> MockLedgerService<N> {
     ) -> Self {
         self.unreadable_transmission_ids.extend(unreadable_transmission_ids);
         self
+    }
+
+    /// Makes the ledger contain the given transmission ID.
+    pub fn add_transmission_id(&self, transmission_id: TransmissionID<N>) {
+        self.known_transmission_ids.lock().insert(transmission_id);
     }
 
     /// Makes the fee check fail for the transactions with the given IDs.
@@ -385,7 +390,7 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         if self.unreadable_transmission_ids.contains(transmission_id) {
             bail!("[MockLedgerService] Unable to read transmission ID {}", fmt_id(transmission_id));
         }
-        let contains = self.known_transmission_ids.contains(transmission_id);
+        let contains = self.known_transmission_ids.lock().contains(transmission_id);
         trace!(
             "[MockLedgerService] Contains transmission ID {}.{} - {contains}",
             fmt_id(transmission_id),
@@ -431,19 +436,23 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         Ok(())
     }
 
-    /// Checks the given transaction is well-formed and unique.
+    /// Accepts the transaction, unless the mock was configured to fail its fee check, or it is a signed execution
+    /// that the consensus version of the next block rejects.
     async fn check_transaction_basic(
         &self,
         transaction_id: N::TransactionID,
         transaction: Transaction<N>,
     ) -> Result<()> {
         self.check_signed_execution_is_active(&transaction)?;
+        if self.invalid_fee_transaction_ids.contains(&transaction_id) {
+            bail!("[MockLedgerService] Invalid fee in transaction {}", fmt_id(transaction_id));
+        }
         trace!("[MockLedgerService] Check transaction basic {:?} - Ok", fmt_id(transaction_id));
         Ok(())
     }
 
     /// Returns the transaction, unless the mock was configured to fail its fee check, or it is a signed
-    /// execution that the consensus version of the next block refuses.
+    /// execution that the consensus version of the next block rejects, or whose signature is invalid.
     async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
         // As the core ledger does, refuse a deployment during a freeze before the check.
         if transaction.is_deploy() {
@@ -452,6 +461,9 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         self.num_fee_checks.fetch_add(1, Ordering::Relaxed);
         // The ledger checks a signed execution in full in place of a fee check.
         self.check_signed_execution_is_active(&transaction)?;
+        if let Some(signed) = transaction.signed_execution() {
+            signed.verify()?;
+        }
         if self.invalid_fee_transaction_ids.contains(&transaction.id()) {
             bail!("[MockLedgerService] Invalid fee in transaction {}", fmt_id(transaction.id()));
         }

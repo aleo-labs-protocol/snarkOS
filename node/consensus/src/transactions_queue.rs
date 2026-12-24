@@ -269,6 +269,11 @@ impl<N: Network> TransactionsQueueInner<N> {
         self.pop().map(|(id, queued)| (id, queued.transaction))
     }
 
+    /// Removes the given transaction, and returns `true` if it was queued.
+    pub fn remove(&mut self, transaction_id: &N::TransactionID) -> bool {
+        self.fifo_queue.pop(transaction_id).is_some() || self.priority_queue.remove(transaction_id)
+    }
+
     /// Removes every transaction, and returns the IDs of those removed.
     pub fn clear(&mut self) -> Vec<N::TransactionID> {
         let mut transaction_ids: Vec<_> = self.fifo_queue.iter().map(|(transaction_id, _)| *transaction_id).collect();
@@ -351,6 +356,14 @@ impl<N: Network> PriorityQueue<N> {
         Ok(Some(id))
     }
 
+    fn remove(&mut self, transaction_id: &N::TransactionID) -> bool {
+        if self.transactions.remove(transaction_id).is_none() {
+            return false;
+        }
+        self.transaction_ids.retain(|_, id| id != transaction_id);
+        true
+    }
+
     fn pop(&mut self) -> Option<(N::TransactionID, Queued<N>)> {
         let (_, transaction_id) = self.transaction_ids.pop_first()?;
         self.transactions.remove(&transaction_id).map(|queued| (transaction_id, queued))
@@ -364,7 +377,16 @@ pub(crate) mod tests {
     use snarkos_utilities::test_fixture::cached_fixture;
     use snarkvm::{
         ledger::{
-            block::{Fee, Input, SignedCall, Transition},
+            block::{
+                Fee,
+                FeeAuthorization,
+                Input,
+                Output,
+                SignedCall,
+                SignedExecution,
+                SignedExecutionBody,
+                Transition,
+            },
             test_helpers::{self, sample_signed_execution_transaction, sample_signed_execution_transaction_of},
         },
         prelude::{MainnetV0, TestRng, Uniform},
@@ -444,6 +466,67 @@ pub(crate) mod tests {
     /// transaction, whatever `rng` is.
     pub(crate) fn sample_deployment_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
         samples(rng).1.clone()
+    }
+
+    /// Returns the given execution or deployment transaction with a signature in place of the proof of its public
+    /// fee, and the given fee payer. The signature is not made for that fee and does not verify, which the queue
+    /// and the mock ledger never check.
+    pub(crate) fn with_signature_fee(
+        transaction: Transaction<CurrentNetwork>,
+        payer: Address<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Transaction<CurrentNetwork> {
+        let fee = transaction.fee_transition().expect("the sample has a fee");
+        let transition = fee.transition();
+        // The payer is the first argument of the future that a public fee outputs last.
+        let mut outputs = transition.outputs().to_vec();
+        let Some(Output::Future(future_id, Some(future))) = outputs.pop() else {
+            unreachable!("a public fee outputs a future last")
+        };
+        let mut arguments = future.arguments().to_vec();
+        arguments[0] = Argument::Plaintext(Plaintext::from(Literal::Address(payer)));
+        let future = Future::new(*future.program_id(), *future.function_name(), arguments);
+        outputs.push(Output::Future(future_id, Some(future)));
+        let transition = Transition::new(
+            *transition.program_id(),
+            *transition.function_name(),
+            transition.inputs().to_vec(),
+            outputs,
+            *transition.tpk(),
+            Field::rand(rng),
+            *transition.scm(),
+        )
+        .unwrap();
+        let signature = PrivateKey::new(rng).unwrap().sign(&[Field::rand(rng)], rng).unwrap();
+        let authorization = FeeAuthorization::new_signature(signature, Field::rand(rng));
+        let fee = Fee::from_unchecked(transition, fee.global_state_root(), authorization);
+        match transaction {
+            Transaction::Deploy(_, _, owner, deployment, _) => {
+                Transaction::from_deployment(owner, *deployment, fee).unwrap()
+            }
+            Transaction::Execute(_, _, execution, _) => Transaction::from_execution(*execution, Some(fee)).unwrap(),
+            _ => unreachable!("the sample is a deployment or an execution"),
+        }
+    }
+
+    /// Samples a signed execution of a transfer from the account of the given key, which expires at the given height.
+    pub(crate) fn sample_signed_execution_from(
+        key: &PrivateKey<CurrentNetwork>,
+        expires_at: u32,
+        state_root: <CurrentNetwork as Network>::StateRoot,
+        rng: &mut TestRng,
+    ) -> Transaction<CurrentNetwork> {
+        let body = SignedExecutionBody::new(
+            Field::<CurrentNetwork>::rand(rng).into(),
+            state_root,
+            expires_at,
+            0,
+            rng.random(),
+            Address::try_from(key).unwrap(),
+            test_helpers::sample_transfer_public_call(Uniform::rand(rng), 1),
+        )
+        .unwrap();
+        Transaction::from_signed_execution(SignedExecution::sign_legacy(body, key, rng).unwrap()).unwrap()
     }
 
     /// Samples one call of each staking function, with inputs that the body of the function accepts from
@@ -791,6 +874,25 @@ pub(crate) mod tests {
     {
         let id = transaction.id();
         (id, queue.insert(id, transaction, U64::new(priority_fee), noop()))
+    }
+
+    #[test]
+    fn remove_takes_a_transaction_out_of_either_queue() {
+        let mut rng = TestRng::default();
+        let mut queue = TransactionsQueueInner::new(4);
+        let transactions: Vec<_> = (0..3).map(|_| sample_execution_transaction(&mut rng)).collect();
+        for (transaction, fee) in transactions.iter().zip([0, 5, 5]) {
+            queue.insert(transaction.id(), transaction.clone(), U64::new(fee), noop()).unwrap();
+        }
+
+        for transaction in &transactions[..2] {
+            assert!(queue.remove(&transaction.id()));
+            assert!(!queue.remove(&transaction.id()));
+            assert!(!queue.contains(&transaction.id()));
+        }
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.pop_transaction().unwrap().1, transactions[2]);
+        assert!(queue.pop_transaction().is_none());
     }
 
     /// One interval takes at most the given number of deployments, and fills the capacity that remains

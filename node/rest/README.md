@@ -35,6 +35,7 @@ An error carries a `code` in its JSON body:
 | 422 | `invalid_transaction` | The JSON is not a transaction, the fee is invalid, or a transaction without a fee failed the full check. It is also the answer when this node still does not know the transaction's global state root after waiting 5 s. | Do not resend it unchanged. |
 | 422 | `deployments_frozen` | The transaction is a deployment, and validators have voted to freeze deployments. The message says the block at which the freeze ends. | Create the deployment transaction again from that block, and send the new one. |
 | 429 | `verification_busy` | Too many broadcasts wait for a check on this node. | Retry later. |
+| 429 | `payer_pending` | An account signature authorizes the fee (a signed execution, or a `fee_public` with a signature in place of a proof), and the payer has another such transaction pending on this node. | Retry after `Retry-After`, once the other transaction settles or expires. |
 | 429 | none | The per-IP rate limit. | Retry after `Retry-After`. |
 | 503 | `pool_full` | The memory pool is full, and the priority fee is too low to evict another transaction. | Retry after `Retry-After`, or resubmit with a higher priority fee. |
 | 503 | `no_peers` | This client could not send the transaction to any peer. | Retry later, or use another node. |
