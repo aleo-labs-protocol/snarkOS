@@ -295,7 +295,7 @@ impl<N: Network> Gateway<N> {
         let account = account.into();
         ensure!(
             !account.uses_short_identity() || N::identities_active(ledger.latest_block_height().saturating_add(1)),
-            "Short identity validators require V25 for the next block. Sync the ledger as a client first"
+            "Short identity validators require V25 for the next block. Check the network schedule and local ledger height"
         );
 
         // Initialize the gateway IP.
