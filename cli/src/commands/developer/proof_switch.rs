@@ -65,8 +65,8 @@ const PAYLOAD_HELP: &str = "The payload the validators signed, as `payload` prin
 /// every proof system. A disable that passes stops the acceptance of every proof of that system from
 /// the next block, until an enable passes.
 ///
-/// Validators do not send transactions. Each signs the payload printed by `payload` with
-/// `snarkos account sign`; anyone collects the signatures, checks them with `tally`, and submits them
+/// Each validator uses `sign` with its bonded key and the literal printed by `payload`.
+/// Anyone can collect the output lines, check them with `tally`, and submit them
 /// in one built-in transaction with `submit`, paying its fee. The submission carries no proof.
 #[derive(Debug, Parser)]
 pub struct ProofSwitch {
@@ -264,7 +264,7 @@ fn payload<N: Network>(endpoint: &str, system: ProofSystem, action: Action, expi
     let height = fetch_height::<N>(&endpoint)?;
     let expires = height.checked_add(expires_in).ok_or_else(|| anyhow!("--expires-in is too large"))?;
     let vote = ProofSwitchVote { network_id: N::ID, system, action: action.code(), nonce, expires };
-    Ok(payload_instructions(&vote.literal(), N::ID))
+    Ok(payload_instructions(vote.into(), SubmissionForm::Builtin))
 }
 
 /// Tallies the signatures, refuses to send them short of the quorum threshold or before the switch
@@ -427,8 +427,8 @@ mod tests {
         let literal = vote.literal();
         assert_eq!(parse_vote::<CurrentNetwork>(&literal).unwrap(), vote);
         // The literal holds single quotes, so the sign command puts it inside double quotes.
-        let instructions = payload_instructions(&literal, CurrentNetwork::ID);
-        assert!(instructions.contains(&format!("--message \"{literal}\"")), "{instructions}");
+        let instructions = payload_instructions(vote.into(), SubmissionForm::Builtin);
+        assert!(instructions.contains(&format!("--payload \"{literal}\"")), "{instructions}");
         assert_eq!(parse_vote::<CurrentNetwork>(ARC_LITERAL).unwrap(), ProofSwitchVote {
             nonce: 0,
             expires: 25_000_000,
@@ -491,9 +491,12 @@ mod tests {
         let lines: Vec<_> = output.lines().collect();
         assert_eq!((lines[0], lines[1]), ("Payload:", format!("  {ARC_LITERAL}").as_str()), "{output}");
         let sign = format!(
-            "  snarkos account sign --network 0 --private-key-file <validator key file> --message \"{ARC_LITERAL}\""
+            "  snarkos developer proof-switch sign --network 0 --scheme \"$SCHEME\" --private-key-file \"$VALIDATOR_KEY_FILE\" --payload \"{ARC_LITERAL}\""
         );
         assert!(lines.contains(&sign.as_str()), "{output}");
+        assert!(output.contains("legacy, ml-dsa-65 or p521"));
+        assert!(output.contains("--public-tag") && output.contains("--receive-hash"));
+        assert!(!output.contains("account sign"));
         // The nonce is read under the control key of the system.
         let requested: Vec<_> = requested.try_iter().collect();
         assert!(
@@ -945,33 +948,39 @@ mod tests {
         ] {
             let mut file = tempfile::NamedTempFile::new()?;
             writeln!(file, "{key}")?;
-            let cmd = ProofSwitch::try_parse_from([
-                "proof-switch",
-                "sign",
-                "--payload",
-                &vote.literal(),
-                "--scheme",
-                scheme,
-                "--private-key-file",
-                &file.path().to_string_lossy(),
-            ])?;
-            let row = cmd.parse::<N>()?;
+            let sign = |command: &str, payload: String| -> Result<String> {
+                use crate::commands::CLI;
+                let path = file.path().to_string_lossy();
+                let network = N::ID.to_string();
+                let binding = hex::encode([9; 64]);
+                let mut args = vec![
+                    "snarkos",
+                    "developer",
+                    command,
+                    "sign",
+                    "--network",
+                    &network,
+                    "--scheme",
+                    scheme,
+                    "--private-key-file",
+                    &path,
+                    "--payload",
+                    &payload,
+                ];
+                match scheme {
+                    "ml-dsa-65" => args.extend(["--public-tag", &binding]),
+                    "p521" => args.extend(["--receive-hash", &binding]),
+                    _ => {}
+                }
+                CLI::try_parse_from(args)?.command.parse()
+            };
+            let row = sign("proof-switch", vote.literal())?;
             let (identity, _) = parse_signature_lines::<N>(&row)?.remove(0);
             if rows.len() < 4 {
                 members.insert(identity, (unit, true, 0));
             }
             rows.push(row);
-            let freeze_cmd = super::super::deployment_freeze::DeploymentFreeze::try_parse_from([
-                "deployment-freeze",
-                "sign",
-                "--payload",
-                &freeze.literal(),
-                "--scheme",
-                scheme,
-                "--private-key-file",
-                &file.path().to_string_lossy(),
-            ])?;
-            freezes.push(freeze_cmd.parse::<N>()?);
+            freezes.push(sign("deployment-freeze", freeze.literal())?);
         }
         let committee = Committee::<N>::new_typed(1, members)?;
         assert!(parse_signature_lines::<N>(&format!("{} extra", rows[0])).is_err());
