@@ -76,12 +76,12 @@ impl<N: Network> CachedEndorsement<N> {
             "Cached vote does not match the historical committee"
         );
         ensure!(
-            committee.contains_validator_identity(&header.author_identity())?,
+            committee.is_committee_member(header.author_identity()),
             "Cached vote is for an author outside the historical committee"
         );
         let signer = header.verify_endorsement(&self.signature(), genesis)?;
         ensure!(
-            &signer == expected_signer && committee.contains_validator_identity(&signer)?,
+            &signer == expected_signer && committee.is_committee_member(signer),
             "Cached vote signer is not the local historical committee member"
         );
         Ok(())

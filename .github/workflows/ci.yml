@@ -401,7 +401,18 @@ jobs:
       - uses: aleo-labs-protocol/gh-actions/.github/actions/runner-job-setup@v2
       # The same profile as `ci_cargo_install_snarkos` in .ci/utils.sh, which
       # the upgrade tests build the latest release with.
-      - run: cargo build --release --locked --features dev-network
+      - name: Build and check the revision before publishing the devnet binary
+        run: |
+          export SNARKOS_BUILD_COMMIT
+          SNARKOS_BUILD_COMMIT=$(git rev-parse --verify HEAD)
+          cargo build --release --locked --features dev-network
+          version=$("$CARGO_TARGET_DIR/release/snarkos" --version)
+          echo "$version"
+          read -r _ _ _ commit _ <<< "$version"
+          if [[ "$commit" != "$SNARKOS_BUILD_COMMIT" ]]; then
+            echo "::error::Expected checkout $SNARKOS_BUILD_COMMIT, binary reports $commit"
+            exit 1
+          fi
         env:
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"

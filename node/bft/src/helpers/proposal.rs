@@ -84,7 +84,7 @@ impl<N: Network> Proposal<N> {
         ensure!(batch_header.round() >= committee.starting_round(), "Batch round must be >= the committee round");
         // Ensure the batch author is a member of the committee.
         ensure!(
-            committee.contains_validator_identity(&batch_header.author_identity())?,
+            committee.is_committee_member(batch_header.author_identity()),
             "The batch author is not a committee member"
         );
         // Ensure the transmission IDs match in the batch header and transmissions.
@@ -175,10 +175,7 @@ impl<N: Network> Proposal<N> {
             ensure!(self.batch_header.committee_id() == committee.id(), "Proposal has a different committee ID");
         }
         let identity = signature.identity()?;
-        ensure!(
-            committee.contains_validator_identity(&identity)?,
-            "Signature from a non-committee member - '{signer}'"
-        );
+        ensure!(committee.is_committee_member(identity), "Signature from a non-committee member - '{signer}'");
         ensure!(identity == signer, "Signature verification failed");
         if self.signers.contains(&signer) {
             return Ok(false);
@@ -201,14 +198,14 @@ impl<N: Network> Proposal<N> {
             "Cached proposal does not match the historical committee"
         );
         ensure!(
-            committee.contains_validator_identity(&self.batch_header.author_identity())?,
+            committee.is_committee_member(self.batch_header.author_identity()),
             "Cached proposal author is not in the historical committee"
         );
         self.batch_header.verify_author(genesis)?;
         for signature in &self.signatures {
             let identity = self.batch_header.verify_endorsement(signature, genesis)?;
             ensure!(
-                committee.contains_validator_identity(&identity)?,
+                committee.is_committee_member(identity),
                 "Cached endorsement is not from a historical committee member"
             );
         }

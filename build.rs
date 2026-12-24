@@ -41,6 +41,8 @@ fn emit_version_env() {
 }
 
 fn main() {
+    // A cached build can reuse the same checkout path for a different revision.
+    println!("cargo:rerun-if-env-changed=SNARKOS_BUILD_COMMIT");
     // Register the release version for runtime version reporting.
     emit_version_env();
     // Register build-time information.
