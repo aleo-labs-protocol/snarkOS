@@ -68,7 +68,139 @@ use anyhow::{anyhow, ensure};
 use indexmap::IndexMap;
 use rayon::prelude::*;
 
-use std::{fmt, ops::Range, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+#[derive(Clone, Copy)]
+struct PendingFee<N: Network> {
+    payer: Identity<N>,
+    id: N::TransactionID,
+    amount: u64,
+    expires: u32,
+    round: u64,
+}
+
+impl<N: Network> PendingFee<N> {
+    fn from_transaction(transaction: &Transaction<N>, round: u64) -> Result<Option<Self>> {
+        let (payer, expires) = match transaction {
+            Transaction::Builtin(..) | Transaction::SignedExecution(..) => {
+                let header = transaction.intent_header().ok_or_else(|| anyhow!("Missing signed header"))?;
+                (header.signer, header.expires_at)
+            }
+            Transaction::Deploy(_, _, _, _, fee) | Transaction::Execute(_, _, _, Some(fee)) if fee.is_fee_public() => {
+                (Identity::Old(fee.payer().ok_or_else(|| anyhow!("Missing public payer"))?), u32::MAX)
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Self { payer, id: transaction.id(), amount: *transaction.fee_amount()?, expires, round }))
+    }
+}
+
+/// Until publication each proposal holds one reference to each transaction. After
+/// publication the fee stays reserved until commitment, expiry or garbage collection.
+#[derive(Default)]
+#[must_use]
+pub struct PublicFeeReservation(Vec<(Arc<AtomicU64>, u64)>);
+
+impl PublicFeeReservation {
+    pub fn publish(self) {
+        for (published_round, round) in self.0 {
+            published_round.fetch_max(round, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ReservedFee<N: Network> {
+    fee: PendingFee<N>,
+    // Round zero means no proposal containing this fee has been published.
+    published_round: Arc<AtomicU64>,
+}
+
+impl<N: Network> ReservedFee<N> {
+    fn is_live(&mut self, height: u32, gc_round: u64) -> bool {
+        if self.fee.round <= gc_round || self.fee.expires <= height {
+            return false;
+        }
+        // An outstanding proposal still holds a reference. Exclusive access observes all completed publications.
+        Arc::get_mut(&mut self.published_round).is_none_or(|round| *round.get_mut() > gc_round)
+    }
+}
+
+/// Local signing policy. Reservations are shared across the primary's own proposals and peer endorsements.
+struct PendingFees<N: Network> {
+    by_payer: HashMap<Identity<N>, HashMap<N::TransactionID, ReservedFee<N>>>,
+    gc_round: u64,
+}
+
+impl<N: Network> Default for PendingFees<N> {
+    fn default() -> Self {
+        Self { by_payer: HashMap::new(), gc_round: 0 }
+    }
+}
+
+impl<N: Network> PendingFees<N> {
+    fn reserve(
+        &mut self,
+        fees: &[PendingFee<N>],
+        height: u32,
+        gc_round: u64,
+        balance: impl Fn(Identity<N>) -> Result<u64>,
+        committed: impl Fn(&N::TransactionID) -> Result<bool>,
+    ) -> Result<PublicFeeReservation> {
+        if gc_round > self.gc_round {
+            self.gc_round = gc_round;
+            self.by_payer.retain(|_, pending| {
+                pending.retain(|_, f| f.is_live(height, gc_round));
+                !pending.is_empty()
+            });
+        }
+
+        // Stage only the affected accounts. A rejected batch cannot reserve a prefix of its fees.
+        let mut holds = Vec::with_capacity(fees.len());
+        let mut staged = HashMap::new();
+        let mut seen = HashSet::new();
+        for fee in fees {
+            ensure!(seen.insert(fee.id), "Duplicate transaction in batch");
+            ensure!(fee.round > self.gc_round && fee.expires > height && !committed(&fee.id)?, "Stale public fee");
+            if let std::collections::hash_map::Entry::Vacant(entry) = staged.entry(fee.payer) {
+                let mut live = HashMap::new();
+                if let Some(pending) = self.by_payer.get_mut(&fee.payer) {
+                    for (id, old) in pending {
+                        if old.is_live(height, self.gc_round) && !committed(id)? {
+                            live.insert(*id, old.clone());
+                        }
+                    }
+                }
+                entry.insert(live);
+            }
+            // Distinct envelopes with the same transaction ID can pay only once.
+            let pending = staged.entry(fee.payer).or_default();
+            let entry =
+                pending.entry(fee.id).or_insert_with(|| ReservedFee { fee: *fee, published_round: Arc::default() });
+            ensure!(entry.fee.amount == fee.amount && entry.fee.expires == fee.expires, "Conflicting public fee");
+            entry.fee.round = entry.fee.round.max(fee.round);
+            holds.push((entry.published_round.clone(), fee.round));
+        }
+        for (payer, pending) in &staged {
+            let mut remaining = balance(*payer)?;
+            for reserved in pending.values() {
+                remaining = remaining
+                    .checked_sub(reserved.fee.amount)
+                    .ok_or_else(|| anyhow!("Insufficient balance for pending public fees"))?;
+            }
+        }
+        self.by_payer.extend(staged);
+        Ok(PublicFeeReservation(holds))
+    }
+}
 
 /// A core ledger service.
 #[allow(clippy::type_complexity)]
@@ -82,6 +214,7 @@ pub struct CoreLedgerService<N: Network, C: ConsensusStorage<N>> {
     /// snarkVM. That is safe only while no `rayon` task takes this lock. The lock check of
     /// `snarkos_utilities::locks` does not see the `rayon` work of snarkVM.
     update_lock: Arc<Mutex<()>>,
+    pending_fees: Mutex<PendingFees<N>>,
     /// The admission policy, read at most once per block.
     admission_policy: Arc<AdmissionPolicyCache<N>>,
 }
@@ -178,6 +311,7 @@ impl<N: Network, C: ConsensusStorage<N>> CoreLedgerService<N, C> {
             latest_leader: Default::default(),
             stoppable,
             update_lock: Default::default(),
+            pending_fees: Default::default(),
             admission_policy: Default::default(),
         }
     }
@@ -656,6 +790,54 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
         Ok(compute_spend)
     }
 
+    /// Checks the public fees in a batch before signing. Local candidates already passed transaction validation.
+    fn reserve_public_fees(
+        &self,
+        transactions: &[&Transaction<N>],
+        round: u64,
+        gc_round: u64,
+        from_peer: bool,
+    ) -> Result<PublicFeeReservation> {
+        use snarkvm::console::program::{Literal, Plaintext, ProgramID, Value};
+        if !N::identities_active(self.latest_block_height().saturating_add(1)) {
+            return Ok(PublicFeeReservation::default());
+        }
+        let mut fees = Vec::new();
+        for tx in transactions {
+            if let Some(fee) = PendingFee::from_transaction(tx, round)? {
+                // A peer must prove that the payer authorized the fee before it can consume the payer's budget.
+                if from_peer {
+                    self.ledger.vm().check_fee(tx, None, false)?;
+                }
+                fees.push(fee);
+            }
+        }
+        if fees.is_empty() {
+            return Ok(PublicFeeReservation::default());
+        }
+        let _guard = self.update_lock.lock();
+        let height = self.latest_block_height().checked_add(1).ok_or_else(|| anyhow!("Candidate height overflow"))?;
+        self.pending_fees.lock().reserve(
+            &fees,
+            height,
+            gc_round,
+            |payer| {
+                let key = Plaintext::from(payer);
+                let balance = self.ledger.vm().finalize_store().get_value_confirmed(
+                    ProgramID::credits(),
+                    "account".parse()?,
+                    &key,
+                )?;
+                match balance {
+                    Some(Value::Plaintext(Plaintext::Literal(Literal::U64(amount), _))) => Ok(*amount),
+                    None => Ok(0),
+                    _ => bail!("Invalid public balance"),
+                }
+            },
+            |id| self.ledger.contains_transaction_id(id),
+        )
+    }
+
     fn is_stopped(&self) -> bool {
         self.stoppable.is_stopped()
     }
@@ -675,4 +857,160 @@ fn check_transaction_id_and_kind<N: Network>(
         bail!("Invalid transaction - 'Transaction::fee' type is not valid at this stage ({})", transaction.id());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+    use snarkvm::{
+        console::account::{MlDsa65SigningKey, ShortIdentity},
+        prelude::{MainnetV0 as N, TestRng, Uniform},
+    };
+
+    fn fee(payer: Identity<N>, id: u64, amount: u64) -> PendingFee<N> {
+        PendingFee { payer, id: Field::<N>::from_u64(id).into(), amount, expires: 100, round: 9 }
+    }
+
+    #[test]
+    fn public_fee_extraction() -> Result<()> {
+        use snarkvm::ledger::{
+            block::{Identity, IntentAction, IntentBody, SignedIntent},
+            test_helpers::{sample_deployment_transaction, sample_execution_transaction_with_fee},
+        };
+        let rng = &mut TestRng::fixed(67);
+        for private in [false, true] {
+            for tx in [
+                sample_execution_transaction_with_fee(private, rng, 0),
+                sample_deployment_transaction(1, 0, false, private, rng),
+            ] {
+                let pending = PendingFee::from_transaction(&tx, 8)?;
+                if private {
+                    assert!(pending.is_none());
+                } else {
+                    let pending = pending.ok_or_else(|| anyhow!("Expected a public fee"))?;
+                    assert_eq!(pending.id, tx.id());
+                    assert_eq!(pending.amount, *tx.fee_amount()?);
+                    assert_eq!(Some(pending.payer.legacy()?), tx.fee_transition().and_then(|fee| fee.payer()));
+                }
+            }
+        }
+        let key = MlDsa65SigningKey::from_seed(&[69; 32]);
+        let address = ShortIdentity::from_ml_dsa_65_public_key(&key.public_key())?;
+        let body = IntentBody::<N> {
+            network: N::ID,
+            genesis: Field::<N>::from_u64(1).into(),
+            state_root: Field::<N>::from_u64(2).into(),
+            expires_at: 123,
+            base_fee: 10000,
+            priority_fee: 7,
+            salt: [11; 32],
+            signer: Identity::New(address),
+            action: IntentAction::transfer_public(Identity::Old(snarkvm::prelude::Address::rand(rng)), 12345),
+        };
+        let tx = Transaction::from_intent(SignedIntent::sign_ml_dsa_65(body, &key)?)?;
+        assert!(tx.is_signed_execution());
+        let pending = PendingFee::from_transaction(&tx, 8)?.ok_or_else(|| anyhow!("Expected a transfer fee"))?;
+        let vote = snarkvm::ledger::test_helpers::sample_builtin_transaction(rng);
+        let vote_fee = PendingFee::from_transaction(&vote, 8)?.ok_or_else(|| anyhow!("Expected a vote fee"))?;
+        assert_eq!((vote_fee.id, vote_fee.amount), (vote.id(), *vote.fee_amount()?));
+        assert_eq!(pending.payer, Identity::New(address));
+        assert_eq!((pending.id, pending.amount, pending.expires, pending.round), (tx.id(), 10007, 123, 8));
+        Ok(())
+    }
+
+    #[test]
+    fn independent_payers_atomic_rejection_and_replay() -> Result<()> {
+        let mut fees = PendingFees::default();
+        let payer = Identity::<N>::Old(snarkvm::prelude::Address::rand(&mut TestRng::fixed(68)));
+        let other = Identity::New(ShortIdentity::from_ml_dsa_65_public_key(
+            &MlDsa65SigningKey::from_seed(&[42; 32]).public_key(),
+        )?);
+        let first = fee(payer, 1, 8);
+        let second = fee(payer, 2, 3);
+        let third = fee(other, 3, 10);
+        let mut reserve = |batch: &[PendingFee<N>]| fees.reserve(batch, 1, 0, |_| Ok(10), |_| Ok(false));
+        reserve(&[first])?.publish();
+        reserve(&[first])?.publish();
+        assert!(reserve(&[first, first]).is_err());
+        assert!(reserve(&[third, second]).is_err());
+        reserve(&[fee(other, 4, 10), fee(payer, 5, 2)])?.publish();
+        assert!(reserve(&[third]).is_err());
+        assert!(reserve(&[fee(payer, 6, u64::MAX)]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn release_on_commit_expiry_or_gc() -> Result<()> {
+        let payer = Identity::<N>::Old(snarkvm::prelude::Address::rand(&mut TestRng::fixed(69)));
+        for (height, gc, committed) in [(2, 0, true), (100, 0, false), (2, 9, false)] {
+            let mut fees = PendingFees::default();
+            let first = fee(payer, 1, 10);
+            fees.reserve(&[first], 1, 0, |_| Ok(10), |_| Ok(false))?.publish();
+            let next = PendingFee { expires: 101, round: 10, ..fee(payer, 2, 10) };
+            fees.reserve(&[next], height, gc, |_| Ok(10), |id| Ok(committed && id == &first.id))?.publish();
+            assert!(fees.reserve(&[first], height, gc, |_| Ok(100), |id| Ok(committed && id == &first.id)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unpublished_proposals_release_only_their_own_holds() -> Result<()> {
+        let payer = Identity::<N>::Old(snarkvm::prelude::Address::rand(&mut TestRng::fixed(71)));
+        let mut fees = PendingFees::default();
+        let mut reserve = |id| fees.reserve(&[fee(payer, id, 10)], 1, 0, |_| Ok(10), |_| Ok(false));
+        let first = reserve(1)?;
+        let second = reserve(1)?;
+        drop(first);
+        assert!(reserve(2).is_err());
+        drop(second);
+        let third = reserve(2)?;
+        reserve(2)?.publish();
+        drop(third);
+        assert!(reserve(3).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_published_retries_extend_the_gc_round() -> Result<()> {
+        let payer = Identity::<N>::Old(snarkvm::prelude::Address::rand(&mut TestRng::fixed(72)));
+        for publish_retry in [false, true] {
+            let mut fees = PendingFees::default();
+            let first = fee(payer, 1, 10);
+            let later = PendingFee { round: first.round + 1, ..first };
+            let next = PendingFee { round: later.round + 1, ..fee(payer, 2, 10) };
+            let mut reserve = |entry, gc| fees.reserve(&[entry], 1, gc, |_| Ok(10), |_| Ok(false));
+            let original = reserve(first, 0)?;
+            let retry = reserve(later, 0)?;
+            if publish_retry {
+                retry.publish();
+            } else {
+                drop(retry);
+            }
+            original.publish();
+            assert!(reserve(next, first.round - 1).is_err());
+            assert_eq!(reserve(next, first.round).is_err(), publish_retry);
+            reserve(next, later.round)?.publish();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn competing_batches_share_one_balance() {
+        let payer = Identity::<N>::Old(snarkvm::prelude::Address::rand(&mut TestRng::fixed(70)));
+        let fees = Mutex::new(PendingFees::default());
+        std::thread::scope(|scope| {
+            let handles = (1..=8)
+                .map(|id| {
+                    let fees = &fees;
+                    scope.spawn(move || {
+                        fees.lock()
+                            .reserve(&[fee(payer, id, 4)], 1, 0, |_| Ok(10), |_| Ok(false))
+                            .map(PublicFeeReservation::publish)
+                            .is_ok()
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(handles.into_iter().filter_map(|h| h.join().ok()).filter(|ok| *ok).count(), 2);
+        });
+    }
 }
