@@ -3817,6 +3817,32 @@ mod tests {
         assert!(sending[1..].iter().all(|queued| queued.transaction.is_signed_execution()));
     }
 
+    #[tokio::test]
+    async fn freeze_and_switch_votes_are_held_independently_while_proofs_are_disabled() {
+        let mut rng = TestRng::fixed(53);
+        let ledger = Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+        ledger.set_proof_switch(Some(DISABLED));
+        let enable = ProofSwitchVote { action: ProofSwitchVote::ACTION_ENABLE, ..sample_vote_message(0) };
+        let messages = [ProtocolVoteMessage::from(enable), sample_freeze_vote_message().into()];
+        let mut ids = Vec::with_capacity(messages.len());
+        for message in messages {
+            ledger.set_vote_passes(message, true);
+            let vote = sample_vote_transaction(&mut rng, message, 0);
+            ids.push(vote.id());
+            assert!(consensus.admit_unconfirmed_transaction(vote, noop()).await.unwrap());
+        }
+        consensus.drop_refused_transactions();
+        {
+            let queue = consensus.transactions_queue.read();
+            assert_eq!(queue.num_votes(), messages.len());
+            assert!(messages.iter().all(|message| queue.holds_vote(message)));
+        }
+        let sent = consensus.take_interval(0).await.unwrap();
+        assert_eq!(sent.len(), ids.len());
+        assert!(ids.iter().all(|id| sent.iter().any(|queued| queued.transaction.id() == *id)));
+    }
+
     /// Before `PROOF_SWITCH_CONSENSUS_VERSION` (`V25`), which is also the version of the signed executions and of
     /// the deployment freeze vote in a built-in transaction, a vote has no exemption and its check refuses it, as it
     /// refuses a signed transfer. From `V25`, the transfer is admitted, and the vote is admitted, held and sent
