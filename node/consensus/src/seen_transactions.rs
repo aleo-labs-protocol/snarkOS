@@ -17,31 +17,77 @@ use lru::LruCache;
 use snarkvm::{prelude::Network, synthesizer::process::aleo_protocol_controls::FreezeWindow};
 use std::num::NonZeroUsize;
 
-/// The recently-seen unconfirmed transactions, and whether each one is a deployment.
+/// The recently-seen unconfirmed transactions.
+///
+/// A transaction ID does not cover the proofs or the signature of a transaction, so transactions with
+/// different bytes can share one ID. The cache tells them apart by the checksum of their bytes: a
+/// transaction is seen only if its ID was seen with its checksum.
 pub struct SeenTransactions<N: Network> {
-    seen: LruCache<N::TransactionID, bool>,
+    seen: LruCache<N::TransactionID, SeenCopies<N>>,
     /// The freeze for which the deployments were last forgotten.
     forgotten_for: Option<FreezeWindow>,
 }
 
+/// The copies seen of the transactions with one ID.
+struct SeenCopies<N: Network> {
+    /// Whether the transaction is a deployment.
+    is_deploy: bool,
+    /// The checksums of the copies, oldest first. There are at most `MAX_CHECKSUMS_PER_ID`.
+    checksums: Vec<N::TransmissionChecksum>,
+}
+
 impl<N: Network> SeenTransactions<N> {
-    /// Initializes an empty cache with the given capacity.
+    /// The maximum number of checksums kept for one transaction ID.
+    const MAX_CHECKSUMS_PER_ID: usize = 4;
+
+    /// Initializes an empty cache for the given number of transaction IDs.
     pub fn new(capacity: NonZeroUsize) -> Self {
         Self { seen: LruCache::new(capacity), forgotten_for: None }
     }
 
-    /// Records the transaction as seen, and returns `true` if it was already seen.
-    pub fn insert(&mut self, transaction_id: N::TransactionID, is_deploy: bool) -> bool {
-        self.seen.put(transaction_id, is_deploy).is_some()
+    /// Records the transaction with the given ID and checksum as seen, and returns `true` if it was
+    /// already seen.
+    ///
+    /// When the ID already holds `MAX_CHECKSUMS_PER_ID` other checksums, the oldest one is dropped, so
+    /// the copy it stood for is checked again if it returns. Hazard: answering "seen" for a full ID
+    /// instead would let a few invalid copies of a transaction shut out the valid one.
+    pub fn insert(
+        &mut self,
+        transaction_id: N::TransactionID,
+        checksum: N::TransmissionChecksum,
+        is_deploy: bool,
+    ) -> bool {
+        // Most transaction IDs are seen with one checksum.
+        let copies =
+            self.seen.get_or_insert_mut(transaction_id, || SeenCopies { is_deploy, checksums: Vec::with_capacity(1) });
+        if copies.checksums.contains(&checksum) {
+            return true;
+        }
+        if copies.checksums.len() == Self::MAX_CHECKSUMS_PER_ID {
+            copies.checksums.remove(0);
+        }
+        copies.checksums.push(checksum);
+        false
     }
 
-    /// Returns `true` if the transaction was seen recently.
+    /// Returns `true` if a transaction with the given ID was seen recently, whatever its checksum.
     #[cfg(test)]
     pub fn contains(&self, transaction_id: &N::TransactionID) -> bool {
         self.seen.contains(transaction_id)
     }
 
-    /// Forgets the given transactions.
+    /// Forgets the transaction with the given ID and checksum. The other copies seen under the ID stay
+    /// seen.
+    pub fn forget_copy(&mut self, transaction_id: &N::TransactionID, checksum: &N::TransmissionChecksum) {
+        if let Some(copies) = self.seen.peek_mut(transaction_id) {
+            copies.checksums.retain(|seen| seen != checksum);
+            if copies.checksums.is_empty() {
+                self.seen.pop(transaction_id);
+            }
+        }
+    }
+
+    /// Forgets the transactions with the given IDs, whatever their checksums.
     pub fn forget<'a>(&mut self, transaction_ids: impl IntoIterator<Item = &'a N::TransactionID>) {
         for transaction_id in transaction_ids {
             self.seen.pop(transaction_id);
@@ -61,8 +107,12 @@ impl<N: Network> SeenTransactions<N> {
             return;
         }
         self.forgotten_for = Some(freeze);
-        let deployments: Vec<_> =
-            self.seen.iter().filter(|(_, is_deploy)| **is_deploy).map(|(transaction_id, _)| *transaction_id).collect();
+        let deployments: Vec<_> = self
+            .seen
+            .iter()
+            .filter(|(_, copies)| copies.is_deploy)
+            .map(|(transaction_id, _)| *transaction_id)
+            .collect();
         for transaction_id in deployments {
             self.seen.pop(&transaction_id);
         }
@@ -75,7 +125,7 @@ mod tests {
     use crate::transactions_queue::{QueueInsertion, TransactionsQueue};
     use snarkvm::{
         ledger::test_helpers::{sample_deployment_transaction, sample_execution_transaction_with_fee},
-        prelude::{MainnetV0, TestRng, U64, Zero},
+        prelude::{Field, MainnetV0, TestRng, U64, Uniform, Zero},
     };
 
     type CurrentNetwork = MainnetV0;
@@ -91,8 +141,8 @@ mod tests {
         let mut queue = TransactionsQueue::<CurrentNetwork>::default();
 
         // Before the freeze: both are seen and queued.
-        assert!(!seen.insert(deployment.id(), true));
-        assert!(!seen.insert(execution.id(), false));
+        assert!(!seen.insert(deployment.id(), 0, true));
+        assert!(!seen.insert(execution.id(), 0, false));
         assert_eq!(
             queue.insert(deployment.id(), deployment.clone(), U64::zero(), Box::new(|| ())).unwrap(),
             QueueInsertion::Inserted
@@ -104,22 +154,100 @@ mod tests {
         seen.forget_deployments(freeze);
 
         // After the thaw, the same deployment is not recently seen, and is queued again.
-        assert!(!seen.insert(deployment.id(), true));
+        assert!(!seen.insert(deployment.id(), 0, true));
         assert_eq!(
             queue.insert(deployment.id(), deployment.clone(), U64::zero(), Box::new(|| ())).unwrap(),
             QueueInsertion::Inserted
         );
         // The execution is still recently seen.
-        assert!(seen.insert(execution.id(), false));
+        assert!(seen.insert(execution.id(), 0, false));
 
         // The same freeze does not forget again, but a deployment recorded after the first forget (one
         // checked just before the freeze passed) is forgotten when it is dropped from the queue.
         seen.forget_deployments(freeze);
-        assert!(seen.insert(deployment.id(), true));
+        assert!(seen.insert(deployment.id(), 0, true));
         seen.forget(&queue.deployments.clear());
-        assert!(!seen.insert(deployment.id(), true));
+        assert!(!seen.insert(deployment.id(), 0, true));
         // A new freeze forgets the deployments again.
         seen.forget_deployments(FreezeWindow { start: 40, end: 50 });
-        assert!(!seen.insert(deployment.id(), true));
+        assert!(!seen.insert(deployment.id(), 0, true));
+    }
+
+    /// A transaction is seen only with its own checksum. Forgetting one copy keeps the others, and
+    /// forgetting an ID or the deployments forgets every copy.
+    #[test]
+    fn test_copies_under_one_id_are_told_apart() {
+        let rng = &mut TestRng::default();
+        let deployment_id = sample_deployment_transaction(2, 0, false, true, rng).id();
+        let execution_id = sample_execution_transaction_with_fee(false, rng, 0).id();
+        let mut seen = SeenTransactions::<CurrentNetwork>::new(NonZeroUsize::new(16).unwrap());
+
+        // The same bytes are seen the second time. Other bytes under the same ID are not.
+        assert!(!seen.insert(execution_id, 1, false));
+        assert!(seen.insert(execution_id, 1, false));
+        assert!(!seen.insert(execution_id, 2, false));
+        assert!(seen.insert(execution_id, 1, false));
+        assert!(seen.insert(execution_id, 2, false));
+
+        // Forgetting one copy keeps the other.
+        seen.forget_copy(&execution_id, &2);
+        assert!(seen.insert(execution_id, 1, false));
+        assert!(!seen.insert(execution_id, 2, false));
+        // Forgetting a copy that was not seen changes nothing.
+        seen.forget_copy(&execution_id, &3);
+        seen.forget_copy(&deployment_id, &1);
+        assert!(seen.insert(execution_id, 1, false));
+        assert!(seen.insert(execution_id, 2, false));
+
+        // Forgetting the ID forgets every copy.
+        seen.forget([&execution_id]);
+        assert!(!seen.contains(&execution_id));
+        assert!(!seen.insert(execution_id, 1, false));
+        assert!(!seen.insert(execution_id, 2, false));
+        // Forgetting the last copy forgets the ID.
+        seen.forget_copy(&execution_id, &1);
+        assert!(seen.contains(&execution_id));
+        seen.forget_copy(&execution_id, &2);
+        assert!(!seen.contains(&execution_id));
+
+        // A freeze forgets every copy of a deployment, and no copy of an execution.
+        assert!(!seen.insert(deployment_id, 1, true));
+        assert!(!seen.insert(deployment_id, 2, true));
+        assert!(!seen.insert(execution_id, 1, false));
+        seen.forget_deployments(FreezeWindow { start: 20, end: 30 });
+        assert!(!seen.contains(&deployment_id));
+        assert!(!seen.insert(deployment_id, 1, true));
+        assert!(!seen.insert(deployment_id, 2, true));
+        assert!(seen.insert(execution_id, 1, false));
+    }
+
+    /// More copies of one ID than the cache keeps are never answered as seen before they arrive, and the
+    /// cache holds a bounded number of IDs and of checksums per ID.
+    #[test]
+    fn test_checksums_per_id_are_bounded() {
+        const CAPACITY: usize = 16;
+        let max = SeenTransactions::<CurrentNetwork>::MAX_CHECKSUMS_PER_ID as u128;
+        let rng = &mut TestRng::default();
+        let mut seen = SeenTransactions::<CurrentNetwork>::new(NonZeroUsize::new(CAPACITY).unwrap());
+
+        let transaction_ids: Vec<<CurrentNetwork as Network>::TransactionID> =
+            (0..3 * CAPACITY).map(|_| Field::<CurrentNetwork>::rand(rng).into()).collect();
+        for transaction_id in transaction_ids.iter().copied() {
+            for checksum in 0..3 * max {
+                assert!(!seen.insert(transaction_id, checksum, false));
+                assert!(seen.seen.len() <= CAPACITY);
+                assert!(seen.seen.iter().all(|(_, copies)| copies.checksums.len() as u128 <= max));
+            }
+        }
+        // The last ID keeps its newest checksums.
+        let transaction_id = transaction_ids[3 * CAPACITY - 1];
+        let newest: Vec<_> = (2 * max..3 * max).collect();
+        assert_eq!(seen.seen.peek(&transaction_id).unwrap().checksums, newest);
+
+        // A copy that arrives after many others is not seen the first time, and is seen the second time.
+        assert!(!seen.insert(transaction_id, u128::MAX, false));
+        assert!(seen.insert(transaction_id, u128::MAX, false));
+        // A copy whose checksum was dropped is not seen.
+        assert!(!seen.insert(transaction_id, 0, false));
     }
 }
