@@ -1605,6 +1605,7 @@ mod tests {
             Ledger,
             block::{Execution, Fee, SIGNED_EXECUTION_CONSENSUS_VERSION},
             committee::test_helpers::sample_committee,
+            narwhal::subdag::test_helpers::sample_subdag,
             puzzle::PartialSolution,
             store::helpers::memory::ConsensusMemory,
             test_helpers::{
@@ -2711,6 +2712,92 @@ mod tests {
                 assert_eq!(admission, TransactionAdmission::PayerPending);
             }
         }
+    }
+
+    /// Returns a consensus instance over the given mock ledger, and the receiver of what it sends to the BFT.
+    async fn sample_consensus_with_receiver(
+        ledger: Arc<MockLedgerService<CurrentNetwork>>,
+        rng: &mut TestRng,
+    ) -> (Consensus<CurrentNetwork>, PrimaryReceiver<CurrentNetwork>) {
+        let consensus = sample_consensus_at(ledger, Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))), rng).await;
+        let (_, receiver) = consensus.bft_run_args.lock().take().expect("the BFT has not run yet");
+        let (bft_sender, bft_receiver) = init_primary_channels();
+        consensus.bft.clone().run(None, None, bft_sender, bft_receiver).await.expect("couldn't run the BFT");
+        (consensus, receiver)
+    }
+
+    /// The age of a pending transaction counts from the moment it leaves the queue, also while the worker checks a
+    /// transaction before it.
+    #[tokio::test]
+    async fn a_transaction_that_waits_for_the_worker_keeps_its_payer() {
+        let mut rng = TestRng::default();
+        let block = sample_genesis_block(&mut rng);
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_block(block));
+        let (consensus, mut receiver) = sample_consensus_with_receiver(ledger.clone(), &mut rng).await;
+        let samples = [(); 2].map(|_| sample_signed(&sample_payer(&mut rng).0, &mut rng));
+        for transaction in &samples {
+            assert_eq!(offer(&consensus, transaction).await, Some(TransactionAdmission::Inserted));
+        }
+        (0..PendingPayers::<CurrentNetwork>::MAX_AGE).for_each(|_| ledger.advance_height());
+
+        let (result, _) = tokio::join!(consensus.process_unconfirmed_transactions(), async {
+            let (_, _, callback) = receiver.rx_unconfirmed_transaction.recv().await.unwrap();
+            // Both left the queue, and the worker has only the first.
+            assert_eq!(consensus.transactions_queue.read().executions.len(), 0);
+            consensus.expire_pending_payers(ledger.latest_block_height());
+            assert!(samples.iter().all(|transaction| holds_payer(&consensus, transaction)));
+            callback.send(Ok(true)).ok();
+            let (_, _, callback) = receiver.rx_unconfirmed_transaction.recv().await.unwrap();
+            callback.send(Ok(true)).ok();
+        });
+        result.unwrap();
+    }
+
+    /// After a failed block advance, a transaction that the worker rejects releases its payer, and one that it takes back
+    /// keeps it.
+    #[tokio::test]
+    async fn a_failed_reinsertion_releases_the_payer() {
+        let mut rng = TestRng::default();
+        let block = sample_genesis_block(&mut rng);
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_block(block));
+        let (consensus, mut receiver) = sample_consensus_with_receiver(ledger, &mut rng).await;
+        let [rejected, taken] = [(); 2].map(|_| sample_signed(&sample_payer(&mut rng).0, &mut rng));
+        for transaction in [&rejected, &taken] {
+            assert!(consensus.hold_payer(transaction.clone()).await.is_some());
+        }
+
+        let transmissions = [&rejected, &taken]
+            .map(|transaction| {
+                (transmission_id_of(transaction), Transmission::Transaction(Data::Object(transaction.clone())))
+            })
+            .into_iter()
+            .collect();
+        tokio::join!(consensus.reinsert_transmissions(transmissions), async {
+            for answer in [Err(anyhow::anyhow!("invalid")), Ok(true)] {
+                let (_, _, callback) = receiver.rx_unconfirmed_transaction.recv().await.unwrap();
+                callback.send(answer).ok();
+            }
+        });
+        assert!(!holds_payer(&consensus, &rejected));
+        assert!(holds_payer(&consensus, &taken));
+    }
+
+    #[tokio::test]
+    async fn an_advance_to_the_next_block_releases_the_payers_it_settles() {
+        let mut rng = TestRng::default();
+        let block = sample_genesis_block(&mut rng);
+        let settled = *block.transaction_ids().next().unwrap();
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_block(block));
+        let (consensus, _receiver) = sample_consensus_with_receiver(ledger, &mut rng).await;
+        // The payers of a transaction in the block and of another one.
+        let other = sample_signed(&sample_payer(&mut rng).0, &mut rng);
+        assert!(consensus.hold_payer(other.clone()).await.is_some());
+        let (_, payer) = sample_payer(&mut rng);
+        assert!(consensus.pending_payers.lock().take(payer, TransmissionID::Transaction(settled, 0), None, 0));
+
+        assert!(consensus.try_advance_to_next_block(sample_subdag(&mut rng), Default::default()).unwrap());
+        assert!(!consensus.pending_payers.lock().holds(&payer, &TransmissionID::Transaction(settled, 0)));
+        assert!(holds_payer(&consensus, &other));
     }
 
     #[tokio::test]

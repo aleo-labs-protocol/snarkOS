@@ -59,6 +59,8 @@ pub struct MockLedgerService<N: Network> {
     unwritable_block_hashes: HashSet<N::BlockHash>,
     /// The IDs of the transactions whose fee check fails.
     invalid_fee_transaction_ids: HashSet<N::TransactionID>,
+    /// The block that the ledger returns as its latest one, and prepares as the next one for any subdag.
+    block: Option<Block<N>>,
     /// The serial numbers the ledger contains.
     spent_serial_numbers: HashSet<Field<N>>,
     /// The global state roots the ledger does not contain.
@@ -94,6 +96,7 @@ impl<N: Network> MockLedgerService<N> {
             valid_block_hashes: Default::default(),
             unwritable_block_hashes: Default::default(),
             invalid_fee_transaction_ids: Default::default(),
+            block: None,
             spent_serial_numbers: Default::default(),
             unknown_state_roots: Default::default(),
             paused_state_root: Default::default(),
@@ -170,6 +173,13 @@ impl<N: Network> MockLedgerService<N> {
         unreadable_transmission_ids: impl IntoIterator<Item = TransmissionID<N>>,
     ) -> Self {
         self.unreadable_transmission_ids.extend(unreadable_transmission_ids);
+        self
+    }
+
+    /// Makes the ledger return the given block as its latest one, and prepare and accept it as the next one.
+    pub fn with_block(mut self, block: Block<N>) -> Self {
+        self.valid_block_hashes.insert(block.hash());
+        self.block = Some(block);
         self
     }
 
@@ -270,9 +280,9 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         self.is_solution_cutoff_reached
     }
 
-    /// Returns the latest block in the ledger.
+    /// Returns the configured block.
     fn latest_block(&self) -> Block<N> {
-        unreachable!("MockLedgerService does not support latest_block")
+        self.block.clone().expect("the mock ledger has no block")
     }
 
     /// Returns the latest restrictions ID in the ledger.
@@ -332,10 +342,10 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         unreachable!("MockLedgerService does not support get_block")
     }
 
-    /// Returns the blocks in the given block range.
+    /// Returns the configured block if its height is in the given range.
     /// The range is inclusive of the start and exclusive of the end.
-    fn get_blocks(&self, _heights: Range<u32>) -> Result<Vec<Block<N>>> {
-        unreachable!("MockLedgerService does not support get_blocks")
+    fn get_blocks(&self, heights: Range<u32>) -> Result<Vec<Block<N>>> {
+        Ok(self.block.iter().filter(|block| heights.contains(&block.height())).cloned().collect())
     }
 
     /// Returns `None`: the mock ledger prunes nothing.
@@ -546,7 +556,7 @@ impl<N: Network> LedgerUpdateService<N> for MockLedgerUpdate<'_, N> {
         _subdag: Subdag<N>,
         _transmissions: IndexMap<TransmissionID<N>, Transmission<N>>,
     ) -> Result<Block<N>, CheckBlockError<N>> {
-        unimplemented!();
+        Ok(self.ledger.block.clone().expect("the mock ledger has no block"))
     }
 
     fn advance_to_next_block(&self, block: &Block<N>) -> Result<()> {
