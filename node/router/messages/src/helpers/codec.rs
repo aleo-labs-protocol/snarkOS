@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use crate::{MAX_SMALL_MESSAGE_SIZE, Message, MessageId};
+use snarkos_node_bft_events::BlockFragments;
 use snarkvm::prelude::{FromBytes, Network, ToBytes};
 
 use ::bytes::{Buf, BufMut, BytesMut};
@@ -34,6 +35,7 @@ pub fn frame_body_size(length_prefix: [u8; FRAME_LENGTH_PREFIX_SIZE]) -> usize {
 /// The codec used to decode and encode network `Message`s.
 pub struct MessageCodec<N: Network> {
     codec: LengthDelimitedCodec,
+    fragments: BlockFragments,
     /// Message IDs this codec refuses to decode, rejected the moment the ID is visible - before
     /// deserializing the message, regardless of whether it is otherwise well-formed and within
     /// its own size cap. Empty by default; see [`Self::excluding`].
@@ -64,6 +66,7 @@ impl<N: Network> MessageCodec<N> {
                 .length_field_length(FRAME_LENGTH_PREFIX_SIZE)
                 .little_endian()
                 .new_codec(),
+            fragments: BlockFragments::default(),
             excluded_ids: &[],
             _phantom: PhantomData,
         }
@@ -94,13 +97,22 @@ impl<N: Network> Encoder<Message<N>> for MessageCodec<N> {
     type Error = std::io::Error;
 
     fn encode(&mut self, message: Message<N>, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        // Serialize the payload directly into dst.
-        message
-            .write_le(&mut dst.writer())
-            // This error should never happen, the conversion is for greater compatibility.
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "serialization error"))?;
+        let start = dst.len();
+        if let Err(error) = message.write_le(&mut dst.writer()) {
+            // The buffer may already contain complete frames from earlier writes.
+            dst.truncate(start);
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+        }
 
-        let serialized_message = dst.split_to(dst.len()).freeze();
+        let serialized_message = dst.split_off(start).freeze();
+        if let Message::BlockResponse(response) = &message
+            && serialized_message.len() > MessageId::BlockResponse.max_size::<N>()
+            && self.max_frame_length() >= MessageId::BlockResponse.max_size::<N>()
+            && response.request.start_height.checked_add(1) == Some(response.request.end_height)
+            && N::identities_active(response.request.start_height)
+        {
+            return BlockFragments::write(&serialized_message, dst);
+        }
 
         self.codec.encode(serialized_message, dst)
     }
@@ -112,9 +124,20 @@ impl<N: Network> Decoder for MessageCodec<N> {
 
     fn decode(&mut self, source: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
         // Decode a frame containing bytes belonging to a message.
-        let bytes = match self.codec.decode(source)? {
-            Some(bytes) => bytes,
-            None => return Ok(None),
+        let (bytes, reassembled) = loop {
+            let Some(frame) = self.codec.decode(source)? else { return Ok(None) };
+            if !self.fragments.pending_or_tagged(&frame) {
+                break (frame, false);
+            }
+            let limit = MessageId::BlockResponse.max_size::<N>();
+            if self.max_frame_length() < limit || self.excluded_ids.contains(&MessageId::BlockResponse) {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            if let Some(bytes) =
+                self.fragments.accept(frame, MessageId::BlockResponse.as_u16(), limit, N::identities_active)?
+            {
+                break (bytes, true);
+            }
         };
 
         // Reject a message type this connection has no legitimate reason to ever receive - before
@@ -126,7 +149,9 @@ impl<N: Network> Decoder for MessageCodec<N> {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "message type is not permitted"));
         }
 
-        Self::Item::check_size(&bytes)?;
+        if !reassembled {
+            Self::Item::check_size(&bytes)?;
+        }
 
         // Convert the bytes to a message, or fail if it is not valid.
         let reader = bytes.reader();
@@ -173,6 +198,181 @@ mod tests {
     use test_strategy::proptest;
 
     type CurrentNetwork = snarkvm::prelude::MainnetV0;
+
+    #[test]
+    #[ignore = "slow"]
+    fn legacy_payer_with_64_ml_dsa_votes() -> snarkvm::prelude::Result<()> {
+        use snarkos_node_bft_events::{Event, EventCodec, TransmissionResponse};
+        use snarkvm::{
+            console::account::{
+                AccountSignature,
+                Identity,
+                IdentitySignature,
+                IdentitySigningKey,
+                MlDsa65SigningKey,
+                ReceiveHash,
+            },
+            ledger::{
+                block::{IntentAction, IntentBody, ProofSwitchVote, ProofSystem, ProtocolVote, SignedIntent},
+                narwhal::{Data, Transmission, TransmissionID},
+            },
+            prelude::{Address, Field, PrivateKey, TestRng, bail},
+        };
+        let rng = &mut TestRng::fixed(54);
+        let payer = PrivateKey::<CurrentNetwork>::new(rng)?;
+        let vote = ProofSwitchVote {
+            network_id: CurrentNetwork::ID,
+            system: ProofSystem::Varuna,
+            action: ProofSwitchVote::ACTION_DISABLE,
+            nonce: 0,
+            expires: 420,
+        };
+        let message = vote.signing_bytes()?;
+        let mut entries = Vec::with_capacity(64);
+        for seed in 1u8..=64 {
+            let key = MlDsa65SigningKey::from_seed(&[seed; 32]);
+            let sig = IdentitySignature::sign_vote(IdentitySigningKey::MlDsa65(&key), ReceiveHash::ZERO_TAG, &message)?;
+            entries.push((Identity::New(sig.identity()), AccountSignature::New(sig)));
+        }
+        let payload = ProtocolVote::<CurrentNetwork>::new(vote, entries)?;
+        assert!(payload.verify_signatures()?);
+        let mut body = IntentBody {
+            network: CurrentNetwork::ID,
+            genesis: Field::<CurrentNetwork>::from_u64(1).into(),
+            state_root: Field::<CurrentNetwork>::from_u64(2).into(),
+            salt: [4; 32],
+            expires_at: 420,
+            base_fee: 0,
+            priority_fee: 0,
+            signer: Identity::Old(Address::try_from(&payer)?),
+            action: IntentAction::ProtocolVote(Box::new(payload)),
+        };
+        body.base_fee = body.minimum_base_fee()?;
+        assert_eq!(body.to_bytes_le()?.len(), 345_258);
+        let tx = Transaction::from_intent(SignedIntent::sign_legacy(body, &payer, rng)?)?;
+        let wire = tx.to_bytes_le()?;
+        assert_eq!(wire.len(), 345_453);
+        assert!(wire.len() <= CurrentNetwork::LATEST_MAX_TRANSACTION_SIZE());
+        let mut frames = BytesMut::new();
+        let mut router = MessageCodec::<CurrentNetwork>::default();
+        router.encode(Message::UnconfirmedTransaction(Box::new(tx.clone().into())), &mut frames)?;
+        let router_size = frames.len();
+        let Some(Message::UnconfirmedTransaction(decoded)) = router.decode(&mut frames)? else {
+            bail!("Expected a transaction");
+        };
+        assert_eq!(decoded.transaction_id, tx.id());
+        assert!(frames.is_empty());
+        let data = decoded.transaction;
+        let id = TransmissionID::Transaction(tx.id(), data.to_checksum::<CurrentNetwork>()?);
+        let mut bft = EventCodec::<CurrentNetwork>::default();
+        bft.encode(
+            Event::TransmissionResponse(TransmissionResponse::new(id, Transmission::Transaction(data))),
+            &mut frames,
+        )?;
+        let bft_size = frames.len();
+        let Some(Event::TransmissionResponse(decoded)) = bft.decode(&mut frames)? else {
+            bail!("Expected a BFT response");
+        };
+        assert!(frames.is_empty());
+        assert_eq!(decoded.transmission_id, id);
+        let Transmission::Transaction(Data::Buffer(bytes)) = decoded.transmission else {
+            bail!("Expected a buffered transaction");
+        };
+        assert_eq!(bytes.as_ref(), wire);
+        let Transaction::Builtin(_, signed) = Transaction::<CurrentNetwork>::from_bytes_le(&bytes)? else {
+            bail!("Expected a built-in transaction");
+        };
+        signed.verify()?;
+        let snarkvm::ledger::block::BuiltinAction::ProtocolVote(vote) = &signed.body.action;
+        assert!(vote.verify_signatures()?);
+        eprintln!(
+            "64 ML-DSA-65 entries, {} transaction bytes, {router_size} router bytes, {bft_size} BFT bytes",
+            wire.len()
+        );
+        Ok(())
+    }
+
+    /// Runs the real codecs over a byte stream. The block payload is opaque to both transports.
+    #[test]
+    #[ignore = "requires a dev-network build and at least 1 GiB of memory"]
+    fn oversized_v25_block_responses_over_loopback() -> std::io::Result<()> {
+        use snarkos_node_bft_events::{Event, EventCodec};
+        use snarkvm::ledger::narwhal::Data;
+        use std::{
+            io::{Error, Read, Write},
+            net::{Ipv4Addr, TcpListener, TcpStream},
+            time::{Duration, Instant},
+        };
+
+        fn round_trip<T: PartialEq>(
+            mut codec: impl Encoder<T, Error = Error> + Decoder<Item = T, Error = Error>,
+            item: T,
+            expected: T,
+            size: usize,
+        ) -> std::io::Result<()> {
+            let mut frames = BytesMut::new();
+            codec.encode(item, &mut frames)?;
+            let mut cursor = frames.as_ref();
+            let mut count = 0;
+            while !cursor.is_empty() {
+                let len = cursor.get_u32_le() as usize;
+                assert!(len <= (4 << 20) + 10);
+                assert!(cursor.starts_with(&u16::MAX.to_le_bytes()));
+                cursor.advance(len);
+                count += 1;
+            }
+            assert_eq!(count, (size + 21).div_ceil(4 << 20));
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let mut sender = TcpStream::connect(listener.local_addr()?)?;
+            let (mut receiver, _) = listener.accept()?;
+            sender.set_write_timeout(Some(Duration::from_secs(60)))?;
+            receiver.set_read_timeout(Some(Duration::from_secs(60)))?;
+            let start = Instant::now();
+            let send = std::thread::spawn(move || sender.write_all(&frames));
+            let mut pending = BytesMut::new();
+            let mut chunk = [0u8; 65521];
+            let mut received = None;
+            loop {
+                let n = receiver.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                pending.extend_from_slice(&chunk[..n]);
+                if let Some(item) = codec.decode(&mut pending)? {
+                    assert!(received.replace(item).is_none());
+                }
+            }
+            send.join().map_err(|_| Error::other("Loopback writer failed"))??;
+            assert!(pending.is_empty());
+            assert!(received == Some(expected));
+            eprintln!("{size} payload bytes in {count} frames over loopback in {:?}", start.elapsed());
+            Ok(())
+        }
+
+        let response = |size: usize| {
+            let mut payload = vec![42u8; size];
+            payload[0] = 1;
+            BlockResponse::<CurrentNetwork> {
+                request: BlockRequest { start_height: 300, end_height: 301 },
+                status: crate::BlockResponseStatus::Blocks,
+                blocks: Data::Buffer(payload.into()),
+                latest_consensus_version: Some(ConsensusVersion::V25),
+            }
+        };
+        assert!(CurrentNetwork::identities_active(300), "Use a dev-network build");
+        let router = response(129 << 20);
+        let mut before = router.clone();
+        before.request = BlockRequest { start_height: 1, end_height: 2 };
+        assert!(MessageCodec::default().encode(Message::BlockResponse(before), &mut BytesMut::new()).is_err());
+        round_trip(
+            MessageCodec::default(),
+            Message::BlockResponse(router.clone()),
+            Message::BlockResponse(router),
+            129 << 20,
+        )?;
+        let bft = response(257 << 20);
+        round_trip(EventCodec::default(), Event::BlockResponse(bft.clone()), Event::BlockResponse(bft), 257 << 20)
+    }
 
     #[proptest]
     fn unconfirmed_transaction(#[strategy(any_unconfirmed_transaction())] tx: UnconfirmedTransaction<CurrentNetwork>) {
@@ -334,6 +534,21 @@ mod tests {
     fn small_block_response() -> Message<CurrentNetwork> {
         let request = BlockRequest { start_height: 1, end_height: 2 };
         Message::BlockResponse(BlockResponse::new(request, DataBlocks(vec![]), ConsensusVersion::V12))
+    }
+
+    #[test]
+    fn failed_message_preserves_pending_frames() -> std::io::Result<()> {
+        let mut codec = MessageCodec::<CurrentNetwork>::default();
+        let mut bytes = BytesMut::new();
+        codec.encode(small_block_response(), &mut bytes)?;
+        let pending = bytes.clone();
+        let Message::BlockResponse(mut invalid) = small_block_response() else { unreachable!() };
+        invalid.latest_consensus_version = None;
+        assert!(codec.encode(Message::BlockResponse(invalid), &mut bytes).is_err());
+        assert_eq!(bytes, pending);
+        assert!(matches!(codec.decode(&mut bytes)?, Some(Message::BlockResponse(_))));
+        assert!(bytes.is_empty());
+        Ok(())
     }
 
     /// The length prefix of an encoded frame gives the size of the rest of the frame.
