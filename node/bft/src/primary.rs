@@ -361,8 +361,8 @@ impl<N: Network> Primary<N> {
                                 bail!("Cached legacy vote requires legacy identities");
                             };
                             ensure!(
-                                committee.is_legacy_signer(author)
-                                    && committee.is_legacy_signer(signer)
+                                committee.is_committee_member(author)
+                                    && committee.is_committee_member(signer)
                                     && signature.verify(&signer, &[*batch_id]),
                                 "Cached legacy vote does not match the historical committee"
                             );
@@ -723,7 +723,7 @@ impl<N: Network> Primary<N> {
 
         // Retrieve the committee to check against.
         let committee_lookback = self.ledger.get_committee_lookback_for_round(round)?;
-        if !committee_lookback.contains_validator_identity(self.gateway.validator_account().identity())? {
+        if !committee_lookback.is_committee_member(*self.gateway.validator_account().identity()) {
             return Ok(false);
         }
         let signer = self.gateway.validator_account().signer();
@@ -1143,11 +1143,11 @@ impl<N: Network> Primary<N> {
         }
 
         ensure!(
-            committee.contains_validator_identity(&batch_header.author_identity())?,
+            committee.is_committee_member(batch_header.author_identity()),
             "Batch author is not a historical committee member"
         );
         let local_identity = self.gateway.validator_account().identity();
-        if !committee.contains_validator_identity(local_identity)? {
+        if !committee.is_committee_member(*local_identity) {
             return Ok(());
         }
         let genesis = self.signing_genesis(

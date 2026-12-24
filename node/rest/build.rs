@@ -37,6 +37,8 @@ fn emit_version_env() {
 }
 
 fn main() {
+    // A cached build can reuse the same checkout path for a different revision.
+    println!("cargo:rerun-if-env-changed=SNARKOS_BUILD_COMMIT");
     emit_version_env();
     built::write_built_file().expect("Failed to acquire build-time information");
 }
