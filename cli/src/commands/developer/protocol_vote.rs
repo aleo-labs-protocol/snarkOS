@@ -174,7 +174,7 @@ impl<N: Network> Tally<N> {
     /// Returns the built-in action that submits the counted signatures.
     pub(super) fn action(&self) -> Result<BuiltinAction<N>> {
         let entries = self.entries().into_iter().map(|(address, signature, _)| (address, signature)).collect();
-        Ok(BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(self.vote, entries)?)))
+        Ok(BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new_legacy(self.vote, entries)?)))
     }
 }
 
@@ -215,7 +215,7 @@ fn check_signatures<N: Network>(
             problems.push(format!("{address}: duplicate"));
             continue;
         }
-        let Some((stake, _, _)) = committee.members().get(&address) else {
+        let Some((stake, _, _)) = committee.members().get(&snarkvm::console::account::Identity::Old(address)) else {
             problems.push(format!("{address}: not in the committee"));
             continue;
         };
@@ -440,7 +440,14 @@ pub(super) mod tests {
         assert!(builtin.report().contains(&format!("Signed stake: {} of", total - 1)), "{}", builtin.report());
         let BuiltinAction::ProtocolVote(protocol_vote) = builtin.action().unwrap();
         let carried: Vec<_> = entries.iter().map(|(address, signature, _)| (*address, *signature)).collect();
-        assert_eq!(protocol_vote.entries, carried);
+        assert_eq!(
+            protocol_vote
+                .entries
+                .iter()
+                .map(|(address, signature)| (address.legacy().unwrap(), *signature.as_legacy().unwrap()))
+                .collect::<Vec<_>>(),
+            carried
+        );
     }
 
     /// A node on which the paying account has another signed transaction pending answers the broadcast of a

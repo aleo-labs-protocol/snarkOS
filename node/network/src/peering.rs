@@ -695,6 +695,7 @@ mod tests {
             connection_mode: ConnectionMode::Router,
             trusted: false,
             aleo_addr: Address::<CurrentNetwork>::new(rng.random()),
+            validator: None,
             node_type,
             version: 1,
             snarkos_sha: None,

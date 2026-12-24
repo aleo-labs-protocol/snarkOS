@@ -47,10 +47,8 @@ members = [
 unexpected_cfgs = { level = "warn", check-cfg = [ 'cfg(locktick)', 'cfg(shuttle)' ] }
 
 [workspace.dependencies.snarkvm]
-#path = "../snarkVM"
 git = "https://github.com/aleo-labs-protocol/snarkVM.git"
-rev = "20492a5d262dd21c75f4b418098de1411f0f828d" #feat/freeze-vote-builtin
-#version = "=4.12.0"
+rev = "478a09f45f4a3deba762142463f8ae481a3ce697"
 default-features = false
 
 [workspace.dependencies.anyhow]

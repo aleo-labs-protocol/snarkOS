@@ -138,7 +138,7 @@ pub enum Message<N: Network> {
     PuzzleRequest(PuzzleRequest),
     PuzzleResponse(PuzzleResponse<N>),
     UnconfirmedSolution(UnconfirmedSolution<N>),
-    UnconfirmedTransaction(UnconfirmedTransaction<N>),
+    UnconfirmedTransaction(Box<UnconfirmedTransaction<N>>),
 }
 
 impl<N: Network> From<DisconnectReason> for Message<N> {
@@ -352,7 +352,7 @@ impl<N: Network> FromBytes for Message<N> {
             MessageId::PuzzleResponse => Self::PuzzleResponse(PuzzleResponse::read_le(&mut reader)?),
             MessageId::UnconfirmedSolution => Self::UnconfirmedSolution(UnconfirmedSolution::read_le(&mut reader)?),
             MessageId::UnconfirmedTransaction => {
-                Self::UnconfirmedTransaction(UnconfirmedTransaction::read_le(&mut reader)?)
+                Self::UnconfirmedTransaction(Box::new(UnconfirmedTransaction::read_le(&mut reader)?))
             }
         };
 

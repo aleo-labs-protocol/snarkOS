@@ -138,7 +138,7 @@ async fn two_gateways_complete_a_noise_handshake() {
     let (a, b) = (gateway_a.clone(), gateway_b.clone());
     let (addr_a, addr_b) = (accounts[0].address(), accounts[1].address());
     deadline!(Duration::from_secs(5), move || {
-        a.connected_addresses().contains(&addr_b) && b.connected_addresses().contains(&addr_a)
+        a.connected_addresses().contains(&addr_b.into()) && b.connected_addresses().contains(&addr_a.into())
     });
 }
 
@@ -175,7 +175,7 @@ async fn a_noise_handshake_leaves_the_connection_usable() {
     .expect("the gateway did not answer in time");
 
     assert!(answered, "the gateway closed the connection instead of answering");
-    assert!(gateway.connected_addresses().contains(&peer.address()));
+    assert!(gateway.connected_addresses().contains(&peer.address().into()));
 }
 
 /// Relays a Noise handshake between a victim that dials `listener` and a `target` it believes it is
@@ -232,8 +232,8 @@ async fn a_relayed_noise_handshake_is_rejected() {
     assert!(gateway_a.tcp().connect(relay_addr).await.is_err(), "the relayed handshake should have been rejected");
 
     // Neither side may end up considering the other a peer.
-    assert!(!gateway_a.connected_addresses().contains(&accounts[1].address()));
-    assert!(!gateway_b.connected_addresses().contains(&accounts[0].address()));
+    assert!(!gateway_a.connected_addresses().contains(&accounts[1].address().into()));
+    assert!(!gateway_b.connected_addresses().contains(&accounts[0].address().into()));
 
     relay.abort();
 }
@@ -340,7 +340,7 @@ async fn an_unauthorized_validator_is_dropped_before_the_responder_replies() {
     // The committee check runs against the hint, so the gateway hangs up rather than answering.
     // Never receiving a second message is what proves it spent no Diffie-Hellman on this peer.
     assert!(noise.recv().await.is_err(), "the gateway should not have replied to a non-committee peer");
-    assert!(!gateway.connected_addresses().contains(&outsider.address()));
+    assert!(!gateway.connected_addresses().contains(&outsider.address().into()));
 
     // And the failure must actually abort the connection. A peer rejected this early never reaches
     // the peer pool, so the handshake result is the only thing standing between it and a live
@@ -363,7 +363,7 @@ async fn a_committee_member_that_cannot_prove_its_identity_is_rejected() {
     let (verdict, _stream) = handshake_with_gateway(&gateway, &accounts[1], 4131, sign).await.unwrap();
 
     assert_eq!(verdict, ResponderProof::Rejected { reason: DisconnectReason::InvalidChallengeResponse });
-    assert!(!gateway.connected_addresses().contains(&accounts[1].address()));
+    assert!(!gateway.connected_addresses().contains(&accounts[1].address().into()));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -436,7 +436,7 @@ async fn an_initiator_cannot_be_checked_as_one_validator_and_admitted_as_another
     let verdict = ResponderProof::<CurrentNetwork>::from_bytes_le(&noise.recv().await.unwrap()).unwrap();
 
     assert_eq!(verdict, ResponderProof::Rejected { reason: DisconnectReason::ProtocolViolation });
-    assert!(!gateway.connected_addresses().contains(&actual.address()));
+    assert!(!gateway.connected_addresses().contains(&actual.address().into()));
 }
 
 /// The gateway discloses its consensus schedule in the second message.
@@ -481,7 +481,7 @@ async fn an_initiator_that_discloses_its_consensus_schedule_is_accepted() {
     assert!(matches!(verdict, ResponderProof::Accepted { .. }), "the handshake should have been accepted");
 
     let (gateway, address) = (gateways[0].clone(), peer.address());
-    deadline!(Duration::from_secs(5), move || gateway.connected_addresses().contains(&address));
+    deadline!(Duration::from_secs(5), move || gateway.connected_addresses().contains(&address.into()));
 }
 
 /// The gateway weighs the schedule a peer disclosed in the handshake: a committee member ahead of
@@ -511,7 +511,7 @@ async fn the_gateway_weighs_the_schedule_of_an_initiator() {
     .unwrap();
     assert!(matches!(verdict, ResponderProof::Accepted { .. }), "the handshake should have been accepted");
     let (gateway_, address) = (gateway.clone(), peer.address());
-    deadline!(Duration::from_secs(5), move || gateway_.connected_addresses().contains(&address));
+    deadline!(Duration::from_secs(5), move || gateway_.connected_addresses().contains(&address.into()));
 
     assert!(gateway.ensure_block_may_be_built(height - 1).is_ok());
     assert!(gateway.ensure_block_may_be_built(height).is_err());
@@ -539,7 +539,7 @@ async fn an_initiator_that_predates_the_consensus_schedule_is_accepted_without_o
     assert!(matches!(verdict, ResponderProof::Accepted { .. }), "the handshake should have been accepted");
 
     let (gateway, address) = (gateways[0].clone(), peer.address());
-    deadline!(Duration::from_secs(5), move || gateway.connected_addresses().contains(&address));
+    deadline!(Duration::from_secs(5), move || gateway.connected_addresses().contains(&address.into()));
 }
 
 /// A peer at an event version that requires the schedule is rejected without one, rather than read
@@ -563,7 +563,7 @@ async fn an_initiator_that_owes_a_consensus_schedule_is_rejected_without_one() {
     .await
     .unwrap();
     assert_eq!(verdict, ResponderProof::Rejected { reason: DisconnectReason::ProtocolViolation });
-    assert!(!gateways[0].connected_addresses().contains(&peer.address()));
+    assert!(!gateways[0].connected_addresses().contains(&peer.address().into()));
 }
 
 /// A peer that discloses the gateway's own genesis hash passes the genesis check.
@@ -588,7 +588,7 @@ async fn an_initiator_that_shares_the_genesis_is_accepted() {
     assert!(matches!(verdict, ResponderProof::Accepted { .. }), "the handshake should have been accepted");
 
     let (gateway, address) = (gateways[0].clone(), peer.address());
-    deadline!(Duration::from_secs(5), move || gateway.connected_addresses().contains(&address));
+    deadline!(Duration::from_secs(5), move || gateway.connected_addresses().contains(&address.into()));
 }
 
 /// A peer that discloses a different genesis hash is on another network, and is rejected.
@@ -611,7 +611,7 @@ async fn an_initiator_with_a_different_genesis_is_rejected() {
     .await
     .unwrap();
     assert_eq!(verdict, ResponderProof::Rejected { reason: DisconnectReason::GenesisMismatch });
-    assert!(!gateways[0].connected_addresses().contains(&peer.address()));
+    assert!(!gateways[0].connected_addresses().contains(&peer.address().into()));
 }
 
 /// A peer at an event version that requires the genesis hash is rejected without one, rather than
@@ -634,7 +634,7 @@ async fn an_initiator_that_owes_a_genesis_hash_is_rejected_without_one() {
     .await
     .unwrap();
     assert_eq!(verdict, ResponderProof::Rejected { reason: DisconnectReason::ProtocolViolation });
-    assert!(!gateways[0].connected_addresses().contains(&peer.address()));
+    assert!(!gateways[0].connected_addresses().contains(&peer.address().into()));
 }
 
 /// A peer at an event version that predates the genesis hash is accepted without one.
@@ -658,7 +658,7 @@ async fn an_initiator_that_predates_the_genesis_hash_is_accepted_without_one() {
     assert!(matches!(verdict, ResponderProof::Accepted { .. }), "the handshake should have been accepted");
 
     let (gateway, address) = (gateways[0].clone(), peer.address());
-    deadline!(Duration::from_secs(5), move || gateway.connected_addresses().contains(&address));
+    deadline!(Duration::from_secs(5), move || gateway.connected_addresses().contains(&address.into()));
 }
 
 /// A genesis hash cut short in the trailer is malformed, not absent, so it is rejected even from a
@@ -683,7 +683,7 @@ async fn an_initiator_with_a_truncated_genesis_hash_is_rejected() {
                 .await
                 .unwrap();
         assert_eq!(verdict, ResponderProof::Rejected { reason: DisconnectReason::GenesisMismatch });
-        assert!(!gateways[0].connected_addresses().contains(&peer.address()));
+        assert!(!gateways[0].connected_addresses().contains(&peer.address().into()));
     }
 }
 
@@ -723,7 +723,7 @@ async fn an_initiator_with_a_truncated_genesis_hash_in_cbor_is_rejected() {
     let verdict = ResponderProof::<CurrentNetwork>::from_bytes_le(&noise.recv().await.unwrap()).unwrap();
 
     assert_eq!(verdict, ResponderProof::Rejected { reason: DisconnectReason::ProtocolViolation });
-    assert!(!gateway.connected_addresses().contains(&peer.address()));
+    assert!(!gateway.connected_addresses().contains(&peer.address().into()));
 }
 
 /// A gateway that dials a validator on a network with a different genesis block turns it away on its
@@ -755,8 +755,8 @@ async fn an_initiator_rejects_a_responder_with_a_different_genesis() {
     assert_eq!(error.to_string(), DisconnectReason::GenesisMismatch.to_string());
 
     // Neither side may end up considering the other a peer.
-    assert!(!gateway_a.connected_addresses().contains(&accounts[1].address()));
-    assert!(!gateway_b.connected_addresses().contains(&accounts[0].address()));
+    assert!(!gateway_a.connected_addresses().contains(&accounts[1].address().into()));
+    assert!(!gateway_b.connected_addresses().contains(&accounts[0].address().into()));
 }
 
 /// The receiver of the block requests a gateway reports as unavailable.
@@ -820,7 +820,7 @@ async fn a_gateway_exchanges_status_replies_with_a_new_peer() {
     let mut framed = Framed::new(&mut stream, EventCodec::<CurrentNetwork>::default());
     let peer_ip = SocketAddr::from(([127, 0, 0, 1], 4140));
     let (gateway_clone, address) = (gateway.clone(), peer.address());
-    deadline!(Duration::from_secs(5), move || gateway_clone.connected_addresses().contains(&address));
+    deadline!(Duration::from_secs(5), move || gateway_clone.connected_addresses().contains(&address.into()));
 
     // The gateway answers a request past its tip with `NotYet`.
     let request = BlockRequest::new(1, 3).unwrap();
@@ -847,7 +847,7 @@ async fn a_gateway_exchanges_status_replies_with_a_new_peer() {
     framed.send(Event::BlockResponse(BlockResponse::unavailable(request, status))).await.unwrap();
     let reported = timeout(Duration::from_secs(5), unavailable.recv()).await;
     assert_eq!(reported.unwrap(), Some((peer_ip, request, status)));
-    assert!(gateway.connected_addresses().contains(&peer.address()));
+    assert!(gateway.connected_addresses().contains(&peer.address().into()));
 
     // A reply that contradicts its request disconnects the peer.
     let request = BlockRequest::new(2, 4).unwrap();
@@ -858,7 +858,7 @@ async fn a_gateway_exchanges_status_replies_with_a_new_peer() {
     let status = BlockResponseStatus::Pruned { oldest_retained: 2 };
     framed.send(Event::BlockResponse(BlockResponse::unavailable(request, status))).await.unwrap();
     let (gateway_clone, address) = (gateway.clone(), peer.address());
-    deadline!(Duration::from_secs(5), move || !gateway_clone.connected_addresses().contains(&address));
+    deadline!(Duration::from_secs(5), move || !gateway_clone.connected_addresses().contains(&address.into()));
 }
 
 /// Tests that a gateway sends no status reply to a peer below the status version: a request past
@@ -887,7 +887,7 @@ async fn a_gateway_disconnects_an_old_peer_that_asks_past_its_tip() {
     assert!(matches!(verdict, ResponderProof::Accepted { .. }));
     let mut framed = Framed::new(&mut stream, EventCodec::<CurrentNetwork>::default());
     let (gateway_clone, address) = (gateway.clone(), peer.address());
-    deadline!(Duration::from_secs(5), move || gateway_clone.connected_addresses().contains(&address));
+    deadline!(Duration::from_secs(5), move || gateway_clone.connected_addresses().contains(&address.into()));
 
     framed.send(Event::BlockRequest(BlockRequest::new(1, 3).unwrap())).await.unwrap();
     let response = next_event(&mut framed, |event| match event {
@@ -897,7 +897,7 @@ async fn a_gateway_disconnects_an_old_peer_that_asks_past_its_tip() {
     .await;
     assert!(response.is_none(), "the gateway sent {response:?}");
     let (gateway_clone, address) = (gateway.clone(), peer.address());
-    deadline!(Duration::from_secs(5), move || !gateway_clone.connected_addresses().contains(&address));
+    deadline!(Duration::from_secs(5), move || !gateway_clone.connected_addresses().contains(&address.into()));
 }
 
 /// How long to wait for a stalled handshake to time out.
@@ -989,7 +989,7 @@ async fn a_timed_out_inbound_handshake_does_not_block_the_validator() {
     let (a, b) = (gateway_a.clone(), gateway_b.clone());
     let (address_a, address_b) = (accounts[0].address(), accounts[1].address());
     deadline!(Duration::from_secs(5), move || {
-        a.connected_addresses().contains(&address_b) && b.connected_addresses().contains(&address_a)
+        a.connected_addresses().contains(&address_b.into()) && b.connected_addresses().contains(&address_a.into())
     });
 }
 
@@ -1010,7 +1010,7 @@ async fn a_gateway_answers_an_initiator_below_the_cbor_version_in_the_original_l
     assert!(matches!(verdict, ResponderProof::Accepted { .. }), "the handshake should have been accepted");
 
     let address = peer.address();
-    deadline!(Duration::from_secs(5), move || gateway.connected_addresses().contains(&address));
+    deadline!(Duration::from_secs(5), move || gateway.connected_addresses().contains(&address.into()));
 }
 
 /// Answers a gateway's dial as a responder below [`HandshakeTrailer::CBOR_VERSION`], which speaks the
@@ -1069,5 +1069,5 @@ async fn a_gateway_initiates_with_a_responder_below_the_cbor_version_in_the_orig
     assert!(message_3.signature.deserialize_blocking().unwrap().verify_bytes(&accounts[0].address(), &binding));
 
     let address = peer.address();
-    deadline!(Duration::from_secs(5), move || gateway.connected_addresses().contains(&address));
+    deadline!(Duration::from_secs(5), move || gateway.connected_addresses().contains(&address.into()));
 }

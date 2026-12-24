@@ -392,7 +392,11 @@ mod tests {
             AuthorityRetention::default(),
             Account::<CurrentNetwork>::from_str("APrivateKey1zkp2oVPTci9kKcUprnbzMwq95Di1MQERpYBhEeqvkrDirK1").unwrap(),
             &[],
-            Block::<CurrentNetwork>::from_bytes_le(CurrentNetwork::genesis_bytes()).unwrap(),
+            if cfg!(feature = "dev-network") {
+                snarkvm::ledger::test_helpers::sample_genesis_block(&mut TestRng::default())
+            } else {
+                Block::<CurrentNetwork>::from_bytes_le(CurrentNetwork::genesis_bytes()).unwrap()
+            },
             None,
             StorageMode::new_test(None),
             NodeDataDir::new_test(None),
@@ -480,10 +484,10 @@ mod tests {
         let peer_ip = SocketAddr::from(([127, 0, 0, 1], 4130));
         client.router().resolver().write().insert_peer(peer_ip, peer_addr, None);
         let message = |transaction_id, bytes: Vec<u8>| {
-            Message::UnconfirmedTransaction(UnconfirmedTransaction {
+            Message::UnconfirmedTransaction(Box::new(UnconfirmedTransaction {
                 transaction_id,
                 transaction: Data::Buffer(bytes.into()),
-            })
+            }))
         };
         // Bytes that begin as each proof-carrying variant, and do not deserialize.
         let malformed = |variant: u8| [vec![1, variant], vec![0xff; 64]].concat();

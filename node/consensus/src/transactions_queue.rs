@@ -637,7 +637,7 @@ pub(crate) mod tests {
             unreachable!("a public fee outputs a future last")
         };
         let mut arguments = future.arguments().to_vec();
-        arguments[0] = Argument::Plaintext(Plaintext::from(Literal::Address(payer)));
+        arguments[0] = Argument::Plaintext(Plaintext::from(Literal::from(payer)));
         let future = Future::new(*future.program_id(), *future.function_name(), arguments);
         outputs.push(Output::Future(future_id, Some(future)));
         let transition = Transition::new(
@@ -745,7 +745,7 @@ pub(crate) mod tests {
         priority_fee: u64,
     ) -> Transaction<CurrentNetwork> {
         let signer = Address::try_from(key).unwrap();
-        let vote = ProtocolVote::new(message, entries).unwrap();
+        let vote = ProtocolVote::new_legacy(message, entries).unwrap();
         let body = BuiltinBody::new(
             Field::<CurrentNetwork>::rand(rng).into(),
             Field::<CurrentNetwork>::rand(rng).into(),

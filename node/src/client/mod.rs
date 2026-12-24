@@ -569,7 +569,7 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                         match result {
                             Ok(_) => {
                                 // Propagate the `UnconfirmedTransaction`.
-                                _node.propagate(Message::UnconfirmedTransaction(serialized), &[peer_ip]);
+                                _node.propagate(Message::UnconfirmedTransaction(Box::new(serialized)), &[peer_ip]);
                                 #[cfg(feature = "metrics")]
                                 snarkos_node_metrics::increment_counter_1(
                                     snarkos_node_metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED,
@@ -663,7 +663,7 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                         match result {
                             Ok(_) => {
                                 // Propagate the `UnconfirmedTransaction`.
-                                _node.propagate(Message::UnconfirmedTransaction(serialized), &[peer_ip]);
+                                _node.propagate(Message::UnconfirmedTransaction(Box::new(serialized)), &[peer_ip]);
                                 #[cfg(feature = "metrics")]
                                 snarkos_node_metrics::increment_counter_1(
                                     snarkos_node_metrics::router::UNCONFIRMED_TRANSACTIONS_PROPAGATED,

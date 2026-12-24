@@ -187,8 +187,14 @@ pub fn sample_ledger(
     rng: &mut TestRng,
 ) -> Arc<TranslucentLedgerService<CurrentNetwork, ConsensusMemory<CurrentNetwork>>> {
     let num_nodes = committee.num_members();
-    let bonded_balances: IndexMap<_, _> =
-        committee.members().iter().map(|(address, (amount, _, _))| (*address, (*address, *address, *amount))).collect();
+    let bonded_balances: IndexMap<_, _> = committee
+        .members()
+        .iter()
+        .map(|(address, (amount, _, _))| {
+            let address = address.legacy().expect("legacy genesis validator");
+            (address, (address, address, *amount))
+        })
+        .collect();
     let gen_key = *accounts[0].private_key();
     let public_balance_per_validator =
         (CurrentNetwork::STARTING_SUPPLY - (num_nodes as u64) * MIN_VALIDATOR_STAKE) / (num_nodes as u64);

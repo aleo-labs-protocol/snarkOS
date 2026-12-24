@@ -124,6 +124,7 @@ pub struct InnerRouter<N: Network> {
     node_type: NodeType,
     /// The account of the node.
     account: Account<N>,
+    validator_signer: Option<Arc<snarkvm::console::account::ValidatorSigningKey<N>>>,
     /// The ledger service.
     ledger: Arc<dyn LedgerService<N>>,
     /// The cache.
@@ -189,6 +190,7 @@ impl<N: Network> Router<N> {
             tcp,
             node_type,
             account,
+            validator_signer: None,
             ledger,
             cache: Default::default(),
             resolver: Default::default(),
@@ -202,6 +204,23 @@ impl<N: Network> Router<N> {
 }
 
 impl<N: Network> Router<N> {
+    /// Supplies the validator signer before the router is shared with its handlers.
+    pub fn with_validator_signer(
+        mut self,
+        signer: Arc<snarkvm::console::account::ValidatorSigningKey<N>>,
+    ) -> Result<Self> {
+        if !matches!(signer.as_ref(), snarkvm::console::account::ValidatorSigningKey::Legacy(_)) {
+            anyhow::ensure!(
+                self.node_type == NodeType::Validator
+                    && N::identities_active(self.ledger.latest_block_height().saturating_add(1)),
+                "Short identity validator authentication requires V25 for the next block. Check the network schedule and local ledger height"
+            );
+        }
+        Arc::get_mut(&mut self.0).ok_or_else(|| anyhow::anyhow!("Router already shared"))?.validator_signer =
+            Some(signer);
+        Ok(self)
+    }
+
     /// Returns `true` if the message version is valid.
     pub fn is_valid_message_version(&self, message_version: u32) -> bool {
         // Determine the minimum message version this node will accept, based on its role.

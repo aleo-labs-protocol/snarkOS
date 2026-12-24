@@ -213,6 +213,7 @@ impl TestPeer {
 
                 // Send the challenge response.
                 let our_response = ChallengeResponse {
+                    validator_signature: None,
                     genesis_header,
                     restrictions_id,
                     signature: Data::Object(signature),
@@ -231,6 +232,7 @@ impl TestPeer {
 
                 // Send our challenge bundle.
                 let our_response = ChallengeResponse {
+                    validator_signature: None,
                     genesis_header,
                     restrictions_id,
                     signature: Data::Object(signature),

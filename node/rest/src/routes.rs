@@ -1355,7 +1355,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// GET /<network>/delegators/{validator}
     pub(crate) async fn get_delegators_for_validator(
         State(rest): State<Self>,
-        Path(validator): Path<Address<N>>,
+        Path(validator): Path<snarkvm::console::account::Identity<N>>,
     ) -> Result<ErasedJson, RestError> {
         // Do not process the request if the node is too far behind to avoid sending outdated data.
         if !rest.routing.is_within_sync_leniency() {
@@ -1821,10 +1821,10 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         AdmissionClass::of(&tx).check(|| self.admission_policy.policy(&self.ledger))?;
 
         // Prepare the unconfirmed transaction message, reusing the serialized bytes.
-        let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
+        let message = Message::UnconfirmedTransaction(Box::new(UnconfirmedTransaction {
             transaction_id: tx_id,
             transaction: Data::Buffer(bytes.into()),
-        });
+        }));
 
         let admission = match &self.consensus {
             // A validator admits the transaction to its memory pool, and relays it once its BFT worker has checked it

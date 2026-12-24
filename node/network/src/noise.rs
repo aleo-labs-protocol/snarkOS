@@ -365,7 +365,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseSession<S> {
 
     /// Receives a message from the peer and returns its decrypted payload.
     pub async fn recv(&mut self) -> io::Result<Vec<u8>> {
-        let max_len = self.max_msg_len();
+        self.recv_bounded(self.max_msg_len()).await
+    }
+
+    /// Receives a payload with a caller-specified wire frame limit, capped by the session's limit.
+    pub async fn recv_bounded(&mut self, max_frame_len: usize) -> io::Result<Vec<u8>> {
+        let max_len = self.max_msg_len().min(max_frame_len);
         let message = read_frame(&mut self.stream, max_len).await?;
 
         self.decrypt(&message)
@@ -622,6 +627,19 @@ mod tests {
         initiator_stream.write_all(&length.to_le_bytes()).await.unwrap();
 
         let error = read_frame(&mut responder_stream, MAX_HANDSHAKE_MSG_LEN).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn a_caller_specific_transport_bound_rejects_the_length_before_reading_the_body() {
+        let (initiator, responder, _) = perform_xx_handshake([b"", b"", b""]).await;
+        let mut wire = initiator.into_transport_mode().unwrap().into_inner();
+        let mut responder = responder.into_transport_mode().unwrap();
+
+        wire.write_all(&2049u32.to_le_bytes()).await.unwrap();
+
+        let read = responder.recv_bounded(2048);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), read).await.unwrap().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 

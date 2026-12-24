@@ -14,17 +14,32 @@
 // limitations under the License.
 
 use super::*;
+use snarkvm::console::account::AccountSignature;
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchSignature<N: Network> {
     pub batch_id: Field<N>,
-    pub signature: Signature<N>,
+    pub signature: AccountSignature<N>,
 }
 
 impl<N: Network> BatchSignature<N> {
     /// Initializes a new batch signature event.
     pub fn new(batch_id: Field<N>, signature: Signature<N>) -> Self {
-        Self { batch_id, signature }
+        Self { batch_id, signature: AccountSignature::Old(signature) }
+    }
+
+    pub(crate) fn write_short_identity<W: Write>(&self, mut writer: W) -> IoResult<()> {
+        self.batch_id.write_le(&mut writer)?;
+        self.signature.write_le(&mut writer)
+    }
+
+    pub(crate) fn read_short_identity<R: Read>(mut reader: R) -> IoResult<Self> {
+        let batch_id = Field::read_le(&mut reader)?;
+        let signature = AccountSignature::read_le(&mut reader)?;
+        if signature.as_legacy().is_some() {
+            return Err(error("Legacy signature in a short identity endorsement event"));
+        }
+        Ok(Self { batch_id, signature })
     }
 }
 
@@ -39,7 +54,7 @@ impl<N: Network> EventTrait for BatchSignature<N> {
 impl<N: Network> ToBytes for BatchSignature<N> {
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         self.batch_id.write_le(&mut writer)?;
-        self.signature.write_le(&mut writer)?;
+        self.signature.as_legacy().ok_or_else(|| error("Expected a legacy endorsement"))?.write_le(&mut writer)?;
         Ok(())
     }
 }
@@ -49,7 +64,7 @@ impl<N: Network> FromBytes for BatchSignature<N> {
         let batch_id = Field::read_le(&mut reader)?;
         let signature = Signature::read_le(&mut reader)?;
 
-        Ok(Self { batch_id, signature })
+        Ok(Self::new(batch_id, signature))
     }
 }
 

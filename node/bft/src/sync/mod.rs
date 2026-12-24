@@ -1338,8 +1338,9 @@ mod tests {
 
                 // Generate all certificates for the round.
                 for (i, private_key) in private_keys.iter().enumerate() {
-                    let previous_leader_index =
-                        addresses.iter().position(|&addr| prev_leader.is_some_and(|prev_leader| addr == prev_leader));
+                    let previous_leader_index = addresses
+                        .iter()
+                        .position(|&addr| prev_leader.is_some_and(|prev_leader| prev_leader == addr.into()));
 
                     // For the first two blocks non-leaders will not reference the leader certificate.
                     // This means, while there was an anchor in the previous round, it is not committed until later.
@@ -2871,7 +2872,7 @@ mod tests {
                         [SocketAddr::from(([127, 0, 0, 1], 5001)), SocketAddr::from(([127, 0, 0, 1], 5002))];
                     let mut sent_requests = Vec::new();
                     for (peer_ip, address) in sent_peers.into_iter().zip(validators) {
-                        sync.gateway.insert_connected_peer(peer_ip, peer_ip, address);
+                        sync.gateway.insert_connected_peer(peer_ip, peer_ip, address.legacy().unwrap());
                         sent_requests.push(insert_sent_request(&sync, certificate.id(), peer_ip));
                     }
 

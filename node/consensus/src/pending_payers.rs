@@ -14,8 +14,9 @@
 // limitations under the License.
 
 use snarkvm::{
+    console::account::Identity,
     ledger::narwhal::{BatchHeader, TransmissionID},
-    prelude::{Address, Network},
+    prelude::Network,
 };
 
 use std::collections::HashMap;
@@ -36,9 +37,9 @@ struct Holder<N: Network> {
 /// transaction that is not checked.
 pub struct PendingPayers<N: Network> {
     /// The pending transaction of each payer.
-    holders: HashMap<Address<N>, Holder<N>>,
+    holders: HashMap<Identity<N>, Holder<N>>,
     /// The payer of each pending transaction.
-    payers: HashMap<N::TransactionID, Address<N>>,
+    payers: HashMap<N::TransactionID, Identity<N>>,
     /// The block height of the last expiry run, if any.
     last_expiry_height: Option<u32>,
 }
@@ -59,12 +60,12 @@ impl<N: Network> PendingPayers<N> {
     }
 
     /// Returns the pending transaction of the given payer, unless it is the given transaction.
-    pub fn conflict(&self, payer: &Address<N>, transmission_id: &TransmissionID<N>) -> Option<TransmissionID<N>> {
+    pub fn conflict(&self, payer: &Identity<N>, transmission_id: &TransmissionID<N>) -> Option<TransmissionID<N>> {
         self.holders.get(payer).map(|holder| holder.transmission_id).filter(|holder| holder != transmission_id)
     }
 
     /// Returns `true` if the given transaction is the pending transaction of the given payer.
-    pub fn holds(&self, payer: &Address<N>, transmission_id: &TransmissionID<N>) -> bool {
+    pub fn holds(&self, payer: &Identity<N>, transmission_id: &TransmissionID<N>) -> bool {
         self.holders.get(payer).is_some_and(|holder| holder.transmission_id == *transmission_id)
     }
 
@@ -72,7 +73,7 @@ impl<N: Network> PendingPayers<N> {
     /// `false`, and changes nothing, if the payer has another one.
     pub fn take(
         &mut self,
-        payer: Address<N>,
+        payer: Identity<N>,
         transmission_id: TransmissionID<N>,
         expires_at: Option<u32>,
         height: u32,
@@ -144,7 +145,7 @@ impl<N: Network> PendingPayers<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snarkvm::prelude::{Field, MainnetV0, Rng, TestRng, Uniform};
+    use snarkvm::prelude::{Address, Field, MainnetV0, Rng, TestRng, Uniform};
 
     type CurrentNetwork = MainnetV0;
 
@@ -158,7 +159,7 @@ mod tests {
     fn a_payer_has_one_pending_transaction() {
         let rng = &mut TestRng::default();
         let mut payers = PendingPayers::<CurrentNetwork>::default();
-        let (payer, other_payer) = (Address::rand(rng), Address::rand(rng));
+        let (payer, other_payer) = (Identity::Old(Address::rand(rng)), Identity::Old(Address::rand(rng)));
         let (first, second) = (sample_id(rng), sample_id(rng));
 
         assert!(payers.take(payer, first, None, 0));
@@ -177,10 +178,25 @@ mod tests {
     }
 
     #[test]
+    fn short_identities_hold_and_release_their_own_transactions() {
+        use snarkvm::console::account::{ReceiveHash, ShortIdentity};
+        let rng = &mut TestRng::default();
+        let mut payers = PendingPayers::<CurrentNetwork>::default();
+        let account = |tag| Identity::New(ShortIdentity::from_spend(&[1; 64], ReceiveHash::public_only([tag; 64])));
+        let (first, second) = (sample_id(rng), sample_id(rng));
+        assert!(payers.take(account(1), first, None, 0));
+        assert!(!payers.take(account(1), second, None, 0));
+        assert!(payers.take(account(2), second, None, 0));
+        payers.release(&first);
+        assert!(payers.holds(&account(2), &second));
+        assert!(payers.take(account(1), sample_id(rng), None, 1));
+    }
+
+    #[test]
     fn a_copy_with_another_checksum_does_not_release_the_payer() {
         let rng = &mut TestRng::default();
         let mut payers = PendingPayers::<CurrentNetwork>::default();
-        let payer = Address::rand(rng);
+        let payer = Identity::Old(Address::rand(rng));
         let transaction_id = Field::<CurrentNetwork>::rand(rng).into();
         let (valid, copy) =
             (TransmissionID::Transaction(transaction_id, 1), TransmissionID::Transaction(transaction_id, 2));
@@ -198,7 +214,7 @@ mod tests {
     fn a_payer_is_released_when_no_later_block_can_include_its_transaction() {
         let rng = &mut TestRng::default();
         let mut payers = PendingPayers::<CurrentNetwork>::default();
-        let (payer, id) = (Address::rand(rng), sample_id(rng));
+        let (payer, id) = (Identity::Old(Address::rand(rng)), sample_id(rng));
         assert!(payers.take(payer, id, Some(20), 5));
 
         // The block at height 19 can include the transaction, and the one at height 20 cannot.
@@ -213,7 +229,7 @@ mod tests {
     fn a_payer_is_released_by_age_once_its_transaction_left_the_pool() {
         let rng = &mut TestRng::default();
         let mut payers = PendingPayers::<CurrentNetwork>::default();
-        let (payer, id) = (Address::rand(rng), sample_id(rng));
+        let (payer, id) = (Identity::Old(Address::rand(rng)), sample_id(rng));
         assert!(payers.take(payer, id, None, 5));
 
         assert!(payers.must_expire(5));

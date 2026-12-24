@@ -30,6 +30,8 @@ use snarkos_utilities::{
     locks::parking_lot::{Mutex, RwLock},
     time::timeout,
 };
+#[cfg(test)]
+use snarkvm::console::account::Identity;
 use snarkvm::{
     console::prelude::*,
     ledger::{
@@ -835,8 +837,8 @@ mod tests {
             narwhal::{BatchCertificate, Transmission, TransmissionID},
             test_helpers::{sample_deployment_transaction, sample_signed_execution_transaction},
         },
-        prelude::{Address, ToBytes},
-        synthesizer::process::aleo_protocol_controls::{FreezeWindow, ProtocolVote, ProtocolVoteMessage},
+        prelude::ToBytes,
+        synthesizer::process::aleo_protocol_controls::{FreezeWindow, ProtocolVote},
     };
 
     use bytes::Bytes;
@@ -873,8 +875,8 @@ mod tests {
             fn is_solution_cutoff_reached(&self) -> bool;
             fn latest_block(&self) -> Block<N>;
             fn latest_restrictions_id(&self) -> Field<N>;
-            fn latest_leader(&self) -> Option<(u64, Address<N>)>;
-            fn update_latest_leader(&self, round: u64, leader: Address<N>);
+            fn latest_leader(&self) -> Option<(u64, Identity<N>)>;
+            fn update_latest_leader(&self, round: u64, leader: Identity<N>);
             fn contains_block_height(&self, height: u32) -> bool;
             fn get_block_height(&self, hash: &N::BlockHash) -> Result<u32>;
             fn get_block_hash(&self, height: u32) -> Result<N::BlockHash>;
@@ -1719,7 +1721,7 @@ mod tests {
         let tally_threads_clone = tally_threads.clone();
         mock_ledger.expect_check_protocol_vote().times(2).returning(move |vote| {
             tally_threads_clone.lock().push(std::thread::current().id());
-            Ok(matches!(vote.vote, ProtocolVoteMessage::ProofSwitch(message) if message.nonce == 1))
+            Ok(vote.vote.nonce() == 1)
         });
         let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
         // Initialize the storage.

@@ -64,6 +64,9 @@ optional = true
 [dependencies.crossterm]
 workspace = true
 
+[dependencies.hex]
+version = "0.4"
+
 [dependencies.indexmap]
 workspace = true
 features = [ "serde", "rayon" ]
