@@ -15,10 +15,10 @@
 
 //! A clock for shuttle tests, which shuttle's `tokio` does not have.
 //!
-//! Each shuttle execution has its own clock, which starts at zero. The first timer of an
-//! execution starts the clock task. Each time the clock task runs, it moves the clock to the
-//! earliest deadline and wakes the timers that are due. Timers thus end in the order of their
-//! deadlines, and no real time passes.
+//! Each shuttle execution has its own clock, which starts at zero. The system time of every
+//! execution starts at the same fixed time. The first timer of an execution starts the clock
+//! task. Each time the clock task runs, it moves the clock to the earliest deadline and wakes the
+//! timers that are due. Timers thus end in the order of their deadlines, and no real time passes.
 //!
 //! When the clock task runs depends on the scheduler:
 //! - Under [`IdleClock`], it runs only when no other task can run. A test then sees what it sees
@@ -60,13 +60,20 @@ use std::{
 /// until shuttle's limit of steps. That failure does not name a blocked task.
 const MAX_TIME: Duration = Duration::from_secs(60 * 60);
 
+/// The system time at the start of each execution, as the time since the Unix epoch. It is
+/// 2026-01-01 00:00:00 UTC. The timestamps of a test are thus the same in each run of it, and so
+/// are the IDs that depend on them.
+///
+/// Hazard: the time of the system is later than this one, by more than the BFT accepts. The BFT
+/// refuses a batch or a certificate whose timestamp a test helper read from the system: it is
+/// too far in the future.
+const START: Duration = Duration::from_secs(1_767_225_600);
+
 /// The label of the clock task of an execution, which [`IdleClock`] holds back.
 #[derive(Clone, Debug)]
 struct ClockTask;
 
 struct Clock {
-    /// The system time at the start of the execution, in whole seconds.
-    start: SystemTime,
     /// The time since the start of the execution.
     now: Duration,
     /// The number of timers made so far, which makes the keys of `timers` unique.
@@ -88,31 +95,20 @@ struct Timer {
 
 impl Clock {
     fn new() -> Self {
-        let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        Self {
-            start: UNIX_EPOCH + Duration::from_secs(start),
-            now: Duration::ZERO,
-            num_timers: 0,
-            timers: BTreeMap::new(),
-            has_task: false,
-            task_waker: None,
-        }
+        Self { now: Duration::ZERO, num_timers: 0, timers: BTreeMap::new(), has_task: false, task_waker: None }
     }
 }
 
-/// Returns the system time. In an execution, it is the time at which the execution started, in
-/// whole seconds, plus the time of its clock. A timestamp in seconds thus changes only when the
-/// clock moves, and not with the real time that an execution takes.
+/// Returns the system time, which is never the real one. In an execution, it is a fixed start
+/// time, 2026-01-01 00:00:00 UTC, plus the time of the clock of the execution.
 ///
-/// Hazard: on a thread that shuttle does not run, such as a `rayon` thread, it is the real system
-/// time. The timers panic there.
+/// Hazard: outside of an execution, and on a thread that shuttle does not run, such as a `rayon`
+/// thread, it is the start time: the clock of the execution is not known there. The timers
+/// panic there.
 pub fn system_now() -> SystemTime {
     match current::try_get_current_task() {
-        Some(_) => {
-            let clock = CLOCK.lock().unwrap();
-            clock.start + clock.now
-        }
-        None => SystemTime::now(),
+        Some(_) => UNIX_EPOCH + START + CLOCK.lock().unwrap().now,
+        None => UNIX_EPOCH + START,
     }
 }
 

@@ -16,8 +16,9 @@
 //! Tests of [`Storage`] under the `shuttle` scheduler; see `snarkos_utilities::locks`.
 //! Run them with `cargo shuttle-test -p snarkos-node-bft --lib shuttle_tests`.
 //!
-//! Each test samples its certificates once. It then runs its closure many times, each time on a
-//! new storage and with another order of the steps of its threads; see [`check`].
+//! Each test samples its certificates once, from the input seed of the process. It then runs
+//! its closure many times, each time on a new storage and with another order of the steps of its
+//! threads; see [`check`].
 //!
 //! Hazard: shuttle switches threads only at the types that the cfg swaps. A thread that samples
 //! or signs inside a closure makes each run slow and tests nothing more.
@@ -26,13 +27,14 @@ use super::{
     tests::{sample_certificate_with_transmission_ids, sample_transmissions},
     *,
 };
+use crate::test_helpers::test_rng;
 use snarkos_node_bft_ledger_service::MockLedgerService;
 use snarkos_node_bft_storage_service::BFTMemoryService;
 use snarkos_utilities::{shuttle::thread, shuttle_test::check};
 use snarkvm::{
     ledger::{
         committee::{Committee, test_helpers::sample_committee_and_keys_for_round},
-        narwhal::batch_certificate::test_helpers::sample_batch_certificate_for_round_with_committee,
+        narwhal::transmission_id::test_helpers::sample_transmission_ids,
     },
     prelude::{PrivateKey, TestRng},
 };
@@ -57,7 +59,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let mut rng = TestRng::default();
+        let mut rng = test_rng();
         let (committee, private_keys) = sample_committee_and_keys_for_round(0, NUM_MEMBERS, &mut rng);
         Self { committee, private_keys, rng }
     }
@@ -70,15 +72,9 @@ impl Fixture {
         round: u64,
         previous_certificate_ids: IndexSet<Field<CurrentNetwork>>,
     ) -> (Certificate, Transmissions) {
-        let author = self.private_keys[author];
-        let signers: Vec<_> = self.private_keys.iter().copied().filter(|key| *key != author).collect();
-        let certificate = sample_batch_certificate_for_round_with_committee(
-            round,
-            previous_certificate_ids,
-            &author,
-            &signers,
-            &mut self.rng,
-        );
+        let transmission_ids = sample_transmission_ids(&mut self.rng).into_iter().collect();
+        let certificate =
+            self.certificate_with_transmission_ids(author, round, previous_certificate_ids, transmission_ids);
         let (transmissions, _) = sample_transmissions(&certificate, &mut self.rng);
         (certificate, transmissions)
     }
