@@ -1493,7 +1493,7 @@ mod tests {
         };
         let execution = Execution::from(execution.transitions().cloned(), state_root, execution.proof().cloned())
             .expect("the sample's transitions form an execution");
-        let fee = Fee::from_unchecked(fee.transition().clone(), state_root, fee.proof().cloned());
+        let fee = Fee::from_unchecked(fee.transition().clone(), state_root, fee.authorization().clone());
         Transaction::from_execution(execution, Some(fee)).expect("the execution and fee form a transaction")
     }
 
