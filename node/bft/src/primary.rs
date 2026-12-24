@@ -2475,7 +2475,7 @@ mod tests {
             Ledger,
             committee::{Committee, MIN_VALIDATOR_STAKE},
             store::{StorageMode, helpers::memory::ConsensusMemory},
-            test_helpers::{sample_deployment_transaction, sample_proofless_execution_transaction},
+            test_helpers::{sample_deployment_transaction, sample_signed_execution_transaction},
         },
         prelude::{Address, Signature, ToBytes},
         synthesizer::process::aleo_protocol_controls::FreezeWindow,
@@ -2922,7 +2922,7 @@ mod tests {
     }
 
     /// While proofs are disabled, a deployment and an execution in the ready queue are dropped instead of
-    /// proposed, and a proof-less execution is proposed.
+    /// proposed, and a signed execution is proposed.
     #[test_log::test(tokio::test)]
     async fn test_propose_batch_drops_proof_carrying_transactions_while_proofs_are_disabled() {
         let mut rng = TestRng::default();
@@ -2947,19 +2947,20 @@ mod tests {
                 Transmission::Transaction(transaction),
             );
         }
-        // A proof-less execution is admitted through the memory pool.
-        let proofless = sample_proofless_execution_transaction(&mut rng);
-        let id = proofless.id();
-        let proofless = Data::Object(proofless);
-        let proofless_id = TransmissionID::Transaction(id, proofless.to_checksum::<CurrentNetwork>().unwrap());
-        assert!(primary.workers()[0].process_unconfirmed_transaction(id, proofless).await.unwrap());
+        // A signed execution is admitted through the memory pool.
+        let signed_execution = sample_signed_execution_transaction(&mut rng);
+        let id = signed_execution.id();
+        let signed_execution = Data::Object(signed_execution);
+        let signed_execution_id =
+            TransmissionID::Transaction(id, signed_execution.to_checksum::<CurrentNetwork>().unwrap());
+        assert!(primary.workers()[0].process_unconfirmed_transaction(id, signed_execution).await.unwrap());
         assert_eq!(primary.workers()[0].num_transmissions(), 3);
 
         // The deployment and the execution are dropped from the ready queue and left out of the proposal.
         assert!(primary.propose_batch().await.unwrap());
         let proposed_batch = primary.proposed_batch.read();
         let transmissions = proposed_batch.as_proposal().unwrap().transmissions();
-        assert_eq!(transmissions.keys().collect::<Vec<_>>(), vec![&proofless_id]);
+        assert_eq!(transmissions.keys().collect::<Vec<_>>(), vec![&signed_execution_id]);
         assert_eq!(primary.workers()[0].num_transmissions(), 0);
     }
 
@@ -2976,20 +2977,20 @@ mod tests {
         let primary = primary_with_ledger(0, &accounts, ledger);
 
         // A proposal from a peer that holds an execution, serialized as it arrives over the network, and
-        // a proof-less execution.
+        // a signed execution.
         let execution = sample_transaction(&mut rng);
         let execution_id = execution.id();
         let execution = Data::Buffer(execution.to_bytes_le().unwrap().into());
         let execution_transmission_id =
             TransmissionID::Transaction(execution_id, execution.to_checksum::<CurrentNetwork>().unwrap());
-        let proofless = sample_proofless_execution_transaction(&mut rng);
-        let proofless_id = proofless.id();
-        let proofless = Data::Object(proofless);
-        let proofless_transmission_id =
-            TransmissionID::Transaction(proofless_id, proofless.to_checksum::<CurrentNetwork>().unwrap());
+        let signed_execution = sample_signed_execution_transaction(&mut rng);
+        let signed_execution_id = signed_execution.id();
+        let signed_execution = Data::Object(signed_execution);
+        let signed_execution_transmission_id =
+            TransmissionID::Transaction(signed_execution_id, signed_execution.to_checksum::<CurrentNetwork>().unwrap());
         let transmissions = IndexMap::from([
             (execution_transmission_id, Transmission::Transaction(execution)),
-            (proofless_transmission_id, Transmission::Transaction(proofless)),
+            (signed_execution_transmission_id, Transmission::Transaction(signed_execution)),
         ]);
         let peer_account = &accounts[1];
         let peer_ip = peer_account.0;
@@ -3022,7 +3023,7 @@ mod tests {
             let proposed_batch = primary.proposed_batch.read();
             let transmissions = proposed_batch.as_proposal().unwrap().transmissions();
             assert!(!transmissions.contains_key(&execution_transmission_id));
-            assert!(transmissions.contains_key(&proofless_transmission_id));
+            assert!(transmissions.contains_key(&signed_execution_transmission_id));
         }
         assert!(!primary.workers()[0].contains_transmission(execution_transmission_id));
     }

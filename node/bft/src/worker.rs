@@ -436,10 +436,10 @@ impl<N: Network> Worker<N> {
         // not filtered here, so this node never refuses to sign over such a transaction.
         let class = match &transmission {
             Transmission::Transaction(transaction) => AdmissionClass::of_data(transaction),
-            _ => AdmissionClass::Proofless,
+            _ => AdmissionClass::Signed,
         };
         let policy = match class {
-            AdmissionClass::Proofless => Default::default(),
+            AdmissionClass::Signed => Default::default(),
             _ => self.ledger.admission_policy(),
         };
         if source == TransmissionSource::Ping
@@ -833,7 +833,7 @@ mod tests {
             PendingBlock,
             committee::Committee,
             narwhal::{BatchCertificate, Transmission, TransmissionID},
-            test_helpers::{sample_deployment_transaction, sample_proofless_execution_transaction},
+            test_helpers::{sample_deployment_transaction, sample_signed_execution_transaction},
         },
         prelude::{Address, ToBytes},
         synthesizer::process::aleo_protocol_controls::{FreezeWindow, ProtocolVote},
@@ -1470,10 +1470,10 @@ mod tests {
         assert!(!worker.process_unconfirmed_transaction(transaction_id, deployment).await.unwrap());
     }
 
-    /// A proof-less execution is not a deployment: the worker admits it during a deployment freeze, on
+    /// A signed execution is not a deployment: the worker admits it during a deployment freeze, on
     /// the ledger's check, from the memory pool and from a worker ping.
     #[cfg_attr(not(shuttle), tokio::test)]
-    async fn test_proofless_executions_are_admitted_during_a_deployment_freeze() {
+    async fn test_signed_executions_are_admitted_during_a_deployment_freeze() {
         let rng = &mut TestRng::default();
         // Sample a committee.
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
@@ -1492,25 +1492,25 @@ mod tests {
 
         // Create the Worker.
         let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
-        let proofless = sample_proofless_execution_transaction(rng);
-        let transaction_id = proofless.id();
+        let signed_execution = sample_signed_execution_transaction(rng);
+        let transaction_id = signed_execution.id();
         // Use the serialized form, as a transaction arrives from a peer.
-        let proofless = Data::Buffer(proofless.to_bytes_le().unwrap().into());
-        assert!(!is_deployment(&proofless));
-        let checksum = proofless.to_checksum::<CurrentNetwork>().unwrap();
+        let signed_execution = Data::Buffer(signed_execution.to_bytes_le().unwrap().into());
+        assert!(!is_deployment(&signed_execution));
+        let checksum = signed_execution.to_checksum::<CurrentNetwork>().unwrap();
         let transmission_id = TransmissionID::Transaction(transaction_id, checksum);
         let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
 
         // The node's own memory pool admits it, on the ledger's check.
-        assert!(worker.process_unconfirmed_transaction(transaction_id, proofless.clone()).await.unwrap());
+        assert!(worker.process_unconfirmed_transaction(transaction_id, signed_execution.clone()).await.unwrap());
         assert!(worker.ready.read().contains(transmission_id));
         // Submitted again, it is reported as already held.
-        assert!(!worker.process_unconfirmed_transaction(transaction_id, proofless.clone()).await.unwrap());
+        assert!(!worker.process_unconfirmed_transaction(transaction_id, signed_execution.clone()).await.unwrap());
 
-        // A proof-less execution fetched after a worker ping is kept.
+        // A signed execution fetched after a worker ping is kept.
         assert_eq!(worker.remove_front().map(|(id, _)| id), Some(transmission_id));
         assert!(!worker.ready.read().contains(transmission_id));
-        worker.process_transmission_from_ping(peer_ip, transmission_id, Transmission::Transaction(proofless));
+        worker.process_transmission_from_ping(peer_ip, transmission_id, Transmission::Transaction(signed_execution));
         assert!(worker.ready.read().contains(transmission_id));
     }
 
@@ -1654,10 +1654,10 @@ mod tests {
         assert!(worker.ready.read().contains(transmission_id));
     }
 
-    /// A proof-less execution carries no proof: the worker admits it while proofs are disabled, on the
+    /// A signed execution carries no proof: the worker admits it while proofs are disabled, on the
     /// ledger's check, from the memory pool and from a worker ping, and does not read the policy for it.
     #[cfg_attr(not(shuttle), tokio::test)]
-    async fn test_proofless_executions_are_admitted_while_proofs_are_disabled() {
+    async fn test_signed_executions_are_admitted_while_proofs_are_disabled() {
         let rng = &mut TestRng::default();
         // Sample a committee.
         let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
@@ -1676,28 +1676,28 @@ mod tests {
 
         // Create the Worker.
         let worker = Worker::new(0, Arc::new(gateway), storage, ledger, Default::default()).unwrap();
-        let proofless = sample_proofless_execution_transaction(rng);
-        let transaction_id = proofless.id();
+        let signed_execution = sample_signed_execution_transaction(rng);
+        let transaction_id = signed_execution.id();
         // Use the serialized form, as a transaction arrives from a peer.
-        let proofless = Data::Buffer(proofless.to_bytes_le().unwrap().into());
-        assert!(!carries_proof(&proofless));
-        let checksum = proofless.to_checksum::<CurrentNetwork>().unwrap();
+        let signed_execution = Data::Buffer(signed_execution.to_bytes_le().unwrap().into());
+        assert!(!carries_proof(&signed_execution));
+        let checksum = signed_execution.to_checksum::<CurrentNetwork>().unwrap();
         let transmission_id = TransmissionID::Transaction(transaction_id, checksum);
         let peer_ip = SocketAddr::from(([127, 0, 0, 1], 1234));
 
         // The node's own memory pool admits it, on the ledger's check.
-        assert!(worker.process_unconfirmed_transaction(transaction_id, proofless.clone()).await.unwrap());
+        assert!(worker.process_unconfirmed_transaction(transaction_id, signed_execution.clone()).await.unwrap());
         assert!(worker.ready.read().contains(transmission_id));
 
-        // A proof-less execution fetched after a worker ping is kept.
+        // A signed execution fetched after a worker ping is kept.
         assert_eq!(worker.remove_front().map(|(id, _)| id), Some(transmission_id));
         assert!(!worker.ready.read().contains(transmission_id));
-        worker.process_transmission_from_ping(peer_ip, transmission_id, Transmission::Transaction(proofless));
+        worker.process_transmission_from_ping(peer_ip, transmission_id, Transmission::Transaction(signed_execution));
         assert!(worker.ready.read().contains(transmission_id));
     }
 
     /// A proof switch vote that passes on the committed state, the first with its message, goes to the front of
-    /// the ready queue. A vote that does not pass goes to the back, as any proof-less execution does. The policy
+    /// the ready queue. A vote that does not pass goes to the back, as any signed execution does. The policy
     /// is not read for either.
     /// The votes are tallied on a thread other than the one that admits them.
     #[cfg_attr(not(shuttle), tokio::test)]
@@ -1738,9 +1738,9 @@ mod tests {
             }
         };
 
-        let first = add(sample_proofless_execution_transaction(rng)).await;
+        let first = add(sample_signed_execution_transaction(rng)).await;
         let failing_vote = add(sample_vote_transaction(rng, 0)).await;
-        let second = add(sample_proofless_execution_transaction(rng)).await;
+        let second = add(sample_signed_execution_transaction(rng)).await;
         let passing_vote = add(sample_vote_transaction(rng, 1)).await;
         let order: Vec<_> = std::iter::from_fn(|| worker.remove_front()).map(|(id, _)| id).collect();
         assert_eq!(order, vec![passing_vote, first, failing_vote, second]);
@@ -1754,7 +1754,7 @@ mod tests {
     }
 
     /// On one latest block, one passing vote per vote message goes to the front of the ready queue. A copy is not
-    /// tallied and goes to the back, as any proof-less execution does, even after the first vote left the queue.
+    /// tallied and goes to the back, as any signed execution does, even after the first vote left the queue.
     /// A vote with another message goes to the front. After a block, one copy goes to the front again.
     #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_one_vote_per_message_goes_to_the_front_on_one_block() {
@@ -1793,19 +1793,19 @@ mod tests {
         };
         let drain = || std::iter::from_fn(|| worker.remove_front()).map(|(id, _)| id).collect::<Vec<_>>();
 
-        let plain = add(sample_proofless_execution_transaction(rng)).await;
+        let plain = add(sample_signed_execution_transaction(rng)).await;
         let first = add(sample_vote_transaction(rng, 1)).await;
         let copy = add(sample_vote_transaction(rng, 1)).await;
         let other = add(sample_vote_transaction(rng, 2)).await;
         assert_eq!(drain(), vec![other, first, plain, copy]);
 
         // The first vote left the ready queue, as it does for a proposal. The latest block is the same.
-        let plain = add(sample_proofless_execution_transaction(rng)).await;
+        let plain = add(sample_signed_execution_transaction(rng)).await;
         let copy = add(sample_vote_transaction(rng, 1)).await;
         assert_eq!(drain(), vec![plain, copy]);
 
         *tip.lock() = Field::<CurrentNetwork>::from_u32(1).into();
-        let plain = add(sample_proofless_execution_transaction(rng)).await;
+        let plain = add(sample_signed_execution_transaction(rng)).await;
         let later = add(sample_vote_transaction(rng, 1)).await;
         let copy = add(sample_vote_transaction(rng, 1)).await;
         assert_eq!(drain(), vec![later, plain, copy]);
@@ -2158,8 +2158,8 @@ mod tests {
         }
 
         #[test]
-        fn test_proofless_executions_are_admitted_during_a_deployment_freeze() {
-            check_async(ITERATIONS, super::test_proofless_executions_are_admitted_during_a_deployment_freeze);
+        fn test_signed_executions_are_admitted_during_a_deployment_freeze() {
+            check_async(ITERATIONS, super::test_signed_executions_are_admitted_during_a_deployment_freeze);
         }
 
         #[test]
@@ -2178,8 +2178,8 @@ mod tests {
         }
 
         #[test]
-        fn test_proofless_executions_are_admitted_while_proofs_are_disabled() {
-            check_async(ITERATIONS, super::test_proofless_executions_are_admitted_while_proofs_are_disabled);
+        fn test_signed_executions_are_admitted_while_proofs_are_disabled() {
+            check_async(ITERATIONS, super::test_signed_executions_are_admitted_while_proofs_are_disabled);
         }
 
         #[test]

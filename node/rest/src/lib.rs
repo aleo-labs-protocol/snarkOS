@@ -868,7 +868,7 @@ mod route_tests {
             store::{StorageMode, helpers::memory::ConsensusMemory},
             test_helpers::{
                 sample_genesis_committee,
-                sample_proofless_execution_transaction_of,
+                sample_signed_execution_transaction_of,
                 sample_transfer_public_call,
             },
         },
@@ -1045,14 +1045,14 @@ mod route_tests {
         assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
     }
 
-    /// A proof-less execution takes the executions' verification lane and is checked in full. Before `V25`
+    /// A signed execution takes the executions' verification lane and is checked in full. Before `V25`
     /// the VM refuses it; this ledger is at its genesis block, which is before `V25` on every network.
     #[tokio::test]
-    async fn transaction_broadcast_checks_a_proofless_execution_in_full() {
+    async fn transaction_broadcast_checks_a_signed_execution_in_full() {
         let rest = sample_rest().await;
         let rng = &mut TestRng::default();
         let call = sample_transfer_public_call(Uniform::rand(rng), 1);
-        let proofless = sample_proofless_execution_transaction_of(
+        let signed_execution = sample_signed_execution_transaction_of(
             rest.ledger.latest_hash(),
             rest.ledger.latest_state_root(),
             call,
@@ -1067,10 +1067,10 @@ mod route_tests {
         });
         let executions_queued = rest.verification_slots.executions.queued.available_permits();
         let deploys_queued = rest.verification_slots.deploys.queued.available_permits();
-        let (status, body) = post_json(&rest, "/transaction/broadcast", &proofless).await;
+        let (status, body) = post_json(&rest, "/transaction/broadcast", &signed_execution).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
-        assert!(body.contains("Proof-less executions are inactive at height 1"), "{body}");
+        assert!(body.contains("Signed executions are inactive at height 1"), "{body}");
         // The lanes are given back.
         assert_eq!(rest.verification_slots.executions.queued.available_permits(), executions_queued);
         assert_eq!(rest.verification_slots.deploys.queued.available_permits(), deploys_queued);

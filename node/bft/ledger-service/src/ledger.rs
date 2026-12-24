@@ -579,7 +579,7 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
                 || admission_policy.policy(&ledger),
                 || match transaction.fee_transition() {
                     // A transaction without a fee transition is checked in full: the VM applies its own fee
-                    // exemption to an execution, and checks the signature and the call of a proof-less execution.
+                    // exemption to an execution, and checks the signature and the call of a signed execution.
                     None => ledger.check_transaction_basic(&transaction, None, &mut rand::rng()),
                     Some(_) => ledger.vm().check_fee(&transaction, None, false),
                 },

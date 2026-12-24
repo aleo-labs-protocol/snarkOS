@@ -30,7 +30,7 @@ use super::{
         parse_signature_lines,
         payload_instructions,
     },
-    transfer_public::{MIN_TRANSACTION_EXPIRES_IN, ProoflessOptions},
+    transfer_public::{MIN_TRANSACTION_EXPIRES_IN, SignedOptions},
 };
 
 use snarkvm::{
@@ -139,7 +139,7 @@ enum ProofSwitchCommand {
         #[clap(flatten)]
         votes: VoteArgs,
         #[clap(flatten)]
-        options: Box<ProoflessOptions>,
+        options: Box<SignedOptions>,
     },
 }
 
@@ -347,7 +347,7 @@ fn payload<N: Network>(endpoint: &str, system: ProofSystem, action: Action, expi
 
 /// Tallies the signatures, refuses to send them short of the quorum threshold or before the switch
 /// version, and sends them in one `protocol_vote` built-in transaction.
-fn submit<N: Network>(votes: &VoteArgs, options: &ProoflessOptions) -> Result<String> {
+fn submit<N: Network>(votes: &VoteArgs, options: &SignedOptions) -> Result<String> {
     ensure!(
         options.expires_in >= MIN_TRANSACTION_EXPIRES_IN,
         "--transaction-expires-in must be at least {MIN_TRANSACTION_EXPIRES_IN} blocks"

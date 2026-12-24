@@ -120,7 +120,7 @@ pub struct MockLedgerService<N: Network> {
     passing_votes: Mutex<HashSet<ProofSwitchVote>>,
     /// The vote messages on which `check_protocol_vote` panics.
     panicking_votes: Mutex<HashSet<ProofSwitchVote>>,
-    /// The consensus version of the next block. As the VM does, the checks refuse a proof-less execution
+    /// The consensus version of the next block. As the VM does, the checks refuse a signed execution
     /// before the consensus version of the function that it calls, and a built-in transaction before the
     /// consensus version of its action. No vote passes before `PROOF_SWITCH_CONSENSUS_VERSION`.
     consensus_version: Mutex<ConsensusVersion>,
@@ -335,14 +335,14 @@ impl<N: Network> MockLedgerService<N> {
         *self.consensus_version.lock() = version;
     }
 
-    /// Fails for a proof-less execution or a built-in transaction that the VM refuses at the consensus version
+    /// Fails for a signed execution or a built-in transaction that the VM refuses at the consensus version
     /// of the next block.
-    fn check_proofless_transaction_is_active(&self, transaction: &Transaction<N>) -> Result<()> {
+    fn check_signed_transaction_is_active(&self, transaction: &Transaction<N>) -> Result<()> {
         let version = *self.consensus_version.lock();
-        if let Some(signed) = transaction.proofless_execution()
+        if let Some(signed) = transaction.signed_execution()
             && version < signed.body.call.function()?.consensus_version()
         {
-            bail!("[MockLedgerService] Proof-less executions are inactive at {version:?}");
+            bail!("[MockLedgerService] Signed executions are inactive at {version:?}");
         }
         if let Some(signed) = transaction.builtin()
             && version < signed.body.action.consensus_version()
@@ -557,22 +557,22 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         transaction_id: N::TransactionID,
         transaction: Transaction<N>,
     ) -> Result<()> {
-        self.check_proofless_transaction_is_active(&transaction)?;
+        self.check_signed_transaction_is_active(&transaction)?;
         trace!("[MockLedgerService] Check transaction basic {:?} - Ok", fmt_id(transaction_id));
         Ok(())
     }
 
-    /// Returns the transaction, unless the mock was configured to fail its fee check, or it is a proof-less
+    /// Returns the transaction, unless the mock was configured to fail its fee check, or it is a signed
     /// execution or a built-in transaction that the consensus version of the next block refuses or whose
     /// signature does not verify.
     async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
         // As the core ledger does, refuse a transaction that the admission policy turns away before the check.
         self.admission_policy().check(AdmissionClass::of(&transaction))?;
         self.num_fee_checks.fetch_add(1, Ordering::Relaxed);
-        // The ledger checks a proof-less execution or a built-in transaction in full in place of a fee check,
+        // The ledger checks a signed execution or a built-in transaction in full in place of a fee check,
         // including its signature.
-        self.check_proofless_transaction_is_active(&transaction)?;
-        if let Some(signed) = transaction.proofless_execution() {
+        self.check_signed_transaction_is_active(&transaction)?;
+        if let Some(signed) = transaction.signed_execution() {
             signed.verify()?;
         }
         if let Some(signed) = transaction.builtin() {

@@ -24,7 +24,7 @@
 //! Each proof system has a switch of its own. `varuna` is the only proof system, so every transaction
 //! that carries a proof rests on it: deployments, executions and fee transactions. From the block after
 //! a disable of `varuna` passes until an enable passes, a node turns every such transaction away in the
-//! same way. A proof-less execution or a built-in transaction carries no proof, and is admitted
+//! same way. A signed execution or a built-in transaction carries no proof, and is admitted
 //! throughout.
 //!
 //! Hazard: this policy does not ask which proof system a transaction rests on. With a second
@@ -103,8 +103,8 @@ pub enum AdmissionClass {
     Deployment,
     /// An execution or a fee transaction: turned away while proofs are disabled.
     Proof,
-    /// A transaction without a proof (a proof-less execution or a built-in): never turned away.
-    Proofless,
+    /// A transaction without a proof (a signed execution or a built-in): never turned away.
+    Signed,
 }
 
 impl AdmissionClass {
@@ -113,14 +113,14 @@ impl AdmissionClass {
         match transaction {
             Transaction::Deploy(..) => Self::Deployment,
             Transaction::Execute(..) | Transaction::Fee(..) => Self::Proof,
-            Transaction::ProoflessExecution(..) | Transaction::Builtin(..) => Self::Proofless,
+            Transaction::SignedExecution(..) | Transaction::Builtin(..) => Self::Signed,
         }
     }
 
     /// Returns the class of a transaction, without deserializing a buffered transaction.
     ///
     /// A serialized transaction starts with its version (1) and its variant: 0 for a deployment, 1 for
-    /// an execution, 2 for a fee, 3 for a built-in and 4 for a proof-less execution. Bytes with another
+    /// an execution, 2 for a fee, 3 for a built-in and 4 for a signed execution. Bytes with another
     /// version or variant do not deserialize, so they are classed as carrying no proof, and are rejected
     /// when deserialized. The router, the worker, and the primary all use this check.
     pub fn of_data<N: Network>(transaction: &Data<Transaction<N>>) -> Self {
@@ -129,7 +129,7 @@ impl AdmissionClass {
             Data::Buffer(bytes) => match bytes.get(..2) {
                 Some([1, 0]) => Self::Deployment,
                 Some([1, 1 | 2]) => Self::Proof,
-                _ => Self::Proofless,
+                _ => Self::Signed,
             },
         }
     }
@@ -138,7 +138,7 @@ impl AdmissionClass {
     /// transaction without a proof.
     pub fn check(self, policy: impl FnOnce() -> AdmissionPolicy) -> Result<()> {
         match self {
-            Self::Proofless => Ok(()),
+            Self::Signed => Ok(()),
             _ => policy().check(self),
         }
     }
@@ -152,7 +152,7 @@ pub fn is_deployment<N: Network>(transaction: &Data<Transaction<N>>) -> bool {
 /// Returns `true` if the transaction is a deployment, an execution or a fee transaction, without
 /// deserializing a buffered transaction.
 pub fn carries_proof<N: Network>(transaction: &Data<Transaction<N>>) -> bool {
-    AdmissionClass::of_data(transaction) != AdmissionClass::Proofless
+    AdmissionClass::of_data(transaction) != AdmissionClass::Signed
 }
 
 /// The committed state of the switch of the `varuna` proof system that a proof switch vote on it is tallied
@@ -221,7 +221,7 @@ impl AdmissionPolicy {
     /// precedence over a deployment freeze, since a deployment is not accepted when the freeze ends.
     pub fn check(&self, class: AdmissionClass) -> Result<()> {
         match (class, self.proofs, self.deployments) {
-            (AdmissionClass::Proofless, ..) => Ok(()),
+            (AdmissionClass::Signed, ..) => Ok(()),
             (_, Some(_), _) => Err(ProofsDisabled.into()),
             (AdmissionClass::Deployment, None, Some(freeze)) => Err(DeploymentsFrozen { end: freeze.end }.into()),
             (_, None, _) => Ok(()),
@@ -355,8 +355,8 @@ mod tests {
         ledger::test_helpers::{
             self,
             sample_builtin_transaction,
-            sample_proofless_execution_transaction,
-            sample_proofless_execution_transaction_of,
+            sample_signed_execution_transaction,
+            sample_signed_execution_transaction_of,
         },
         prelude::{Field, MainnetV0, TestRng, ToBytes, Uniform, anyhow},
     };
@@ -387,7 +387,7 @@ mod tests {
         };
         check_if_admissible(AdmissionClass::Deployment, AdmissionPolicy::default, &mut check).unwrap();
         check_if_admissible(AdmissionClass::Proof, frozen, &mut check).unwrap();
-        check_if_admissible(AdmissionClass::Proofless, frozen, &mut check).unwrap();
+        check_if_admissible(AdmissionClass::Signed, frozen, &mut check).unwrap();
         assert_eq!(checks, 3);
         // A failed check is not a policy refusal.
         let error = check_if_admissible(AdmissionClass::Deployment, AdmissionPolicy::default, || -> Result<()> {
@@ -398,7 +398,7 @@ mod tests {
     }
 
     /// Disabled proofs keep a deployment, an execution and a fee transaction from being checked. A
-    /// proof-less execution is checked, and the policy is not read for it.
+    /// signed execution is checked, and the policy is not read for it.
     #[test]
     fn test_check_if_admissible_while_proofs_are_disabled() {
         let disabled = || AdmissionPolicy::proofs_disabled(DISABLED);
@@ -412,7 +412,7 @@ mod tests {
         }
         let mut checks = 0;
         check_if_admissible(
-            AdmissionClass::Proofless,
+            AdmissionClass::Signed,
             || panic!("the policy must not be read"),
             || {
                 checks += 1;
@@ -423,10 +423,10 @@ mod tests {
         assert_eq!(checks, 1);
     }
 
-    /// A proof-less execution of each staking function carries no proof, from its bytes and as an object. The
+    /// A signed execution of each staking function carries no proof, from its bytes and as an object. The
     /// policy admits it while proofs are disabled, with or without a deployment freeze, and is not read for it.
     #[test]
-    fn test_staking_proofless_executions_are_admitted_while_proofs_are_disabled() {
+    fn test_staking_signed_executions_are_admitted_while_proofs_are_disabled() {
         let rng = &mut TestRng::default();
         let calls = [
             test_helpers::sample_bond_validator_call(Uniform::rand(rng), 1_000_000, 5),
@@ -442,13 +442,13 @@ mod tests {
             functions.push(call.function_name.to_string());
             let genesis = Field::<CurrentNetwork>::rand(rng).into();
             let state_root = Field::<CurrentNetwork>::rand(rng).into();
-            let transaction = sample_proofless_execution_transaction_of(genesis, state_root, call, rng);
+            let transaction = sample_signed_execution_transaction_of(genesis, state_root, call, rng);
             let bytes = transaction.to_bytes_le().unwrap();
             assert_eq!(bytes[..2], [1, 4]);
             let class = AdmissionClass::of(&transaction);
-            assert_eq!(class, AdmissionClass::Proofless);
+            assert_eq!(class, AdmissionClass::Signed);
             for data in [Data::Buffer(bytes.into()), Data::Object(transaction)] {
-                assert_eq!(AdmissionClass::of_data(&data), AdmissionClass::Proofless);
+                assert_eq!(AdmissionClass::of_data(&data), AdmissionClass::Signed);
                 assert!(!carries_proof(&data) && !is_deployment(&data));
             }
             for policy in [disabled, both] {
@@ -520,7 +520,7 @@ mod tests {
 
         // No window turns nothing away.
         assert!(!none.turns_away_deployments() && !none.turns_away_proofs());
-        for class in [Deployment, Proof, Proofless] {
+        for class in [Deployment, Proof, Signed] {
             assert!(none.check(class).is_ok());
         }
         // A deployment freeze turns deployments away, and the error names the end height.
@@ -528,14 +528,14 @@ mod tests {
         let message = frozen.check(Deployment).unwrap_err().to_string();
         assert!(message.contains("frozen") && message.contains("30"), "{message}");
         assert!(frozen.check(Proof).is_ok());
-        assert!(frozen.check(Proofless).is_ok());
+        assert!(frozen.check(Signed).is_ok());
         // Disabled proofs turn every proof-carrying transaction away, with or without a freeze.
         for policy in [disabled, both] {
             assert!(policy.turns_away_deployments() && policy.turns_away_proofs());
             for class in [Deployment, Proof] {
                 assert!(ProofsDisabled::is_in(&policy.check(class).unwrap_err()));
             }
-            assert!(policy.check(Proofless).is_ok());
+            assert!(policy.check(Signed).is_ok());
         }
     }
 
@@ -614,13 +614,13 @@ mod tests {
         let execution = sample_execution_transaction_with_fee(true, rng, 0);
         let fee = sample_fee_public_transaction(rng);
         let builtin = sample_builtin_transaction(rng);
-        let proofless = sample_proofless_execution_transaction(rng);
+        let signed_execution = sample_signed_execution_transaction(rng);
         for (transaction, class) in [
             (&deployment, AdmissionClass::Deployment),
             (&execution, AdmissionClass::Proof),
             (&fee, AdmissionClass::Proof),
-            (&builtin, AdmissionClass::Proofless),
-            (&proofless, AdmissionClass::Proofless),
+            (&builtin, AdmissionClass::Signed),
+            (&signed_execution, AdmissionClass::Signed),
         ] {
             let bytes = buffer(transaction.to_bytes_le().unwrap());
             let object = Data::Object(transaction.clone());
@@ -628,22 +628,22 @@ mod tests {
             for data in [&bytes, &object] {
                 assert_eq!(AdmissionClass::of_data(data), class);
                 assert_eq!(is_deployment(data), class == AdmissionClass::Deployment);
-                assert_eq!(carries_proof(data), class != AdmissionClass::Proofless);
+                assert_eq!(carries_proof(data), class != AdmissionClass::Signed);
             }
         }
-        // The built-in is the only kind whose bytes begin `[1, 3]`, and the proof-less execution the only kind
+        // The built-in is the only kind whose bytes begin `[1, 3]`, and the signed execution the only kind
         // whose bytes begin `[1, 4]`.
         assert_eq!(builtin.to_bytes_le().unwrap()[..2], [1, 3]);
-        assert_eq!(proofless.to_bytes_le().unwrap()[..2], [1, 4]);
+        assert_eq!(signed_execution.to_bytes_le().unwrap()[..2], [1, 4]);
 
         // Bytes with another transaction version are not taken for a proof-carrying transaction.
         for transaction in [&deployment, &execution, &fee] {
             let mut bytes = transaction.to_bytes_le().unwrap();
             bytes[0] = 2;
-            assert_eq!(AdmissionClass::of_data(&buffer(bytes)), AdmissionClass::Proofless);
+            assert_eq!(AdmissionClass::of_data(&buffer(bytes)), AdmissionClass::Signed);
         }
         // Nor are bytes too short to hold a version and a variant.
-        assert_eq!(AdmissionClass::of_data(&buffer(vec![])), AdmissionClass::Proofless);
-        assert_eq!(AdmissionClass::of_data(&buffer(vec![1])), AdmissionClass::Proofless);
+        assert_eq!(AdmissionClass::of_data(&buffer(vec![])), AdmissionClass::Signed);
+        assert_eq!(AdmissionClass::of_data(&buffer(vec![1])), AdmissionClass::Signed);
     }
 }

@@ -78,7 +78,7 @@ impl<N: Network> SeenTransactions<N> {
             return;
         }
         self.forgotten_for_proofs = Some(window);
-        self.forget_where(|class| class != AdmissionClass::Proofless);
+        self.forget_where(|class| class != AdmissionClass::Signed);
     }
 
     /// Forgets every transaction of a class that `forgets` selects.
@@ -99,7 +99,7 @@ mod tests {
         ledger::test_helpers::{
             sample_deployment_transaction,
             sample_execution_transaction_with_fee,
-            sample_proofless_execution_transaction,
+            sample_signed_execution_transaction,
         },
         prelude::{MainnetV0, TestRng, U64, Zero},
     };
@@ -150,24 +150,24 @@ mod tests {
     }
 
     /// A deployment and an execution seen before proofs are disabled, and dropped then, are not
-    /// recently seen when resent after an enable. A proof-less execution stays seen throughout.
+    /// recently seen when resent after an enable. A signed execution stays seen throughout.
     #[test]
     fn test_resend_after_proofs_are_disabled() {
         let rng = &mut TestRng::default();
         let deployment = sample_deployment_transaction(2, 0, false, true, rng);
         let execution = sample_execution_transaction_with_fee(false, rng, 0);
-        let proofless = sample_proofless_execution_transaction(rng);
+        let signed_execution = sample_signed_execution_transaction(rng);
         let mut seen = SeenTransactions::<CurrentNetwork>::new(NonZeroUsize::new(16).unwrap());
         let insert_all = |seen: &mut SeenTransactions<CurrentNetwork>| {
             (
                 seen.insert(deployment.id(), AdmissionClass::Deployment),
                 seen.insert(execution.id(), AdmissionClass::Proof),
-                seen.insert(proofless.id(), AdmissionClass::Proofless),
+                seen.insert(signed_execution.id(), AdmissionClass::Signed),
             )
         };
         assert_eq!(insert_all(&mut seen), (false, false, false));
 
-        // A disable passes: the proof-carrying transactions are forgotten, the proof-less execution is not.
+        // A disable passes: the proof-carrying transactions are forgotten, the signed execution is not.
         let window = FreezeWindow { start: 20, end: u32::MAX };
         seen.forget_proof_carrying(window);
         assert_eq!(insert_all(&mut seen), (false, false, true));
