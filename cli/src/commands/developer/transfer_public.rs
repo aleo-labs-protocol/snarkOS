@@ -139,7 +139,7 @@ pub struct TransferPublic {
     amount: u64,
 }
 
-/// Manages public stake for short identities from V25.
+/// Manages public stake for legacy addresses and short identities from V25.
 #[derive(Debug, Parser)]
 #[command(subcommand_precedence_over_arg = true)]
 pub struct StakePublic {
@@ -151,7 +151,7 @@ pub struct StakePublic {
 
 #[derive(Debug, Args)]
 pub struct BondValidatorArgs {
-    /// The short identity authorized to withdraw the bond.
+    /// The legacy address or short identity authorized to withdraw the bond.
     #[arg(long)]
     withdrawal: String,
     /// The bond amount in microcredits.

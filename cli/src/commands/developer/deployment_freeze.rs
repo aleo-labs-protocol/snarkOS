@@ -71,8 +71,8 @@ pub const DEFAULT_FREEZE_DURATION: u32 = 28_800;
 /// Prepares, tallies and submits signed votes on the deployment freeze (`aleo_protocol_controls.aleo`),
 /// or shows it.
 ///
-/// Validators do not send transactions. Each signs the payload printed by `payload` with
-/// `snarkos account sign`; anyone collects the signatures, checks them with `tally`, and submits them
+/// Each validator uses `sign` with its bonded key and the literal printed by `payload`.
+/// Anyone can collect the output lines, check them with `tally`, and submit them
 /// in one transaction with `submit`, paying its fee. The transaction is an execution of `submit_votes`
 /// while the next block is before consensus version V25. From V25 it is a `protocol_vote` built-in
 /// transaction, which carries no proof.
@@ -369,7 +369,7 @@ fn payload<N: Network>(endpoint: &str, action: Action, duration: u32, expires_in
     let form = SubmissionForm::of_freeze_votes::<N>(height.saturating_add(1));
     Ok(format!(
         "{}\nAt the next block, `submit` sends the signatures in {}.",
-        payload_instructions(&vote.literal(), N::ID),
+        payload_instructions(vote.into(), form),
         form.name()
     ))
 }
@@ -501,8 +501,13 @@ mod tests {
         let literal = vote.literal();
         assert_eq!(parse_vote::<CurrentNetwork>(&literal).unwrap(), vote);
         // The instructions quote the literal in the sign command.
-        let instructions = payload_instructions(&literal, CurrentNetwork::ID);
-        assert!(instructions.contains(&format!("--message '{literal}'")));
+        let instructions = payload_instructions(vote.into(), SubmissionForm::Builtin);
+        assert!(instructions.contains(&format!("--payload '{literal}'")));
+        assert!(instructions.contains("developer deployment-freeze sign"));
+        assert!(instructions.contains("legacy, ml-dsa-65 or p521"));
+        let legacy = payload_instructions(vote.into(), SubmissionForm::Execution);
+        assert!(legacy.contains("--scheme legacy"));
+        assert!(!legacy.contains("ml-dsa-65") && !legacy.contains("p521"));
         // Another network, or an action or duration the program refuses, is refused.
         let testnet = FreezeVote { network_id: 1, ..vote }.literal();
         assert!(parse_vote::<CurrentNetwork>(&testnet).is_err());

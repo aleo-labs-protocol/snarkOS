@@ -75,14 +75,6 @@ pub(super) enum SubmissionForm {
     Builtin,
 }
 
-/// Returns the nonce and the expiry height of a vote message.
-const fn nonce_and_expiry(message: &ProtocolVoteMessage) -> (u64, u32) {
-    match message {
-        ProtocolVoteMessage::DeploymentFreeze(vote) => (vote.nonce, vote.expires),
-        ProtocolVoteMessage::ProofSwitch(vote) => (vote.nonce, vote.expires),
-    }
-}
-
 /// The result of checking collected signatures over a vote against a committee.
 #[derive(Debug)]
 pub(super) struct Tally<N: Network> {
@@ -110,7 +102,6 @@ impl<N: Network> Tally<N> {
         entries: Vec<(Identity<N>, AccountSignature<N>)>,
     ) -> Result<Self> {
         let vote = vote.into();
-        // The fields `snarkos account sign --message` signs for the payload.
         let fields = vote.to_fields::<N>()?;
         let (signed, problems) = check_signatures(&committee, &fields, &vote.signing_bytes()?, entries);
         Ok(Self { vote, description, form, committee, signed, problems })
@@ -141,7 +132,7 @@ impl<N: Network> Tally<N> {
     }
 
     pub(super) fn report(&self) -> String {
-        let (nonce, expires) = nonce_and_expiry(&self.vote);
+        let (nonce, expires) = (self.vote.nonce(), self.vote.expires());
         let mut lines = vec![format!("Vote: {} (nonce {nonce}, valid before block {expires})", self.description)];
         for (address, (_, stake)) in &self.signed {
             lines.push(format!("  signed: {address} ({stake} microcredits)"));
@@ -261,32 +252,44 @@ pub(super) fn submit_protocol_vote<N: Network>(
     tally.ensure_quorum()?;
     let report = tally.report();
 
-    let (_, payload_expires) = nonce_and_expiry(&tally.vote);
     let BuiltinAction::ProtocolVote(vote) = tally.action()?;
     let result = options.submit_at(
         snarkvm::ledger::block::IntentAction::ProtocolVote(vote),
         PROTOCOL_VOTE_OPERATION,
         endpoint,
-        Some((height, payload_expires)),
+        Some((height, tally.vote.expires())),
     )?;
     Ok(format!("{report}\n{result}"))
 }
 
-/// The payload, and how a validator signs it. The sign command quotes the payload for a shell: a
-/// payload that holds a single quote goes inside double quotes.
-pub(super) fn payload_instructions(literal: &str, network: u16) -> String {
-    let quote = if literal.contains('\'') { '"' } else { '\'' };
-    [
+/// The proof system name in a proof switch literal contains single quotes.
+pub(super) fn payload_instructions(vote: ProtocolVoteMessage, form: SubmissionForm) -> String {
+    let (command, network, quote) = match vote {
+        ProtocolVoteMessage::ProofSwitch(v) => ("proof-switch", v.network_id, '"'),
+        ProtocolVoteMessage::DeploymentFreeze(v) => ("deployment-freeze", v.network_id, '\''),
+    };
+    let literal = vote.literal();
+    let mut lines = vec![
         "Payload:".to_string(),
         format!("  {literal}"),
         String::new(),
-        "Each validator signs it with its validator key:".to_string(),
-        format!(
-            "  snarkos account sign --network {network} --private-key-file <validator key file> --message {quote}{literal}{quote}"
-        ),
-        "and returns one line: `<validator address> <signature>`.".to_string(),
-    ]
-    .join("\n")
+        "Set VALIDATOR_KEY_FILE to the path of your bonded validator key.".to_string(),
+    ];
+    let scheme = match form {
+        SubmissionForm::Execution => "legacy",
+        SubmissionForm::Builtin => {
+            lines.push("Set SCHEME to legacy, ml-dsa-65 or p521.".to_string());
+            lines.push("If you bonded with a custom binding, add the same --public-tag or --receive-hash.".to_string());
+            r#""$SCHEME""#
+        }
+    };
+    lines.push(format!(
+        r#"  snarkos developer {command} sign --network {network} --scheme {scheme} --private-key-file "$VALIDATOR_KEY_FILE" --payload {quote}{literal}{quote}"#
+    ));
+    lines.push(
+        "Check the address against your bonded identity and return the full <address> <signature> line.".to_string(),
+    );
+    lines.join("\n")
 }
 
 pub(super) fn endpoint_uri<N: Network>(endpoint: &str) -> Result<Uri> {
