@@ -180,6 +180,15 @@ fn pruned_error(start: u32, pruned_below: u32) -> RestError {
     ))
 }
 
+/// Returns the `429 Too Many Requests` for a transaction whose fee payer has another transaction pending on this node.
+fn payer_pending_error<N: Network>(transaction_id: &N::TransactionID) -> RestError {
+    RestError::too_many_requests(anyhow!(
+        "The fee payer of transaction '{transaction_id}' has another transaction pending on this node"
+    ))
+    .with_code(codes::PAYER_PENDING)
+    .with_retry_after(PAYER_PENDING_RETRY_AFTER)
+}
+
 /// Deserialize a CSV string into a vector of strings.
 fn de_csv<'de, D>(de: D) -> std::result::Result<Vec<String>, D::Error>
 where
@@ -302,6 +311,8 @@ const ADMISSION_IN_LEDGER: &str = "in_ledger";
 
 /// How long a submitter should wait after a full memory pool before retrying.
 const POOL_FULL_RETRY_AFTER: Duration = Duration::from_secs(5);
+/// How long a submitter should wait before retrying while the payer has another transaction pending.
+const PAYER_PENDING_RETRY_AFTER: Duration = Duration::from_secs(5);
 
 /// How long `transaction_broadcast` waits for this node to learn a transaction's global state root
 /// before verifying it. A node one block behind typically receives the block within a few seconds.
@@ -1648,7 +1659,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// | 400    | `malformed_body`, `too_large`           |
     /// | 409    | `already_rejected`, `already_aborted`   |
     /// | 422    | `invalid_transaction`, `deployments_frozen`, `proofs_disabled` |
-    /// | 429    | `verification_busy`                     |
+    /// | 429    | `verification_busy`, `payer_pending` (with `Retry-After`) |
     /// | 503    | `node_syncing`, `pool_full` (with `Retry-After`), `no_peers` |
     ///
     /// If this node does not know the transaction's global state root yet, the route waits up to
@@ -1841,6 +1852,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                         .with_code(codes::POOL_FULL)
                         .with_retry_after(POOL_FULL_RETRY_AFTER));
                     }
+                    TransactionAdmission::PayerPending => return Err(payer_pending_error::<N>(&tx_id)),
                 }
             }
             // A client relays the transaction, and must write it to at least one peer.
@@ -2372,6 +2384,20 @@ mod route_error_tests {
         let err = map_missing_resource_error(anyhow::anyhow!(message));
         assert_eq!(err, StatusCode::NOT_FOUND);
         assert_eq!(err.to_string(), message);
+    }
+
+    #[tokio::test]
+    async fn a_pending_payer_is_too_many_requests_with_a_code_and_retry_after() {
+        use axum::{body::to_bytes, http::header::RETRY_AFTER, response::IntoResponse};
+
+        let transaction_id: <snarkvm::prelude::MainnetV0 as Network>::TransactionID = Default::default();
+        let response = payer_pending_error::<snarkvm::prelude::MainnetV0>(&transaction_id).into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers().get(RETRY_AFTER).unwrap(), "5");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: crate::helpers::SerializedRestError = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body.code.as_deref(), Some(codes::PAYER_PENDING));
+        assert!(body.message.contains(&transaction_id.to_string()), "{}", body.message);
     }
 
     /// A deployment refused because deployments are frozen is answered with 422 when the error is
