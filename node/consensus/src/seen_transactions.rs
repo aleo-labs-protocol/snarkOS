@@ -38,7 +38,7 @@ struct SeenCopies<N: Network> {
 
 impl<N: Network> SeenTransactions<N> {
     /// The maximum number of checksums kept for one transaction ID.
-    const MAX_CHECKSUMS_PER_ID: usize = 4;
+    pub const MAX_CHECKSUMS_PER_ID: usize = 4;
 
     /// Initializes an empty cache for the given number of transaction IDs.
     pub fn new(capacity: NonZeroUsize) -> Self {
@@ -68,6 +68,12 @@ impl<N: Network> SeenTransactions<N> {
         }
         copies.checksums.push(checksum);
         false
+    }
+
+    /// Returns `true` if the transaction with the given ID and checksum was seen recently. Unlike
+    /// [`Self::insert`], it records nothing, so no checksum is dropped. An ID in the cache counts as used.
+    pub fn is_seen(&mut self, transaction_id: &N::TransactionID, checksum: &N::TransmissionChecksum) -> bool {
+        self.seen.get(transaction_id).is_some_and(|copies| copies.checksums.contains(checksum))
     }
 
     /// Returns `true` if a transaction with the given ID was seen recently, whatever its checksum.
@@ -249,5 +255,38 @@ mod tests {
         assert!(seen.insert(transaction_id, u128::MAX, false));
         // A copy whose checksum was dropped is not seen.
         assert!(!seen.insert(transaction_id, 0, false));
+    }
+
+    /// A lookup records nothing: a copy that is not seen stays unseen, and the copies of a full ID stay
+    /// seen. A lookup counts as a use of the ID.
+    #[test]
+    fn test_is_seen_records_nothing() {
+        let max = SeenTransactions::<CurrentNetwork>::MAX_CHECKSUMS_PER_ID as u128;
+        let rng = &mut TestRng::default();
+        let mut seen = SeenTransactions::<CurrentNetwork>::new(NonZeroUsize::new(2).unwrap());
+        let mut sample_id =
+            || -> <CurrentNetwork as Network>::TransactionID { Field::<CurrentNetwork>::rand(rng).into() };
+        let (full_id, other_id, new_id) = (sample_id(), sample_id(), sample_id());
+
+        // An ID that was never seen stays out of the cache.
+        assert!(!seen.is_seen(&full_id, &0));
+        assert!(!seen.contains(&full_id));
+
+        for checksum in 0..max {
+            assert!(!seen.insert(full_id, checksum, false));
+        }
+        assert!(!seen.insert(other_id, 0, false));
+
+        // One more checksum is not seen, twice, and every checksum of the full ID is still seen.
+        for _ in 0..2 {
+            assert!(!seen.is_seen(&full_id, &max));
+        }
+        assert!((0..max).all(|checksum| seen.is_seen(&full_id, &checksum)));
+        assert_eq!(seen.seen.peek(&full_id).unwrap().checksums, (0..max).collect::<Vec<_>>());
+
+        // The cache holds two IDs. The lookups used the full ID last, so a new ID pushes out the other one.
+        assert!(!seen.insert(new_id, 0, false));
+        assert!(seen.is_seen(&full_id, &0));
+        assert!(!seen.is_seen(&other_id, &0));
     }
 }

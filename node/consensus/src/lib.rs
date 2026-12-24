@@ -618,8 +618,9 @@ impl<N: Network> Consensus<N> {
     /// Queues the given unconfirmed transaction, and returns what became of it.
     ///
     /// On the gossip path, returns `None` for a transaction seen recently, or held back until this node
-    /// knows its global state root. A transaction is seen only with the same bytes. Before any proof work,
-    /// a transaction the full pool would reject is rejected and forgotten by the seen cache, so it can be
+    /// knows its global state root. A transaction is seen only with the same bytes, and an arrival is
+    /// recorded as seen only while the memory pool does not hold its ID. Before any proof work, a
+    /// transaction the full pool would reject is rejected and forgotten by the seen cache, so it can be
     /// resubmitted. Then the fee is checked, so a transaction cannot displace another from the queue on an
     /// invalid fee; a transaction that fails stays seen. A valid fee attached to an invalid deployment or
     /// execution is still queued, and fails the BFT worker's full check when it is dequeued.
@@ -655,11 +656,27 @@ impl<N: Network> Consensus<N> {
             metrics::record_mempool_transaction(kind, "rejected_fee_transaction");
             bail!("Transaction '{}' is a fee transaction (skipping)", fmt_id(transaction_id));
         }
-        // Check if the transaction was recently seen with these bytes.
-        if via == Via::Gossip && self.seen_transactions.lock().insert(transaction_id, checksum, is_deploy) {
-            #[cfg(feature = "metrics")]
-            metrics::record_mempool_transaction(kind, "recently_seen");
-            return Ok(None);
+        // Read once whether the memory pool holds the transaction ID: the seen check and the queue check below
+        // must agree on it.
+        let is_queued = self.contains_transaction(&transaction_id);
+        // Check if the transaction was recently seen with these bytes. While the memory pool holds the ID, the
+        // transaction is answered as queued below, and it is not recorded: the queued transaction may have other
+        // bytes, which the BFT worker may reject, so this one must be checked if it arrives again after the queue
+        // has let go of the ID.
+        if via == Via::Gossip {
+            let is_seen = {
+                let mut seen_transactions = self.seen_transactions.lock();
+                if is_queued {
+                    seen_transactions.is_seen(&transaction_id, &checksum)
+                } else {
+                    seen_transactions.insert(transaction_id, checksum, is_deploy)
+                }
+            };
+            if is_seen {
+                #[cfg(feature = "metrics")]
+                metrics::record_mempool_transaction(kind, "recently_seen");
+                return Ok(None);
+            }
         }
         // Check if the transaction already exists in the ledger.
         if self.ledger.contains_transmission(&transmission_id)? {
@@ -668,15 +685,10 @@ impl<N: Network> Consensus<N> {
             return Ok(Some(TransactionAdmission::InLedger));
         }
         // Check that the transaction is not in the mempool, nor, for a client, already in the BFT.
-        if self.contains_transaction(&transaction_id)
+        if is_queued
             || (via == Via::Client
                 && self.bft.primary().workers().iter().any(|worker| worker.contains_transmission(transmission_id)))
         {
-            // The queued transaction may have other bytes, which the BFT worker may reject. Forget this copy, so
-            // that it is checked if it arrives again after the queue has let go of the ID.
-            if via == Via::Gossip {
-                self.seen_transactions.lock().forget_copy(&transaction_id, &checksum);
-            }
             #[cfg(feature = "metrics")]
             metrics::record_mempool_transaction(kind, "already_queued");
             return Ok(Some(TransactionAdmission::AlreadyQueued));
@@ -1700,6 +1712,34 @@ mod tests {
         assert!(consensus.transactions_queue.write().executions.pop().is_some());
         assert_eq!(arrive(&consensus, &valid).await, Some(TransactionAdmission::Inserted));
         assert_eq!(ledger.num_fee_checks(), 2);
+    }
+
+    /// A transaction that arrives while a copy with other bytes holds its ID in the queue is not recorded as
+    /// seen, so it does not push out the record of another copy of its ID.
+    #[tokio::test]
+    async fn a_transaction_answered_as_queued_leaves_the_seen_copies_of_its_id() {
+        let mut rng = TestRng::default();
+        let valid = sample_execution_transaction(&mut rng);
+        let (_, copy) = copies_with_other_proofs(&valid);
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        // The copy holds the ID in the queue. Its checksum and made-up ones fill the record of the ID.
+        assert_eq!(arrive(&consensus, &copy).await, Some(TransactionAdmission::Inserted));
+        let made_up = 1..SeenTransactions::<CurrentNetwork>::MAX_CHECKSUMS_PER_ID as u128;
+        for checksum in made_up.clone() {
+            assert!(!consensus.seen_transactions.lock().insert(valid.id(), checksum, false));
+        }
+
+        // The valid transaction is answered as already queued, without a fee check.
+        assert_eq!(arrive(&consensus, &valid).await, Some(TransactionAdmission::AlreadyQueued));
+        assert_eq!(ledger.num_fee_checks(), 1);
+
+        // Every copy recorded before is still recently seen.
+        assert_eq!(arrive(&consensus, &copy).await, None);
+        for checksum in made_up {
+            assert!(consensus.seen_transactions.lock().insert(valid.id(), checksum, false));
+        }
     }
 
     #[tokio::test]
