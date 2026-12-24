@@ -241,7 +241,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(feature = "dev-network")]
     #[test]
     fn short_identity_cached_vote_roundtrip() -> Result<()> {
         use snarkvm::console::account::{MlDsa65SigningKey, ReceiveHash, ValidatorSigningKey};

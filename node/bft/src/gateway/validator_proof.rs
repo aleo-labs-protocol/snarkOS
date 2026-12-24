@@ -135,7 +135,7 @@ impl<N: Network> Gateway<N> {
     }
 }
 
-#[cfg(all(test, feature = "dev-network"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::helpers::Storage;
@@ -171,12 +171,7 @@ mod tests {
         let binding = b"initiator transcript";
         let metadata = b"claimed consensus identity, version, schedule and listener port";
         for signer in signers {
-            let account = ValidatorAccount::<N>::with_identity(Account::new(rng)?, signer);
-            if !N::identities_active(u32::MAX) {
-                assert!(account.is_err());
-                continue;
-            }
-            let account = account?;
+            let account = ValidatorAccount::<N>::with_identity(Account::new(rng)?, signer)?;
             let proof = ValidatorProof::sign(&account, genesis, binding, metadata)?;
             let bytes = proof.encode()?;
             assert_eq!(bytes.len(), 32 + 128 + proof.validator_signature.to_bytes_le()?.len());
@@ -240,17 +235,9 @@ mod tests {
                 _ => Ok(ValidatorAccount::from(transport)),
             }
         };
-        if !N::identities_active(u32::MAX) {
-            assert!(validator(0).is_err());
-            assert!(validator(2).is_err());
-            assert!(validator(3).is_ok());
-            return Ok(());
-        }
         let accounts = (0..transports.len()).map(validator).collect::<Result<Vec<_>>>()?;
         let members = accounts.iter().map(|account| (account.address(), (MIN_VALIDATOR_STAKE, true, 0))).collect();
         let committee = Committee::new_typed(1, members)?;
-        let activation = N::CONSENSUS_HEIGHT(snarkvm::prelude::ConsensusVersion::V25)?;
-        assert!((2..u32::MAX).contains(&activation));
         let data_dir = tempfile::tempdir()?;
         let gateway = |index, tip| -> Result<Gateway<N>> {
             let ledger = Arc::new(MockLedgerService::new_at_height(committee.clone(), tip));
@@ -267,6 +254,17 @@ mod tests {
             )
         };
 
+        if !N::identities_active(u32::MAX) {
+            assert!(!gateway(3, 0)?.supports_validator_proofs());
+            for signer in [0, 2] {
+                let error =
+                    gateway(signer, 0).err().expect("An unscheduled network cannot authenticate a short identity");
+                assert!(error.to_string().contains("require V25"), "{error}");
+            }
+            return Ok(());
+        }
+        let activation = N::CONSENSUS_HEIGHT(snarkvm::prelude::ConsensusVersion::V25)?;
+        assert!((2..u32::MAX).contains(&activation));
         assert!(!gateway(3, activation - 2)?.supports_validator_proofs());
         assert!(gateway(0, activation - 2).is_err());
         assert!(gateway(3, activation - 1)?.supports_validator_proofs());

@@ -38,9 +38,8 @@ impl<N: Network> From<Account<N>> for ValidatorAccount<N> {
 }
 
 impl<N: Network> ValidatorAccount<N> {
-    /// Pairs a node transport account with a validator with a short identity key.
+    /// Pairs a transport account with a separate consensus key. The router and gateway check activation at the ledger tip.
     pub fn with_identity(transport: Account<N>, signer: ValidatorSigningKey<N>) -> Result<Self> {
-        ensure!(N::identities_active(u32::MAX), "Short identity validator keys require a scheduled V25 on {}", N::NAME);
         let identity = signer.identity()?;
         ensure!(matches!(identity, Identity::New(_)), "Expected a validator with a short identity key");
         Ok(Self { transport, signer: Arc::new(signer), identity })

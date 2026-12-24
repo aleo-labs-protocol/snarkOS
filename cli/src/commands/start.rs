@@ -688,7 +688,6 @@ impl Start {
             (None, None) => return Ok(transport.into()),
             _ => bail!("Both short identity validator flags must be set"),
         };
-        ensure!(N::identities_active(u32::MAX), "Short identity validator keys require a scheduled V25 on {}", N::NAME);
 
         check_permissions(key_file)?;
         let encoded = zeroize::Zeroizing::new(fs::read_to_string(key_file).context("Failed to read validator key")?);
@@ -1616,7 +1615,7 @@ mod tests {
     }
 
     #[test]
-    fn validator_key_selection_follows_network_schedule() -> Result<()> {
+    fn validator_key_selection_does_not_require_development_mode() -> Result<()> {
         use snarkvm::console::account::{Identity, MlDsa65SigningKey, ReceiveHash};
         let rng = &mut snarkvm::prelude::TestRng::fixed(4055);
         let transport = Account::<CurrentNetwork>::new(rng)?;
@@ -1639,12 +1638,8 @@ mod tests {
             "--validator-key-file",
             &file.path().to_string_lossy(),
         ])?;
-        let result = start.parse_validator_account(transport.clone());
-        if !CurrentNetwork::identities_active(u32::MAX) {
-            assert!(result.err().unwrap().to_string().contains("scheduled V25"));
-            return Ok(());
-        }
-        let account = result?;
+        assert!(start.dev.is_none());
+        let account = start.parse_validator_account(transport.clone())?;
         assert_eq!(account.transport().address(), transport.address());
         let expected =
             ValidatorSigningKey::MlDsa65(Box::new(MlDsa65SigningKey::from_seed(&seed)), ReceiveHash::ZERO_TAG);
@@ -1661,7 +1656,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "dev-network")]
     #[test]
     fn validator_receive_hash_and_public_tag_select_distinct_identities() -> Result<()> {
         use snarkvm::console::account::{P521SigningKey, ReceiveHash};
@@ -1688,12 +1682,8 @@ mod tests {
         ])?;
         let mut rng = snarkvm::prelude::TestRng::fixed(4055);
         assert_eq!(tagged.validator_public_tag, Some(snarkvm::console::account::ReceiveHash::public_only([3; 64])));
-        let tagged_account = tagged.parse_validator_account(Account::<CurrentNetwork>::new(&mut rng)?);
-        if !CurrentNetwork::identities_active(u32::MAX) {
-            assert!(tagged_account.is_err());
-            return Ok(());
-        }
-        let tagged_account = tagged_account?;
+        assert!(tagged.dev.is_none());
+        let tagged_account = tagged.parse_validator_account(Account::<CurrentNetwork>::new(&mut rng)?)?;
         let expected = ValidatorSigningKey::P521(Box::new(signing.clone()), tagged.validator_public_tag.unwrap());
         assert_eq!(*tagged_account.identity(), expected.identity()?);
         let start = Start::try_parse_from([

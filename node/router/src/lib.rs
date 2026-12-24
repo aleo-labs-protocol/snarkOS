@@ -213,7 +213,7 @@ impl<N: Network> Router<N> {
             anyhow::ensure!(
                 self.node_type == NodeType::Validator
                     && N::identities_active(self.ledger.latest_block_height().saturating_add(1)),
-                "Short identity validator authentication requires V25 for the next block. Sync the ledger as a client first"
+                "Short identity validator authentication requires V25 for the next block. Check the network schedule and local ledger height"
             );
         }
         Arc::get_mut(&mut self.0).ok_or_else(|| anyhow::anyhow!("Router already shared"))?.validator_signer =
