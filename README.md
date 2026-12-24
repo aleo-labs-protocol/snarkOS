@@ -214,8 +214,9 @@ Back up the binding with the key. Check the public validator identity in the sta
 Changing the key or binding selects a different identity. It does not move stake or delegations.
 Run only one signer for that identity and retain its proposal cache across restarts.
 
-The network must schedule V25 and the next block on the local ledger must use V25 or later.
-If the ledger is behind, sync it as a client first. The node refuses an early start or an invalid key.
+Key selection works in a normal build without a development node ID or a separate staking height.
+The router and gateway check the next block on the local ledger before using the consensus key.
+That block must use V25 or later. If the network has activated V25 and the ledger is behind, sync it as a client first.
 The node never falls back to the transport key for consensus signing.
 Neither mainnet nor testnet has an activation height in the pinned VM. These options cannot schedule an upgrade.
 

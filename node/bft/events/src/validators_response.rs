@@ -144,9 +144,6 @@ pub mod prop_tests {
     #[test]
     fn mixed_validators_response() {
         use snarkvm::console::account::{Identity, IdentitySigningKey, MlDsa65SigningKey, ReceiveHash, ShortIdentity};
-        if CurrentNetwork::CREDITS_T_STAKING_HEIGHT.is_none() {
-            return;
-        }
         let first = SocketAddr::from(([127, 0, 0, 1], 4100));
         let second = SocketAddr::from(([127, 0, 0, 1], 4101));
         let legacy = Address::<CurrentNetwork>::rand(&mut TestRng::fixed(4055));
