@@ -36,8 +36,9 @@ use super::{
 };
 
 use snarkvm::{
+    console::account::{AccountSignature, Identity},
     ledger::{block::PROOF_SWITCH_CONSENSUS_VERSION, committee::Committee},
-    prelude::{Address, Network, Signature},
+    prelude::Network,
     synthesizer::process::aleo_protocol_controls::{
         FREEZE_MAPPING,
         FreezeWindow,
@@ -52,6 +53,8 @@ use snarkvm::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
+#[cfg(test)]
+use snarkvm::prelude::Address;
 use ureq::http::Uri;
 
 /// The help of `--payload`. A payload holds the name of its proof system in single quotes, so a shell
@@ -62,8 +65,8 @@ const PAYLOAD_HELP: &str = "The payload the validators signed, as `payload` prin
 /// every proof system. A disable that passes stops the acceptance of every proof of that system from
 /// the next block, until an enable passes.
 ///
-/// Validators do not send transactions. Each signs the payload printed by `payload` with
-/// `snarkos account sign`; anyone collects the signatures, checks them with `tally`, and submits them
+/// Each validator uses `sign` with its bonded key and the literal printed by `payload`.
+/// Anyone can collect the output lines, check them with `tally`, and submit them
 /// in one built-in transaction with `submit`, paying its fee. The submission carries no proof.
 #[derive(Debug, Parser)]
 pub struct ProofSwitch {
@@ -91,6 +94,13 @@ impl Action {
 
 #[derive(Debug, Subcommand)]
 enum ProofSwitchCommand {
+    /// Sign a vote payload with a validator key file.
+    Sign {
+        #[arg(long)]
+        payload: String,
+        #[command(flatten)]
+        key: super::transfer_public::KeyFile,
+    },
     /// Print the switch and the vote nonce of every proof system, and the committee's quorum threshold.
     Status {
         #[clap(flatten)]
@@ -140,6 +150,7 @@ impl ProofSwitch {
     /// Runs the proof switch subcommand.
     pub fn parse<N: Network>(self) -> Result<String> {
         match self.command {
+            ProofSwitchCommand::Sign { payload, key } => key.sign_vote::<N>(&parse_vote::<N>(&payload)?.into()),
             ProofSwitchCommand::Status { endpoint } => status::<N>(&endpoint.endpoint),
             ProofSwitchCommand::Payload { system, action, expires_in, endpoint } => {
                 payload::<N>(&endpoint.endpoint, system, action, expires_in)
@@ -200,7 +211,7 @@ fn describe(vote: &ProofSwitchVote) -> String {
 fn tally<N: Network>(
     committee: Committee<N>,
     vote: ProofSwitchVote,
-    entries: Vec<(Address<N>, Signature<N>)>,
+    entries: Vec<(Identity<N>, AccountSignature<N>)>,
 ) -> Result<Tally<N>> {
     Tally::new(committee, vote, describe(&vote), SubmissionForm::Builtin, entries)
 }
@@ -253,7 +264,7 @@ fn payload<N: Network>(endpoint: &str, system: ProofSystem, action: Action, expi
     let height = fetch_height::<N>(&endpoint)?;
     let expires = height.checked_add(expires_in).ok_or_else(|| anyhow!("--expires-in is too large"))?;
     let vote = ProofSwitchVote { network_id: N::ID, system, action: action.code(), nonce, expires };
-    Ok(payload_instructions(&vote.literal(), N::ID))
+    Ok(payload_instructions(vote.into(), SubmissionForm::Builtin))
 }
 
 /// Tallies the signatures, refuses to send them short of the quorum threshold or before the switch
@@ -416,8 +427,8 @@ mod tests {
         let literal = vote.literal();
         assert_eq!(parse_vote::<CurrentNetwork>(&literal).unwrap(), vote);
         // The literal holds single quotes, so the sign command puts it inside double quotes.
-        let instructions = payload_instructions(&literal, CurrentNetwork::ID);
-        assert!(instructions.contains(&format!("--message \"{literal}\"")), "{instructions}");
+        let instructions = payload_instructions(vote.into(), SubmissionForm::Builtin);
+        assert!(instructions.contains(&format!("--payload \"{literal}\"")), "{instructions}");
         assert_eq!(parse_vote::<CurrentNetwork>(ARC_LITERAL).unwrap(), ProofSwitchVote {
             nonce: 0,
             expires: 25_000_000,
@@ -480,9 +491,12 @@ mod tests {
         let lines: Vec<_> = output.lines().collect();
         assert_eq!((lines[0], lines[1]), ("Payload:", format!("  {ARC_LITERAL}").as_str()), "{output}");
         let sign = format!(
-            "  snarkos account sign --network 0 --private-key-file <validator key file> --message \"{ARC_LITERAL}\""
+            "  snarkos developer proof-switch sign --network 0 --scheme \"$SCHEME\" --private-key-file \"$VALIDATOR_KEY_FILE\" --payload \"{ARC_LITERAL}\""
         );
         assert!(lines.contains(&sign.as_str()), "{output}");
+        assert!(output.contains("legacy, ml-dsa-65 or p521"));
+        assert!(output.contains("--public-tag") && output.contains("--receive-hash"));
+        assert!(!output.contains("account sign"));
         // The nonce is read under the control key of the system.
         let requested: Vec<_> = requested.try_iter().collect();
         assert!(
@@ -564,7 +578,7 @@ mod tests {
         // With the other members, who sign the fields of the vote, it reaches the quorum threshold.
         let fields = vote.to_fields::<CurrentNetwork>().unwrap();
         for index in [1, 2] {
-            entries.push((addresses[index], keys[index].sign(&fields, rng).unwrap()));
+            entries.push((addresses[index].into(), AccountSignature::Old(keys[index].sign(&fields, rng).unwrap())));
         }
         let result = tally(committee.clone(), vote, entries.clone()).unwrap();
         assert!(result.problems.is_empty(), "{:?}", result.problems);
@@ -574,6 +588,7 @@ mod tests {
         // of `varuna` is the nonce of the payload.
         let mut file = tempfile::NamedTempFile::new().unwrap();
         for (address, signature) in &entries {
+            let AccountSignature::Old(signature) = signature else { panic!("expected a legacy vote") };
             writeln!(file, "{address} {signature}").unwrap();
         }
         let votes = VoteArgs { signatures: file.path().to_str().unwrap().to_string(), payload: literal.clone() };
@@ -610,21 +625,15 @@ mod tests {
         assert_eq!(protocol_vote.vote.control_key(), ProofSystem::Varuna.control_key());
         // The entries are listed by stake, largest first.
         entries.reverse();
-        assert_eq!(
-            protocol_vote
-                .entries
-                .iter()
-                .map(|(address, signature)| (address.legacy().unwrap(), *signature.as_legacy().unwrap()))
-                .collect::<Vec<_>>(),
-            entries
-        );
+        assert_eq!(protocol_vote.entries, entries);
         // The node verifies each entry over the fields of the carried vote message.
         assert_eq!(fields, protocol_vote.vote.to_fields::<CurrentNetwork>().unwrap());
         assert_eq!(fields, crate::commands::aleo_literal_to_fields::<CurrentNetwork>(&literal).unwrap());
         assert!(protocol_vote.verify_signatures().unwrap());
         // The signature does not verify over the other action.
         let enable = ProofSwitchVote { action: Action::Enable.code(), ..vote };
-        assert!(!entries[0].1.verify(&entries[0].0, &enable.to_fields::<CurrentNetwork>().unwrap()));
+        let AccountSignature::Old(signature) = &entries[0].1 else { panic!("expected a legacy vote") };
+        assert!(!signature.verify(&entries[0].0.legacy().unwrap(), &enable.to_fields::<CurrentNetwork>().unwrap()));
     }
 
     #[test]
@@ -651,7 +660,12 @@ mod tests {
             (addresses[0], keys[0].sign(&other_fields, rng).unwrap()),
             (outsider_address, outsider.sign(&fields, rng).unwrap()),
         ];
-        let result = tally(committee.clone(), vote, entries).unwrap();
+        let result = tally(
+            committee.clone(),
+            vote,
+            entries.into_iter().map(|(a, s)| (a.into(), AccountSignature::Old(s))).collect(),
+        )
+        .unwrap();
         assert_eq!(result.signed_stake(), 90 * UNIT);
         assert_eq!(result.problems, vec![
             format!("{}: duplicate", addresses[1]),
@@ -677,7 +691,12 @@ mod tests {
         let mut entries: Vec<_> = (1..5).map(|index| sign(index, rng)).collect();
         entries.push((outsider_address, outsider.sign(&fields, rng).unwrap()));
         entries.push(sign(2, rng));
-        let result = tally(committee.clone(), vote, entries).unwrap();
+        let result = tally(
+            committee.clone(),
+            vote,
+            entries.into_iter().map(|(a, s)| (a.into(), AccountSignature::Old(s))).collect(),
+        )
+        .unwrap();
         assert_eq!(result.signed_stake(), 140 * UNIT);
         assert!(result.reaches_quorum());
         result.ensure_quorum().unwrap();
@@ -692,7 +711,9 @@ mod tests {
 
         // One microcredit below the threshold is not enough: members 0, 3 and 4 hold 100 units.
         let entries = [0, 3, 4].map(|index| sign(index, rng)).to_vec();
-        let result = tally(committee, vote, entries).unwrap();
+        let result =
+            tally(committee, vote, entries.into_iter().map(|(a, s)| (a.into(), AccountSignature::Old(s))).collect())
+                .unwrap();
         assert_eq!(result.signed_stake() + 1, result.committee.quorum_threshold());
         assert!(result.ensure_quorum().is_err());
     }
@@ -905,5 +926,86 @@ mod tests {
             options(&["--dev-key", "0"]).private_key::<CurrentNetwork>().unwrap(),
             get_development_key::<CurrentNetwork>(0).unwrap()
         );
+    }
+
+    #[test]
+    fn mixed_signatures_count_once_and_bind_payload() -> Result<()> {
+        use snarkvm::ledger::block::{FreezeVote, ProtocolVoteMessage};
+        type N = CurrentNetwork;
+        let vote = sample_vote();
+        let legacy = PrivateKey::<N>::new(&mut rand::rng())?;
+        let freeze = FreezeVote { network_id: N::ID, action: 1, duration: 80, nonce: 0, expires: 123 };
+        let mut freezes = Vec::new();
+        let mut rows = Vec::new();
+        let mut members = indexmap::IndexMap::new();
+        let unit = 10_000_000_000_000u64;
+        for (scheme, key) in [
+            ("legacy", legacy.to_string()),
+            ("ml-dsa-65", hex::encode([42; 32])),
+            ("p521", format!("{:0132x}", 7)),
+            ("ml-dsa-65", hex::encode([45; 32])),
+            ("ml-dsa-65", hex::encode([46; 32])),
+        ] {
+            let mut file = tempfile::NamedTempFile::new()?;
+            writeln!(file, "{key}")?;
+            let sign = |command: &str, payload: String| -> Result<String> {
+                use crate::commands::CLI;
+                let path = file.path().to_string_lossy();
+                let network = N::ID.to_string();
+                let binding = hex::encode([9; 64]);
+                let mut args = vec![
+                    "snarkos",
+                    "developer",
+                    command,
+                    "sign",
+                    "--network",
+                    &network,
+                    "--scheme",
+                    scheme,
+                    "--private-key-file",
+                    &path,
+                    "--payload",
+                    &payload,
+                ];
+                match scheme {
+                    "ml-dsa-65" => args.extend(["--public-tag", &binding]),
+                    "p521" => args.extend(["--receive-hash", &binding]),
+                    _ => {}
+                }
+                CLI::try_parse_from(args)?.command.parse()
+            };
+            let row = sign("proof-switch", vote.literal())?;
+            let (identity, _) = parse_signature_lines::<N>(&row)?.remove(0);
+            if rows.len() < 4 {
+                members.insert(identity, (unit, true, 0));
+            }
+            rows.push(row);
+            freezes.push(sign("deployment-freeze", freeze.literal())?);
+        }
+        let committee = Committee::<N>::new_typed(1, members)?;
+        assert!(parse_signature_lines::<N>(&format!("{} extra", rows[0])).is_err());
+        let text = format!("{}\n{}\n{}\n{}", rows[0], rows[0], rows[1], rows[4]);
+        fn tally(committee: &Committee<N>, vote: impl Into<ProtocolVoteMessage>, lines: &str) -> Result<Tally<N>> {
+            Tally::new(committee.clone(), vote, String::new(), SubmissionForm::Builtin, parse_signature_lines(lines)?)
+        }
+        let partial = tally(&committee, vote, &text)?;
+        assert_eq!(partial.problems.len(), 2);
+        assert_eq!(partial.signed_stake(), 2 * unit);
+        assert!(!partial.reaches_quorum());
+        let valid = tally(&committee, vote, &rows[..3].join("\n"))?;
+        assert!(valid.reaches_quorum());
+        let BuiltinAction::ProtocolVote(payload) = valid.action()?;
+        assert!(payload.verify_signatures()?);
+        assert_eq!(valid.signed_stake(), 3 * unit);
+        let signed = freezes[..3].join("\n");
+        let frozen = tally(&committee, freeze, &signed)?;
+        let BuiltinAction::ProtocolVote(payload) = frozen.action()?;
+        assert!(frozen.reaches_quorum() && payload.verify_signatures()?);
+        assert_eq!(tally(&committee, vote, &signed)?.signed_stake(), 0);
+        assert_eq!(tally(&committee, FreezeVote { duration: 81, ..freeze }, &signed)?.signed_stake(), 0);
+        let replay = tally(&committee, ProofSwitchVote { nonce: 4, ..vote }, &rows[..3].join("\n"))?;
+        assert_eq!(replay.signed_stake(), 0);
+        assert_eq!(replay.problems.len(), 3);
+        Ok(())
     }
 }

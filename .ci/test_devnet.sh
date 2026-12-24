@@ -172,6 +172,23 @@ if (( broadcast_status != 200 )); then
 fi
 
 log "✅ Static-query transfer_public verified: $(<"$broadcast_body")"
+transfer_id=$(jq -er . "$broadcast_body")
+
+# The deployment reuses dev key 0. A payer can have only one pending signature-authorized fee.
+deadline=$((SECONDS + 60))
+while true; do
+  transfer_status=$(curl -sS --max-time 5 -o "$broadcast_body" -w "%{http_code}" \
+    "http://$localhost:3030/v2/$network_name/transaction/confirmed/$transfer_id")
+  if [[ "$transfer_status" != 404 ]] || (( SECONDS >= deadline )); then
+    break
+  fi
+  sleep 1
+done
+if [[ "$transfer_status" != 200 ]] || ! jq -e '.status == "accepted"' "$broadcast_body" > /dev/null; then
+  log "❌ Test failed! Transfer $transfer_id was not accepted (HTTP $transfer_status): $(<"$broadcast_body")"
+  rm -f "$broadcast_body"
+  exit 1
+fi
 rm -f "$broadcast_body"
 
 # Creates a test program.

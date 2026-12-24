@@ -16,8 +16,9 @@
 use super::{DEFAULT_ENDPOINT, Developer, transfer_public::SignedOptions};
 
 use snarkvm::{
+    console::account::{AccountSignature, Identity},
     ledger::{block::BuiltinAction, committee::Committee},
-    prelude::{Address, ConsensusVersion, Field, Literal, Network, Plaintext, Signature, Value},
+    prelude::{ConsensusVersion, Field, Literal, Network, Plaintext, Value},
     synthesizer::process::aleo_protocol_controls::{
         MAX_PROTOCOL_VOTE_ENTRIES,
         NONCE_MAPPING,
@@ -30,7 +31,8 @@ use snarkvm::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::Args;
 use indexmap::IndexMap;
-use std::str::FromStr;
+#[cfg(test)]
+use snarkvm::prelude::Address;
 use ureq::http::Uri;
 
 /// The default number of blocks a signed vote stays valid for (about one day).
@@ -73,14 +75,6 @@ pub(super) enum SubmissionForm {
     Builtin,
 }
 
-/// Returns the nonce and the expiry height of a vote message.
-const fn nonce_and_expiry(message: &ProtocolVoteMessage) -> (u64, u32) {
-    match message {
-        ProtocolVoteMessage::DeploymentFreeze(vote) => (vote.nonce, vote.expires),
-        ProtocolVoteMessage::ProofSwitch(vote) => (vote.nonce, vote.expires),
-    }
-}
-
 /// The result of checking collected signatures over a vote against a committee.
 #[derive(Debug)]
 pub(super) struct Tally<N: Network> {
@@ -98,19 +92,18 @@ pub(super) struct Tally<N: Network> {
 
 impl<N: Network> Tally<N> {
     /// Checks each signature over the vote against `committee`, as the node and the program do: it must
-    /// come from a committee member and verify over the fields of the vote message; a member counts once,
+    /// come from a committee member and verify over its signing message. A member counts once,
     /// with the stake the committee gives it. `description` says what the vote does.
     pub(super) fn new(
         committee: Committee<N>,
         vote: impl Into<ProtocolVoteMessage>,
         description: String,
         form: SubmissionForm,
-        entries: Vec<(Address<N>, Signature<N>)>,
+        entries: Vec<(Identity<N>, AccountSignature<N>)>,
     ) -> Result<Self> {
         let vote = vote.into();
-        // The fields `snarkos account sign --message` signs for the payload.
         let fields = vote.to_fields::<N>()?;
-        let (signed, problems) = check_signatures(&committee, &fields, entries);
+        let (signed, problems) = check_signatures(&committee, &fields, &vote.signing_bytes()?, entries);
         Ok(Self { vote, description, form, committee, signed, problems })
     }
 
@@ -118,9 +111,9 @@ impl<N: Network> Tally<N> {
     /// valid signature. A built-in transaction carries the entries that it counts, and at most
     /// `MAX_PROTOCOL_VOTE_ENTRIES` of them. The node rejects a built-in transaction in which one entry is
     /// a duplicate, not a member, or does not verify, so the signatures that do not count are left out.
-    fn entries(&self) -> Vec<(Address<N>, Signature<N>, u64)> {
+    fn entries(&self) -> Vec<(Identity<N>, &AccountSignature<N>, u64)> {
         let mut entries: Vec<_> =
-            self.signed.iter().map(|(address, (signature, stake))| (*address, *signature, *stake)).collect();
+            self.signed.iter().map(|(address, (signature, stake))| (*address, signature, *stake)).collect();
         // The sort is stable, so members with equal stake keep the order of the signatures file.
         entries.sort_by_key(|(_, _, stake)| std::cmp::Reverse(*stake));
         if self.form == SubmissionForm::Builtin {
@@ -139,7 +132,7 @@ impl<N: Network> Tally<N> {
     }
 
     pub(super) fn report(&self) -> String {
-        let (nonce, expires) = nonce_and_expiry(&self.vote);
+        let (nonce, expires) = (self.vote.nonce(), self.vote.expires());
         let mut lines = vec![format!("Vote: {} (nonce {nonce}, valid before block {expires})", self.description)];
         for (address, (_, stake)) in &self.signed {
             lines.push(format!("  signed: {address} ({stake} microcredits)"));
@@ -158,6 +151,16 @@ impl<N: Network> Tally<N> {
             self.committee.total_stake(),
             if signed_stake >= threshold { "reaches the quorum threshold" } else { "below the quorum threshold" }
         ));
+        lines.push(
+            serde_json::json!({
+                "quorum": signed_stake >= threshold,
+                "signers": self.entries().len(),
+                "problems": self.problems,
+                "stake": signed_stake,
+                "threshold": threshold,
+            })
+            .to_string(),
+        );
         lines.join("\n")
     }
 
@@ -173,13 +176,13 @@ impl<N: Network> Tally<N> {
 
     /// Returns the built-in action that submits the counted signatures.
     pub(super) fn action(&self) -> Result<BuiltinAction<N>> {
-        let entries = self.entries().into_iter().map(|(address, signature, _)| (address, signature)).collect();
-        Ok(BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new_legacy(self.vote, entries)?)))
+        let entries = self.entries().into_iter().map(|(address, signature, _)| (address, signature.clone())).collect();
+        Ok(BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(self.vote, entries)?)))
     }
 }
 
 /// Parses `<address> <signature>` lines. Blank lines and lines starting with `#` are skipped.
-pub(super) fn parse_signature_lines<N: Network>(text: &str) -> Result<Vec<(Address<N>, Signature<N>)>> {
+pub(super) fn parse_signature_lines<N: Network>(text: &str) -> Result<Vec<(Identity<N>, AccountSignature<N>)>> {
     text.lines()
         .map(str::trim)
         .enumerate()
@@ -189,24 +192,28 @@ pub(super) fn parse_signature_lines<N: Network>(text: &str) -> Result<Vec<(Addre
             let (Some(address), Some(signature), None) = (words.next(), words.next(), words.next()) else {
                 bail!("Line {}: expected `<address> <signature>`", index + 1);
             };
-            let address = Address::from_str(address).map_err(|_| anyhow!("Line {}: invalid address", index + 1))?;
-            let signature =
-                Signature::from_str(signature).map_err(|_| anyhow!("Line {}: invalid signature", index + 1))?;
+            let address: Identity<N> = address.parse().map_err(|_| anyhow!("Line {}: invalid address", index + 1))?;
+            let signature = match address {
+                Identity::Old(_) => signature.parse().map(AccountSignature::Old),
+                Identity::New(_) => signature.parse().map(AccountSignature::New),
+            }
+            .map_err(|_| anyhow!("Line {}: invalid signature", index + 1))?;
             Ok((address, signature))
         })
         .collect()
 }
 
 /// The valid signatures from committee members, with each member's stake.
-type SignedStake<N> = IndexMap<Address<N>, (Signature<N>, u64)>;
+type SignedStake<N> = IndexMap<Identity<N>, (AccountSignature<N>, u64)>;
 
-/// Checks each signature over `fields` against `committee`: it must come from a committee member and
+/// Checks each signature against `committee`: it must come from a committee member and
 /// verify; a member counts once. Returns the valid signatures, and one line per signature that does not
 /// count, saying why.
 fn check_signatures<N: Network>(
     committee: &Committee<N>,
     fields: &[Field<N>],
-    entries: Vec<(Address<N>, Signature<N>)>,
+    bytes: &[u8],
+    entries: Vec<(Identity<N>, AccountSignature<N>)>,
 ) -> (SignedStake<N>, Vec<String>) {
     let mut signed = IndexMap::new();
     let mut problems = vec![];
@@ -215,11 +222,16 @@ fn check_signatures<N: Network>(
             problems.push(format!("{address}: duplicate"));
             continue;
         }
-        let Some((stake, _, _)) = committee.members().get(&snarkvm::console::account::Identity::Old(address)) else {
+        let Some((stake, _, _)) = committee.members().get(&address) else {
             problems.push(format!("{address}: not in the committee"));
             continue;
         };
-        if signature.verify(&address, fields) {
+        let valid = match (&address, &signature) {
+            (Identity::Old(a), AccountSignature::Old(s)) => s.verify(a, fields),
+            (Identity::New(a), AccountSignature::New(s)) => s.verify_vote(*a, bytes),
+            _ => false,
+        };
+        if valid {
             signed.insert(address, (signature, *stake));
         } else {
             problems.push(format!("{address}: the signature does not match the payload"));
@@ -240,36 +252,44 @@ pub(super) fn submit_protocol_vote<N: Network>(
     tally.ensure_quorum()?;
     let report = tally.report();
 
-    let private_key = options.private_key::<N>()?;
-    // The submission expires with the payload at the latest: the node rejects the vote from that block.
-    let (_, payload_expires) = nonce_and_expiry(&tally.vote);
-    let expires_at = height
-        .checked_add(options.expires_in)
-        .ok_or_else(|| anyhow!("--transaction-expires-in is too large"))?
-        .min(payload_expires);
-    // With `--wait`, this fails if the vote was rejected and only its fee was paid (for example, when
-    // another vote changed the nonce first).
-    let action = tally.action()?;
-    let result =
-        options.sign_and_send(endpoint, &private_key, action, expires_at, PROTOCOL_VOTE_OPERATION.to_string())?;
+    let BuiltinAction::ProtocolVote(vote) = tally.action()?;
+    let result = options.submit_at(
+        snarkvm::ledger::block::IntentAction::ProtocolVote(vote),
+        PROTOCOL_VOTE_OPERATION,
+        endpoint,
+        Some((height, tally.vote.expires())),
+    )?;
     Ok(format!("{report}\n{result}"))
 }
 
-/// The payload, and how a validator signs it. The sign command quotes the payload for a shell: a
-/// payload that holds a single quote goes inside double quotes.
-pub(super) fn payload_instructions(literal: &str, network: u16) -> String {
-    let quote = if literal.contains('\'') { '"' } else { '\'' };
-    [
+/// The proof system name in a proof switch literal contains single quotes.
+pub(super) fn payload_instructions(vote: ProtocolVoteMessage, form: SubmissionForm) -> String {
+    let (command, network, quote) = match vote {
+        ProtocolVoteMessage::ProofSwitch(v) => ("proof-switch", v.network_id, '"'),
+        ProtocolVoteMessage::DeploymentFreeze(v) => ("deployment-freeze", v.network_id, '\''),
+    };
+    let literal = vote.literal();
+    let mut lines = vec![
         "Payload:".to_string(),
         format!("  {literal}"),
         String::new(),
-        "Each validator signs it with its validator key:".to_string(),
-        format!(
-            "  snarkos account sign --network {network} --private-key-file <validator key file> --message {quote}{literal}{quote}"
-        ),
-        "and returns one line: `<validator address> <signature>`.".to_string(),
-    ]
-    .join("\n")
+        "Set VALIDATOR_KEY_FILE to the path of your bonded validator key.".to_string(),
+    ];
+    let scheme = match form {
+        SubmissionForm::Execution => "legacy",
+        SubmissionForm::Builtin => {
+            lines.push("Set SCHEME to legacy, ml-dsa-65 or p521.".to_string());
+            lines.push("If you bonded with a custom binding, add the same --public-tag or --receive-hash.".to_string());
+            r#""$SCHEME""#
+        }
+    };
+    lines.push(format!(
+        r#"  snarkos developer {command} sign --network {network} --scheme {scheme} --private-key-file "$VALIDATOR_KEY_FILE" --payload {quote}{literal}{quote}"#
+    ));
+    lines.push(
+        "Check the address against your bonded identity and return the full <address> <signature> line.".to_string(),
+    );
+    lines.join("\n")
 }
 
 pub(super) fn endpoint_uri<N: Network>(endpoint: &str) -> Result<Uri> {
@@ -415,8 +435,9 @@ pub(super) mod tests {
         // committee of the network is that large, so the tally is put together here.
         let num_signers = MAX_PROTOCOL_VOTE_ENTRIES + 1;
         let signature = filler_signature::<CurrentNetwork>().unwrap();
-        let signed: SignedStake<CurrentNetwork> =
-            (1..=num_signers as u64).map(|stake| (Address::rand(rng), (signature, stake))).collect();
+        let signed: SignedStake<CurrentNetwork> = (1..=num_signers as u64)
+            .map(|stake| (Identity::Old(Address::rand(rng)), (AccountSignature::Old(signature), stake)))
+            .collect();
         let total: u64 = (1..=num_signers as u64).sum();
         let of_form = |form| Tally {
             vote: sample_vote(),
@@ -439,15 +460,8 @@ pub(super) mod tests {
         assert!(builtin.report().contains(limit), "{}", builtin.report());
         assert!(builtin.report().contains(&format!("Signed stake: {} of", total - 1)), "{}", builtin.report());
         let BuiltinAction::ProtocolVote(protocol_vote) = builtin.action().unwrap();
-        let carried: Vec<_> = entries.iter().map(|(address, signature, _)| (*address, *signature)).collect();
-        assert_eq!(
-            protocol_vote
-                .entries
-                .iter()
-                .map(|(address, signature)| (address.legacy().unwrap(), *signature.as_legacy().unwrap()))
-                .collect::<Vec<_>>(),
-            carried
-        );
+        let carried: Vec<_> = entries.into_iter().map(|(address, signature, _)| (address, signature.clone())).collect();
+        assert_eq!(protocol_vote.entries, carried);
     }
 
     /// A node on which the paying account has another signed transaction pending answers the broadcast of a
@@ -459,7 +473,10 @@ pub(super) mod tests {
         let (keys, addresses, committee) = sample_committee(3, rng);
         let vote = sample_vote();
         let fields = vote.to_fields::<CurrentNetwork>().unwrap();
-        let entries = keys.iter().zip(&addresses).map(|(key, address)| (*address, key.sign(&fields, rng).unwrap()));
+        let entries = keys
+            .iter()
+            .zip(&addresses)
+            .map(|(key, address)| (Identity::Old(*address), AccountSignature::Old(key.sign(&fields, rng).unwrap())));
         let description = "a sample vote".to_string();
         let tally = Tally::new(committee, vote, description, SubmissionForm::Builtin, entries.collect()).unwrap();
         let transaction = sample_submission(&tally, &keys[0], rng);
@@ -490,7 +507,7 @@ pub(super) mod tests {
             let _ = stream.write_all(response.as_bytes());
         });
 
-        let broadcast = Some(Some(Uri::from_str(&url).unwrap()));
+        let broadcast = Some(Some(url.parse::<Uri>().unwrap()));
         let operation = PROTOCOL_VOTE_OPERATION.to_string();
         let error = Developer::handle_transaction::<CurrentNetwork>(
             None,
