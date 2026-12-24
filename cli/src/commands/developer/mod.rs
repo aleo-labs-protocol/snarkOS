@@ -219,6 +219,9 @@ struct RestError {
     error_type: String,
     /// The top-level error message.
     message: String,
+    /// A machine-readable refinement of the type of error, if the node gave one.
+    #[serde(default)]
+    code: Option<String>,
     /// The chain of errors that led to the top-level error.
     /// Default to an empty vector if no error chain was given.
     #[serde(default)]
@@ -237,7 +240,10 @@ impl RestError {
             }
         }
 
-        let toplevel = format!("{}: {}", self.error_type, self.message);
+        let toplevel = match self.code {
+            Some(code) => format!("{} ({code}): {}", self.error_type, self.message),
+            None => format!("{}: {}", self.error_type, self.message),
+        };
         if let Some(error) = error { error.context(toplevel) } else { anyhow!(toplevel) }
     }
 }

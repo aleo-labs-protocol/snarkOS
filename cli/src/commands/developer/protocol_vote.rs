@@ -311,7 +311,10 @@ pub(super) fn activation<N: Network>(version: ConsensusVersion) -> String {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::{super::transfer_public::build_transaction, *};
+    use super::{
+        super::{StoreFormat, transfer_public::build_transaction},
+        *,
+    };
     use snarkvm::{
         ledger::block::Transaction,
         prelude::{MainnetV0, PrivateKey, TestRng, Uniform},
@@ -319,7 +322,7 @@ pub(super) mod tests {
     };
 
     use std::{
-        io::{BufRead, BufReader, Write},
+        io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
         sync::mpsc::{Receiver, channel},
     };
@@ -438,5 +441,64 @@ pub(super) mod tests {
         let BuiltinAction::ProtocolVote(protocol_vote) = builtin.action().unwrap();
         let carried: Vec<_> = entries.iter().map(|(address, signature, _)| (*address, *signature)).collect();
         assert_eq!(protocol_vote.entries, carried);
+    }
+
+    /// A node on which the paying account has another signed transaction pending answers the broadcast of a
+    /// vote with 429 and the code `payer_pending`. The submission fails with an error that shows the type of
+    /// error, the code and the message of the node.
+    #[test]
+    fn test_submission_reports_a_pending_payer() {
+        let rng = &mut TestRng::default();
+        let (keys, addresses, committee) = sample_committee(3, rng);
+        let vote = sample_vote();
+        let fields = vote.to_fields::<CurrentNetwork>().unwrap();
+        let entries = keys.iter().zip(&addresses).map(|(key, address)| (*address, key.sign(&fields, rng).unwrap()));
+        let description = "a sample vote".to_string();
+        let tally = Tally::new(committee, vote, description, SubmissionForm::Builtin, entries.collect()).unwrap();
+        let transaction = sample_submission(&tally, &keys[0], rng);
+
+        // The node answers the broadcast as the REST API does for a pending payer.
+        let message = format!("The fee payer of transaction '{}' has another transaction pending", transaction.id());
+        let body =
+            serde_json::json!({ "message": message, "error_type": "too_many_requests", "code": "payer_pending" });
+        let body = body.to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/transaction/broadcast", listener.local_addr().unwrap());
+        let length = body.len();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            // Read the headers, up to the empty line that ends them, then the body that they announce.
+            let headers: Vec<_> =
+                reader.by_ref().lines().map_while(Result::ok).take_while(|line| !line.is_empty()).collect();
+            let announced = headers.iter().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().ok())?
+            });
+            let mut request_body = vec![0; announced.unwrap_or(0)];
+            let _ = reader.read_exact(&mut request_body);
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\nretry-after: 5\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+
+        let broadcast = Some(Some(Uri::from_str(&url).unwrap()));
+        let operation = PROTOCOL_VOTE_OPERATION.to_string();
+        let error = Developer::handle_transaction::<CurrentNetwork>(
+            None,
+            &broadcast,
+            false,
+            &None,
+            StoreFormat::String,
+            false,
+            0,
+            transaction,
+            operation,
+        )
+        .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("Failed to broadcast built-in transaction"), "{error}");
+        assert!(error.contains(&format!("too_many_requests (payer_pending): {message}")), "{error}");
     }
 }
