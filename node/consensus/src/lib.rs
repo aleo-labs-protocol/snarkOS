@@ -4472,6 +4472,38 @@ mod tests {
         assert!(holds_payer(&consensus, &next));
     }
 
+    /// A transaction that the admission policy refuses once the worker has it releases its payer, and the seen
+    /// cache forgets it. Here a freeze passes while the worker checks a deployment, and the worker accepts the
+    /// deployment or refuses it for the freeze.
+    #[tokio::test]
+    async fn a_policy_refusal_after_the_worker_check_releases_the_payer() {
+        let mut rng = TestRng::default();
+        let block = sample_genesis_block(&mut rng);
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_block(block));
+        let (consensus, mut receiver) = sample_consensus_with_receiver(ledger.clone(), &mut rng).await;
+
+        for is_accepted in [true, false] {
+            let (_, payer) = sample_payer(&mut rng);
+            let deployment = with_signature_fee(sample_deployment_transaction(&mut rng), payer, &mut rng);
+            assert_eq!(offer(&consensus, &deployment).await, Some(TransactionAdmission::Inserted));
+            let (result, _) = tokio::join!(consensus.process_unconfirmed_transactions(), async {
+                let (id, _, callback) = receiver.rx_unconfirmed_transaction.recv().await.unwrap();
+                assert_eq!(id, deployment.id());
+                assert!(holds_payer(&consensus, &deployment));
+                ledger.set_deployment_freeze(Some(FREEZE));
+                let answer = match is_accepted {
+                    true => Ok(true),
+                    false => Err(ledger.admission_policy().check(AdmissionClass::Deployment).unwrap_err()),
+                };
+                callback.send(answer).ok();
+            });
+            result.unwrap();
+            assert!(!holds_payer(&consensus, &deployment));
+            assert!(!is_seen(&consensus, &deployment.id()));
+            ledger.set_deployment_freeze(None);
+        }
+    }
+
     fn queued(transaction: &Transaction<CurrentNetwork>) -> Queued<CurrentNetwork> {
         Queued { transaction: transaction.clone(), on_verified: Box::new(|| ()) }
     }
