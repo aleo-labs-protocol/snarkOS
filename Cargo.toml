@@ -49,7 +49,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [ 'cfg(locktick)', 'cfg(shuttle)
 [workspace.dependencies.snarkvm]
 #path = "../snarkVM"
 git = "https://github.com/aleo-labs-protocol/snarkVM.git"
-rev = "50743bb486bef6970a34d3042361c8d8f50b159c" #feat/proof-switch
+rev = "164b62bc34317a7e7f7fd14e2cea4c16f2fd65cf" #feat/proof-switch
 #version = "=4.12.0"
 default-features = false
 
