@@ -585,10 +585,27 @@ impl<N: Network> Gateway<N> {
         }
     }
 
-    /// Returns `true` if the given address is an authorized validator.
+    /// Includes recent lookbacks so validators can connect across a committee transition.
     pub fn is_authorized_validator_address(&self, address: impl Into<Identity<N>>) -> bool {
         let address = address.into();
-        self.matches_recent_committee(|committee| committee.is_committee_member(address))
+        if self
+            .ledger
+            .get_committee_lookback_for_round(self.storage.current_round())
+            .is_ok_and(|committee| committee.is_committee_member(address))
+            || self.ledger.current_committee().is_ok_and(|committee| committee.is_committee_member(address))
+        {
+            return true;
+        }
+
+        let previous_block_height = self.ledger.latest_block_height().saturating_sub(MAX_BLOCKS_BEHIND);
+        match self.ledger.get_block_round(previous_block_height) {
+            Ok(block_round) => (block_round..self.storage.current_round()).step_by(2).any(|round| {
+                self.ledger
+                    .get_committee_lookback_for_round(round)
+                    .is_ok_and(|committee| committee.is_committee_member(address))
+            }),
+            Err(_) => false,
+        }
     }
 
     pub(crate) fn resolve_validator(&self, listener: SocketAddr) -> Option<Identity<N>> {
@@ -607,31 +624,11 @@ impl<N: Network> Gateway<N> {
         })
     }
 
-    /// Includes recent lookbacks so validators can connect across a committee transition.
-    fn matches_recent_committee(&self, matches: impl Fn(&Committee<N>) -> bool) -> bool {
-        if self
-            .ledger
-            .get_committee_lookback_for_round(self.storage.current_round())
-            .is_ok_and(|committee| matches(&committee))
-            || self.ledger.current_committee().is_ok_and(|committee| matches(&committee))
-        {
-            return true;
-        }
-
-        let previous_block_height = self.ledger.latest_block_height().saturating_sub(MAX_BLOCKS_BEHIND);
-        match self.ledger.get_block_round(previous_block_height) {
-            Ok(block_round) => (block_round..self.storage.current_round()).step_by(2).any(|round| {
-                self.ledger.get_committee_lookback_for_round(round).is_ok_and(|committee| matches(&committee))
-            }),
-            Err(_) => false,
-        }
-    }
-
     fn accepts_peer_identity(&self, listener_addr: SocketAddr, identity: &Identity<N>) -> bool {
         if matches!(identity, Identity::Old(_)) && bootstrap_peers::<N>(self.is_dev()).contains(&listener_addr) {
             return true;
         }
-        self.matches_recent_committee(|committee| committee.contains_validator_identity(identity).unwrap_or(false))
+        self.is_authorized_validator_address(*identity)
     }
 
     pub(crate) fn supports_validator_proofs(&self) -> bool {
