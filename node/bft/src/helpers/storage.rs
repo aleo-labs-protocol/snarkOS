@@ -635,7 +635,7 @@ impl<N: Network> Storage<N> {
             bail!("Storage failed to retrieve the committee lookback for round {round} {gc_log}")
         };
         // Ensure the author is in the committee.
-        if !committee_lookback.contains_validator_identity(&batch_header.author_identity())? {
+        if !committee_lookback.is_committee_member(batch_header.author_identity()) {
             bail!("Author {} is not in the committee for round {round} {gc_log}", batch_header.author())
         }
 
@@ -765,7 +765,7 @@ impl<N: Network> Storage<N> {
         for identity in std::iter::once(certificate.author_identity()).chain(certificate.signer_identities()) {
             let signer = identity;
             ensure!(
-                committee.contains_validator_identity(&identity)?,
+                committee.is_committee_member(identity),
                 "Signer '{signer}' of certificate '{}' for round {round} is not in the committee",
                 certificate.id()
             );
