@@ -211,8 +211,13 @@ Use the same binding you used when you bonded the validator.
 - For a receiving identity, supply the wallet’s 64-byte hex `recv_hash` with `--validator-receive-hash`. The node uses these bytes directly. This flag and `--validator-public-tag` are mutually exclusive.
 
 Back up the binding with the key. Check the public validator identity in the startup log against the bonded address.
-Changing the key or binding selects a different identity. It does not move stake or delegations.
 Run only one signer for that identity and retain its proposal cache across restarts.
+Changing the key or binding selects a different identity. It does not move stake or delegations.
+
+Before leaving the committee, give delegators the new validator address and the planned exit height.
+When the old validator exits, rewards stop on positions that still point to it. The credits stay bonded.
+Each delegator must unbond, wait for the recorded unlock height, claim to the withdrawal address and delegate again.
+The operator must also unbond and register the new identity separately. Stagger exits so recent and current committees can reach quorum.
 
 Key selection works in a normal build without a development node ID or a separate staking height.
 The router and gateway check the next block on the local ledger before using the consensus key.
