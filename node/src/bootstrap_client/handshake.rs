@@ -31,33 +31,24 @@ use crate::{
     },
     bootstrap_client::{codec::BootstrapClientCodec, network::MessageOrEvent},
     network::{ConnectionMode, NodeType, PeerPoolHandling, log_repo_sha_comparison},
-    router::messages::{self, Message},
+    router::{
+        HandshakeStream,
+        messages::{self, Message},
+    },
     tcp::{ConnectError, Connection, ConnectionSide, protocols::*},
 };
 use snarkos_node_network::{
     ConnectingPeerGuard,
     harden_socket,
-    noise::{
-        HandshakeProtocol,
-        NoiseSession,
-        PendingSession,
-        Role,
-        binding_message,
-        detect_handshake_protocol,
-        prepare_framed,
-    },
+    noise::{HandshakeProtocol, NoiseSession, PendingSession, Role, binding_message, detect_handshake_protocol},
 };
 use snarkvm::{
     ledger::narwhal::Data,
     prelude::{Address, Network, io_error},
 };
 
-use futures_util::sink::SinkExt;
-
 use std::{io, net::SocketAddr};
 use tokio::net::TcpStream;
-use tokio_stream::StreamExt;
-use tokio_util::codec::Framed;
 
 #[derive(Debug)]
 enum HandshakeMessageKind {
@@ -344,11 +335,11 @@ impl<N: Network> BootstrapClient<N> {
         ConnectError,
     > {
         // Construct the stream.
-        let mut framed = prepare_framed(stream, BootstrapClientCodec::<N>::handshake(), prefix);
+        let mut stream = HandshakeStream::with_read_ahead(stream, BootstrapClientCodec::<N>::handshake(), prefix);
 
         /* Step 1: Receive the challenge request. */
 
-        let peer_request = expect_handshake_msg!(HandshakeMessageKind::ChallengeRequest, framed, peer_addr);
+        let peer_request = expect_handshake_msg!(HandshakeMessageKind::ChallengeRequest, stream, peer_addr);
         let MessageOrEvent::Message(Message::ChallengeRequest(peer_request)) = peer_request else {
             unreachable!("expect_handshake_msg only returns a router challenge request");
         };
@@ -357,7 +348,7 @@ impl<N: Network> BootstrapClient<N> {
         let connecting = self.add_connecting_peer(SocketAddr::new(peer_addr.ip(), peer_request.listener_port))?;
 
         // Verify the challenge request.
-        if !self.verify_challenge_request(peer_addr, &mut framed, &peer_request).await? {
+        if !self.verify_challenge_request(peer_addr, &mut stream, &peer_request).await? {
             return Err(ConnectError::application(DisconnectReason::InvalidChallengeRequest));
         };
 
@@ -377,7 +368,7 @@ impl<N: Network> BootstrapClient<N> {
             nonce: response_nonce,
         };
         let msg = Message::ChallengeResponse::<N>(our_response);
-        send_msg!(msg, framed, peer_addr)?;
+        send_msg!(msg, stream, peer_addr)?;
 
         // Sample a random nonce.
         let our_nonce: u64 = rand::random();
@@ -390,17 +381,17 @@ impl<N: Network> BootstrapClient<N> {
             None,
         );
         let msg = Message::ChallengeRequest(our_request);
-        send_msg!(msg, framed, peer_addr)?;
+        send_msg!(msg, stream, peer_addr)?;
 
         /* Step 3: Receive the challenge response. */
 
-        let peer_response = expect_handshake_msg!(HandshakeMessageKind::ChallengeResponse, framed, peer_addr);
+        let peer_response = expect_handshake_msg!(HandshakeMessageKind::ChallengeResponse, stream, peer_addr);
         let MessageOrEvent::Message(Message::ChallengeResponse(peer_response)) = peer_response else {
             unreachable!("expect_handshake_msg only returns a router challenge response");
         };
         if !self.verify_challenge_response(peer_addr, peer_request.address, our_nonce, &peer_response).await {
             let msg = Message::Disconnect::<N>(messages::DisconnectReason::InvalidChallengeResponse.into());
-            send_msg!(msg, framed, peer_addr)?;
+            send_msg!(msg, stream, peer_addr)?;
             return Err(ConnectError::application(DisconnectReason::InvalidChallengeResponse));
         }
 
@@ -418,14 +409,14 @@ impl<N: Network> BootstrapClient<N> {
     async fn verify_challenge_request(
         &self,
         peer_addr: SocketAddr,
-        framed: &mut Framed<&mut TcpStream, BootstrapClientCodec<N>>,
+        stream: &mut HandshakeStream<'_, BootstrapClientCodec<N>>,
         msg: &messages::ChallengeRequest<N>,
     ) -> io::Result<bool> {
         log_repo_sha_comparison(peer_addr, &msg.snarkos_sha, Self::OWNER);
 
         if msg.version < Message::<N>::latest_message_version() {
             let msg = Message::Disconnect::<N>(messages::DisconnectReason::OutdatedClientVersion.into());
-            send_msg!(msg, framed, peer_addr)?;
+            send_msg!(msg, stream, peer_addr)?;
             return Ok(false);
         }
 
@@ -436,7 +427,7 @@ impl<N: Network> BootstrapClient<N> {
             && !current_committee.contains(&msg.address)
         {
             let msg = Message::Disconnect::<N>(messages::DisconnectReason::ProtocolViolation.into());
-            send_msg!(msg, framed, peer_addr)?;
+            send_msg!(msg, stream, peer_addr)?;
             return Ok(false);
         }
 

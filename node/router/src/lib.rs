@@ -30,6 +30,7 @@ use snarkos_utilities::{
 };
 
 mod handshake;
+pub use handshake::{HandshakeCodec, HandshakeStream};
 
 mod heartbeat;
 pub use heartbeat::*;
