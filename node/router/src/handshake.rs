@@ -65,6 +65,12 @@ macro_rules! expect_message {
                 trace!("Received '{}' from '{}'", data.name(), $peer_addr);
                 data
             }
+            // The peer says that it is this node itself, abort.
+            Some(Message::Disconnect($crate::messages::Disconnect {
+                reason: $crate::messages::DisconnectReason::SelfConnect,
+            })) => {
+                return Err(ConnectError::SelfConnect { address: $peer_addr });
+            }
             // Received a disconnect message, abort.
             Some(Message::Disconnect($crate::messages::Disconnect { reason })) => {
                 return Err(ConnectError::other(format!("'{}' disconnected with reason \"{reason}\"", $peer_addr)));
@@ -247,6 +253,7 @@ impl<N: Network> Router<N> {
 
         // Sample a random nonce.
         let our_nonce: u64 = rand::random();
+        self.set_dial_id(peer_addr, &our_nonce.to_le_bytes());
         // Send a challenge request to the peer.
         let our_request =
             ChallengeRequest::new(self.local_ip().port(), self.node_type, self.address(), our_nonce, snarkos_sha);
@@ -255,7 +262,12 @@ impl<N: Network> Router<N> {
         /* Step 2: Receive the peer's challenge response followed by the challenge request. */
 
         // Listen for the challenge response message.
-        let peer_response = expect_message!(Message::ChallengeResponse, stream, peer_addr);
+        let peer_response: Result<_, ConnectError> =
+            async { Ok(expect_message!(Message::ChallengeResponse, stream, peer_addr)) }.await;
+        if let Err(ConnectError::SelfConnect { .. }) = peer_response {
+            self.mark_as_self(peer_addr);
+        }
+        let peer_response = peer_response?;
         // Listen for the challenge request message.
         let peer_request = expect_message!(Message::ChallengeRequest, stream, peer_addr);
 
@@ -328,6 +340,13 @@ impl<N: Network> Router<N> {
 
         // Obtain the peer's listening address.
         let listener_addr = SocketAddr::new(peer_addr.ip(), peer_request.listener_port);
+
+        // If this node sent the request, it dialed itself. The Aleo address alone does not show that,
+        // as several clients may share an account.
+        if peer_request.address == self.address() && self.take_dial_id(&peer_request.nonce.to_le_bytes()) {
+            send(&mut stream, peer_addr, DisconnectReason::SelfConnect.into()).await?;
+            return Err(DisconnectReason::SelfConnect.into_connect_error(peer_addr));
+        }
 
         // Knowing the peer's listening address, ensure it is allowed to connect.
         if let Err(reason) = self.ensure_peer_is_allowed(listener_addr) {

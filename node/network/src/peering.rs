@@ -130,7 +130,7 @@ pub trait PeerPoolHandling<N: Network>: P2P {
     /// Ensure we can and are allowed to connect to the given listener address of a peer.
     fn check_connection_attempt(&self, listener_addr: SocketAddr) -> Result<(), ConnectError> {
         // Ensure the peer IP is not this node.
-        if self.is_local_ip(listener_addr) {
+        if self.is_local_ip(listener_addr) || self.peer_pool().read().get(&listener_addr).is_some_and(Peer::is_self) {
             return Err(ConnectError::SelfConnect { address: listener_addr });
         }
         // Ensure the node does not surpass the maximum number of peer connections.
@@ -322,6 +322,39 @@ pub trait PeerPoolHandling<N: Network>: P2P {
             .set_trusted();
     }
 
+    /// Records what identifies the handshake that this node starts with `dialed_addr`. This must
+    /// happen before the first message is sent, as that message may reach this node itself.
+    fn set_dial_id(&self, dialed_addr: SocketAddr, dial_id: &[u8]) {
+        if let Some(Peer::Connecting(peer)) = self.peer_pool().write().get_mut(&dialed_addr) {
+            peer.dial_id = Some(dial_id.to_vec());
+        }
+    }
+
+    /// Returns `true` if this node started the handshake with the given ID, and removes the ID.
+    fn take_dial_id(&self, dial_id: &[u8]) -> bool {
+        self.peer_pool().write().values_mut().any(|peer| match peer {
+            Peer::Connecting(peer) => peer.dial_id.take_if(|id| id == dial_id).is_some(),
+            _ => false,
+        })
+    }
+
+    /// Records that `dialed_addr` is this node, so that it is not dialed again. The dialed peer has
+    /// said so, which only counts if this node also received its own first message.
+    ///
+    /// An inbound connection from `dialed_addr` is still possible, and clears the record.
+    fn mark_as_self(&self, dialed_addr: SocketAddr) {
+        if let Some(Peer::Connecting(peer)) = self.peer_pool().write().get_mut(&dialed_addr)
+            && peer.dial_id.is_none()
+        {
+            peer.is_self = true;
+            if peer.trusted {
+                warn!("{} The trusted peer '{dialed_addr}' is this node - not dialing it again", Self::OWNER);
+            } else {
+                debug!("{} The peer '{dialed_addr}' is this node - not dialing it again", Self::OWNER);
+            }
+        }
+    }
+
     /// Returns the connected peer address from the listener IP address.
     fn resolve_to_ambiguous(&self, listener_addr: SocketAddr) -> Option<SocketAddr> {
         if let Some(Peer::Connected(peer)) = self.peer_pool().read().get(&listener_addr) {
@@ -480,16 +513,24 @@ pub trait PeerPoolHandling<N: Network>: P2P {
         self.peer_pool().read().iter().filter_map(|(addr, peer)| peer.is_trusted().then_some(*addr)).collect()
     }
 
-    /// Returns the list of candidate peers.
+    /// Returns the list of candidate peers, without those known to be this node itself.
     fn get_candidate_peers(&self) -> Vec<CandidatePeer<N>> {
         self.peer_pool()
             .read()
             .values()
-            .filter_map(|peer| if let Peer::Candidate(peer) = peer { Some(peer.clone()) } else { None })
+            .filter_map(|peer| {
+                if let Peer::Candidate(peer) = peer
+                    && !peer.is_self
+                {
+                    Some(peer.clone())
+                } else {
+                    None
+                }
+            })
             .collect()
     }
 
-    /// Returns the list of trusted candidate peers.
+    /// Returns the list of trusted candidate peers, without those known to be this node itself.
     fn get_trusted_candidate_peers(&self) -> Vec<CandidatePeer<N>> {
         self.peer_pool()
             .read()
@@ -497,6 +538,7 @@ pub trait PeerPoolHandling<N: Network>: P2P {
             .filter_map(|peer| {
                 if let Peer::Candidate(peer) = peer
                     && peer.trusted
+                    && !peer.is_self
                 {
                     Some(peer.clone())
                 } else {
@@ -959,5 +1001,52 @@ mod tests {
         assert!(pool.downgrade_peer_to_candidate(listener_addr));
         assert!(pool.is_trusted(listener_addr));
         assert!(!pool.is_connected(listener_addr));
+    }
+
+    #[test]
+    fn test_mark_as_self() {
+        let pool = MockPeerPool::<CurrentNetwork>::new();
+        let mut rng = TestRng::default();
+        let listener_addr = SocketAddr::from(([127, 0, 0, 1], 3000));
+        let connected_addr = SocketAddr::from(([127, 0, 0, 1], 13000));
+        let is_self = || pool.peer_pool().read().get(&listener_addr).unwrap().is_self();
+
+        pool.add_trusted_peer(listener_addr);
+
+        // The peer's word is not enough while the first message has not reached this node.
+        let connecting = pool.add_connecting_peer(listener_addr).unwrap();
+        pool.set_dial_id(listener_addr, b"dial");
+        pool.mark_as_self(listener_addr);
+        assert!(!is_self());
+
+        // Only the ID of a handshake that this node started counts, and only once.
+        assert!(!pool.take_dial_id(b"other"));
+        assert!(pool.take_dial_id(b"dial"));
+        assert!(!pool.take_dial_id(b"dial"));
+        pool.mark_as_self(listener_addr);
+
+        // The record outlasts failed handshakes.
+        drop(connecting);
+        assert!(is_self());
+        drop(pool.add_connecting_peer(listener_addr).unwrap());
+        assert!(is_self());
+        assert!(pool.get_candidate_peers().is_empty());
+        assert!(pool.get_trusted_candidate_peers().is_empty());
+
+        // A connection clears it.
+        let connecting = pool.add_connecting_peer(listener_addr).unwrap();
+        pool.peer_pool().write().get_mut(&listener_addr).unwrap().upgrade_to_connected(
+            connected_addr,
+            listener_addr.port(),
+            Address::new(rng.random()),
+            NodeType::Client,
+            0,
+            None,
+            ConnectionMode::Router,
+        );
+        drop(connecting);
+        assert!(pool.downgrade_peer_to_candidate(listener_addr));
+        assert!(!is_self());
+        assert_eq!(pool.get_trusted_candidate_peers().len(), 1);
     }
 }

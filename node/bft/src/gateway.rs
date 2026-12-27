@@ -1874,7 +1874,9 @@ impl<N: Network> Gateway<N> {
             listener_port: our_info.listener_port,
             address: our_info.address,
         };
-        noise.send(&encode_payload(&hint)?).await?;
+        let first_message = noise.encrypt(&encode_payload(&hint)?)?;
+        self.set_dial_id(peer_addr, &first_message);
+        noise.send_encrypted(&first_message).await?;
 
         /* Message 2: receive the responder's metadata, which deliberately carries no signature. */
 
@@ -1889,6 +1891,9 @@ impl<N: Network> Gateway<N> {
         // Check the peer over before signing anything for it.
         if let Some(reason) = self.verify_peer_info(peer_addr, &peer_info, &peer_trailer, restrictions_id, genesis_hash)
         {
+            if reason == DisconnectReason::SelfConnect {
+                self.mark_as_self(peer_addr);
+            }
             return Err(reason.into_connect_error(peer_addr));
         }
 
@@ -1968,6 +1973,17 @@ impl<N: Network> Gateway<N> {
         let pending = PendingSession::accept(stream).await?;
         let hint: HandshakeHint<N> = decode_payload(peer_addr, pending.first_payload()?)?;
         let listener_addr = SocketAddr::new(peer_addr.ip(), hint.listener_port);
+
+        // If this node sent the first message, it dialed itself. The initiator side learns that from
+        // the second message.
+        if hint.address == self.account.address() && self.take_dial_id(pending.first_message()) {
+            let our_info =
+                PeerInfo::new(self.local_ip().port(), self.account.address(), restrictions_id, self.snarkos_sha());
+            let schedule = ConsensusSchedule::of::<N>();
+            let mut noise = pending.into_session()?;
+            noise.send(&encode_responder_info(hint.version, our_info, schedule, genesis_hash)?).await?;
+            return Err(DisconnectReason::SelfConnect.into_connect_error(peer_addr));
+        }
 
         // Turn the peer away before performing any Diffie-Hellman if we already know we do not want
         // it. Nothing here is trustworthy yet - message 3 runs all of it again against the

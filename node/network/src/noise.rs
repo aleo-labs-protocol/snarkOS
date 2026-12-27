@@ -308,6 +308,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PendingSession<S> {
             .ok_or_else(|| invalid_data("the first Noise message is too short to carry a payload"))
     }
 
+    /// Returns the whole first message, as the initiator sent it.
+    pub fn first_message(&self) -> &[u8] {
+        &self.first_message
+    }
+
     /// Derives the responder's keys and processes the first message.
     pub fn into_session(self) -> io::Result<NoiseSession<S>> {
         let Self { stream, first_message } = self;
@@ -345,6 +350,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseSession<S> {
 
     /// Encrypts the given payload and sends it to the peer.
     pub async fn send(&mut self, payload: &[u8]) -> io::Result<()> {
+        let message = self.encrypt(payload)?;
+        self.send_encrypted(&message).await
+    }
+
+    /// Encrypts the given payload and returns the message, for [`NoiseSession::send_encrypted`].
+    pub fn encrypt(&mut self, payload: &[u8]) -> io::Result<Vec<u8>> {
         let max_len = self.max_msg_len();
         if payload.len() + NOISE_OVERHEAD > max_len {
             return Err(invalid_data(format!("the handshake payload is too large ({} bytes)", payload.len())));
@@ -360,7 +371,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseSession<S> {
         .map_err(invalid_data)?;
         buffer.truncate(len);
 
-        write_frame(&mut self.stream, &buffer, max_len).await
+        Ok(buffer)
+    }
+
+    /// Sends a message that [`NoiseSession::encrypt`] returned.
+    pub async fn send_encrypted(&mut self, message: &[u8]) -> io::Result<()> {
+        let max_len = self.max_msg_len();
+        write_frame(&mut self.stream, message, max_len).await
     }
 
     /// Receives a message from the peer and returns its decrypted payload.

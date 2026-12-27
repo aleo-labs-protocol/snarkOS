@@ -26,6 +26,10 @@ use snarkvm::prelude::TestRng;
 
 use core::time::Duration;
 use deadline::deadline;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
+    net::{TcpListener, TcpStream},
+};
 
 #[tokio::test]
 async fn test_connect_without_handshake() {
@@ -281,4 +285,60 @@ async fn test_connect_simultaneously_with_handshake() {
         assert_eq!(node0.number_of_connected_peers(), 1);
         assert_eq!(node1.number_of_connected_peers(), 1);
     }
+}
+
+/// Behind a NAT or on an unspecified listening address, a node does not know its public address.
+/// A forwarder in front of its listener stands in for that address.
+#[tokio::test]
+async fn test_no_second_dial_to_itself() {
+    let mut rng = TestRng::default();
+    let node = client(0, 10, &mut rng).await;
+    node.enable_handshake().await;
+    node.tcp().enable_listener().await.unwrap();
+
+    let forwarder = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (public_addr, target) = (forwarder.local_addr().unwrap(), node.local_ip());
+    tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = forwarder.accept().await {
+            let mut outbound = TcpStream::connect(target).await.unwrap();
+            let _ = copy_bidirectional(&mut inbound, &mut outbound).await;
+        }
+    });
+
+    node.add_trusted_peer(public_addr);
+    assert!(node.connect(public_addr).unwrap().await.unwrap().is_err());
+
+    assert!(matches!(node.connect(public_addr), Err(ConnectError::SelfConnect { .. })));
+}
+
+/// Anyone who sees a node's challenge request can send it back to the node. That must not keep the
+/// node from dialing the peer again.
+#[tokio::test]
+async fn test_replayed_request_does_not_stop_dials() {
+    let mut rng = TestRng::default();
+    let node = client(0, 10, &mut rng).await;
+    node.enable_handshake().await;
+    node.tcp().enable_listener().await.unwrap();
+
+    let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+    node.add_trusted_peer(peer_addr);
+    let dial = node.connect(peer_addr).unwrap();
+
+    // Read the request's frame, which starts with the length of its body.
+    let (mut dialed, _) = peer.accept().await.unwrap();
+    let body_size = dialed.read_u32_le().await.unwrap();
+    let mut request = body_size.to_le_bytes().to_vec();
+    (&mut dialed).take(body_size as u64).read_to_end(&mut request).await.unwrap();
+
+    // Send it back over another connection, and wait for the reply.
+    let mut replay = TcpStream::connect(node.local_ip()).await.unwrap();
+    replay.write_all(&request).await.unwrap();
+    replay.read_u8().await.unwrap();
+
+    // The peer turns the node away.
+    drop((dialed, peer));
+    assert!(dial.await.unwrap().is_err());
+
+    assert!(node.connect(peer_addr).is_ok());
 }
