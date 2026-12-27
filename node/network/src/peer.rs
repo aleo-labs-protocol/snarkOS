@@ -47,8 +47,9 @@ pub struct ConnectingPeer<N: Network> {
     /// Identifies the handshake that this node started with the peer, until this node receives the
     /// first message of that handshake itself.
     pub dial_id: Option<Vec<u8>>,
-    /// Indicates that a dial to the listening address reached this node itself.
-    pub is_self: bool,
+    /// Until when the listening address counts as this node itself, as a dial to it reached this
+    /// node. `None` if no dial did since the peer was last connected.
+    pub is_self_until: Option<Instant>,
 }
 
 /// A candidate peer.
@@ -68,8 +69,9 @@ pub struct CandidatePeer<N: Network> {
     /// The last known Aleo address of this peer, carried over from a prior connection.
     /// Used to detect when a validator reconnects from a different IP address.
     pub last_known_aleo_addr: Option<Address<N>>,
-    /// Indicates that a dial to the listening address reached this node itself.
-    pub is_self: bool,
+    /// Until when the listening address counts as this node itself, as a dial to it reached this
+    /// node. `None` if no dial did since the peer was last connected.
+    pub is_self_until: Option<Instant>,
 }
 
 /// A fully connected peer.
@@ -152,7 +154,7 @@ impl<N: Network> Peer<N> {
             last_connection_attempt: None,
             total_connection_attempts: 0,
             last_known_aleo_addr: None,
-            is_self: false,
+            is_self_until: None,
         })
     }
 
@@ -165,7 +167,7 @@ impl<N: Network> Peer<N> {
             total_connection_attempts: 0,
             last_known_aleo_addr: None,
             dial_id: None,
-            is_self: false,
+            is_self_until: None,
         })
     }
 
@@ -173,7 +175,7 @@ impl<N: Network> Peer<N> {
     pub fn promote_to_connecting(&mut self) {
         let listener_addr = self.listener_addr();
         let trusted = self.is_trusted();
-        let is_self = self.is_self();
+        let is_self_until = self.is_self_until();
 
         let (last_connection_attempt, total_connection_attempts, last_known_aleo_addr) = match self {
             Self::Candidate(peer) => {
@@ -195,7 +197,7 @@ impl<N: Network> Peer<N> {
             total_connection_attempts,
             last_known_aleo_addr,
             dial_id: None,
-            is_self,
+            is_self_until,
         });
     }
 
@@ -261,7 +263,7 @@ impl<N: Network> Peer<N> {
             last_connection_attempt,
             total_connection_attempts,
             last_known_aleo_addr,
-            is_self: self.is_self(),
+            is_self_until: self.is_self_until(),
         });
     }
 
@@ -334,12 +336,18 @@ impl<N: Network> Peer<N> {
         }
     }
 
-    /// Returns `true` if a dial to the peer's listening address reached this node itself.
+    /// Returns `true` if a recent dial to the peer's listening address reached this node itself.
     pub fn is_self(&self) -> bool {
+        self.is_self_until().is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Returns until when the peer's listening address counts as this node itself, if a dial to it
+    /// reached this node. This time may have passed.
+    fn is_self_until(&self) -> Option<Instant> {
         match self {
-            Self::Candidate(peer) => peer.is_self,
-            Self::Connecting(peer) => peer.is_self,
-            Self::Connected(_) => false,
+            Self::Candidate(peer) => peer.is_self_until,
+            Self::Connecting(peer) => peer.is_self_until,
+            Self::Connected(_) => None,
         }
     }
 

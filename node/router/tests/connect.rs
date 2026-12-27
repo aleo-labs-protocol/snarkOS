@@ -16,7 +16,7 @@
 mod common;
 use common::*;
 
-use snarkos_node_network::PeerPoolHandling;
+use snarkos_node_network::{Peer, PeerPoolHandling};
 use snarkos_node_tcp::{
     ConnectError,
     P2P,
@@ -26,6 +26,7 @@ use snarkvm::prelude::TestRng;
 
 use core::time::Duration;
 use deadline::deadline;
+use std::time::Instant;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream},
@@ -308,6 +309,13 @@ async fn test_no_second_dial_to_itself() {
     node.add_trusted_peer(public_addr);
     assert!(node.connect(public_addr).unwrap().await.unwrap().is_err());
 
+    assert!(matches!(node.connect(public_addr), Err(ConnectError::SelfConnect { .. })));
+
+    // Once the record of that has run out, the node dials the address again, and records it again.
+    if let Some(Peer::Candidate(peer)) = node.peer_pool().write().get_mut(&public_addr) {
+        peer.is_self_until = Some(Instant::now());
+    }
+    assert!(node.connect(public_addr).unwrap().await.unwrap().is_err());
     assert!(matches!(node.connect(public_addr), Err(ConnectError::SelfConnect { .. })));
 }
 

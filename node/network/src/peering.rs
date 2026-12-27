@@ -31,10 +31,13 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::Path,
     str::FromStr,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::task;
 use tracing::*;
+
+/// How long an address is not dialed after a dial to it reached this node itself.
+const SELF_DIAL_PAUSE: Duration = Duration::from_secs(600); // 10 minutes
 
 /// A peer that [`PeerPoolHandling::add_connecting_peer`] marked as connecting.
 ///
@@ -338,19 +341,20 @@ pub trait PeerPoolHandling<N: Network>: P2P {
         })
     }
 
-    /// Records that `dialed_addr` is this node, so that it is not dialed again. The dialed peer has
-    /// said so, which only counts if this node also received its own first message.
+    /// Records that `dialed_addr` is this node, so that it is not dialed for [`SELF_DIAL_PAUSE`]. The
+    /// dialed peer has said so, which only counts if this node also received its own first message.
     ///
-    /// An inbound connection from `dialed_addr` is still possible, and clears the record.
+    /// The record runs out, as the address may lead to another node later. An inbound connection from
+    /// `dialed_addr` is possible at any time, and clears the record.
     fn mark_as_self(&self, dialed_addr: SocketAddr) {
         if let Some(Peer::Connecting(peer)) = self.peer_pool().write().get_mut(&dialed_addr)
             && peer.dial_id.is_none()
         {
-            peer.is_self = true;
-            if peer.trusted {
-                warn!("{} The trusted peer '{dialed_addr}' is this node - not dialing it again", Self::OWNER);
+            let is_first = peer.is_self_until.replace(Instant::now() + SELF_DIAL_PAUSE).is_none();
+            if peer.trusted && is_first {
+                warn!("{} The trusted peer '{dialed_addr}' is this node - not dialing it for now", Self::OWNER);
             } else {
-                debug!("{} The peer '{dialed_addr}' is this node - not dialing it again", Self::OWNER);
+                debug!("{} The peer '{dialed_addr}' is this node - not dialing it for now", Self::OWNER);
             }
         }
     }
@@ -513,32 +517,25 @@ pub trait PeerPoolHandling<N: Network>: P2P {
         self.peer_pool().read().iter().filter_map(|(addr, peer)| peer.is_trusted().then_some(*addr)).collect()
     }
 
-    /// Returns the list of candidate peers, without those known to be this node itself.
+    /// Returns the list of candidate peers, without those that currently count as this node itself.
     fn get_candidate_peers(&self) -> Vec<CandidatePeer<N>> {
         self.peer_pool()
             .read()
             .values()
-            .filter_map(|peer| {
-                if let Peer::Candidate(peer) = peer
-                    && !peer.is_self
-                {
-                    Some(peer.clone())
-                } else {
-                    None
-                }
-            })
+            .filter(|peer| !peer.is_self())
+            .filter_map(|peer| if let Peer::Candidate(peer) = peer { Some(peer.clone()) } else { None })
             .collect()
     }
 
-    /// Returns the list of trusted candidate peers, without those known to be this node itself.
+    /// Returns the list of trusted candidate peers, without those that currently count as this node itself.
     fn get_trusted_candidate_peers(&self) -> Vec<CandidatePeer<N>> {
         self.peer_pool()
             .read()
             .values()
+            .filter(|peer| !peer.is_self())
             .filter_map(|peer| {
                 if let Peer::Candidate(peer) = peer
                     && peer.trusted
-                    && !peer.is_self
                 {
                     Some(peer.clone())
                 } else {
@@ -1010,6 +1007,10 @@ mod tests {
         let listener_addr = SocketAddr::from(([127, 0, 0, 1], 3000));
         let connected_addr = SocketAddr::from(([127, 0, 0, 1], 13000));
         let is_self = || pool.peer_pool().read().get(&listener_addr).unwrap().is_self();
+        let is_self_until = || match pool.peer_pool().read().get(&listener_addr) {
+            Some(Peer::Candidate(peer)) => peer.is_self_until.unwrap(),
+            peer => panic!("Expected a candidate, found {peer:?}"),
+        };
 
         pool.add_trusted_peer(listener_addr);
 
@@ -1023,15 +1024,38 @@ mod tests {
         assert!(!pool.take_dial_id(b"other"));
         assert!(pool.take_dial_id(b"dial"));
         assert!(!pool.take_dial_id(b"dial"));
+        let before = Instant::now();
         pool.mark_as_self(listener_addr);
+        let after = Instant::now();
 
-        // The record outlasts failed handshakes.
+        // The record outlasts failed handshakes, which do not extend it.
         drop(connecting);
         assert!(is_self());
         drop(pool.add_connecting_peer(listener_addr).unwrap());
         assert!(is_self());
+        assert!((before + SELF_DIAL_PAUSE..=after + SELF_DIAL_PAUSE).contains(&is_self_until()));
         assert!(pool.get_candidate_peers().is_empty());
         assert!(pool.get_trusted_candidate_peers().is_empty());
+
+        // It runs out, also when a handshake fails after that.
+        if let Some(Peer::Candidate(peer)) = pool.peer_pool().write().get_mut(&listener_addr) {
+            peer.is_self_until = Some(Instant::now());
+        }
+        assert!(!is_self());
+        assert_eq!(pool.get_candidate_peers().len(), 1);
+        assert_eq!(pool.get_trusted_candidate_peers().len(), 1);
+        let connecting = pool.add_connecting_peer(listener_addr).unwrap();
+        assert!(!is_self());
+        drop(connecting);
+        assert!(!is_self());
+
+        // The next dial that reaches this node starts it again.
+        let connecting = pool.add_connecting_peer(listener_addr).unwrap();
+        pool.set_dial_id(listener_addr, b"dial 2");
+        assert!(pool.take_dial_id(b"dial 2"));
+        pool.mark_as_self(listener_addr);
+        drop(connecting);
+        assert!(is_self());
 
         // A connection clears it.
         let connecting = pool.add_connecting_peer(listener_addr).unwrap();
