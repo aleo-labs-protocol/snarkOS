@@ -57,10 +57,13 @@ impl<N: Network> CachedEndorsement<N> {
         }
     }
 
+    /// Validates the header, the endorsement and its signer against the batch's historical committee.
+    ///
+    /// Without a `committee`, this skips the committee checks only.
     pub(crate) fn validate(
         &self,
         expected_signer: &Identity<N>,
-        committee: &Committee<N>,
+        committee: Option<&Committee<N>>,
         header: &BatchHeader<N>,
         genesis: N::BlockHash,
     ) -> Result<()> {
@@ -71,17 +74,19 @@ impl<N: Network> CachedEndorsement<N> {
                 "Cached vote is for different batch contents"
             );
         }
-        ensure!(
-            header.round() >= committee.starting_round() && header.committee_id() == committee.id(),
-            "Cached vote does not match the historical committee"
-        );
-        ensure!(
-            committee.is_committee_member(header.author_identity()),
-            "Cached vote is for an author outside the historical committee"
-        );
+        if let Some(committee) = committee {
+            ensure!(
+                header.round() >= committee.starting_round() && header.committee_id() == committee.id(),
+                "Cached vote does not match the historical committee"
+            );
+            ensure!(
+                committee.is_committee_member(header.author_identity()),
+                "Cached vote is for an author outside the historical committee"
+            );
+        }
         let signer = header.verify_endorsement(&self.signature(), genesis)?;
         ensure!(
-            &signer == expected_signer && committee.is_committee_member(signer),
+            &signer == expected_signer && committee.is_none_or(|committee| committee.is_committee_member(signer)),
             "Cached vote signer is not the local historical committee member"
         );
         Ok(())

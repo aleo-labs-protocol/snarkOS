@@ -328,17 +328,17 @@ mod tests {
         let (_, restored, restored_votes, _) = ProposalCache::<N>::load(local_signer, &data_dir)?.into();
         let restored = restored.unwrap();
         assert_eq!(restored, proposal);
-        restored.validate(&committee, genesis)?;
+        restored.validate(Some(&committee), genesis)?;
         assert_eq!(restored.to_certificate(&committee, genesis)?.0.validator_signatures().len(), 2);
-        assert!(restored.validate(&committee, Default::default()).is_err());
+        assert!(restored.validate(Some(&committee), Default::default()).is_err());
 
         let (_, _, vote) = restored_votes.get(&peer_header.author()).unwrap();
-        vote.validate(&local_signer, &committee, &peer_header, genesis)?;
-        assert!(vote.validate(&local_signer, &committee, &peer_header, Default::default()).is_err());
-        assert!(vote.validate(&local_signer, &committee, &header, genesis).is_err());
+        vote.validate(&local_signer, Some(&committee), &peer_header, genesis)?;
+        assert!(vote.validate(&local_signer, Some(&committee), &peer_header, Default::default()).is_err());
+        assert!(vote.validate(&local_signer, Some(&committee), &header, genesis).is_err());
         let different_roster = Committee::new_typed(2, members)?;
-        assert!(restored.validate(&different_roster, genesis).is_err());
-        assert!(vote.validate(&local_signer, &different_roster, &peer_header, genesis).is_err());
+        assert!(restored.validate(Some(&different_roster), genesis).is_err());
+        assert!(vote.validate(&local_signer, Some(&different_roster), &peer_header, genesis).is_err());
         Ok(())
     }
 

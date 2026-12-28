@@ -192,20 +192,24 @@ impl<N: Network> Proposal<N> {
     }
 
     /// Validates the author and all cached endorsements against the batch's historical committee.
-    pub(crate) fn validate(&self, committee: &Committee<N>, genesis: N::BlockHash) -> Result<()> {
-        ensure!(
-            self.round() >= committee.starting_round() && self.batch_header.committee_id() == committee.id(),
-            "Cached proposal does not match the historical committee"
-        );
-        ensure!(
-            committee.is_committee_member(self.batch_header.author_identity()),
-            "Cached proposal author is not in the historical committee"
-        );
+    ///
+    /// Without a `committee`, this validates the signatures only.
+    pub(crate) fn validate(&self, committee: Option<&Committee<N>>, genesis: N::BlockHash) -> Result<()> {
+        if let Some(committee) = committee {
+            ensure!(
+                self.round() >= committee.starting_round() && self.batch_header.committee_id() == committee.id(),
+                "Cached proposal does not match the historical committee"
+            );
+            ensure!(
+                committee.is_committee_member(self.batch_header.author_identity()),
+                "Cached proposal author is not in the historical committee"
+            );
+        }
         self.batch_header.verify_author(genesis)?;
         for signature in &self.signatures {
             let identity = self.batch_header.verify_endorsement(signature, genesis)?;
             ensure!(
-                committee.is_committee_member(identity),
+                committee.is_none_or(|committee| committee.is_committee_member(identity)),
                 "Cached endorsement is not from a historical committee member"
             );
         }

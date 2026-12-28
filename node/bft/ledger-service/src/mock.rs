@@ -17,6 +17,7 @@ use crate::{
     AdmissionClass,
     AdmissionPolicy,
     BeginLedgerUpdateError,
+    CommitteeNotFound,
     LedgerService,
     LedgerUpdateService,
     VoteState,
@@ -97,6 +98,8 @@ impl TallyGate {
 #[derive(Debug)]
 pub struct MockLedgerService<N: Network> {
     committee: Committee<N>,
+    /// The first round that the ledger has no lookback committee for, if any.
+    first_round_without_committee: Option<u64>,
     height_to_round_and_hash: Mutex<BTreeMap<u32, (u64, N::BlockHash)>>,
     unreadable_certificate_ids: HashSet<Field<N>>,
     /// The transmission IDs the ledger knows without being able to produce a transmission for them,
@@ -165,6 +168,7 @@ impl<N: Network> MockLedgerService<N> {
     pub fn new(committee: Committee<N>) -> Self {
         Self {
             committee,
+            first_round_without_committee: None,
             height_to_round_and_hash: Default::default(),
             unreadable_certificate_ids: Default::default(),
             known_transmission_ids: Default::default(),
@@ -201,6 +205,12 @@ impl<N: Network> MockLedgerService<N> {
         let height_to_hash: BTreeMap<_, _> =
             (0..=height).map(|i| (i, (i as u64 * 2, Field::<N>::from_u32(i).into()))).collect();
         Self { height_to_round_and_hash: Mutex::new(height_to_hash), ..Self::new(committee) }
+    }
+
+    /// Makes the lookback committee of `round`, and of every later round, unknown.
+    pub fn with_no_committee_from(mut self, round: u64) -> Self {
+        self.first_round_without_committee = Some(round);
+        self
     }
 
     /// Initializes a new mock ledger service that knows the given transmission IDs.
@@ -554,8 +564,11 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         Ok(self.committee.clone())
     }
 
-    /// Returns the committee lookback for the given round.
-    fn get_committee_lookback_for_round(&self, _round: u64) -> Result<Committee<N>> {
+    /// Returns the committee lookback for the given round, unless the mock was configured not to know it.
+    fn get_committee_lookback_for_round(&self, round: u64) -> Result<Committee<N>> {
+        if self.first_round_without_committee.is_some_and(|first| round >= first) {
+            return Err(CommitteeNotFound { round }.into());
+        }
         Ok(self.committee.clone())
     }
 
