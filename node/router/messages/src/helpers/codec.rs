@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use crate::{MAX_SMALL_MESSAGE_SIZE, Message, MessageId};
-use snarkos_node_bft_events::BlockFragments;
+use snarkos_node_bft_events::{BlockFragments, BlockRequestFilter};
 use snarkvm::prelude::{FromBytes, Network, ToBytes};
 
 use ::bytes::{Buf, BufMut, BytesMut};
@@ -70,6 +70,12 @@ impl<N: Network> MessageCodec<N> {
             excluded_ids: &[],
             _phantom: PhantomData,
         }
+    }
+
+    /// Returns a codec for every message type that also reads fragmented responses to the block
+    /// requests that `is_requested` returns `true` for.
+    pub fn for_block_requests(is_requested: BlockRequestFilter) -> Self {
+        Self { fragments: BlockFragments::for_requests(is_requested), ..Default::default() }
     }
 
     /// Builds a codec for a connection that structurally has no legitimate reason to ever receive
@@ -365,13 +371,18 @@ mod tests {
         before.request = BlockRequest { start_height: 1, end_height: 2 };
         assert!(MessageCodec::default().encode(Message::BlockResponse(before), &mut BytesMut::new()).is_err());
         round_trip(
-            MessageCodec::default(),
+            MessageCodec::for_block_requests(Box::new(|request| request.start_height == 300)),
             Message::BlockResponse(router.clone()),
             Message::BlockResponse(router),
             129 << 20,
         )?;
         let bft = response(257 << 20);
-        round_trip(EventCodec::default(), Event::BlockResponse(bft.clone()), Event::BlockResponse(bft), 257 << 20)
+        round_trip(
+            EventCodec::for_block_requests(Box::new(|request| request.start_height == 300)),
+            Event::BlockResponse(bft.clone()),
+            Event::BlockResponse(bft),
+            257 << 20,
+        )
     }
 
     #[proptest]
