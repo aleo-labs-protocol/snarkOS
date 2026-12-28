@@ -946,13 +946,7 @@ impl<N: Network> Consensus<N> {
     /// state root otherwise.
     /// A failed lookup counts as known, so that the worker's check reports the error.
     fn knows_state_roots(&self, transaction: &Transaction<N>) -> bool {
-        [
-            transaction.execution().map(|execution| execution.global_state_root()),
-            transaction.fee_transition().map(|fee| fee.global_state_root()),
-        ]
-        .into_iter()
-        .flatten()
-        .all(|root| self.ledger.contains_transaction_root(&root).unwrap_or(true))
+        self.ledger.contains_transaction_roots(transaction).unwrap_or(true)
     }
 
     /// Forgets a transaction dropped before the BFT worker checked it: the seen cache forgets it, so that

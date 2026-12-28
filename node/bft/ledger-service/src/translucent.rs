@@ -162,9 +162,10 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for TranslucentLedgerS
         self.inner.contains_transmission(transmission_id)
     }
 
-    /// Returns `true` if the ledger holds `root` as a root that a transaction for the next block can carry.
-    fn contains_transaction_root(&self, root: &N::StateRoot) -> Result<bool> {
-        self.inner.contains_transaction_root(root)
+    /// Returns `true` if the ledger holds each root of `transaction` as a root that a transaction for the next
+    /// block can carry.
+    fn contains_transaction_roots(&self, transaction: &Transaction<N>) -> Result<bool> {
+        self.inner.contains_transaction_roots(transaction)
     }
 
     /// Always succeeds.

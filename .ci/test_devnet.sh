@@ -143,8 +143,11 @@ log "● Testing static-query transfer_public against the dev genesis state root
 txs_target_state_root="sr1qyqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqquwxeur"
 txs_target_consensus_version_height=$(get_block_height 0 "$network_name")
 txs_target_consensus_version=$(get_consensus_version 0 "$network_name")
-txs_target_commitments_root=$(curl -s "http://$localhost:3030/v2/$network_name/block/$txs_target_consensus_version_height" \
-  | jq -r '.header.commitments_root // empty')
+txs_target_block=$(curl -sf "http://$localhost:3030/v2/$network_name/block/$txs_target_consensus_version_height") || {
+  log "❌ Test failed! Could not retrieve block $txs_target_consensus_version_height for the static query."
+  exit 1
+}
+txs_target_commitments_root=$(jq -r '.header.commitments_root // empty' <<<"$txs_target_block")
 if [ -n "$txs_target_commitments_root" ]; then
   query=$(printf '{"state_root": "%s",\n"height": %s,\n"commitments_root": "%s"}' \
     "$txs_target_state_root" "$txs_target_consensus_version_height" "$txs_target_commitments_root")

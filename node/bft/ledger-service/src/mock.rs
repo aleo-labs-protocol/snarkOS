@@ -373,21 +373,30 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         Ok(contains)
     }
 
-    /// Returns `true`, unless the mock was configured not to know the root.
-    fn contains_transaction_root(&self, state_root: &N::StateRoot) -> Result<bool> {
-        let contains = !self.unknown_state_roots.lock().contains(state_root);
-        let barrier = {
-            let mut paused = self.paused_state_root.lock();
-            match paused.as_ref() {
-                Some((paused_root, _)) if paused_root == state_root => paused.take().map(|(_, barrier)| barrier),
-                _ => None,
+    /// Returns `true`, unless the mock was configured not to know a root of the transaction.
+    fn contains_transaction_roots(&self, transaction: &Transaction<N>) -> Result<bool> {
+        let state_roots = [
+            transaction.execution().map(|execution| execution.global_state_root()),
+            transaction.fee_transition().map(|fee| fee.global_state_root()),
+        ];
+        for state_root in state_roots.iter().flatten() {
+            let contains = !self.unknown_state_roots.lock().contains(state_root);
+            let barrier = {
+                let mut paused = self.paused_state_root.lock();
+                match paused.as_ref() {
+                    Some((paused_root, _)) if paused_root == state_root => paused.take().map(|(_, barrier)| barrier),
+                    _ => None,
+                }
+            };
+            if let Some(barrier) = barrier {
+                barrier.wait();
+                barrier.wait();
             }
-        };
-        if let Some(barrier) = barrier {
-            barrier.wait();
-            barrier.wait();
+            if !contains {
+                return Ok(false);
+            }
         }
-        Ok(contains)
+        Ok(true)
     }
 
     /// Ensures that the given transmission is not a fee and matches the given transmission ID.
