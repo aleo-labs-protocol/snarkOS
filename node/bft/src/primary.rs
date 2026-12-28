@@ -57,6 +57,7 @@ use snarkos_account::Account;
 use snarkos_node_bft_events::PrimaryPing;
 use snarkos_node_bft_ledger_service::{
     AdmissionClass,
+    CommitteeNotFound,
     LedgerService,
     deserialize_transaction_strict,
     signature_fee_payer,
@@ -346,27 +347,33 @@ impl<N: Network> Primary<N> {
                             "Cached proposal does not match the local validator identity"
                         );
                         if proposal.needs_genesis() || self.gateway.supports_validator_proofs() {
-                            let committee = self.ledger.get_committee_lookback_for_round(proposal.round())?;
-                            proposal.validate(&committee, self.signing_genesis(proposal.needs_genesis())?)?;
+                            let committee = self.committee_for_cached_round(proposal.round())?;
+                            // Legacy signatures omit the genesis hash.
+                            let genesis = match proposal.needs_genesis() {
+                                true => self.ledger.get_block_hash(0)?,
+                                false => Default::default(),
+                            };
+                            proposal.validate(committee.as_ref(), genesis)?;
                         }
                     }
                     for (author, (round, batch_id, vote)) in signed_proposals.iter() {
                         if let Some(header) = vote.header() {
-                            let committee = self.ledger.get_committee_lookback_for_round(*round)?;
-                            vote.validate(local_identity, &committee, header, self.signing_genesis(true)?)?;
+                            let committee = self.committee_for_cached_round(*round)?;
+                            let genesis = self.ledger.get_block_hash(0)?;
+                            vote.validate(local_identity, committee.as_ref(), header, genesis)?;
                         } else if self.gateway.supports_validator_proofs()
                             && let CachedEndorsement::Legacy(signature) = vote
                         {
-                            let committee = self.ledger.get_committee_lookback_for_round(*round)?;
+                            let committee = self.committee_for_cached_round(*round)?;
                             let (Identity::Old(author), Identity::Old(signer)) =
                                 (*author, self.gateway.validator_address())
                             else {
                                 bail!("Cached legacy vote requires legacy identities");
                             };
                             ensure!(
-                                committee.is_committee_member(author)
-                                    && committee.is_committee_member(signer)
-                                    && signature.verify(&signer, &[*batch_id]),
+                                committee.is_none_or(|committee| {
+                                    committee.is_committee_member(author) && committee.is_committee_member(signer)
+                                }) && signature.verify(&signer, &[*batch_id]),
                                 "Cached legacy vote does not match the historical committee"
                             );
                         }
@@ -415,12 +422,28 @@ impl<N: Network> Primary<N> {
         }
     }
 
+    /// Returns the committee that applies to a cached proposal or vote of the given round.
+    ///
+    /// Returns `None` if the ledger has not reached the round, such as after a restore from an older
+    /// snapshot. The cached record must still load in that case: without it, the validator could sign a
+    /// second batch for a round that it already signed.
+    fn committee_for_cached_round(&self, round: u64) -> Result<Option<Committee<N>>> {
+        match self.ledger.get_committee_lookback_for_round(round) {
+            Ok(committee) => Ok(Some(committee)),
+            Err(err) if err.is::<CommitteeNotFound>() => {
+                warn!("Loading a cached signature for round {round} without a committee check - {err}");
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Legacy signatures omit the genesis hash.
     fn signing_genesis(&self, required: bool) -> Result<N::BlockHash> {
         if required {
             ensure!(
                 self.gateway.supports_validator_proofs(),
-                "Consensus with a short identity requires V25 for the next block"
+                "Consensus with a short identity is not active for the next block"
             );
             self.ledger.get_block_hash(0)
         } else {
@@ -1215,7 +1238,7 @@ impl<N: Network> Primary<N> {
             // If the round and batch ID matches, then skip signing the batch a second time.
             // Instead, rebroadcast the cached signature to the peer.
             if signed_round == batch_header.round() && signed_batch_id == batch_header.batch_id() {
-                vote.validate(local_identity, &committee, &batch_header, genesis)?;
+                vote.validate(local_identity, Some(&committee), &batch_header, genesis)?;
                 let signature = vote.signature();
                 // Persist the proposal cache before resending, as the handler that cached this signature
                 // may not have persisted it yet. This writes only if the signature is not on disk yet.
@@ -5663,6 +5686,55 @@ mod tests {
         assert!(restarted.proposed_batch.read().is_none());
         assert!(!restarted.propose_batch().await.unwrap());
         assert_eq!(restarted.storage.get_certificates_for_round(round).len(), 1);
+    }
+
+    /// A node whose ledger is behind its cached votes keeps the votes, and still checks their signatures.
+    #[tokio::test]
+    async fn test_restart_keeps_typed_vote_when_ledger_is_behind() {
+        use crate::helpers::CachedEndorsement;
+        use snarkvm::console::account::{MlDsa65SigningKey, ReceiveHash, ValidatorSigningKey};
+
+        let rng = &mut TestRng::default();
+        let (accounts, committee) = sample_committee(rng);
+        let round = 7;
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V1).unwrap();
+        let ledger = MockLedgerService::new_at_height(committee.clone(), height).with_no_committee_from(round);
+        let primary = primary_with_ledger(0, &accounts, ledger);
+        let genesis = primary.ledger.get_block_hash(0).unwrap();
+
+        // The local validator endorsed the batch of an author with a short identity.
+        let author = ValidatorSigningKey::MlDsa65(
+            Box::new(MlDsa65SigningKey::from_seed(&[7; 32])),
+            ReceiveHash::from_digest([53; 64]),
+        );
+        let local = ValidatorSigningKey::Legacy(*primary.gateway.account().private_key());
+        let store_vote = |genesis, rng: &mut TestRng| {
+            let header = BatchHeader::new_with_signer(
+                &author,
+                genesis,
+                round,
+                now(),
+                committee.id(),
+                Default::default(),
+                IndexSet::from([Field::from_u64(1)]),
+                rng,
+            )
+            .unwrap();
+            let endorsement = header.sign_endorsement(&local, genesis, rng).unwrap();
+            let vote = (round, header.batch_id(), CachedEndorsement::new(header.clone(), endorsement, true));
+            let votes = SignedProposals([(header.author(), vote)].into_iter().collect());
+            ProposalCache::new(round, None, votes.clone(), Default::default()).store(&primary.node_data_dir).unwrap();
+            votes
+        };
+
+        let votes = store_vote(genesis, rng);
+        primary.load_proposal_cache().await.unwrap();
+        assert_eq!(*primary.signed_proposals.read(), votes);
+
+        // A vote for another chain is still refused.
+        store_vote(Field::<CurrentNetwork>::from_u64(9).into(), rng);
+        assert!(primary.load_proposal_cache().await.is_err());
+        assert_eq!(*primary.signed_proposals.read(), votes);
     }
 
     /// Without a BFT callback the primary advances the round by itself. With a callback whose

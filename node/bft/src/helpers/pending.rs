@@ -15,7 +15,6 @@
 
 use crate::{Gateway, MAX_FETCH_TIMEOUT, helpers::now};
 use snarkos_node_bft_ledger_service::LedgerService;
-use snarkos_node_network::PeerPoolHandling;
 use snarkos_utilities::locks::parking_lot::RwLock;
 use snarkvm::{
     console::network::{Network, consensus_config_value},
@@ -319,8 +318,8 @@ pub fn request_stake_redundancy_reached<N: Network>(
     let total_stake = committee.total_stake();
     let mut stake_of_providers = 0;
     for addr in sent_peers {
-        let Some(aleo_addr) = gateway.resolve_to_aleo_addr(*addr) else { continue };
-        let individual_stake = committee.get_stake(aleo_addr);
+        let Some(validator) = gateway.resolve_validator(*addr) else { continue };
+        let individual_stake = committee.get_stake(validator);
         stake_of_providers += individual_stake;
         if stake_of_providers as f64 / total_stake as f64 > 0.33 {
             return Ok(true);
@@ -341,6 +340,51 @@ mod tests {
     type CurrentNetwork = snarkvm::prelude::MainnetV0;
 
     const ITERATIONS: usize = 100;
+
+    /// The stake of a peer is that of the validator it authenticated, not that of its transport address.
+    #[test]
+    fn test_request_stake_redundancy_counts_short_identity_validators() {
+        use snarkos_account::Account;
+        use snarkos_node_bft_ledger_service::MockLedgerService;
+        use snarkos_node_bft_storage_service::BFTMemoryService;
+        use snarkos_node_network::{Peer, PeerPoolHandling};
+        use snarkos_utilities::NodeDataDir;
+        use snarkvm::{
+            console::account::{Identity, MlDsa65SigningKey, ShortIdentity},
+            ledger::committee::{Committee, MIN_VALIDATOR_STAKE},
+        };
+
+        let rng = &mut TestRng::default();
+        let key = MlDsa65SigningKey::from_seed(&[7; 32]);
+        let validator = Identity::New(ShortIdentity::from_ml_dsa_65_public_key(&key.public_key()).unwrap());
+        let legacy: Vec<_> = (0..3).map(|_| Account::<CurrentNetwork>::new(rng).unwrap()).collect();
+        let mut members: indexmap::IndexMap<_, _> =
+            legacy.iter().map(|account| (account.address().into(), (MIN_VALIDATOR_STAKE, true, 0))).collect();
+        members.insert(validator, (2 * MIN_VALIDATOR_STAKE, true, 0));
+        let committee = Committee::new_typed(1, members).unwrap();
+
+        let ledger = Arc::new(MockLedgerService::new(committee));
+        let storage = crate::helpers::Storage::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 10).unwrap();
+        let data_dir = NodeDataDir::new_test(None);
+        let gateway = Gateway::new(legacy[0].clone(), storage, ledger, None, &[], false, data_dir, None).unwrap();
+
+        let connect = |port: u16, transport: &Account<CurrentNetwork>, validator| {
+            let listener = SocketAddr::from(([127, 0, 0, 1], port));
+            gateway.insert_connected_peer(listener, listener, transport.address());
+            match gateway.peer_pool().write().get_mut(&listener) {
+                Some(Peer::Connected(peer)) => peer.validator = validator,
+                _ => panic!("The peer is not connected"),
+            }
+            HashSet::from([listener])
+        };
+
+        // The short identity holds 40% of the stake, and its transport key is not in the committee.
+        let peer = connect(5001, &Account::new(rng).unwrap(), Some(validator));
+        assert!(request_stake_redundancy_reached(&gateway, &peer).unwrap());
+        // A legacy validator holds 20% of the stake.
+        let peer = connect(5002, &legacy[1], None);
+        assert!(!request_stake_redundancy_reached(&gateway, &peer).unwrap());
+    }
 
     #[test]
     fn test_insert_request() {
