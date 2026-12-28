@@ -23,7 +23,7 @@ pub(super) const COUNTER_NAMES: [&str; 7] = [
     consensus::UNCONFIRMED_TRANSACTIONS,
 ];
 
-pub(super) const GAUGE_NAMES: [&str; 34] = [
+pub(super) const GAUGE_NAMES: [&str; 36] = [
     bft::CONNECTED,
     bft::CONNECTED_STAKE,
     bft::CONNECTED_STAKE_WITH_MATCHING_SHA,
@@ -38,8 +38,10 @@ pub(super) const GAUGE_NAMES: [&str; 34] = [
     blocks::TRANSACTIONS,
     blocks::ACCEPTED_DEPLOY,
     blocks::ACCEPTED_EXECUTE,
+    blocks::ACCEPTED_SIGNED_EXECUTION,
     blocks::REJECTED_DEPLOY,
     blocks::REJECTED_EXECUTE,
+    blocks::REJECTED_SIGNED_EXECUTION,
     blocks::ABORTED_TRANSACTIONS,
     blocks::ABORTED_SOLUTIONS,
     blocks::PROOF_TARGET,
@@ -116,8 +118,10 @@ pub mod blocks {
     pub const SOLUTIONS: &str = "snarkos_blocks_solutions_total";
     pub const ACCEPTED_DEPLOY: &str = "snarkos_blocks_accepted_deploy";
     pub const ACCEPTED_EXECUTE: &str = "snarkos_blocks_accepted_execute";
+    pub const ACCEPTED_SIGNED_EXECUTION: &str = "snarkos_blocks_accepted_signed_execution";
     pub const REJECTED_DEPLOY: &str = "snarkos_blocks_rejected_deploy";
     pub const REJECTED_EXECUTE: &str = "snarkos_blocks_rejected_execute";
+    pub const REJECTED_SIGNED_EXECUTION: &str = "snarkos_blocks_rejected_signed_execution";
     pub const ABORTED_TRANSACTIONS: &str = "snarkos_blocks_aborted_transactions";
     pub const ABORTED_SOLUTIONS: &str = "snarkos_blocks_aborted_solutions";
     pub const PROOF_TARGET: &str = "snarkos_blocks_proof_target";
@@ -167,8 +171,8 @@ pub mod consensus {
     pub const VALIDATOR_PARTICIPATION_GC_ROUND: &str = "snarkos_consensus_validator_participation_gc_round";
     /// The number of telemetry updates dropped because the worker queue was full.
     pub const VALIDATOR_PARTICIPATION_DROPPED: &str = "snarkos_consensus_validator_participation_dropped_total";
-    /// The transactions offered to the memory pool, labeled by `kind` (`execute`, `deploy` or `fee`)
-    /// and `outcome`: `accepted`, `recently_seen` (returns `Ok` without queuing), `in_ledger`,
+    /// The transactions offered to the memory pool, labeled by `kind` (`execute`, `deploy`, `signed_execution` or
+    /// `fee`) and `outcome`: `accepted`, `recently_seen` (returns `Ok` without queuing), `in_ledger`,
     /// `already_queued`, `rejected_pool_full`, `rejected_fee_checks_busy`, `rejected_fee_transaction`,
     /// `rejected_invalid_fee`, or `awaiting_state_root` (held back until the node knows the transaction's
     /// global state root).

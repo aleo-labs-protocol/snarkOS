@@ -850,6 +850,7 @@ impl<N: Network> Consensus<N> {
                 Transaction::Deploy(..) => "deployment",
                 Transaction::Execute(..) => "execution",
                 Transaction::Fee(..) => "fee",
+                Transaction::SignedExecution(..) => "signed execution",
             };
             trace!("Adding unconfirmed {tx_type_str} transaction '{}' to the memory pool...", fmt_id(transaction_id));
             // Send the unconfirmed transaction to the primary, and run the callback once it is verified.
@@ -1492,7 +1493,7 @@ mod tests {
         };
         let execution = Execution::from(execution.transitions().cloned(), state_root, execution.proof().cloned())
             .expect("the sample's transitions form an execution");
-        let fee = Fee::from_unchecked(fee.transition().clone(), state_root, fee.proof().cloned());
+        let fee = Fee::from_unchecked(fee.transition().clone(), state_root, fee.authorization().clone());
         Transaction::from_execution(execution, Some(fee)).expect("the execution and fee form a transaction")
     }
 

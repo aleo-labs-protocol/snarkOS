@@ -69,6 +69,7 @@ impl<N: Network> PeerPoolHandling<N> for BootstrapClient<N> {
 
 /// The bootstrap client can handle both validator and non-validator messages.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum MessageOrEvent<N: Network> {
     Message(Message<N>),
     Event(Event<N>),
