@@ -621,9 +621,10 @@ impl<N: Network> Consensus<N> {
     /// knows its global state root. A transaction is seen only with the same bytes, and an arrival is
     /// recorded as seen only while the memory pool does not hold its ID. Before any proof work, a
     /// transaction the full pool would reject is rejected and forgotten by the seen cache, so it can be
-    /// resubmitted. Then the fee is checked, so a transaction cannot displace another from the queue on an
-    /// invalid fee; a transaction that fails stays seen. A valid fee attached to an invalid deployment or
-    /// execution is still queued, and fails the BFT worker's full check when it is dequeued.
+    /// resubmitted; the other transactions seen with its ID stay seen. Then the fee is checked, so a
+    /// transaction cannot displace another from the queue on an invalid fee; a transaction that fails
+    /// stays seen. A valid fee attached to an invalid deployment or execution is still queued, and fails
+    /// the BFT worker's full check when it is dequeued.
     async fn queue_unconfirmed_transaction(
         &self,
         transaction: Transaction<N>,
@@ -699,7 +700,7 @@ impl<N: Network> Consensus<N> {
             Via::Gossip => {
                 // Before any proof work, check that the memory pool would admit the transaction.
                 if !self.transactions_queue.read().would_admit(transaction.is_execute(), priority_fee) {
-                    self.seen_transactions.lock().forget([&transaction_id]);
+                    self.seen_transactions.lock().forget_copy(&transaction_id, &checksum);
                     #[cfg(feature = "metrics")]
                     {
                         metrics::record_mempool_transaction(kind, "rejected_pool_full");
@@ -718,7 +719,7 @@ impl<N: Network> Consensus<N> {
                 // Reject the transaction if too many wait for a fee check. It is forgotten by the seen cache, so it
                 // can be resubmitted.
                 let Ok(_pending_fee_check) = self.pending_fee_checks.try_acquire() else {
-                    self.seen_transactions.lock().forget([&transaction_id]);
+                    self.seen_transactions.lock().forget_copy(&transaction_id, &checksum);
                     #[cfg(feature = "metrics")]
                     metrics::record_mempool_transaction(kind, "rejected_fee_checks_busy");
                     bail!("Too many transactions wait for a fee check");
@@ -784,7 +785,7 @@ impl<N: Network> Consensus<N> {
             // The queue returns an error only when it is full. Forget the transaction, so it can be resubmitted.
             Err(_) => {
                 if via == Via::Gossip {
-                    self.seen_transactions.lock().forget([&transaction_id]);
+                    self.seen_transactions.lock().forget_copy(&transaction_id, &checksum);
                 }
                 Ok(Some(TransactionAdmission::PoolFull))
             }
@@ -1742,6 +1743,49 @@ mod tests {
         for checksum in made_up {
             assert!(consensus.seen_transactions.lock().insert(valid.id(), checksum, false));
         }
+    }
+
+    /// A transaction that is turned away before it is queued is forgotten alone: a copy with the same ID, other
+    /// bytes and an invalid fee stays recently seen.
+    #[tokio::test]
+    async fn a_transaction_that_is_turned_away_leaves_a_copy_of_it_seen() {
+        let mut rng = TestRng::default();
+        let valid = sample_execution_transaction_with_priority_fee(&mut rng, Some(0));
+        let (invalid, _) = copies_with_other_proofs(&valid);
+        let ledger =
+            Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_invalid_fee_copies([invalid.clone()]));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        // The copy fails its fee check, and stays seen.
+        assert!(consensus.queue_unconfirmed_transaction(invalid.clone(), Via::Gossip, noop()).await.is_err());
+        assert_eq!(ledger.num_fee_checks(), 1);
+
+        // The valid transaction is turned away while too many transactions wait for a fee check.
+        let pending = consensus.pending_fee_checks.try_acquire_many(MAX_PENDING_FEE_CHECKS as u32).unwrap();
+        assert!(consensus.queue_unconfirmed_transaction(valid.clone(), Via::Gossip, noop()).await.is_err());
+        drop(pending);
+        assert_eq!(arrive(&consensus, &invalid).await, None);
+
+        // The valid transaction is turned away by the queue, which fills during its fee check.
+        let (slots, admission) = arrive_and_wait_in_fee_check(&consensus, &valid).await;
+        for _ in 0..CAPACITY_FOR_EXECUTIONS {
+            let queued = sample_execution_transaction_with_priority_fee(&mut rng, Some(0));
+            let priority_fee = queued.priority_fee_amount().unwrap();
+            let insertion = consensus.transactions_queue.write().insert(queued.id(), queued, priority_fee, noop());
+            assert_eq!(insertion.unwrap(), QueueInsertion::Inserted);
+        }
+        drop(slots);
+        assert_eq!(admission.await.unwrap().unwrap(), Some(TransactionAdmission::PoolFull));
+        assert_eq!(arrive(&consensus, &invalid).await, None);
+
+        // The valid transaction is turned away by the full pool before its fee check.
+        assert_eq!(arrive(&consensus, &valid).await, Some(TransactionAdmission::PoolFull));
+        assert_eq!(arrive(&consensus, &invalid).await, None);
+
+        // The copy is recently seen when the pool has room again, so its fee is not checked again.
+        assert!(consensus.transactions_queue.write().executions.pop().is_some());
+        assert_eq!(arrive(&consensus, &invalid).await, None);
+        assert_eq!(ledger.num_fee_checks(), 2);
     }
 
     #[tokio::test]
