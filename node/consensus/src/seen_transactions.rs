@@ -121,6 +121,10 @@ impl<N: Network> SeenTransactions<N> {
 
     /// Forgets the transactions with the given IDs, whatever their checksums. A verified ID is no longer
     /// verified.
+    ///
+    /// Hazard: this is for a freeze, which must forget a verified deployment. A caller that drops one
+    /// unchecked transaction must use [`Self::forget_copy`]: a forget by ID removes the mark that another
+    /// transaction with the ID earned.
     pub fn forget<'a>(&mut self, transaction_ids: impl IntoIterator<Item = &'a N::TransactionID>) {
         for transaction_id in transaction_ids {
             self.seen.pop(transaction_id);
@@ -177,7 +181,7 @@ mod tests {
         assert!(!seen.insert(deployment.id(), 0, true));
         assert!(!seen.insert(execution.id(), 0, false));
         assert_eq!(
-            queue.insert(deployment.id(), deployment.clone(), U64::zero(), Box::new(|| ())).unwrap(),
+            queue.insert(deployment.id(), deployment.clone(), 0, U64::zero(), Box::new(|| ())).unwrap(),
             QueueInsertion::Inserted
         );
 
@@ -189,7 +193,7 @@ mod tests {
         // After the thaw, the same deployment is not recently seen, and is queued again.
         assert!(!seen.insert(deployment.id(), 0, true));
         assert_eq!(
-            queue.insert(deployment.id(), deployment.clone(), U64::zero(), Box::new(|| ())).unwrap(),
+            queue.insert(deployment.id(), deployment.clone(), 0, U64::zero(), Box::new(|| ())).unwrap(),
             QueueInsertion::Inserted
         );
         // The execution is still recently seen.

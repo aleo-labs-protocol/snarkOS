@@ -714,7 +714,7 @@ impl<N: Network> Consensus<N> {
                 if !self.knows_state_roots(&transaction) {
                     #[cfg(feature = "metrics")]
                     metrics::record_mempool_transaction(kind, "awaiting_state_root");
-                    self.await_state_root(Queued { transaction, on_verified }, size);
+                    self.await_state_root(Queued { transaction, checksum, on_verified }, size);
                     return Ok(None);
                 }
                 // Reject the transaction if too many wait for a fee check. It is forgotten by the seen cache, so it
@@ -730,7 +730,7 @@ impl<N: Network> Consensus<N> {
                     // A freeze passed while the admission waited for its fee check. Forget the deployment, so it
                     // can be sent again after the thaw.
                     Err(err) if DeploymentsFrozen::is_in(&err) => {
-                        self.forget_unchecked_transaction(transaction_id);
+                        self.forget_frozen_deployment(transaction_id);
                         #[cfg(feature = "metrics")]
                         metrics::record_mempool_transaction(kind, "rejected_deployments_frozen");
                         return Err(err);
@@ -744,22 +744,24 @@ impl<N: Network> Consensus<N> {
             }
         };
         // Add the transaction to the memory pool, with its callback. The queue decides capacity again.
-        let insertion = self.transactions_queue.write().insert(transaction_id, transaction, priority_fee, on_verified);
+        let insertion =
+            self.transactions_queue.write().insert(transaction_id, transaction, checksum, priority_fee, on_verified);
         #[cfg(feature = "metrics")]
         metrics::record_mempool_transaction(kind, match insertion {
-            Ok(QueueInsertion::Inserted | QueueInsertion::InsertedWithEviction(_)) => "accepted",
+            Ok(QueueInsertion::Inserted | QueueInsertion::InsertedWithEviction(..)) => "accepted",
             Ok(QueueInsertion::Duplicate | QueueInsertion::IdTaken) => "already_queued",
             // The queue returns an error only when it is full.
             Err(_) => "rejected_pool_full",
         });
-        // Forget an evicted transaction, so it can be resubmitted: the BFT worker never checked it.
-        if let Ok(QueueInsertion::InsertedWithEviction(evicted_id)) = insertion {
-            self.seen_transactions.lock().forget([&evicted_id]);
+        // Forget the evicted transaction, so it can be resubmitted: the BFT worker never checked it. The other
+        // copies seen under its ID stay seen, and a verified ID stays verified.
+        if let Ok(QueueInsertion::InsertedWithEviction(evicted_id, evicted_checksum)) = insertion {
+            self.seen_transactions.lock().forget_copy(&evicted_id, &evicted_checksum);
             #[cfg(feature = "metrics")]
             metrics::untrack_transmissions(&self.transmissions_tracker, [metrics::TrackedId::Transaction(evicted_id)]);
         }
         match insertion {
-            Ok(QueueInsertion::Inserted | QueueInsertion::InsertedWithEviction(_)) => {
+            Ok(QueueInsertion::Inserted | QueueInsertion::InsertedWithEviction(..)) => {
                 #[cfg(feature = "metrics")]
                 {
                     metrics::increment_counter(metrics::consensus::UNCONFIRMED_TRANSACTIONS);
@@ -869,7 +871,7 @@ impl<N: Network> Consensus<N> {
                 self.await_state_root(queued, size);
                 continue;
             }
-            let Queued { transaction, on_verified } = queued;
+            let Queued { transaction, on_verified, .. } = queued;
             let transaction_id = transaction.id();
             let is_deploy = transaction.is_deploy();
             // Determine the type of the transaction. The fee type is technically not possible here.
@@ -909,7 +911,7 @@ impl<N: Network> Consensus<N> {
                 // the freeze's one pass over the seen cache may have run already, so its owner can send it
                 // again after the thaw.
                 Err(err) if DeploymentsFrozen::is_in(&err) => {
-                    self.forget_unchecked_transaction(transaction_id);
+                    self.forget_frozen_deployment(transaction_id);
                     debug!("Not adding unconfirmed deployment '{}' - {err}", fmt_id(transaction_id))
                 }
                 Err(err) => {
@@ -987,22 +989,33 @@ impl<N: Network> Consensus<N> {
         .all(|state_root| self.ledger.contains_state_root(&state_root).unwrap_or(true))
     }
 
-    /// Forgets a transaction dropped before the BFT worker checked it: the seen cache forgets it, so that
-    /// it can be resubmitted, and the metrics stop tracking it.
-    fn forget_unchecked_transaction(&self, transaction_id: N::TransactionID) {
+    /// Forgets a deployment that a freeze refused: the seen cache forgets its ID, with every copy seen under it
+    /// and its verified mark, so that the deployment can be resubmitted after the thaw, and the metrics stop
+    /// tracking it.
+    fn forget_frozen_deployment(&self, transaction_id: N::TransactionID) {
         self.seen_transactions.lock().forget([&transaction_id]);
         #[cfg(feature = "metrics")]
         metrics::untrack_transmissions(&self.transmissions_tracker, [metrics::TrackedId::Transaction(transaction_id)]);
     }
 
+    /// Forgets a transaction with an unknown global state root that is dropped before the BFT worker checked
+    /// it: the seen cache forgets the copy with this checksum, so that it can be resubmitted, and the metrics
+    /// stop tracking the ID. The other copies seen under the ID stay seen, and a verified ID stays verified.
+    fn forget_unchecked_copy(&self, transaction_id: N::TransactionID, checksum: N::TransmissionChecksum) {
+        self.seen_transactions.lock().forget_copy(&transaction_id, &checksum);
+        #[cfg(feature = "metrics")]
+        metrics::untrack_transmissions(&self.transmissions_tracker, [metrics::TrackedId::Transaction(transaction_id)]);
+    }
+
     /// Holds back a transaction of the given serialized size until this node learns its global state root. If
-    /// too many transactions or bytes are held back already, drops it instead, and forgets it in the seen cache
-    /// so that it can be resubmitted.
+    /// too many transactions or bytes are held back already, drops it instead, and forgets that copy in the seen
+    /// cache so that it can be resubmitted.
     fn await_state_root(&self, queued: Queued<N>, size: usize) {
         let transaction_id = queued.transaction.id();
+        let checksum = queued.checksum;
         let height = self.ledger.latest_block_height();
         if !self.awaiting_state_root.lock().push(queued, height, size) {
-            self.forget_unchecked_transaction(transaction_id);
+            self.forget_unchecked_copy(transaction_id, checksum);
             debug!(
                 "Dropping transaction '{}': its global state root is unknown, and too many are waiting",
                 fmt_id(transaction_id)
@@ -1016,7 +1029,7 @@ impl<N: Network> Consensus<N> {
     /// `MAX_DEPLOYMENTS_PER_INTERVAL` deployments among them, or none while deployments are frozen. Checks the unknown roots once per block height. A
     /// transaction whose root is known but that does not fit stays held back, however long it has waited, and can
     /// be taken by any later call. Drops a transaction whose root is still unknown after
-    /// `MAX_STATE_ROOT_WAIT_BLOCKS`, and forgets it in the seen cache so that it can be resubmitted.
+    /// `MAX_STATE_ROOT_WAIT_BLOCKS`, and forgets that copy in the seen cache so that it can be resubmitted.
     fn take_awaited_transactions(&self, capacity: usize) -> Vec<Queued<N>> {
         let height = self.ledger.latest_block_height();
         let entries = {
@@ -1045,7 +1058,7 @@ impl<N: Network> Consensus<N> {
                 num_entries_released += 1;
                 num_bytes_released += size;
                 let transaction_id = queued.transaction.id();
-                self.forget_unchecked_transaction(transaction_id);
+                self.forget_unchecked_copy(transaction_id, queued.checksum);
                 debug!("Dropping transaction '{}': its global state root is still unknown", fmt_id(transaction_id));
             }
         }
@@ -1461,6 +1474,7 @@ impl<N: Network> Consensus<N> {
 mod tests {
     use super::*;
     use crate::transactions_queue::tests::{
+        checksum,
         copies_with_other_proofs,
         sample_deployment_transaction,
         sample_execution_transaction,
@@ -1687,7 +1701,8 @@ mod tests {
         let (slots, admission) = arrive_and_wait_in_fee_check(&consensus, &valid).await;
         // The copy enters the queue first, then the slots are released.
         let priority_fee = copy.priority_fee_amount().unwrap();
-        let insertion = consensus.transactions_queue.write().insert(copy.id(), copy.clone(), priority_fee, noop());
+        let insertion =
+            consensus.transactions_queue.write().insert(copy.id(), copy.clone(), checksum(&copy), priority_fee, noop());
         assert_eq!(insertion.unwrap(), QueueInsertion::Inserted);
         drop(slots);
         assert_eq!(admission.await.unwrap().unwrap(), Some(TransactionAdmission::AlreadyQueued));
@@ -1712,8 +1727,13 @@ mod tests {
         let (slots, admission) = arrive_and_wait_in_fee_check(&consensus, &transaction).await;
         // The same bytes enter the queue first, then the slots are released.
         let priority_fee = transaction.priority_fee_amount().unwrap();
-        let insertion =
-            consensus.transactions_queue.write().insert(transaction.id(), transaction.clone(), priority_fee, noop());
+        let insertion = consensus.transactions_queue.write().insert(
+            transaction.id(),
+            transaction.clone(),
+            checksum(&transaction),
+            priority_fee,
+            noop(),
+        );
         assert_eq!(insertion.unwrap(), QueueInsertion::Inserted);
         drop(slots);
         assert_eq!(admission.await.unwrap().unwrap(), Some(TransactionAdmission::AlreadyQueued));
@@ -1804,7 +1824,9 @@ mod tests {
         for _ in 0..CAPACITY_FOR_EXECUTIONS {
             let queued = sample_execution_transaction_with_priority_fee(&mut rng, Some(0));
             let priority_fee = queued.priority_fee_amount().unwrap();
-            let insertion = consensus.transactions_queue.write().insert(queued.id(), queued, priority_fee, noop());
+            let checksum = checksum(&queued);
+            let insertion =
+                consensus.transactions_queue.write().insert(queued.id(), queued, checksum, priority_fee, noop());
             assert_eq!(insertion.unwrap(), QueueInsertion::Inserted);
         }
         drop(slots);
@@ -1851,6 +1873,52 @@ mod tests {
         assert!(consensus.contains_transaction(&priority.id()));
         assert!(!consensus.contains_transaction(&queued[0].id()));
         assert!(!is_seen(&consensus, &queued[0].id()));
+    }
+
+    /// A transaction that a higher priority fee evicts from the queue is forgotten alone: another copy seen
+    /// under its ID stays seen, and a verified ID stays verified.
+    ///
+    /// The BFT worker does not run over the mock ledger. The test marks an ID as verified in place of the worker.
+    #[tokio::test]
+    async fn an_evicted_transaction_is_forgotten_alone() {
+        let mut rng = TestRng::default();
+        // The two transactions that the queue evicts, oldest first, and a copy of each.
+        let first = sample_execution_transaction_with_priority_fee(&mut rng, Some(0));
+        let second = sample_execution_transaction_with_priority_fee(&mut rng, Some(0));
+        let (invalid, _) = copies_with_other_proofs(&first);
+        let (_, copy) = copies_with_other_proofs(&second);
+        let ledger =
+            Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_invalid_fee_copies([invalid.clone()]));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        // The copy of the first transaction fails its fee check, and stays seen.
+        assert!(consensus.queue_unconfirmed_transaction(invalid.clone(), Via::Gossip, noop()).await.is_err());
+        // The two transactions enter the queue, and others without a priority fee fill it.
+        for transaction in [&first, &second] {
+            assert_eq!(arrive(&consensus, transaction).await, Some(TransactionAdmission::Inserted));
+        }
+        for _ in 2..CAPACITY_FOR_EXECUTIONS {
+            let transaction = sample_execution_transaction_with_priority_fee(&mut rng, Some(0));
+            assert_eq!(arrive(&consensus, &transaction).await, Some(TransactionAdmission::Inserted));
+        }
+        let num_fee_checks = ledger.num_fee_checks();
+
+        // A priority fee evicts the first transaction. The copy of it is still recently seen.
+        let priority = sample_execution_transaction_with_priority_fee(&mut rng, Some(1));
+        assert_eq!(arrive(&consensus, &priority).await, Some(TransactionAdmission::Inserted));
+        assert!(!consensus.contains_transaction(&first.id()));
+        assert_eq!(arrive(&consensus, &invalid).await, None);
+        // The evicted transaction is forgotten: it is evaluated again, and the full pool turns it away.
+        assert_eq!(arrive(&consensus, &first).await, Some(TransactionAdmission::PoolFull));
+
+        // The ID of the second transaction is verified, and another priority fee evicts the transaction.
+        consensus.seen_transactions.lock().mark_verified(second.id(), false);
+        let priority = sample_execution_transaction_with_priority_fee(&mut rng, Some(1));
+        assert_eq!(arrive(&consensus, &priority).await, Some(TransactionAdmission::Inserted));
+        assert!(!consensus.contains_transaction(&second.id()));
+        // The ID is still verified: a copy with another execution proof is recently seen.
+        assert_eq!(arrive(&consensus, &copy).await, None);
+        assert_eq!(ledger.num_fee_checks(), num_fee_checks + 2);
     }
 
     #[tokio::test]
@@ -1947,6 +2015,46 @@ mod tests {
         assert!(!is_seen(&consensus, &waiting.id()));
     }
 
+    /// A held-back transaction that is dropped before any check is forgotten alone: its ID stays verified, so
+    /// another transaction with the ID that arrives by gossip gets no fee check. It is dropped when its wait
+    /// for the state root expires, and when too many transactions are held back.
+    ///
+    /// The BFT worker does not run over the mock ledger. The test marks the ID as verified in place of the worker.
+    #[tokio::test]
+    async fn a_dropped_held_back_transaction_leaves_its_id_verified() {
+        let mut rng = TestRng::default();
+        let verified = sample_execution_transaction(&mut rng);
+        // A copy with the same ID and a global state root that the ledger does not know.
+        let state_root = <CurrentNetwork as Network>::StateRoot::from(Field::rand(&mut rng));
+        let waiting = with_state_root(verified.clone(), state_root);
+        assert_eq!(waiting.id(), verified.id());
+        let ledger =
+            Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        // The copy is held back, and its ID is verified. Its wait for the state root expires, and it is dropped.
+        assert_eq!(arrive(&consensus, &waiting).await, None);
+        assert_eq!(consensus.awaiting_state_root.lock().entries.len(), 1);
+        consensus.seen_transactions.lock().mark_verified(waiting.id(), false);
+        for _ in 0..MAX_STATE_ROOT_WAIT_BLOCKS {
+            ledger.advance_height();
+            assert!(consensus.take_awaited_transactions(10).is_empty());
+        }
+        assert!(consensus.awaiting_state_root.lock().entries.is_empty());
+        // The ID is still verified: the transaction is recently seen.
+        assert_eq!(arrive(&consensus, &verified).await, None);
+
+        // The copy is held back again, as it is when it leaves the queue with its state root unknown. Too many
+        // transactions are held back, and it is dropped.
+        consensus.awaiting_state_root.lock().num_entries = MAX_AWAITING_STATE_ROOT;
+        consensus.await_state_root(queued(&waiting), waiting.to_bytes_le().unwrap().len());
+        assert!(consensus.awaiting_state_root.lock().entries.is_empty());
+        // The ID is still verified: the transaction is recently seen.
+        assert_eq!(arrive(&consensus, &verified).await, None);
+        assert!(!consensus.contains_transaction(&verified.id()));
+        assert_eq!(ledger.num_fee_checks(), 0);
+    }
+
     #[tokio::test]
     async fn a_held_back_transaction_whose_root_is_known_waits_for_room() {
         let mut rng = TestRng::default();
@@ -1999,7 +2107,7 @@ mod tests {
         {
             let mut awaiting = consensus.awaiting_state_root.lock();
             for _ in 0..=MAX_DEPLOYMENTS_PER_INTERVAL {
-                assert!(awaiting.push(Queued { transaction: deployment.clone(), on_verified: noop() }, 0, size));
+                assert!(awaiting.push(queued(&deployment), 0, size));
             }
         }
         ledger.advance_height();
@@ -2224,7 +2332,7 @@ mod tests {
             consensus
                 .transactions_queue
                 .write()
-                .insert(transaction.id(), transaction.clone(), priority_fee, noop())
+                .insert(transaction.id(), transaction.clone(), checksum(transaction), priority_fee, noop())
                 .expect("the queue has room");
         }
 
@@ -2430,7 +2538,7 @@ mod tests {
     }
 
     fn queued(transaction: &Transaction<CurrentNetwork>) -> Queued<CurrentNetwork> {
-        Queued { transaction: transaction.clone(), on_verified: Box::new(|| ()) }
+        Queued { transaction: transaction.clone(), checksum: checksum(transaction), on_verified: Box::new(|| ()) }
     }
 
     /// A freeze drops the held-back deployments, whether or not their global state root is known yet,

@@ -27,24 +27,26 @@ use crate::{CAPACITY_FOR_DEPLOYMENTS, CAPACITY_FOR_EXECUTIONS};
 
 /// The result of a successful insertion into the transactions queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QueueInsertion<ID> {
+pub enum QueueInsertion<ID, Checksum> {
     /// The transaction was added to the queue.
     Inserted,
-    /// The transaction was added to the queue, and the lower-priority transaction with this ID was evicted.
-    InsertedWithEviction(ID),
-    /// The transaction was already in the queue; nothing changed.
+    /// The transaction was added to the queue, and the lower-priority transaction with this ID and this
+    /// checksum was evicted.
+    InsertedWithEviction(ID, Checksum),
+    /// The transaction was already in the queue, with the same checksum; nothing changed.
     Duplicate,
-    /// A transaction with the same ID and other bytes was already in the queue; nothing changed.
+    /// A transaction with the same ID and another checksum was already in the queue; nothing changed.
     IdTaken,
 }
 
 /// Runs once the BFT worker has checked a queued transaction and added it to its ready queue.
 pub type OnVerified = Box<dyn FnOnce() + Send + Sync>;
 
-/// A queued transaction, and the callback to run once the BFT worker verifies it.
+/// A queued transaction, the checksum of its bytes, and the callback to run once the BFT worker verifies it.
 /// Evicting the entry drops the callback.
 pub struct Queued<N: Network> {
     pub transaction: Transaction<N>,
+    pub checksum: N::TransmissionChecksum,
     pub on_verified: OnVerified,
 }
 
@@ -76,23 +78,25 @@ impl<N: Network> TransactionsQueue<N> {
         }
     }
 
+    /// Inserts the transaction, with the checksum of its bytes, into the queue of its kind.
     pub fn insert(
         &mut self,
         transaction_id: N::TransactionID,
         transaction: Transaction<N>,
+        checksum: N::TransmissionChecksum,
         priority_fee: U64<N>,
         on_verified: OnVerified,
-    ) -> Result<QueueInsertion<N::TransactionID>> {
+    ) -> Result<QueueInsertion<N::TransactionID, N::TransmissionChecksum>> {
         let is_execute = transaction.is_execute();
         let result = if is_execute {
-            self.executions.insert(transaction_id, transaction, priority_fee, on_verified)
+            self.executions.insert(transaction_id, transaction, checksum, priority_fee, on_verified)
         } else {
-            self.deployments.insert(transaction_id, transaction, priority_fee, on_verified)
+            self.deployments.insert(transaction_id, transaction, checksum, priority_fee, on_verified)
         };
 
         #[cfg(feature = "metrics")]
         {
-            if let Ok(QueueInsertion::InsertedWithEviction(_)) = result {
+            if let Ok(QueueInsertion::InsertedWithEviction(..)) = result {
                 let kind = if is_execute { "execute" } else { "deploy" };
                 metrics::increment_counter_1(metrics::consensus::MEMPOOL_EVICTED, "kind", kind);
             }
@@ -175,19 +179,21 @@ impl<N: Network> TransactionsQueueInner<N> {
         &mut self,
         transaction_id: N::TransactionID,
         transaction: Transaction<N>,
+        checksum: N::TransmissionChecksum,
         priority_fee: U64<N>,
         on_verified: OnVerified,
-    ) -> Result<QueueInsertion<N::TransactionID>> {
+    ) -> Result<QueueInsertion<N::TransactionID, N::TransmissionChecksum>> {
         // Duplicates are a no-op: they must not evict anything or refresh recency.
         // Note: the transaction ID is the root of the transaction tree, which includes a leaf for the fee
         // transition. A transaction with the same ID therefore always has the same priority fee, and a
         // resubmission with a higher fee has a different ID, so there is nothing to replace here.
-        // The ID does not cover the proofs or the signature, so the queued transaction may have other bytes.
+        // The ID does not cover the proofs or the signature, so the queued transaction may have other bytes,
+        // which its checksum tells apart.
         if let Some(queued) = self.get(&transaction_id) {
-            let is_same = queued.transaction == transaction;
+            let is_same = queued.checksum == checksum;
             return Ok(if is_same { QueueInsertion::Duplicate } else { QueueInsertion::IdTaken });
         }
-        let queued = Queued { transaction, on_verified };
+        let queued = Queued { transaction, checksum, on_verified };
 
         // If the queue is not full, insert in the appropriate queue.
         if self.len() < self.capacity {
@@ -217,14 +223,16 @@ impl<N: Network> TransactionsQueueInner<N> {
                 );
 
                 // Remove an entry from the low-priority queue to make room for the high-priority transaction.
-                let evicted = self.fifo_queue.pop_lru().map(|(evicted_id, _)| evicted_id);
+                let evicted = self.fifo_queue.pop_lru().map(|(evicted_id, evicted)| (evicted_id, evicted.checksum));
                 if evicted.is_some() {
                     #[cfg(feature = "metrics")]
                     metrics::increment_counter(metrics::consensus::DROPPED_TRANSACTIONS);
                 }
 
                 self.priority_queue.insert(transaction_id, queued, priority_fee);
-                evicted.map_or(QueueInsertion::Inserted, QueueInsertion::InsertedWithEviction)
+                evicted.map_or(QueueInsertion::Inserted, |(id, checksum)| {
+                    QueueInsertion::InsertedWithEviction(id, checksum)
+                })
             }
             // Invariant: if the queue is at capacity but the priority queue is
             // equal to the capacity, the low-priority queue must be empty.
@@ -235,7 +243,9 @@ impl<N: Network> TransactionsQueueInner<N> {
                 );
 
                 let evicted = self.priority_queue.compare_insert(transaction_id, queued, priority_fee)?;
-                evicted.map_or(QueueInsertion::Inserted, QueueInsertion::InsertedWithEviction)
+                evicted.map_or(QueueInsertion::Inserted, |(id, checksum)| {
+                    QueueInsertion::InsertedWithEviction(id, checksum)
+                })
             }
         };
 
@@ -300,12 +310,14 @@ impl<N: Network> PriorityQueue<N> {
         self.transaction_ids.last_key_value().is_none_or(|((Reverse(lowest_fee), _), _)| *lowest_fee <= fee)
     }
 
+    /// Inserts the transaction in place of the one with the lowest fee, and returns the ID and the checksum
+    /// of the one it evicted. Fails if the lowest fee is higher than the given fee.
     fn compare_insert(
         &mut self,
         transaction_id: N::TransactionID,
         queued: Queued<N>,
         fee: U64<N>,
-    ) -> Result<Option<N::TransactionID>> {
+    ) -> Result<Option<(N::TransactionID, N::TransmissionChecksum)>> {
         // Make sure the collection isn't empty.
         if self.transaction_ids.is_empty() {
             return Ok(None);
@@ -326,13 +338,14 @@ impl<N: Network> PriorityQueue<N> {
         //
         // SAFETY: the empty check guarantees an item will be returned
         let (_, id) = self.transaction_ids.pop_last().expect("item must be present");
-        self.transactions.remove(&id);
+        // The two maps hold the same IDs.
+        let evicted = self.transactions.remove(&id).map(|evicted| (id, evicted.checksum));
 
         #[cfg(feature = "metrics")]
         metrics::increment_counter(metrics::consensus::DROPPED_TRANSACTIONS);
 
         self.insert(transaction_id, queued, fee);
-        Ok(Some(id))
+        Ok(evicted)
     }
 
     fn pop(&mut self) -> Option<(N::TransactionID, Queued<N>)> {
@@ -457,15 +470,31 @@ pub(crate) mod tests {
         );
         let copies = (copies.0.expect("the fee fits the execution"), copies.1.expect("the fee fits the execution"));
 
-        let checksum = |transaction: &Transaction<CurrentNetwork>| {
-            Data::Object(transaction.clone()).to_checksum::<CurrentNetwork>().expect("a transaction has a checksum")
-        };
         for copy in [&copies.0, &copies.1] {
             assert_eq!(copy.id(), transaction.id());
             assert_ne!(checksum(copy), checksum(transaction));
         }
         assert_ne!(checksum(&copies.0), checksum(&copies.1));
         copies
+    }
+
+    /// Returns the checksum of the transaction's bytes.
+    pub(crate) fn checksum<N: Network>(transaction: &Transaction<N>) -> N::TransmissionChecksum {
+        Data::Object(transaction.clone()).to_checksum::<N>().expect("a transaction has a checksum")
+    }
+
+    impl<N: Network> TransactionsQueueInner<N> {
+        /// Inserts the transaction with the checksum of its bytes.
+        fn enqueue(
+            &mut self,
+            transaction_id: N::TransactionID,
+            transaction: Transaction<N>,
+            priority_fee: U64<N>,
+            on_verified: OnVerified,
+        ) -> Result<QueueInsertion<N::TransactionID, N::TransmissionChecksum>> {
+            let checksum = checksum(&transaction);
+            self.insert(transaction_id, transaction, checksum, priority_fee, on_verified)
+        }
     }
 
     fn noop() -> OnVerified {
@@ -485,7 +514,9 @@ pub(crate) mod tests {
 
         let mut transactions_queue = TransactionsQueue::<CurrentNetwork>::default();
         assert!(!transactions_queue.contains(&execution_id));
-        transactions_queue.insert(execution_id, execution_transaction.clone(), zero_fee, noop()).unwrap();
+        transactions_queue
+            .insert(execution_id, execution_transaction.clone(), checksum(&execution_transaction), zero_fee, noop())
+            .unwrap();
 
         // Check execution was put into the right queue.
         assert!(transactions_queue.contains(&execution_id));
@@ -506,7 +537,9 @@ pub(crate) mod tests {
         let deployment_id = deployment_transaction.id();
 
         assert!(!transactions_queue.contains(&deployment_id));
-        transactions_queue.insert(deployment_id, deployment_transaction.clone(), zero_fee, noop()).unwrap();
+        transactions_queue
+            .insert(deployment_id, deployment_transaction.clone(), checksum(&deployment_transaction), zero_fee, noop())
+            .unwrap();
 
         // Check deployment was put into the right queue.
         assert!(transactions_queue.contains(&deployment_id));
@@ -534,7 +567,9 @@ pub(crate) mod tests {
 
         let mut transactions_queue = TransactionsQueue::<CurrentNetwork>::default();
         assert!(!transactions_queue.contains(&execution_id));
-        transactions_queue.insert(execution_id, execution_transaction.clone(), high_fee, noop()).unwrap();
+        transactions_queue
+            .insert(execution_id, execution_transaction.clone(), checksum(&execution_transaction), high_fee, noop())
+            .unwrap();
 
         // Check execution was put into the priority queue.
         assert!(transactions_queue.contains(&execution_id));
@@ -555,7 +590,9 @@ pub(crate) mod tests {
         let deployment_id = deployment_transaction.id();
 
         assert!(!transactions_queue.contains(&deployment_id));
-        transactions_queue.insert(deployment_id, deployment_transaction.clone(), high_fee, noop()).unwrap();
+        transactions_queue
+            .insert(deployment_id, deployment_transaction.clone(), checksum(&deployment_transaction), high_fee, noop())
+            .unwrap();
 
         // Check deployment was put into the priority queue.
         assert!(transactions_queue.contains(&deployment_id));
@@ -582,28 +619,28 @@ pub(crate) mod tests {
             .collect();
 
         let mut executions_queue = TransactionsQueueInner::new(4);
-        executions_queue.insert(executions[0].0, executions[0].1.clone(), U64::new(300), noop()).unwrap();
-        executions_queue.insert(executions[1].0, executions[1].1.clone(), U64::new(0), noop()).unwrap();
-        executions_queue.insert(executions[2].0, executions[2].1.clone(), U64::new(100), noop()).unwrap();
-        executions_queue.insert(executions[3].0, executions[3].1.clone(), U64::new(200), noop()).unwrap();
+        executions_queue.enqueue(executions[0].0, executions[0].1.clone(), U64::new(300), noop()).unwrap();
+        executions_queue.enqueue(executions[1].0, executions[1].1.clone(), U64::new(0), noop()).unwrap();
+        executions_queue.enqueue(executions[2].0, executions[2].1.clone(), U64::new(100), noop()).unwrap();
+        executions_queue.enqueue(executions[3].0, executions[3].1.clone(), U64::new(200), noop()).unwrap();
         assert_eq!(executions_queue.len(), 4);
 
         // Insert a high-priority transaction and evict the remaining low-priority transactions.
-        executions_queue.insert(executions[4].0, executions[4].1.clone(), U64::new(50), noop()).unwrap();
+        executions_queue.enqueue(executions[4].0, executions[4].1.clone(), U64::new(50), noop()).unwrap();
         assert_eq!(executions_queue.fifo_queue.len(), 0);
         assert_eq!(executions_queue.priority_queue.len(), 4);
         assert!(executions_queue.priority_queue.transactions.contains_key(&executions[4].0));
         assert!(!executions_queue.priority_queue.transactions.contains_key(&executions[1].0));
 
         // Insert a high-priority transaction and evict the lowest high-priority transaction.
-        executions_queue.insert(executions[5].0, executions[5].1.clone(), U64::new(150), noop()).unwrap();
+        executions_queue.enqueue(executions[5].0, executions[5].1.clone(), U64::new(150), noop()).unwrap();
         assert_eq!(executions_queue.fifo_queue.len(), 0);
         assert_eq!(executions_queue.priority_queue.len(), 4);
         assert!(!executions_queue.priority_queue.transactions.contains_key(&executions[4].0));
         assert!(executions_queue.priority_queue.transactions.contains_key(&executions[5].0));
 
         // Try to insert a low-priority transaction and expect an error.
-        assert!(executions_queue.insert(executions[6].0, executions[6].1.clone(), U64::new(0), noop()).is_err());
+        assert!(executions_queue.enqueue(executions[6].0, executions[6].1.clone(), U64::new(0), noop()).is_err());
 
         // Pop the transactions in the correct order.
         assert_eq!(executions_queue.pop_transaction().unwrap(), executions[0]);
@@ -618,7 +655,7 @@ pub(crate) mod tests {
         assert!(executions_queue.pop_transaction().is_none());
 
         // Insert a low-priority transaction and expect it to be inserted into the queue.
-        executions_queue.insert(executions[6].0, executions[6].1.clone(), U64::new(0), noop()).unwrap();
+        executions_queue.enqueue(executions[6].0, executions[6].1.clone(), U64::new(0), noop()).unwrap();
         assert_eq!(executions_queue.len(), 1);
         assert_eq!(executions_queue.fifo_queue.len(), 1);
         assert_eq!(executions_queue.priority_queue.len(), 0);
@@ -634,10 +671,11 @@ pub(crate) mod tests {
                 (execution_transaction.id(), execution_transaction)
             })
             .collect();
+        let evicted = |i: usize| QueueInsertion::InsertedWithEviction(executions[i].0, checksum(&executions[i].1));
 
         let mut executions_queue = TransactionsQueueInner::new(2);
         let mut insert = |i: usize, fee: u64| {
-            executions_queue.insert(executions[i].0, executions[i].1.clone(), U64::new(fee), noop())
+            executions_queue.enqueue(executions[i].0, executions[i].1.clone(), U64::new(fee), noop())
         };
 
         assert_eq!(insert(0, 0).unwrap(), QueueInsertion::Inserted);
@@ -646,9 +684,9 @@ pub(crate) mod tests {
         // A full queue rejects a zero-fee transaction.
         assert!(insert(2, 0).is_err());
         // A priority transaction evicts the zero-fee transaction.
-        assert_eq!(insert(3, 200).unwrap(), QueueInsertion::InsertedWithEviction(executions[0].0));
+        assert_eq!(insert(3, 200).unwrap(), evicted(0));
         // A full priority queue evicts its lowest fee for a fee at least as high.
-        assert_eq!(insert(4, 100).unwrap(), QueueInsertion::InsertedWithEviction(executions[1].0));
+        assert_eq!(insert(4, 100).unwrap(), evicted(1));
         // A full priority queue rejects a lower fee.
         assert!(insert(2, 50).is_err());
     }
@@ -664,17 +702,20 @@ pub(crate) mod tests {
         for fee in [0, 100].map(U64::new) {
             let mut executions_queue = TransactionsQueueInner::new(2);
             let mut insert = |transaction: &Transaction<CurrentNetwork>| {
-                executions_queue.insert(id, transaction.clone(), fee, noop())
+                executions_queue.insert(id, transaction.clone(), checksum(transaction), fee, noop())
             };
 
+            // The same checksum is a duplicate. Another checksum under the ID is not.
             assert_eq!(insert(&transaction).unwrap(), QueueInsertion::Inserted);
             assert_eq!(insert(&transaction).unwrap(), QueueInsertion::Duplicate);
             assert_eq!(insert(&other_fee_proof).unwrap(), QueueInsertion::IdTaken);
             assert_eq!(insert(&other_execution_proof).unwrap(), QueueInsertion::IdTaken);
 
-            // The queue still holds the first transaction alone.
-            assert_eq!(executions_queue.pop_transaction().unwrap(), (id, transaction.clone()));
-            assert!(executions_queue.pop_transaction().is_none());
+            // The queue still holds the first transaction alone, with its checksum.
+            let (queued_id, queued) = executions_queue.pop().unwrap();
+            assert_eq!((queued_id, queued.checksum), (id, checksum(&transaction)));
+            assert_eq!(queued.transaction, transaction);
+            assert!(executions_queue.pop().is_none());
         }
     }
 
@@ -690,11 +731,11 @@ pub(crate) mod tests {
             .collect();
 
         let mut executions_queue = TransactionsQueueInner::new(4);
-        executions_queue.insert(executions[0].0, executions[0].1.clone(), U64::new(0), noop()).unwrap();
-        executions_queue.insert(executions[1].0, executions[1].1.clone(), U64::new(0), noop()).unwrap();
+        executions_queue.enqueue(executions[0].0, executions[0].1.clone(), U64::new(0), noop()).unwrap();
+        executions_queue.enqueue(executions[1].0, executions[1].1.clone(), U64::new(0), noop()).unwrap();
 
         // Re-inserting the oldest transaction must not refresh its position.
-        executions_queue.insert(executions[0].0, executions[0].1.clone(), U64::new(0), noop()).unwrap();
+        executions_queue.enqueue(executions[0].0, executions[0].1.clone(), U64::new(0), noop()).unwrap();
         assert_eq!(executions_queue.len(), 2);
 
         assert_eq!(executions_queue.pop_transaction().unwrap(), executions[0]);
@@ -714,14 +755,14 @@ pub(crate) mod tests {
 
         // Fill the queue: 2 priority and 2 zero-fee transactions.
         let mut executions_queue = TransactionsQueueInner::new(4);
-        executions_queue.insert(executions[0].0, executions[0].1.clone(), U64::new(100), noop()).unwrap();
-        executions_queue.insert(executions[1].0, executions[1].1.clone(), U64::new(200), noop()).unwrap();
-        executions_queue.insert(executions[2].0, executions[2].1.clone(), U64::new(0), noop()).unwrap();
-        executions_queue.insert(executions[3].0, executions[3].1.clone(), U64::new(0), noop()).unwrap();
+        executions_queue.enqueue(executions[0].0, executions[0].1.clone(), U64::new(100), noop()).unwrap();
+        executions_queue.enqueue(executions[1].0, executions[1].1.clone(), U64::new(200), noop()).unwrap();
+        executions_queue.enqueue(executions[2].0, executions[2].1.clone(), U64::new(0), noop()).unwrap();
+        executions_queue.enqueue(executions[3].0, executions[3].1.clone(), U64::new(0), noop()).unwrap();
         assert_eq!(executions_queue.len(), 4);
 
         // A new zero-fee transaction is rejected and nothing is evicted.
-        assert!(executions_queue.insert(executions[4].0, executions[4].1.clone(), U64::new(0), noop()).is_err());
+        assert!(executions_queue.enqueue(executions[4].0, executions[4].1.clone(), U64::new(0), noop()).is_err());
         assert_eq!(executions_queue.len(), 4);
         assert_eq!(executions_queue.fifo_queue.len(), 2);
         assert!(executions_queue.contains(&executions[2].0));
@@ -750,7 +791,7 @@ pub(crate) mod tests {
         let check = |queue: &mut TransactionsQueueInner<CurrentNetwork>, i: usize, fee: u64| {
             let expected = queue.would_admit(U64::new(fee));
             let len = queue.len();
-            let admitted = queue.insert(executions[i].0, executions[i].1.clone(), U64::new(fee), noop()).is_ok();
+            let admitted = queue.enqueue(executions[i].0, executions[i].1.clone(), U64::new(fee), noop()).is_ok();
             assert_eq!(expected, admitted, "fee {fee} at length {len}");
         };
 
@@ -790,15 +831,15 @@ pub(crate) mod tests {
 
         // A full queue with both priority and zero-fee transactions.
         let mut executions_queue = TransactionsQueueInner::new(4);
-        executions_queue.insert(executions[0].0, executions[0].1.clone(), U64::new(100), noop()).unwrap();
-        executions_queue.insert(executions[1].0, executions[1].1.clone(), U64::new(200), noop()).unwrap();
-        executions_queue.insert(executions[2].0, executions[2].1.clone(), U64::new(0), noop()).unwrap();
-        executions_queue.insert(executions[3].0, executions[3].1.clone(), U64::new(0), noop()).unwrap();
+        executions_queue.enqueue(executions[0].0, executions[0].1.clone(), U64::new(100), noop()).unwrap();
+        executions_queue.enqueue(executions[1].0, executions[1].1.clone(), U64::new(200), noop()).unwrap();
+        executions_queue.enqueue(executions[2].0, executions[2].1.clone(), U64::new(0), noop()).unwrap();
+        executions_queue.enqueue(executions[3].0, executions[3].1.clone(), U64::new(0), noop()).unwrap();
 
         // Re-inserting any of them must not evict anything.
         for (fee, execution) in [(100, &executions[0]), (200, &executions[1]), (0, &executions[2]), (0, &executions[3])]
         {
-            executions_queue.insert(execution.0, execution.1.clone(), U64::new(fee), noop()).unwrap();
+            executions_queue.enqueue(execution.0, execution.1.clone(), U64::new(fee), noop()).unwrap();
             assert_eq!(executions_queue.len(), 4);
             assert_eq!(executions_queue.fifo_queue.len(), 2);
             assert!(executions.iter().all(|(id, _)| executions_queue.contains(id)));
@@ -807,9 +848,9 @@ pub(crate) mod tests {
         // A full priority queue: re-inserting a duplicate must not evict the lowest-fee transaction.
         let mut executions_queue = TransactionsQueueInner::new(4);
         for (i, fee) in [100, 200, 300, 400].into_iter().enumerate() {
-            executions_queue.insert(executions[i].0, executions[i].1.clone(), U64::new(fee), noop()).unwrap();
+            executions_queue.enqueue(executions[i].0, executions[i].1.clone(), U64::new(fee), noop()).unwrap();
         }
-        executions_queue.insert(executions[1].0, executions[1].1.clone(), U64::new(200), noop()).unwrap();
+        executions_queue.enqueue(executions[1].0, executions[1].1.clone(), U64::new(200), noop()).unwrap();
         assert_eq!(executions_queue.len(), 4);
         assert!(executions.iter().all(|(id, _)| executions_queue.contains(id)));
     }
