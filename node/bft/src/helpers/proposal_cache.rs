@@ -229,7 +229,6 @@ mod tests {
         ProposalCache::new(round, Some(proposal), signed_proposals, pending_certificates)
     }
 
-    #[cfg(feature = "dev-network")]
     #[test]
     fn test_mixed_cache_round_trip_checks_genesis_and_historical_roster() -> Result<()> {
         use crate::helpers::{CachedEndorsement, now};
