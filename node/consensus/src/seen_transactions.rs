@@ -21,7 +21,14 @@ use std::num::NonZeroUsize;
 ///
 /// A transaction ID does not cover the proofs or the signature of a transaction, so transactions with
 /// different bytes can share one ID. The cache tells them apart by the checksum of their bytes: a
-/// transaction is seen only if its ID was seen with its checksum.
+/// transaction is seen only if its ID was seen with its checksum. A verified ID is the exception: once
+/// the BFT worker accepted a transaction with the ID, every transaction with the ID is seen, whatever
+/// its checksum.
+///
+/// Hazard: a verified ID must answer "seen" for other bytes. A fee is bound to the ID of its execution
+/// and not to the execution proof, so a copy of a verified transaction with the fee intact and another
+/// execution proof passes the fee check. Its sender does no proof work, and the copy takes a place in
+/// the queue at the priority fee of the verified transaction and costs the BFT worker a full check.
 pub struct SeenTransactions<N: Network> {
     seen: LruCache<N::TransactionID, SeenCopies<N>>,
     /// The freeze for which the deployments were last forgotten.
@@ -32,6 +39,9 @@ pub struct SeenTransactions<N: Network> {
 struct SeenCopies<N: Network> {
     /// Whether the transaction is a deployment.
     is_deploy: bool,
+    /// Whether the BFT worker accepted a transaction with this ID. Every checksum of a verified ID is
+    /// seen, and none is recorded.
+    is_verified: bool,
     /// The checksums of the copies, oldest first. There are at most `MAX_CHECKSUMS_PER_ID`.
     checksums: Vec<N::TransmissionChecksum>,
 }
@@ -46,7 +56,7 @@ impl<N: Network> SeenTransactions<N> {
     }
 
     /// Records the transaction with the given ID and checksum as seen, and returns `true` if it was
-    /// already seen.
+    /// already seen. A transaction with a verified ID is already seen, and its checksum is not recorded.
     ///
     /// When the ID already holds `MAX_CHECKSUMS_PER_ID` other checksums, the oldest one is dropped, so
     /// the copy it stood for is checked again if it returns. Hazard: answering "seen" for a full ID
@@ -58,9 +68,12 @@ impl<N: Network> SeenTransactions<N> {
         is_deploy: bool,
     ) -> bool {
         // Most transaction IDs are seen with one checksum.
-        let copies =
-            self.seen.get_or_insert_mut(transaction_id, || SeenCopies { is_deploy, checksums: Vec::with_capacity(1) });
-        if copies.checksums.contains(&checksum) {
+        let copies = self.seen.get_or_insert_mut(transaction_id, || SeenCopies {
+            is_deploy,
+            is_verified: false,
+            checksums: Vec::with_capacity(1),
+        });
+        if copies.is_verified || copies.checksums.contains(&checksum) {
             return true;
         }
         if copies.checksums.len() == Self::MAX_CHECKSUMS_PER_ID {
@@ -70,10 +83,23 @@ impl<N: Network> SeenTransactions<N> {
         false
     }
 
-    /// Returns `true` if the transaction with the given ID and checksum was seen recently. Unlike
-    /// [`Self::insert`], it records nothing, so no checksum is dropped. An ID in the cache counts as used.
+    /// Returns `true` if the transaction with the given ID and checksum was seen recently, or if the ID
+    /// is verified. Unlike [`Self::insert`], it records nothing, so no checksum is dropped. An ID in the
+    /// cache counts as used.
     pub fn is_seen(&mut self, transaction_id: &N::TransactionID, checksum: &N::TransmissionChecksum) -> bool {
-        self.seen.get(transaction_id).is_some_and(|copies| copies.checksums.contains(checksum))
+        self.seen.get(transaction_id).is_some_and(|copies| copies.is_verified || copies.checksums.contains(checksum))
+    }
+
+    /// Marks the given transaction ID as verified: the BFT worker accepted a transaction with this ID.
+    /// From then on every transaction with the ID is seen, whatever its checksum, until the ID is
+    /// forgotten or leaves the cache. An ID that is not in the cache enters it.
+    pub fn mark_verified(&mut self, transaction_id: N::TransactionID, is_deploy: bool) {
+        let copies = self.seen.get_or_insert_mut(transaction_id, || SeenCopies {
+            is_deploy,
+            is_verified: false,
+            checksums: Vec::new(),
+        });
+        copies.is_verified = true;
     }
 
     /// Returns `true` if a transaction with the given ID was seen recently, whatever its checksum.
@@ -83,17 +109,18 @@ impl<N: Network> SeenTransactions<N> {
     }
 
     /// Forgets the transaction with the given ID and checksum. The other copies seen under the ID stay
-    /// seen.
+    /// seen, and a verified ID stays verified, so every copy of it stays seen.
     pub fn forget_copy(&mut self, transaction_id: &N::TransactionID, checksum: &N::TransmissionChecksum) {
         if let Some(copies) = self.seen.peek_mut(transaction_id) {
             copies.checksums.retain(|seen| seen != checksum);
-            if copies.checksums.is_empty() {
+            if copies.checksums.is_empty() && !copies.is_verified {
                 self.seen.pop(transaction_id);
             }
         }
     }
 
-    /// Forgets the transactions with the given IDs, whatever their checksums.
+    /// Forgets the transactions with the given IDs, whatever their checksums. A verified ID is no longer
+    /// verified.
     pub fn forget<'a>(&mut self, transaction_ids: impl IntoIterator<Item = &'a N::TransactionID>) {
         for transaction_id in transaction_ids {
             self.seen.pop(transaction_id);
@@ -225,6 +252,55 @@ mod tests {
         assert!(!seen.insert(deployment_id, 1, true));
         assert!(!seen.insert(deployment_id, 2, true));
         assert!(seen.insert(execution_id, 1, false));
+    }
+
+    /// Every copy of a verified ID is seen, and none is recorded. Forgetting a copy keeps the ID verified.
+    /// Forgetting the ID or the deployments does not.
+    #[test]
+    fn test_verified_id_is_seen_with_every_checksum() {
+        let rng = &mut TestRng::default();
+        let deployment_id = sample_deployment_transaction(2, 0, false, true, rng).id();
+        let execution_id = sample_execution_transaction_with_fee(false, rng, 0).id();
+        let mut seen = SeenTransactions::<CurrentNetwork>::new(NonZeroUsize::new(16).unwrap());
+
+        // One copy is seen, then the ID is verified.
+        assert!(!seen.insert(execution_id, 1, false));
+        assert!(!seen.is_seen(&execution_id, &2));
+        seen.mark_verified(execution_id, false);
+        // Every copy is seen, by a lookup and by an insertion, and no other checksum is recorded.
+        for checksum in 1..=3 {
+            assert!(seen.is_seen(&execution_id, &checksum));
+            assert!(seen.insert(execution_id, checksum, false));
+        }
+        assert_eq!(seen.seen.peek(&execution_id).unwrap().checksums, vec![1]);
+
+        // Forgetting the recorded copy keeps the ID, and every copy of it is still seen.
+        seen.forget_copy(&execution_id, &1);
+        assert!(seen.seen.peek(&execution_id).unwrap().checksums.is_empty());
+        for checksum in 1..=3 {
+            assert!(seen.is_seen(&execution_id, &checksum));
+            assert!(seen.insert(execution_id, checksum, false));
+        }
+
+        // Forgetting the ID forgets that it is verified.
+        seen.forget([&execution_id]);
+        assert!(!seen.contains(&execution_id));
+        assert!(!seen.is_seen(&execution_id, &1));
+        assert!(!seen.insert(execution_id, 1, false));
+        assert!(!seen.insert(execution_id, 2, false));
+
+        // An ID that is not in the cache enters it as verified, with no checksum.
+        seen.mark_verified(deployment_id, true);
+        assert!(seen.seen.peek(&deployment_id).unwrap().checksums.is_empty());
+        assert!(seen.is_seen(&deployment_id, &1));
+        assert!(seen.insert(deployment_id, 2, true));
+
+        // A freeze forgets a verified deployment, and no verified execution.
+        seen.mark_verified(execution_id, false);
+        seen.forget_deployments(FreezeWindow { start: 20, end: 30 });
+        assert!(!seen.contains(&deployment_id));
+        assert!(!seen.insert(deployment_id, 1, true));
+        assert!(seen.insert(execution_id, 3, false));
     }
 
     /// More copies of one ID than the cache keeps are never answered as seen before they arrive, and the

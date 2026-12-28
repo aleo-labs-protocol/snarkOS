@@ -618,8 +618,9 @@ impl<N: Network> Consensus<N> {
     /// Queues the given unconfirmed transaction, and returns what became of it.
     ///
     /// On the gossip path, returns `None` for a transaction seen recently, or held back until this node
-    /// knows its global state root. A transaction is seen only with the same bytes, and an arrival is
-    /// recorded as seen only while the memory pool does not hold its ID. Before any proof work, a
+    /// knows its global state root. A transaction is seen only with the same bytes, unless the BFT worker
+    /// accepted a transaction with its ID: then it is seen with any bytes. An arrival is recorded as seen
+    /// only while the memory pool does not hold its ID. Before any proof work, a
     /// transaction the full pool would reject is rejected and forgotten by the seen cache, so it can be
     /// resubmitted; the other transactions seen with its ID stay seen. Then the fee is checked, so a
     /// transaction cannot displace another from the queue on an invalid fee; a transaction that fails
@@ -660,10 +661,10 @@ impl<N: Network> Consensus<N> {
         // Read once whether the memory pool holds the transaction ID: the seen check and the queue check below
         // must agree on it.
         let is_queued = self.contains_transaction(&transaction_id);
-        // Check if the transaction was recently seen with these bytes. While the memory pool holds the ID, the
-        // transaction is answered as queued below, and it is not recorded: the queued transaction may have other
-        // bytes, which the BFT worker may reject, so this one must be checked if it arrives again after the queue
-        // has let go of the ID.
+        // Check if the transaction was recently seen with these bytes, or its ID is verified. While the memory pool
+        // holds the ID, the transaction is answered as queued below, and it is not recorded: the queued transaction
+        // may have other bytes, which the BFT worker may reject, so this one must be checked if it arrives again
+        // after the queue has let go of the ID.
         if via == Via::Gossip {
             let is_seen = {
                 let mut seen_transactions = self.seen_transactions.lock();
@@ -892,7 +893,14 @@ impl<N: Network> Consensus<N> {
                     self.seen_transactions.lock().forget([&transaction_id]);
                     debug!("Not relaying unconfirmed deployment '{}' - {err}", fmt_id(transaction_id))
                 }
-                Ok(true) => on_verified(),
+                // The worker accepted the transaction. Hazard: without the mark, a copy with the same fee and
+                // another execution proof passes the fee check and reaches the queue with no proof work.
+                Ok(true) => {
+                    self.seen_transactions.lock().mark_verified(transaction_id, is_deploy);
+                    on_verified()
+                }
+                // The worker or the ledger holds a transaction with this ID, with these bytes or, in the ledger,
+                // any bytes. The worker did not check this one, so the ID is not marked as verified.
                 Ok(false) => debug!(
                     "Unable to add unconfirmed {tx_type_str} transaction '{}' to the memory pool. Already exists.",
                     fmt_id(transaction_id)
@@ -1717,6 +1725,31 @@ mod tests {
         assert_eq!(ledger.num_fee_checks(), 1);
     }
 
+    /// A copy of a verified transaction, with the same ID, the fee intact and another execution proof, gets no
+    /// fee check when it arrives by gossip.
+    ///
+    /// The BFT worker does not run over the mock ledger. The test takes the transaction from the queue and marks
+    /// its ID as verified in place of the worker.
+    #[tokio::test]
+    async fn a_copy_of_a_verified_transaction_gets_no_fee_check() {
+        let mut rng = TestRng::default();
+        let valid = sample_execution_transaction(&mut rng);
+        let (_, copy) = copies_with_other_proofs(&valid);
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        // The transaction arrives by gossip, passes its fee check, and leaves the queue for the worker.
+        assert_eq!(arrive(&consensus, &valid).await, Some(TransactionAdmission::Inserted));
+        let (_, queued) = consensus.transactions_queue.write().executions.pop().unwrap();
+        assert!(queued.transaction == valid);
+        consensus.seen_transactions.lock().mark_verified(valid.id(), false);
+
+        // The copy is recently seen. It gets no fee check and no place in the queue.
+        assert_eq!(arrive(&consensus, &copy).await, None);
+        assert!(!consensus.contains_transaction(&valid.id()));
+        assert_eq!(ledger.num_fee_checks(), 1);
+    }
+
     /// A transaction that arrives while a copy with other bytes holds its ID in the queue is not recorded as
     /// seen, so it does not push out the record of another copy of its ID.
     #[tokio::test]
@@ -2139,6 +2172,43 @@ mod tests {
 
         callback.send(Ok(true)).ok();
         wait_until(|| verified.load(std::sync::atomic::Ordering::SeqCst)).await;
+    }
+
+    /// A copy of a transaction that the BFT worker accepted, with the same ID, the fee intact and another
+    /// execution proof, is recently seen: it gets no fee check and no place in the queue.
+    ///
+    /// The test answers the primary's channel in place of the worker. The transaction enters by a client's
+    /// submission, which runs no fee check: the ledger of a consensus whose BFT runs rejects the fee proof of the
+    /// sample, on the gossip path too.
+    #[tokio::test]
+    async fn a_copy_of_a_transaction_the_worker_accepted_is_recently_seen() {
+        let mut rng = TestRng::default();
+        let (consensus, PrimaryReceiver { mut rx_unconfirmed_transaction, .. }, state_root) =
+            sample_running_consensus(&mut rng).await;
+        let valid = with_state_root(sample_execution_transaction(&mut rng), state_root);
+        let (_, copy) = copies_with_other_proofs(&valid);
+        let verified = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // The transaction is queued, leaves the queue for the worker, and the worker accepts it.
+        let on_verified = {
+            let verified = verified.clone();
+            move || verified.store(true, std::sync::atomic::Ordering::SeqCst)
+        };
+        let admission = consensus.submit_unconfirmed_transaction(valid.clone(), on_verified).await.unwrap();
+        assert_eq!(admission, TransactionAdmission::Inserted);
+        let (id, _, callback) = tokio::time::timeout(Duration::from_secs(10), rx_unconfirmed_transaction.recv())
+            .await
+            .expect("the submission never reached the primary")
+            .expect("the channel is open");
+        assert_eq!(id, valid.id());
+        callback.send(Ok(true)).ok();
+        wait_until(|| verified.load(std::sync::atomic::Ordering::SeqCst)).await;
+        assert!(!consensus.contains_transaction(&valid.id()));
+
+        // The copy arrives by gossip. It is answered as recently seen, before the fee check, and is not queued.
+        assert_eq!(arrive(&consensus, &copy).await, None);
+        assert!(!consensus.contains_transaction(&valid.id()));
+        assert_eq!(consensus.awaiting_state_root.lock().num_entries, 0);
     }
 
     #[tokio::test]
