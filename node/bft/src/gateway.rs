@@ -459,9 +459,14 @@ impl<N: Network> CommunicationService for Gateway<N> {
         Event::BlockRequest(BlockRequest { start_height, end_height })
     }
 
-    /// Returns `None`: the block requests sent to validators are not limited.
+    /// Returns how many block requests a validator accepts from this node, as `Gateway::inbound` counts them.
+    ///
+    /// A validator drops the requests above its limit without a reply, and each one then waits for the
+    /// block request timeout. The cache of a validator counts whole seconds, so its interval is up to
+    /// one second longer than `CACHE_REQUESTS_INTERVAL`.
     fn block_request_limit(&self) -> Option<(usize, Duration)> {
-        None
+        let interval = Duration::from_secs(CACHE_REQUESTS_INTERVAL as u64 + 1);
+        Some((self.max_cache_duplicates().saturating_sub(1), interval))
     }
 
     /// Sends the given message to specified peer.
@@ -2684,6 +2689,30 @@ mod prop_tests {
 
         assert!(!gateway.supports_status_replies(old_peer));
         assert!(gateway.supports_status_replies(new_peer));
+    }
+
+    /// Tests that a node asks a validator for as many blocks as the validator serves, and no more.
+    #[test]
+    fn test_block_request_limit_matches_the_inbound_limit() {
+        use crate::gateway::CACHE_REQUESTS_INTERVAL;
+        use snarkos_node_sync::communication_service::CommunicationService;
+
+        let rng = &mut TestRng::default();
+        let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+        let ledger = Arc::new(MockLedgerService::new(committee));
+        let storage = Storage::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 10).unwrap();
+        let account = Account::new(rng).unwrap();
+        let gateway =
+            Gateway::new(account, storage, ledger, None, &[], false, NodeDataDir::new_test(None), Some(0)).unwrap();
+
+        let (limit, interval) = gateway.block_request_limit().unwrap();
+        assert!(interval.as_secs() > CACHE_REQUESTS_INTERVAL as u64);
+
+        // The interval of these insertions is long enough to count all of them.
+        let peer_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5001);
+        let is_dropped = || gateway.cache.insert_inbound_block_request(peer_ip, 60) >= gateway.max_cache_duplicates();
+        assert!((0..limit).all(|_| !is_dropped()));
+        assert!(is_dropped());
     }
 
     /// Tests that the gateway removes a validator it bans from block sync and from the resolver
