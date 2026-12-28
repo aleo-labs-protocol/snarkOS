@@ -26,6 +26,7 @@ use snarkos_utilities::{
     locks::{parking_lot::RwLock, tokio::Mutex as TMutex},
 };
 use snarkvm::{
+    console::account::Identity,
     ledger::committee::Committee,
     prelude::{Address, Field, Header, Network, PrivateKey, ToBytes, ViewKey},
     synthesizer::Restrictions,
@@ -51,8 +52,8 @@ impl<N: Network> Deref for BootstrapClient<N> {
     }
 }
 
-// A tuple holding the validator's Aleo address, and its connection mode.
-type KnownValidatorInfo<N> = (Address<N>, ConnectionMode);
+// A tuple holding the validator's consensus identity, and its connection mode.
+type KnownValidatorInfo<N> = (Identity<N>, ConnectionMode);
 
 pub struct InnerBootstrapClient<N: Network> {
     tcp: Tcp,
@@ -65,7 +66,7 @@ pub struct InnerBootstrapClient<N: Network> {
     genesis_hash: [u8; 32],
     restrictions_id: Field<N>,
     http_client: reqwest::Client,
-    latest_committee: TMutex<(HashSet<Address<N>>, Instant)>,
+    latest_committee: TMutex<(HashSet<Identity<N>>, Instant)>,
     dev: Option<u16>,
 }
 
@@ -156,13 +157,13 @@ impl<N: Network> BootstrapClient<N> {
 
     /// Returns the current validator committee or updates it from the explorer, if
     /// we are capable of obtaining it from the network.
-    pub async fn get_or_update_committee(&self) -> anyhow::Result<Option<HashSet<Address<N>>>> {
+    pub async fn get_or_update_committee(&self) -> anyhow::Result<Option<HashSet<Identity<N>>>> {
         // Development testing may include a list of committee Aleo addresses loaded from the environment.
         if cfg!(feature = "test-helpers") || self.is_dev() {
             match std::env::var("TEST_COMMITTEE_ADDRS") {
                 Ok(aleo_addrs) => {
                     let dev_committee =
-                        aleo_addrs.split(',').map(|addr| Address::<N>::from_str(addr).unwrap()).collect();
+                        aleo_addrs.split(',').map(|addr| Identity::<N>::from_str(addr).unwrap()).collect();
                     return Ok(Some(dev_committee));
                 }
                 Err(err) => {
@@ -183,7 +184,7 @@ impl<N: Network> BootstrapClient<N> {
             debug!("Received response from the explorer: {:?}", response);
             let json = response.text().await?;
             let full_committee = Committee::<N>::from_str(&json)?;
-            *committee = full_committee.members().keys().filter_map(|member| member.legacy().ok()).collect();
+            *committee = full_committee.members().keys().copied().collect();
             debug!("The validator committee has {} members now", committee.len());
 
             Ok(Some(committee.clone()))
@@ -200,7 +201,7 @@ impl<N: Network> BootstrapClient<N> {
         // If the committee info is available, prune non-committee members.
         match self.get_or_update_committee().await {
             Ok(Some(committee)) => {
-                known_validators.retain(|_, (aleo_addr, _)| committee.contains(aleo_addr));
+                known_validators.retain(|_, (identity, _)| committee.contains(identity));
                 known_validators
             }
             Ok(None) => known_validators,

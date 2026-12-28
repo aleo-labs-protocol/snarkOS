@@ -187,3 +187,96 @@ async fn a_bootstrap_client_rejects_an_unprovable_identity() {
 
     assert_eq!(verdict, ResponderProof::Rejected { reason: DisconnectReason::InvalidChallengeResponse });
 }
+
+/// Validators with short identities complete the gateway handshake with a bootstrap client, which
+/// then knows them by the identity in the committee rather than by their transport address.
+#[cfg(feature = "dev-network")]
+#[tokio::test(flavor = "multi_thread")]
+async fn short_identity_validators_register_with_a_bootstrap_client() {
+    use snarkos_node::bft::{
+        Gateway,
+        ValidatorAccount,
+        helpers::Storage,
+        ledger_service::{LedgerService, MockLedgerService},
+        storage_service::BFTMemoryService,
+    };
+    use snarkos_node_tcp::protocols::Handshake;
+    use snarkos_utilities::NodeDataDir;
+    use snarkvm::{
+        console::account::{Identity, MlDsa65SigningKey, P521SigningKey, ReceiveHash, ValidatorSigningKey},
+        ledger::{
+            committee::{Committee, MIN_VALIDATOR_STAKE},
+            narwhal::BatchHeader,
+        },
+        prelude::{ConsensusVersion, Network},
+        synthesizer::Restrictions,
+    };
+    use std::sync::Arc;
+
+    let rng = &mut TestRng::default();
+    let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::latest()).unwrap();
+    let restrictions_id = Restrictions::load().unwrap().restrictions_id();
+    let mut scalar = [0; 66];
+    scalar[65] = 7;
+    // The proof with an ML-DSA-65 key follows the third handshake message, and the one with a P-521
+    // key is part of it.
+    let signers = [
+        ValidatorSigningKey::MlDsa65(Box::new(MlDsa65SigningKey::from_seed(&[7; 32])), ReceiveHash::ZERO_TAG),
+        ValidatorSigningKey::P521(Box::new(P521SigningKey::from_slice(&scalar).unwrap()), ReceiveHash::ZERO_TAG),
+    ];
+    for signer in signers {
+        let bootstrap_account = Account::<CurrentNetwork>::new(rng).unwrap();
+        let transport = Account::<CurrentNetwork>::new(rng).unwrap();
+        let account = ValidatorAccount::with_identity(transport.clone(), signer).unwrap();
+        let identity = *account.identity();
+        // The gateway knows the bootstrap client only as a committee member, as no bootstrap peer is configured.
+        let others = [bootstrap_account.address(), Account::<CurrentNetwork>::new(rng).unwrap().address()];
+        let members = [identity, Identity::Old(others[0]), Identity::Old(others[1])];
+        let committee =
+            Committee::new_typed(1, members.into_iter().map(|id| (id, (MIN_VALIDATOR_STAKE, true, 0))).collect())
+                .unwrap();
+        let ledger =
+            Arc::new(MockLedgerService::new_at_height(committee, height).with_restrictions_id(restrictions_id));
+
+        // The bootstrap client must share the genesis hash of the mock ledger.
+        let genesis_hash = ledger.get_block_hash(0).unwrap();
+        let client = BootstrapClient::new(
+            "127.0.0.1:0".parse().unwrap(),
+            bootstrap_account,
+            *sample_genesis_block().header(),
+            genesis_hash,
+            Some(0),
+        )
+        .await
+        .unwrap();
+
+        let gc_rounds = BatchHeader::<CurrentNetwork>::MAX_GC_ROUNDS as u64;
+        let storage = Storage::new(ledger.clone(), Arc::new(BFTMemoryService::new()), gc_rounds).unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::new(
+            account,
+            storage,
+            ledger,
+            Some("127.0.0.1:0".parse().unwrap()),
+            &[],
+            false,
+            NodeDataDir::new(data_dir.path().to_path_buf()),
+            None,
+        )
+        .unwrap();
+        gateway.enable_handshake().await;
+        gateway.tcp().enable_listener().await.unwrap();
+
+        gateway.connect(dial_addr(&client)).unwrap().await.unwrap().unwrap();
+
+        let client_ = client.clone();
+        deadline!(Duration::from_secs(5), move || {
+            client_
+                .get_connected_peers()
+                .iter()
+                .any(|peer| peer.validator == Some(identity) && peer.aleo_addr == transport.address())
+        });
+        let known = client.get_validator_addrs().await;
+        assert!(known.values().any(|(known, _)| *known == identity), "{known:?}");
+    }
+}

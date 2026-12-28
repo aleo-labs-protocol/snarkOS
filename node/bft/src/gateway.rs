@@ -27,6 +27,7 @@ use crate::{
     spawn_blocking,
 };
 mod validator_proof;
+pub use validator_proof::{ValidatorProof, split_initiator_payload};
 
 use smol_str::SmolStr;
 use snarkos_account::Account;
@@ -128,11 +129,12 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 /// The first gateway handshake version carrying the short identity validator proof.
-const VALIDATOR_PROOF_VERSION: u32 = 17;
+pub const VALIDATOR_PROOF_VERSION: u32 = 17;
 /// Bounds encrypted proof and verdict frames while the validator's identity is still unverified.
-const MAX_VALIDATOR_AUTH_FRAME_LEN: usize = 8 * 1024;
-// An initiator payload starts with its event version; zero is reserved for the framed proof.
-const VALIDATOR_INITIATOR_PROOF: [u8; 4] = [0; 4];
+pub const MAX_VALIDATOR_AUTH_FRAME_LEN: usize = 8 * 1024;
+/// The start of an initiator payload that carries a short identity proof. Any other payload starts
+/// with its event version, which is never zero.
+pub const VALIDATOR_INITIATOR_PROOF: [u8; 4] = [0; 4];
 // ResponderProof uses tags 0 and 1 for legacy acceptance and rejection.
 const VALIDATOR_RESPONDER_PROOF: u8 = 2;
 
@@ -2171,13 +2173,11 @@ impl<N: Network> Gateway<N> {
         let mut noise = noise.into_transport_mode()?;
 
         let decoded = if validator_proof && let Some(payload) = message_3.strip_prefix(&VALIDATOR_INITIATOR_PROOF) {
-            validator_proof::split_initiator_payload(payload).map_err(ConnectError::other).and_then(
-                |(peer_metadata, proof)| {
-                    let ResponderInfo { info, trailer } =
-                        decode_responder_info(our_info.version, peer_addr, peer_metadata)?;
-                    Ok((info, trailer, InitiatorBinding::ShortIdentity { metadata: peer_metadata, proof }))
-                },
-            )
+            split_initiator_payload(payload).map_err(ConnectError::other).and_then(|(peer_metadata, proof)| {
+                let ResponderInfo { info, trailer } =
+                    decode_responder_info(our_info.version, peer_addr, peer_metadata)?;
+                Ok((info, trailer, InitiatorBinding::ShortIdentity { metadata: peer_metadata, proof }))
+            })
         } else {
             decode_initiator_info(our_info.version, peer_addr, &message_3)
                 .map(|InitiatorInfo { info, signature, trailer }| (info, trailer, InitiatorBinding::Legacy(signature)))
