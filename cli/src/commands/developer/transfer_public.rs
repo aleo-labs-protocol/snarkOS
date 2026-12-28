@@ -520,6 +520,7 @@ impl SignedOptions {
         if let IntentAction::Call(call) = &action {
             ensure_signed_executions_accepted(call, height)?;
         }
+        ensure_identities_accepted(&action, &signer, height)?;
         let next_height = height.checked_add(1).context("No next block")?;
         let expires_at = match (self.expires_at, vote_height) {
             (Some(h), _) => h,
@@ -617,6 +618,22 @@ fn ensure_signed_executions_accepted<N: Network>(call: &SignedCall<N>, height: u
         version >= accepted_from,
         "Signed executions are accepted from {}; block {next_height} is at {version:?}",
         activation::<N>(accepted_from)
+    );
+    Ok(())
+}
+
+/// Fails if the transaction has a short signer, input or voter, and the block after the latest one, at
+/// `height`, does not accept short identities.
+fn ensure_identities_accepted<N: Network>(action: &IntentAction<N>, signer: &Identity<N>, height: u32) -> Result<()> {
+    let next_height = height.saturating_add(1);
+    let contains_identity = matches!(signer, Identity::New(_))
+        || match action {
+            IntentAction::Call(call) => call.inputs.iter().any(Plaintext::contains_identity),
+            IntentAction::ProtocolVote(vote) => vote.entries.iter().any(|(voter, _)| matches!(voter, Identity::New(_))),
+        };
+    ensure!(
+        !contains_identity || N::identities_active(next_height),
+        "The network does not accept short identities at block {next_height}. Use a legacy address"
     );
     Ok(())
 }
@@ -1294,6 +1311,27 @@ mod legacy_tests {
                 assert!(ensure_signed_executions_accepted(&transfer, activation - 1).is_ok());
                 assert!(ensure_signed_executions_accepted(&transfer, activation).is_ok());
             }
+        }
+    }
+    /// Before short identities are active, the command refuses a short signer and a short recipient, and it accepts
+    /// legacy addresses.
+    #[test]
+    fn test_short_identities_refused_before_activation() {
+        let legacy = Identity::<CurrentNetwork>::Old(Address::from_str(RECIPIENT).unwrap());
+        let key = MlDsa65SigningKey::from_seed(&[7; 32]);
+        let short = Identity::New(ShortIdentity::from_ml_dsa_65_public_key(&key.public_key()).unwrap());
+        let to_legacy = IntentAction::transfer_public(legacy, 1);
+        let to_short = IntentAction::transfer_public(short, 1);
+
+        assert!(ensure_identities_accepted(&to_legacy, &legacy, 0).is_ok());
+        for (action, signer) in [(&to_short, &legacy), (&to_legacy, &short)] {
+            let error = ensure_identities_accepted(action, signer, 0).unwrap_err().to_string();
+            assert!(error.contains("does not accept short identities"), "{error}");
+        }
+        // The check is for the block after the latest one.
+        if let Some(active) = (2..100).find(|height| CurrentNetwork::identities_active(*height)) {
+            assert!(ensure_identities_accepted(&to_short, &legacy, active - 2).is_err());
+            assert!(ensure_identities_accepted(&to_short, &legacy, active - 1).is_ok());
         }
     }
 }
