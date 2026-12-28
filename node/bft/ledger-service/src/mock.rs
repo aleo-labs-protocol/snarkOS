@@ -36,7 +36,7 @@ use std::{
     sync::{
         Arc,
         Barrier,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use tracing::*;
@@ -66,6 +66,8 @@ pub struct MockLedgerService<N: Network> {
     /// A global state root whose next lookup, once answered, waits twice on the barrier: once to signal the
     /// caller, and once to resume.
     paused_state_root: Mutex<Option<(N::StateRoot, Arc<Barrier>)>>,
+    /// Whether the lookup of the roots of a transaction fails.
+    root_lookup_fails: AtomicBool,
     /// The number of fee checks run.
     num_fee_checks: AtomicUsize,
     /// The deployment freeze the ledger reports for the next block.
@@ -94,6 +96,7 @@ impl<N: Network> MockLedgerService<N> {
             spent_serial_numbers: Default::default(),
             unknown_state_roots: Default::default(),
             paused_state_root: Default::default(),
+            root_lookup_fails: Default::default(),
             num_fee_checks: Default::default(),
             deployment_freeze: Default::default(),
             is_solution_cutoff_reached: false,
@@ -190,6 +193,11 @@ impl<N: Network> MockLedgerService<N> {
     /// Makes the ledger contain the given global state root.
     pub fn learn_state_root(&self, state_root: &N::StateRoot) {
         self.unknown_state_roots.lock().remove(state_root);
+    }
+
+    /// Makes the lookup of the roots of a transaction fail, or succeed again.
+    pub fn set_root_lookup_fails(&self, fails: bool) {
+        self.root_lookup_fails.store(fails, Ordering::Relaxed);
     }
 
     /// Pauses the next lookup of the given global state root after it is answered (see `paused_state_root`).
@@ -375,6 +383,10 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
 
     /// Returns `true`, unless the mock was configured not to know a root of the transaction.
     fn contains_transaction_roots(&self, transaction: &Transaction<N>) -> Result<bool> {
+        anyhow::ensure!(
+            !self.root_lookup_fails.load(Ordering::Relaxed),
+            "The lookup of the roots of a transaction failed"
+        );
         let state_roots = [
             transaction.execution().map(|execution| execution.global_state_root()),
             transaction.fee_transition().map(|fee| fee.global_state_root()),
