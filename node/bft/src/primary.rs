@@ -1055,7 +1055,7 @@ impl<N: Network> Primary<N> {
                         if let Some(tx) = reserve {
                             let ledger = self.ledger.clone();
                             let gc_round = self.storage.gc_round();
-                            match spawn_blocking!(ledger.reserve_public_fees(&[&tx], round, gc_round, false)) {
+                            match spawn_blocking!(ledger.reserve_public_fees(&[&tx], round, gc_round)) {
                                 Ok(hold) => reservations.push(hold),
                                 Err(err) => {
                                     debug!("Proposing - Skipping transaction '{transaction_id}' - {err}");
@@ -1371,33 +1371,8 @@ impl<N: Network> Primary<N> {
         let (storage, header) = (self.storage.clone(), batch_header.clone());
 
         // Check the batch header, and return early if it already exists in storage.
-        let ledger = self.ledger.clone();
-        let Some((missing_transmissions, reservation)) = spawn_blocking!({
-            let Some(missing) = storage.check_batch_header(&header, missing_transmissions, Default::default())? else {
-                return Ok(None);
-            };
-            if !N::identities_active(ledger.latest_block_height().saturating_add(1)) {
-                return Ok(Some((missing, Default::default())));
-            }
-            // Transmissions already in a certificate do not consume another fee. A fresh
-            // transaction must fit alongside all other fees before we endorse the batch.
-            let mut transactions = Vec::new();
-            for transmission in missing.values() {
-                if let Transmission::Transaction(data) = transmission {
-                    let Data::Object(transaction) = data else {
-                        bail!("Expected a validated transaction in a peer proposal");
-                    };
-                    transactions.push(transaction);
-                }
-            }
-            match ledger.reserve_public_fees(&transactions, batch_round, storage.gc_round(), true) {
-                Ok(hold) => Ok(Some((missing, hold))),
-                Err(err) => {
-                    debug!("Skipping endorsement for round {batch_round} - {err}");
-                    Ok(None)
-                }
-            }
-        })?
+        let Some(missing_transmissions) =
+            spawn_blocking!(storage.check_batch_header(&header, missing_transmissions, Default::default()))?
         else {
             return Ok(());
         };
@@ -1430,7 +1405,6 @@ impl<N: Network> Primary<N> {
         if !self.cache_signed_proposal(batch_author, batch_round, batch_id, vote) {
             return Ok(());
         }
-        reservation.publish();
         // Read after caching, so this covers the change that cached the signature.
         let generation = self.proposal_cache_generation.load(Ordering::SeqCst);
         // Persist the proposal cache before sending the signature.
@@ -3728,6 +3702,55 @@ mod tests {
         *primary.proposed_batch.write() = Default::default();
         assert!(worker.reinsert(id, transmission));
         assert_eq!(propose_next().await, [third_id]);
+    }
+
+    /// A payer who can afford one fee sends a different transaction to each validator. Each validator proposes the
+    /// one it has, and every validator signs the proposals of the others, so each proposal reaches a quorum.
+    #[cfg(feature = "dev-network")]
+    #[test_log::test(tokio::test)]
+    async fn test_conflicting_public_fees_do_not_block_peer_proposals() {
+        let mut rng = TestRng::default();
+        let (accounts, committee) = sample_committee(&mut rng);
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::latest()).unwrap();
+        let key = PrivateKey::new(&mut rng).unwrap();
+
+        // Each validator proposes its own transaction of the payer.
+        let mut primaries = Vec::with_capacity(accounts.len());
+        for index in 0..accounts.len() {
+            let (id, transmission) = sample_signed_execution_from(&key, &mut rng);
+            let Transmission::Transaction(data) = &transmission else { unreachable!() };
+            let fee = *data.clone().deserialize_blocking().unwrap().fee_amount().unwrap();
+            let ledger = MockLedgerService::new_with_public_balance(committee.clone(), height, fee);
+            let primary = primary_with_ledger(index, &accounts, ledger);
+            for (peer_ip, account) in &accounts {
+                primary.gateway.insert_connected_peer(*peer_ip, *peer_ip, account.address());
+            }
+            primary.workers()[0].process_transmission_from_peer(accounts[index].0, id, transmission);
+            assert!(primary.propose_batch().await.unwrap());
+            let proposed = primary.proposed_batch.read().as_proposal().unwrap().transmissions().clone();
+            assert_eq!(proposed.keys().copied().collect::<Vec<_>>(), [id]);
+            primaries.push((primary, proposed));
+        }
+
+        // Count the peers that sign each proposal.
+        for (author, (proposer, transmissions)) in primaries.iter().enumerate() {
+            let (peer_ip, account) = &accounts[author];
+            let header = proposer.proposed_batch.read().as_proposal().unwrap().batch_header().clone();
+            let mut signers = HashSet::from([account.address()]);
+            for (index, (primary, _)) in primaries.iter().enumerate().filter(|(index, _)| *index != author) {
+                for (id, transmission) in transmissions {
+                    // The ledger service decodes each transaction that a peer sends. The mock does not.
+                    let Transmission::Transaction(data) = transmission.clone() else { unreachable!() };
+                    let decoded = Transmission::Transaction(Data::Object(data.deserialize_blocking().unwrap()));
+                    primary.workers()[0].process_transmission_from_peer(*peer_ip, *id, decoded);
+                }
+                primary.process_batch_propose_from_peer(*peer_ip, header.clone().into()).await.unwrap();
+                if primary.signed_proposals.read().contains_key(&account.address().into()) {
+                    signers.insert(accounts[index].1.address());
+                }
+            }
+            assert!(committee.is_quorum_threshold_reached(&signers), "{} of 4 signed", signers.len());
+        }
     }
 
     /// Samples a built-in `protocol_vote` transaction with a vote to disable proofs at the given nonce, signed by
