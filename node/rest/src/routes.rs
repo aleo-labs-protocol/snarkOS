@@ -1725,7 +1725,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         ];
         let knows_state_roots = || -> anyhow::Result<bool> {
             for root in state_roots.iter().flatten() {
-                if !self.ledger.contains_state_root(root)? {
+                if !self.ledger.contains_transaction_root(root)? {
                     return Ok(false);
                 }
             }

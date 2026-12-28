@@ -941,7 +941,9 @@ impl<N: Network> Consensus<N> {
         }
     }
 
-    /// Returns `false` if the ledger does not contain a global state root that the transaction refers to.
+    /// Returns `false` if the ledger does not contain a root that the execution or the fee of the transaction
+    /// refers to. The root is a record commitments root if the next block verifies inclusion V2, and a global
+    /// state root otherwise.
     /// A failed lookup counts as known, so that the worker's check reports the error.
     fn knows_state_roots(&self, transaction: &Transaction<N>) -> bool {
         [
@@ -950,7 +952,7 @@ impl<N: Network> Consensus<N> {
         ]
         .into_iter()
         .flatten()
-        .all(|state_root| self.ledger.contains_state_root(&state_root).unwrap_or(true))
+        .all(|root| self.ledger.contains_transaction_root(&root).unwrap_or(true))
     }
 
     /// Forgets a transaction dropped before the BFT worker checked it: the seen cache forgets it, so that

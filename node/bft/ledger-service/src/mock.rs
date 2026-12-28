@@ -373,8 +373,8 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         Ok(contains)
     }
 
-    /// Returns `true`, unless the mock was configured not to know the global state root.
-    fn contains_state_root(&self, state_root: &N::StateRoot) -> Result<bool> {
+    /// Returns `true`, unless the mock was configured not to know the root.
+    fn contains_transaction_root(&self, state_root: &N::StateRoot) -> Result<bool> {
         let contains = !self.unknown_state_roots.lock().contains(state_root);
         let barrier = {
             let mut paused = self.paused_state_root.lock();

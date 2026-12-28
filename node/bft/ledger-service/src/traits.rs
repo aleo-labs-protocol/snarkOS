@@ -181,8 +181,10 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     /// Returns `true` if the ledger contains the given transmission ID.
     fn contains_transmission(&self, transmission_id: &TransmissionID<N>) -> Result<bool>;
 
-    /// Returns `true` if the ledger contains the given global state root.
-    fn contains_state_root(&self, state_root: &N::StateRoot) -> Result<bool>;
+    /// Returns `true` if the ledger holds `root` as a root that a transaction for the next block can carry in its
+    /// execution or its fee: a record commitments root if that block verifies inclusion V2, and a global state
+    /// root otherwise.
+    fn contains_transaction_root(&self, root: &N::StateRoot) -> Result<bool>;
 
     /// Ensures that the given transmission is not a fee and matches the given transmission ID.
     fn ensure_transmission_is_well_formed(

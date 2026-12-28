@@ -545,7 +545,7 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                             return;
                         };
                         // Check if the state root is in the ledger; if not, re-check later, or drop.
-                        if !_node.ledger().contains_state_root(&state_root).unwrap_or(false) {
+                        if !_node.ledger().contains_transaction_root(&state_root).unwrap_or(false) {
                             _node.num_verifying_deploys.fetch_sub(1, Relaxed);
                             let retried = _node.retry_unknown_state_root(
                                 &_node.deploy_queue,
@@ -634,7 +634,7 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
 
                         // Check if the state roots are in the ledger; if not, re-check later, or drop.
                         for state_root in state_roots {
-                            if !_node.ledger().contains_state_root(&state_root).unwrap_or(false) {
+                            if !_node.ledger().contains_transaction_root(&state_root).unwrap_or(false) {
                                 _node.num_verifying_executions.fetch_sub(1, Relaxed);
                                 let retried = _node.retry_unknown_state_root(
                                     &_node.execute_queue,

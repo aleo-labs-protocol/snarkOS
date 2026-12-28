@@ -419,9 +419,11 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
         }
     }
 
-    /// Returns `true` if the ledger contains the given global state root.
-    fn contains_state_root(&self, state_root: &N::StateRoot) -> Result<bool> {
-        self.ledger.contains_state_root(state_root)
+    /// Returns `true` if the ledger holds `root` as a root that a transaction for the next block can carry in its
+    /// execution or its fee: a record commitments root if that block verifies inclusion V2, and a global state
+    /// root otherwise.
+    fn contains_transaction_root(&self, root: &N::StateRoot) -> Result<bool> {
+        self.ledger.contains_transaction_root(root)
     }
 
     /// Ensures that the given transmission is not a fee and matches the given transmission ID.
