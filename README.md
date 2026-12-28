@@ -192,7 +192,7 @@ To start a validator, you can also run the following command from the `snarkOS` 
 ./scripts/run-validator.sh
 ```
 
-#### Validator keys for short identities at V25
+#### Validator keys for short identities at V26
 
 The command above uses the same legacy account for transport and consensus. To sign as a validator with a short identity,
 keep `--private-key-file` for transport and add these options to the command.
@@ -221,7 +221,7 @@ The operator must also unbond and register the new identity separately. Stagger 
 
 Key selection works in a normal build without a development node ID or a separate staking height.
 The router and gateway check the next block on the local ledger before using the consensus key.
-That block must use V25 or later. If the network has activated V25 and the ledger is behind, sync it as a client first.
+That block must use V26 or later. If the network has activated V26 and the ledger is behind, sync it as a client first.
 The node never falls back to the transport key for consensus signing.
 Neither mainnet nor testnet has an activation height in the pinned VM. These options cannot schedule an upgrade.
 
@@ -385,7 +385,7 @@ The following are the options for the `snarkos start` command:
           Specify the path to a file containing the account private key of the node
 
       --validator-scheme <VALIDATOR_SCHEME>
-          Choose the consensus signer for a validator with a short identity on a V25 network.
+          Choose the consensus signer for a validator with a short identity on a V26 network.
 
       --validator-key-file <VALIDATOR_KEY_FILE>
           Read the validator seed or scalar from a hex file. Requires --validator-scheme

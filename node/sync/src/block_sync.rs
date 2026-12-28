@@ -836,7 +836,7 @@ impl<N: Network> BlockSync<N> {
             }
         } else {
             for (block_requests, sync_peers) in batches {
-                // A V25 response may span several frames. Request each height separately.
+                // From `IDENTITY_CONSENSUS_VERSION`, a response may span several frames. Request each height separately.
                 let chunk_size = if block_requests.last().is_some_and(|request| N::identities_active(request.0)) {
                     1
                 } else {

@@ -259,11 +259,11 @@ mod tests {
             for signer in [0, 2] {
                 let error =
                     gateway(signer, 0).err().expect("An unscheduled network cannot authenticate a short identity");
-                assert!(error.to_string().contains("require V25"), "{error}");
+                assert!(error.to_string().contains("require V26"), "{error}");
             }
             return Ok(());
         }
-        let activation = N::CONSENSUS_HEIGHT(snarkvm::prelude::ConsensusVersion::V25)?;
+        let activation = N::CONSENSUS_HEIGHT(snarkvm::prelude::IDENTITY_CONSENSUS_VERSION)?;
         assert!((2..u32::MAX).contains(&activation));
         assert!(!gateway(3, activation - 2)?.supports_validator_proofs());
         assert!(gateway(0, activation - 2).is_err());

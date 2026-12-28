@@ -443,7 +443,8 @@ impl<N: Network> Primary<N> {
         if required {
             ensure!(
                 self.gateway.supports_validator_proofs(),
-                "Consensus with a short identity is not active for the next block"
+                "Consensus with a short identity requires {} for the next block",
+                snarkvm::prelude::IDENTITY_CONSENSUS_VERSION
             );
             self.ledger.get_block_hash(0)
         } else {

@@ -110,7 +110,8 @@ impl<N: Network> FromBytes for ChallengeResponse<N> {
         let tag = u8::read_le(&mut reader)?;
         let (genesis_header, validator_signature) = match tag {
             1 => (Header::read_le([tag].as_slice().chain(&mut reader))?, None),
-            // A syncing client can authenticate an active peer before its local tip reaches V25.
+            // A syncing client can authenticate an active peer before its local tip reaches
+            // `IDENTITY_CONSENSUS_VERSION`.
             // Only the BFT gateway grants committee privileges.
             2 if N::identities_active(u32::MAX) => {
                 let proof = AccountSignature::read_le(&mut reader)?;

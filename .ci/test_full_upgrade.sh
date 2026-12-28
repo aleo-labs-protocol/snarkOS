@@ -20,8 +20,8 @@
 #    After upgrading the first validator, restart the last validator on the release binary and check
 #    that it dials the upgraded validator. After upgrading the first client, do the same for the
 #    last client.
-# 7. If the PR binary has a newer consensus version, wait until the network passes its activation
-#    height, which lies after every upgrade, and check that every node runs it.
+# 7. If the PR binary has newer consensus versions, wait until the network passes the activation
+#    height of the last one, which lies after every upgrade, and check that every node runs it.
 ####################################################
 
 set -eo pipefail  # error on any command failure
@@ -172,45 +172,6 @@ function stop_node() {
   fi
 }
 
-# Build heights string for PR when its latest_consensus_version differs from release:
-# same as build_consensus_heights, but the last version activates gap blocks after the previous one.
-function build_consensus_heights_with_big_last() {
-  local lcv="$1"
-  local gap="$2"
-
-  if ! is_integer "$lcv" || (( lcv <= 0)) ; then
-    echo ""
-    return 0
-  fi
-
-  # Degenerate case: only one consensus version → just "0"
-  if (( lcv == 1 )); then
-    echo "0"
-    return 0
-  fi
-
-  local heights=""
-  local i=0
-
-  # Up to the penultimate entry
-  while (( i < (lcv - 1) )); do
-    local h=$(( i == 0 ? 0 : i + 4 ))
-    if [ -z "$heights" ]; then
-      heights="$h"
-    else
-      heights="$heights,$h"
-    fi
-    i=$((i + 1))
-  done
-
-  # Previous value is for i = lcv - 2
-  local prev=$(( lcv == 2 ? 0 : lcv + 2 ))
-  local last=$(( prev + gap ))
-  heights="$heights,$last"
-
-  echo "$heights"
-}
-
 # Query the latest consensus versions of the release + PR binaries, then compute heights.
 function derive_consensus_env_from_version() {
   local lcv_release=""
@@ -233,7 +194,11 @@ function derive_consensus_env_from_version() {
   log "Computed latest_consensus_version (release) = $lcv_release"
   log "Computed latest_consensus_version (current) = $lcv_current"
 
-  # Simplification: |lcv_current - lcv_release| <= 1.
+  if (( lcv_current < lcv_release )); then
+    log "ERROR: The current binary schedules fewer consensus versions than the release binary"
+    exit 1
+  fi
+
   local heights_release
   local heights_current
 
@@ -243,14 +208,14 @@ function derive_consensus_env_from_version() {
     # Same consensus horizon → same pattern
     heights_current="$(build_consensus_heights "$lcv_current")"
   else
-    # The new version activates after every upgrade, and the release validators must not reach
+    # The first new version activates after every upgrade, and the release validators must not reach
     # its stop height before they are upgraded. The gap counts one rejoin window of
     # WAIT_BETWEEN_UPGRADES seconds per restart, one more for the wait of up to 60 s for a
     # heartbeat of validator 0 before the release validator restarts, and 20 blocks for the stops
     # and restarts themselves.
     local windows=$(( total_validators + total_clients + 3 ))
     local gap=$(( REQUIRED_UPGRADE_SAFETY_MARGIN + windows * WAIT_BETWEEN_UPGRADES / SECONDS_PER_BLOCK + 20 ))
-    heights_current="$(build_consensus_heights_with_big_last "$lcv_current" "$gap")"
+    heights_current="$(extend_consensus_heights "$heights_release" "$(( ${heights_release##*,} + gap ))" "$(( lcv_current - lcv_release ))")"
     new_version_height="${heights_current##*,}"
   fi
 
@@ -565,8 +530,8 @@ for node_index in $(seq 0 $((total_validators+total_clients-1))); do
 done
 
 
-# The new consensus version activates after every upgrade. Wait until every node is 5 blocks past
-# its activation height, and check that every node runs it.
+# The new consensus versions activate after every upgrade. Wait until every node is 5 blocks past
+# the activation height of the last one, and check that every node runs it.
 if [ -n "$NEW_VERSION_HEIGHT" ]; then
   total_nodes=$((total_validators + total_clients))
   target_height=$((NEW_VERSION_HEIGHT + 5))

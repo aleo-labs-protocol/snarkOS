@@ -295,7 +295,8 @@ impl<N: Network> Gateway<N> {
         let account = account.into();
         ensure!(
             !account.uses_short_identity() || N::identities_active(ledger.latest_block_height().saturating_add(1)),
-            "Short identity validators require V25 for the next block. Check the network schedule and local ledger height"
+            "Short identity validators require {} for the next block. Check the network schedule and local ledger height",
+            snarkvm::prelude::IDENTITY_CONSENSUS_VERSION
         );
 
         // Initialize the gateway IP.
@@ -786,7 +787,7 @@ impl<N: Network> Gateway<N> {
                             && self
                                 .get_connected_peer(peer_ip)
                                 .is_some_and(|peer| peer.version >= VALIDATOR_PROOF_VERSION)),
-                    "Endorsement by a short identity requires a V25 validator connection"
+                    "Endorsement by a short identity requires a validator connection of version {VALIDATOR_PROOF_VERSION} or later"
                 );
                 // Send the batch signature to the primary.
                 let _ = self.primary_sender().tx_batch_signature.send((peer_ip, batch_signature)).await;

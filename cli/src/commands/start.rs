@@ -195,7 +195,7 @@ pub struct Start {
     #[clap(long = "private-key-file")]
     pub private_key_file: Option<PathBuf>,
 
-    /// Choose the consensus signer for a validator with a short identity on a V25 network.
+    /// Choose the consensus signer for a validator with a short identity on a V26 network.
     #[clap(long, value_enum, requires_all = ["validator", "validator_key_file"], conflicts_with_all = ["client", "bootstrap_client", "dev_on_prod"])]
     validator_scheme: Option<ValidatorScheme>,
 

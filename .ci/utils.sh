@@ -853,6 +853,21 @@ function build_consensus_heights() {
   echo "$heights"
 }
 
+# Append $3 new consensus versions to the heights string $1. The first one activates at height $2,
+# and each later one 5 blocks after the version before it.
+function extend_consensus_heights() {
+  local heights=$1
+  local height=$2
+  local count=$3
+
+  local i
+  for (( i = 0; i < count; i++ )); do
+    heights="$heights,$(( height + 5 * i ))"
+  done
+
+  echo "$heights"
+}
+
 # Release binary will be installed here via `cargo install --root`.
 SNARKOS_RELEASE_DIR="${SNARKOS_RELEASE_DIR:-$PWD/.ci/release-snarkos}"
 SNARKOS_RELEASE_BIN="${SNARKOS_RELEASE_BIN:-$SNARKOS_RELEASE_DIR/bin/snarkos}"
