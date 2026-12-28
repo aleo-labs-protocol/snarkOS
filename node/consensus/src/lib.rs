@@ -746,7 +746,7 @@ impl<N: Network> Consensus<N> {
         #[cfg(feature = "metrics")]
         metrics::record_mempool_transaction(kind, match insertion {
             Ok(QueueInsertion::Inserted | QueueInsertion::InsertedWithEviction(_)) => "accepted",
-            Ok(QueueInsertion::Duplicate) => "already_queued",
+            Ok(QueueInsertion::Duplicate | QueueInsertion::IdTaken) => "already_queued",
             // The queue returns an error only when it is full.
             Err(_) => "rejected_pool_full",
         });
@@ -771,9 +771,11 @@ impl<N: Network> Consensus<N> {
                 }
                 Ok(Some(TransactionAdmission::Inserted))
             }
-            // A duplicate was counted and tracked when its first copy was queued. That copy may have other bytes,
-            // so this one is forgotten, as it is when the queue holds its ID before the fee check.
-            Ok(QueueInsertion::Duplicate) => {
+            // The queue holds these bytes, which were counted and tracked when they were queued. They stay seen.
+            Ok(QueueInsertion::Duplicate) => Ok(Some(TransactionAdmission::AlreadyQueued)),
+            // The queue holds other bytes under the ID, which the BFT worker may reject. Forget this copy, so that it
+            // is checked if it arrives again after the queue has let go of the ID.
+            Ok(QueueInsertion::IdTaken) => {
                 if via == Via::Gossip {
                     self.seen_transactions.lock().forget_copy(&transaction_id, &checksum);
                 }
@@ -1450,6 +1452,7 @@ impl<N: Network> Consensus<N> {
 mod tests {
     use super::*;
     use crate::transactions_queue::tests::{
+        copies_with_other_proofs,
         sample_deployment_transaction,
         sample_execution_transaction,
         sample_execution_transaction_with_priority_fee,
@@ -1462,7 +1465,7 @@ mod tests {
     use snarkvm::{
         ledger::{
             Ledger,
-            block::{Execution, Fee, FeeAuthorization},
+            block::{Execution, Fee},
             committee::test_helpers::sample_committee,
             puzzle::PartialSolution,
             store::helpers::memory::ConsensusMemory,
@@ -1471,7 +1474,7 @@ mod tests {
         prelude::{MainnetV0, TestRng},
     };
     use std::{collections::HashSet, fmt::Debug, hash::Hash, net::Ipv4Addr, time::Duration};
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::{SemaphorePermit, mpsc, oneshot};
 
     type CurrentNetwork = MainnetV0;
 
@@ -1546,43 +1549,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Returns two copies of the execution transaction, each with the same ID and other bytes. The first carries
-    /// the proof of the execution as the proof of its fee. The second carries the proof of the fee as the proof
-    /// of its execution, and its fee is intact.
-    fn copies_with_other_proofs(
-        transaction: &Transaction<CurrentNetwork>,
-    ) -> (Transaction<CurrentNetwork>, Transaction<CurrentNetwork>) {
-        let Transaction::Execute(_, _, execution, Some(fee)) = transaction else {
-            unreachable!("the sample is an execution with a fee")
-        };
-        let execution_proof = execution.proof().cloned().expect("the sample's execution has a proof");
-        let fee_proof = fee.authorization().proof().cloned().expect("the sample's fee has a proof");
-
-        let other_fee = Fee::from_unchecked(
-            fee.transition().clone(),
-            fee.global_state_root(),
-            FeeAuthorization::Proof(Box::new(execution_proof)),
-        );
-        let other_execution =
-            Execution::from(execution.transitions().cloned(), execution.global_state_root(), Some(fee_proof))
-                .expect("the sample's transitions form an execution");
-        let copies = (
-            Transaction::from_execution(execution.as_ref().clone(), Some(other_fee)),
-            Transaction::from_execution(other_execution, Some(fee.clone())),
-        );
-        let copies = (copies.0.expect("the fee fits the execution"), copies.1.expect("the fee fits the execution"));
-
-        let checksum = |transaction: &Transaction<CurrentNetwork>| {
-            Data::Object(transaction.clone()).to_checksum::<CurrentNetwork>().expect("a transaction has a checksum")
-        };
-        for copy in [&copies.0, &copies.1] {
-            assert_eq!(copy.id(), transaction.id());
-            assert_ne!(checksum(copy), checksum(transaction));
-        }
-        assert_ne!(checksum(&copies.0), checksum(&copies.1));
-        copies
-    }
-
     fn noop() -> OnVerified {
         Box::new(|| {})
     }
@@ -1593,6 +1559,21 @@ mod tests {
         transaction: &Transaction<CurrentNetwork>,
     ) -> Option<TransactionAdmission> {
         consensus.queue_unconfirmed_transaction(transaction.clone(), Via::Gossip, noop()).await.unwrap()
+    }
+
+    /// Holds every fee check slot and starts the gossip arrival of the transaction. Returns the slots, and the
+    /// admission, which waits in its fee check until the slots are dropped.
+    async fn arrive_and_wait_in_fee_check<'a>(
+        consensus: &'a Consensus<CurrentNetwork>,
+        transaction: &Transaction<CurrentNetwork>,
+    ) -> (SemaphorePermit<'a>, JoinHandle<Result<Option<TransactionAdmission>>>) {
+        let slots = consensus.fee_check_slots.acquire_many(MAX_PARALLEL_FEE_CHECKS as u32).await.unwrap();
+        let admission = {
+            let (consensus, transaction) = (consensus.clone(), transaction.clone());
+            tokio::spawn(async move { consensus.queue_unconfirmed_transaction(transaction, Via::Gossip, noop()).await })
+        };
+        wait_until(|| consensus.pending_fee_checks.available_permits() < MAX_PENDING_FEE_CHECKS).await;
+        (slots, admission)
     }
 
     fn is_seen(
@@ -1693,13 +1674,8 @@ mod tests {
         let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
 
-        // Hold every fee check slot, so that the admission of the valid transaction waits in its fee check.
-        let slots = consensus.fee_check_slots.acquire_many(MAX_PARALLEL_FEE_CHECKS as u32).await.unwrap();
-        let admission = {
-            let (consensus, valid) = (consensus.clone(), valid.clone());
-            tokio::spawn(async move { consensus.queue_unconfirmed_transaction(valid, Via::Gossip, noop()).await })
-        };
-        wait_until(|| consensus.pending_fee_checks.available_permits() < MAX_PENDING_FEE_CHECKS).await;
+        // The admission of the valid transaction waits in its fee check.
+        let (slots, admission) = arrive_and_wait_in_fee_check(&consensus, &valid).await;
         // The copy enters the queue first, then the slots are released.
         let priority_fee = copy.priority_fee_amount().unwrap();
         let insertion = consensus.transactions_queue.write().insert(copy.id(), copy.clone(), priority_fee, noop());
@@ -1712,6 +1688,32 @@ mod tests {
         assert!(consensus.transactions_queue.write().executions.pop().is_some());
         assert_eq!(arrive(&consensus, &valid).await, Some(TransactionAdmission::Inserted));
         assert_eq!(ledger.num_fee_checks(), 2);
+    }
+
+    /// A transaction whose own bytes enter the queue during its fee check, as they do when a client submits them,
+    /// stays recently seen.
+    #[tokio::test]
+    async fn a_transaction_queued_with_the_same_bytes_during_its_fee_check_stays_seen() {
+        let mut rng = TestRng::default();
+        let transaction = sample_execution_transaction(&mut rng);
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        // The admission waits in its fee check.
+        let (slots, admission) = arrive_and_wait_in_fee_check(&consensus, &transaction).await;
+        // The same bytes enter the queue first, then the slots are released.
+        let priority_fee = transaction.priority_fee_amount().unwrap();
+        let insertion =
+            consensus.transactions_queue.write().insert(transaction.id(), transaction.clone(), priority_fee, noop());
+        assert_eq!(insertion.unwrap(), QueueInsertion::Inserted);
+        drop(slots);
+        assert_eq!(admission.await.unwrap().unwrap(), Some(TransactionAdmission::AlreadyQueued));
+
+        // The transaction is recently seen, both while it is queued and after it has left the queue.
+        assert_eq!(arrive(&consensus, &transaction).await, None);
+        assert!(consensus.transactions_queue.write().executions.pop().is_some());
+        assert_eq!(arrive(&consensus, &transaction).await, None);
+        assert_eq!(ledger.num_fee_checks(), 1);
     }
 
     /// A transaction that arrives while a copy with other bytes holds its ID in the queue is not recorded as

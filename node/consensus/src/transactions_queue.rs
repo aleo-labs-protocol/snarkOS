@@ -34,6 +34,8 @@ pub enum QueueInsertion<ID> {
     InsertedWithEviction(ID),
     /// The transaction was already in the queue; nothing changed.
     Duplicate,
+    /// A transaction with the same ID and other bytes was already in the queue; nothing changed.
+    IdTaken,
 }
 
 /// Runs once the BFT worker has checked a queued transaction and added it to its ready queue.
@@ -143,6 +145,11 @@ impl<N: Network> TransactionsQueueInner<N> {
         self.fifo_queue.contains(transaction_id) || self.priority_queue.transactions.contains_key(transaction_id)
     }
 
+    /// Returns the queued transaction with the given ID. Its recency does not change.
+    fn get(&self, transaction_id: &N::TransactionID) -> Option<&Queued<N>> {
+        self.fifo_queue.peek(transaction_id).or_else(|| self.priority_queue.transactions.get(transaction_id))
+    }
+
     /// Returns the queued transactions.
     fn transactions(&self) -> impl Iterator<Item = (N::TransactionID, Transaction<N>)> + '_ {
         self.priority_queue
@@ -171,14 +178,16 @@ impl<N: Network> TransactionsQueueInner<N> {
         priority_fee: U64<N>,
         on_verified: OnVerified,
     ) -> Result<QueueInsertion<N::TransactionID>> {
-        let queued = Queued { transaction, on_verified };
         // Duplicates are a no-op: they must not evict anything or refresh recency.
         // Note: the transaction ID is the root of the transaction tree, which includes a leaf for the fee
         // transition. A transaction with the same ID therefore always has the same priority fee, and a
         // resubmission with a higher fee has a different ID, so there is nothing to replace here.
-        if self.contains(&transaction_id) {
-            return Ok(QueueInsertion::Duplicate);
+        // The ID does not cover the proofs or the signature, so the queued transaction may have other bytes.
+        if let Some(queued) = self.get(&transaction_id) {
+            let is_same = queued.transaction == transaction;
+            return Ok(if is_same { QueueInsertion::Duplicate } else { QueueInsertion::IdTaken });
         }
+        let queued = Queued { transaction, on_verified };
 
         // If the queue is not full, insert in the appropriate queue.
         if self.len() < self.capacity {
@@ -339,7 +348,8 @@ pub(crate) mod tests {
     use snarkos_utilities::test_fixture::cached_fixture;
     use snarkvm::{
         ledger::{
-            block::{Fee, Input, Transition},
+            block::{Execution, Fee, FeeAuthorization, Input, Transition},
+            narwhal::Data,
             test_helpers,
         },
         prelude::{MainnetV0, TestRng},
@@ -419,6 +429,43 @@ pub(crate) mod tests {
     /// transaction, whatever `rng` is.
     pub(crate) fn sample_deployment_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
         samples(rng).1.clone()
+    }
+
+    /// Returns two copies of the execution transaction, each with the same ID and other bytes. The first carries
+    /// the proof of the execution as the proof of its fee. The second carries the proof of the fee as the proof
+    /// of its execution, and its fee is intact.
+    pub(crate) fn copies_with_other_proofs(
+        transaction: &Transaction<CurrentNetwork>,
+    ) -> (Transaction<CurrentNetwork>, Transaction<CurrentNetwork>) {
+        let Transaction::Execute(_, _, execution, Some(fee)) = transaction else {
+            unreachable!("the sample is an execution with a fee")
+        };
+        let execution_proof = execution.proof().cloned().expect("the sample's execution has a proof");
+        let fee_proof = fee.authorization().proof().cloned().expect("the sample's fee has a proof");
+
+        let other_fee = Fee::from_unchecked(
+            fee.transition().clone(),
+            fee.global_state_root(),
+            FeeAuthorization::Proof(Box::new(execution_proof)),
+        );
+        let other_execution =
+            Execution::from(execution.transitions().cloned(), execution.global_state_root(), Some(fee_proof))
+                .expect("the sample's transitions form an execution");
+        let copies = (
+            Transaction::from_execution(execution.as_ref().clone(), Some(other_fee)),
+            Transaction::from_execution(other_execution, Some(fee.clone())),
+        );
+        let copies = (copies.0.expect("the fee fits the execution"), copies.1.expect("the fee fits the execution"));
+
+        let checksum = |transaction: &Transaction<CurrentNetwork>| {
+            Data::Object(transaction.clone()).to_checksum::<CurrentNetwork>().expect("a transaction has a checksum")
+        };
+        for copy in [&copies.0, &copies.1] {
+            assert_eq!(copy.id(), transaction.id());
+            assert_ne!(checksum(copy), checksum(transaction));
+        }
+        assert_ne!(checksum(&copies.0), checksum(&copies.1));
+        copies
     }
 
     fn noop() -> OnVerified {
@@ -604,6 +651,31 @@ pub(crate) mod tests {
         assert_eq!(insert(4, 100).unwrap(), QueueInsertion::InsertedWithEviction(executions[1].0));
         // A full priority queue rejects a lower fee.
         assert!(insert(2, 50).is_err());
+    }
+
+    #[test]
+    fn insert_tells_a_duplicate_from_a_copy_with_other_bytes() {
+        let mut rng = TestRng::default();
+        let transaction = sample_execution_transaction(&mut rng);
+        let id = transaction.id();
+        let (other_fee_proof, other_execution_proof) = copies_with_other_proofs(&transaction);
+
+        // The zero-fee queue holds the transaction for no fee, and the priority queue for a fee.
+        for fee in [0, 100].map(U64::new) {
+            let mut executions_queue = TransactionsQueueInner::new(2);
+            let mut insert = |transaction: &Transaction<CurrentNetwork>| {
+                executions_queue.insert(id, transaction.clone(), fee, noop())
+            };
+
+            assert_eq!(insert(&transaction).unwrap(), QueueInsertion::Inserted);
+            assert_eq!(insert(&transaction).unwrap(), QueueInsertion::Duplicate);
+            assert_eq!(insert(&other_fee_proof).unwrap(), QueueInsertion::IdTaken);
+            assert_eq!(insert(&other_execution_proof).unwrap(), QueueInsertion::IdTaken);
+
+            // The queue still holds the first transaction alone.
+            assert_eq!(executions_queue.pop_transaction().unwrap(), (id, transaction.clone()));
+            assert!(executions_queue.pop_transaction().is_none());
+        }
     }
 
     #[test]
