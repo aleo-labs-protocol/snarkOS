@@ -624,8 +624,10 @@ impl<N: Network> Consensus<N> {
     /// transaction the full pool would reject is rejected and forgotten by the seen cache, so it can be
     /// resubmitted; the other transactions seen with its ID stay seen. Then the fee is checked, so a
     /// transaction cannot displace another from the queue on an invalid fee; a transaction that fails
-    /// stays seen. A valid fee attached to an invalid deployment or execution is still queued, and fails
-    /// the BFT worker's full check when it is dequeued.
+    /// stays seen. The BFT worker can accept a transaction with the same ID during the fee check, so after
+    /// it a transaction whose ID is verified is answered `None` as seen, and is not queued. A valid fee
+    /// attached to an invalid deployment or execution is still queued, and fails the BFT worker's full
+    /// check when it is dequeued.
     async fn queue_unconfirmed_transaction(
         &self,
         transaction: Transaction<N>,
@@ -743,6 +745,14 @@ impl<N: Network> Consensus<N> {
                 }
             }
         };
+        // Check again if the ID is verified: the arrival passed the seen check before its fee check, and the BFT
+        // worker may have accepted a transaction with the ID since then. Hazard: this check and the insertion
+        // below are not atomic, so the worker can still accept one between them, and this one is then queued.
+        if via == Via::Gossip && self.seen_transactions.lock().is_verified(&transaction_id) {
+            #[cfg(feature = "metrics")]
+            metrics::record_mempool_transaction(kind, "recently_seen");
+            return Ok(None);
+        }
         // Add the transaction to the memory pool, with its callback. The queue decides capacity again.
         let insertion =
             self.transactions_queue.write().insert(transaction_id, transaction, checksum, priority_fee, on_verified);
@@ -1766,6 +1776,27 @@ mod tests {
 
         // The copy is recently seen. It gets no fee check and no place in the queue.
         assert_eq!(arrive(&consensus, &copy).await, None);
+        assert!(!consensus.contains_transaction(&valid.id()));
+        assert_eq!(ledger.num_fee_checks(), 1);
+    }
+    /// A copy whose ID the BFT worker verifies while the copy waits in its fee check does not enter the queue.
+    ///
+    /// The BFT worker does not run over the mock ledger. The test marks the ID as verified in place of the worker.
+    #[tokio::test]
+    async fn a_copy_whose_id_is_verified_during_its_fee_check_is_not_queued() {
+        let mut rng = TestRng::default();
+        let valid = sample_execution_transaction(&mut rng);
+        let (_, copy) = copies_with_other_proofs(&valid);
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        // The copy passes the seen check, and waits in its fee check.
+        let (slots, admission) = arrive_and_wait_in_fee_check(&consensus, &copy).await;
+        // The ID is verified, then the slots are released.
+        consensus.seen_transactions.lock().mark_verified(valid.id(), false);
+        drop(slots);
+        // The copy is answered as recently seen, and gets no place in the queue.
+        assert_eq!(admission.await.unwrap().unwrap(), None);
         assert!(!consensus.contains_transaction(&valid.id()));
         assert_eq!(ledger.num_fee_checks(), 1);
     }

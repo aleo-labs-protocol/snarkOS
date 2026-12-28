@@ -102,6 +102,11 @@ impl<N: Network> SeenTransactions<N> {
         copies.is_verified = true;
     }
 
+    /// Returns `true` if the given transaction ID is verified. The ID does not count as used.
+    pub fn is_verified(&self, transaction_id: &N::TransactionID) -> bool {
+        self.seen.peek(transaction_id).is_some_and(|copies| copies.is_verified)
+    }
+
     /// Returns `true` if a transaction with the given ID was seen recently, whatever its checksum.
     #[cfg(test)]
     pub fn contains(&self, transaction_id: &N::TransactionID) -> bool {
@@ -368,5 +373,35 @@ mod tests {
         assert!(!seen.insert(new_id, 0, false));
         assert!(seen.is_seen(&full_id, &0));
         assert!(!seen.is_seen(&other_id, &0));
+    }
+
+    /// The verified mark of an ID is read without a change to the ID's place in the cache.
+    #[test]
+    fn test_is_verified_reads_the_mark_alone() {
+        let rng = &mut TestRng::default();
+        let mut seen = SeenTransactions::<CurrentNetwork>::new(NonZeroUsize::new(2).unwrap());
+        let mut sample_id =
+            || -> <CurrentNetwork as Network>::TransactionID { Field::<CurrentNetwork>::rand(rng).into() };
+        let (verified_id, seen_id, new_id) = (sample_id(), sample_id(), sample_id());
+
+        // An ID is verified only after it is marked. An ID that was never seen stays out of the cache.
+        assert!(!seen.insert(verified_id, 0, false));
+        assert!(!seen.is_verified(&verified_id));
+        seen.mark_verified(verified_id, false);
+        assert!(!seen.insert(seen_id, 0, false));
+        assert!(seen.is_verified(&verified_id));
+        assert!(!seen.is_verified(&seen_id));
+        assert!(!seen.is_verified(&new_id));
+        assert!(!seen.contains(&new_id));
+
+        // Forgetting a copy keeps the mark.
+        seen.forget_copy(&verified_id, &0);
+        assert!(seen.is_verified(&verified_id));
+
+        // The cache holds two IDs. The lookups did not use the verified ID, so a new ID pushes it out.
+        assert!(!seen.insert(new_id, 0, false));
+        assert!(!seen.is_verified(&verified_id));
+        assert!(!seen.contains(&verified_id));
+        assert!(seen.contains(&seen_id));
     }
 }
