@@ -554,8 +554,8 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
         spawn_blocking!(ledger.check_transaction_basic(&transaction, None, &mut rand::rng()))
     }
 
-    /// Checks the fee of the given transaction, or the whole transaction if it has no fee, on a blocking
-    /// thread, and returns the transaction.
+    /// Checks the fee of the given transaction, or the whole transaction if it has no fee transition, on a
+    /// blocking thread, and returns the transaction.
     async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
         let ledger = self.ledger.clone();
         let deployment_freeze = self.deployment_freeze.clone();
@@ -566,7 +566,8 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
                 transaction.is_deploy(),
                 || deployment_freeze.policy(&ledger),
                 || match transaction.fee_transition() {
-                    // A transaction without a fee is checked in full: the VM applies its own fee exemption.
+                    // A transaction without a fee transition is checked in full: the VM applies its own fee
+                    // exemption to an execution, and checks the signature and the call of a signed execution.
                     None => ledger.check_transaction_basic(&transaction, None, &mut rand::rng()),
                     Some(_) => ledger.vm().check_fee(&transaction, None, false),
                 },
