@@ -242,6 +242,8 @@ pub struct Primary<N: Network> {
 
     /// Wakes the mempool refill task after a new proposal has drained the workers.
     proposal_notify: Arc<Notify>,
+    /// The transactions that the batch proposal discarded, until the memory pool takes them.
+    discarded_transactions: Arc<Mutex<Vec<TransmissionID<N>>>>,
     /// Factor applied to the batch spend limit while this primary builds a proposal.
     proposal_spent_limit_multiplier: u64,
 }
@@ -300,6 +302,7 @@ impl<N: Network> Primary<N> {
             proposal_task: Default::default(),
             round_increment_notify: Default::default(),
             proposal_notify: Default::default(),
+            discarded_transactions: Default::default(),
             proposal_spent_limit_multiplier,
         })
     }
@@ -459,6 +462,18 @@ impl<N: Network> Primary<N> {
     /// into one pending notification. Rebroadcasts do not notify the consumer.
     pub async fn wait_for_proposal(&self) {
         self.proposal_notify.notified().await;
+    }
+
+    /// Takes the transactions that the batch proposal discarded from the ready queue since the last call. A
+    /// transaction that the ledger or the storage already contains is not among them.
+    pub fn take_discarded_transactions(&self) -> Vec<TransmissionID<N>> {
+        std::mem::take(&mut *self.discarded_transactions.lock())
+    }
+
+    /// Reports the given transaction as discarded by the batch proposal.
+    #[cfg(feature = "test-helpers")]
+    pub fn report_discarded_transaction(&self, transmission_id: TransmissionID<N>) {
+        self.discarded_transactions.lock().push(transmission_id);
     }
 
     /// Returns the number of unconfirmed ratifications.
@@ -792,6 +807,7 @@ impl<N: Network> Primary<N> {
                     && let Err(e) = check_deployment_not_frozen(self.ledger.deployment_freeze_policy())
                 {
                     trace!("Proposing - Skipping and discarding transaction '{}' - {e}", fmt_id(id));
+                    self.discarded_transactions.lock().push(id);
                     continue;
                 }
 
@@ -860,6 +876,7 @@ impl<N: Network> Primary<N> {
                         if !matches!(transaction.to_checksum::<N>(), Ok(transaction_checksum) if transaction_checksum == checksum )
                         {
                             trace!("Proposing - Skipping transaction '{}' - Checksum mismatch", fmt_id(transaction_id));
+                            self.discarded_transactions.lock().push(id);
                             continue;
                         }
 
@@ -871,6 +888,7 @@ impl<N: Network> Primary<N> {
                                     "Proposing - Skipping and discarding transaction '{}' - Unable to deserialize transaction - {e}",
                                     fmt_id(transaction_id)
                                 );
+                                self.discarded_transactions.lock().push(id);
                                 continue;
                             }
                         };
@@ -901,6 +919,7 @@ impl<N: Network> Primary<N> {
                                 "Proposing - Skipping and discarding transaction '{}' - Unable to compute transaction spent cost",
                                 fmt_id(transaction_id)
                             );
+                            self.discarded_transactions.lock().push(id);
                             continue;
                         };
 
@@ -912,6 +931,7 @@ impl<N: Network> Primary<N> {
                         timer.finish(&result);
                         if let Err(e) = result {
                             trace!("Proposing - Skipping transaction '{}' - {e}", fmt_id(transaction_id));
+                            self.discarded_transactions.lock().push(id);
                             continue;
                         }
 
@@ -922,6 +942,7 @@ impl<N: Network> Primary<N> {
                                 "Proposing - Skipping and discarding transaction '{}' - Proposal cost overflowed",
                                 fmt_id(transaction_id)
                             );
+                            self.discarded_transactions.lock().push(id);
                             continue;
                         };
 
@@ -3293,6 +3314,9 @@ mod tests {
             primary.proposed_batch.read().as_proposal().unwrap().transmissions().keys().copied().collect();
         assert_eq!(proposed, [first_id, other_id]);
         assert_eq!(worker.transmissions().into_keys().collect::<Vec<_>>(), [second_id]);
+        // Only the invalid transaction is reported as discarded, once.
+        assert_eq!(primary.take_discarded_transactions(), [invalid_id]);
+        assert!(primary.take_discarded_transactions().is_empty());
 
         // The next batch leaves the second transaction out too, as no block has settled the first.
         let propose_next = || async {
