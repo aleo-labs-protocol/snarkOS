@@ -1820,19 +1820,24 @@ mod route_tests {
         }
     }
 
-    /// Serves the routes over HTTP, as `spawn_server` does, to snarkVM's REST query. Each commitment of
-    /// its largest request has the longest text a commitment can have.
-    #[tokio::test]
-    async fn a_snarkvm_rest_query_reads_the_record_commitments_routes() {
-        let (ledger, _) = funded_ledger().await;
-        let rest = sample_rest_with(ledger.clone()).await;
-
+    /// Serves the routes of `rest` over HTTP, as `spawn_server` does, and returns the address of the server.
+    async fn serve_over_http(rest: &CurrentRest) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let router = rest.build_versioned_router(TEST_RPS);
         tokio::spawn(async move {
             axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap()
         });
+        address
+    }
+
+    /// Serves the routes over HTTP to snarkVM's REST query. Each commitment of its largest request has
+    /// the longest text a commitment can have.
+    #[tokio::test]
+    async fn a_snarkvm_rest_query_reads_the_record_commitments_routes() {
+        let (ledger, _) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        let address = serve_over_http(&rest).await;
 
         // The query blocks on its requests.
         tokio::task::spawn_blocking(move || {
@@ -1851,6 +1856,91 @@ mod route_tests {
         })
         .await
         .expect("the query task panicked");
+    }
+
+    /// Asks the node at `address` for the paths of `MAX_COMMITMENT_PATHS` commitments, which repeat
+    /// the record commitments of the ledger in the order of their leaves, through the `/v2` routes.
+    /// Checks the answer against the store, and each distinct path against the root of the answer.
+    /// Then checks that a request with a commitment of no block is not found.
+    #[cfg(feature = "dev-network")]
+    async fn check_commitment_paths_over_http(
+        ledger: &Ledger<CurrentNetwork, ConsensusMemory<CurrentNetwork>>,
+        address: SocketAddr,
+    ) {
+        let ledger = ledger.clone();
+        // The query blocks on its requests.
+        tokio::task::spawn_blocking(move || {
+            let block_store = ledger.vm().block_store();
+            let height = ledger.latest_height();
+            let leaves = (0..=height)
+                .flat_map(|height| ledger.get_block(height).unwrap().commitments().copied().collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            let mut commitments = leaves.iter().copied().cycle().take(MAX_COMMITMENT_PATHS).collect::<Vec<_>>();
+            assert!(leaves.len() < commitments.len(), "the request repeats no commitment");
+
+            let query = RestQuery::<CurrentNetwork>::from_str(&format!("http://{address}/v2")).unwrap();
+            let (root, paths) = query.get_commitment_paths(&commitments).unwrap();
+            let (store_root, store_paths) = block_store.get_commitment_paths(&commitments).unwrap();
+            assert_eq!(root, store_root);
+            // Not `assert_eq`, which prints every path of both answers.
+            assert!(paths == store_paths, "the paths differ from the paths of the store");
+            assert_eq!(block_store.get_commitments_root(height).unwrap(), Some(root), "block {height}");
+            assert_eq!(paths.len(), commitments.len());
+            for (index, (commitment, path)) in commitments.iter().zip(&paths).enumerate() {
+                match index < leaves.len() {
+                    true => {
+                        assert_eq!(*path.leaf_index(), index as u64);
+                        assert!(CurrentNetwork::verify_merkle_path_bhp(path, &root, &commitment.to_bits_le()));
+                    }
+                    false => assert_eq!(path, &paths[index % leaves.len()], "the path of commitment {index}"),
+                }
+            }
+
+            commitments[1] = Field::from_u64(1);
+            let error = query.get_commitment_paths(&commitments).unwrap_err();
+            assert!(format!("{error:#}").contains("not_found: Commitment '1field' does not exist"), "{error:#}");
+        })
+        .await
+        .expect("the query task panicked");
+    }
+
+    /// Serves `commitmentPaths` over HTTP to snarkVM's REST query around the first anchor: the root
+    /// after the block below `ConsensusVersion::V25`. A transaction of the first block of that version
+    /// proves against this root.
+    #[cfg(feature = "dev-network")]
+    #[tokio::test]
+    async fn a_snarkvm_rest_query_reads_commitment_paths_from_the_first_anchor() {
+        use snarkvm::prelude::ConsensusVersion;
+
+        let (ledger, private_key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        let address = serve_over_http(&rest).await;
+        let anchor_height = ledger.vm().block_store().commitments_anchor_height().expect("no root is an anchor");
+        assert_eq!(anchor_height + 1, CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap());
+
+        // The root after the block below the anchor height is not an anchor.
+        while ledger.latest_height() < anchor_height - 1 {
+            advance(&ledger, &private_key, vec![]).await;
+        }
+        let known = *ledger.get_block(0).unwrap().commitments().next().expect("the genesis block has no record");
+        let error = tokio::task::spawn_blocking(move || {
+            let query = RestQuery::<CurrentNetwork>::from_str(&format!("http://{address}/v2")).unwrap();
+            query.get_commitment_paths(&[known]).unwrap_err()
+        })
+        .await
+        .expect("the query task panicked");
+        let message = format!("{error:#}");
+        assert!(message.contains("service_unavailable: The record commitments root"), "{message}");
+        assert!(message.contains("is not an anchor"), "{message}");
+
+        // The block at the anchor height and the first block of `ConsensusVersion::V25` each hold a record.
+        for height in [anchor_height, anchor_height + 1] {
+            let transaction = record_transaction(&ledger, &private_key).await;
+            advance(&ledger, &private_key, vec![transaction]).await;
+            assert_eq!(ledger.latest_height(), height);
+            assert_eq!(ledger.latest_block().commitments().count(), 1, "block {height}");
+            check_commitment_paths_over_http(&ledger, address).await;
+        }
     }
 
     #[tokio::test]
