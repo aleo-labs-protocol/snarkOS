@@ -28,7 +28,7 @@ use std::{
 
 use anyhow::anyhow;
 use once_cell::sync::OnceCell;
-use snarkos_utilities::locks::parking_lot::Mutex;
+use snarkos_utilities::locks::{parking_lot::Mutex, tokio::Mutex as TMutex};
 use tokio::{
     io::split,
     net::{TcpListener, TcpSocket, TcpStream},
@@ -153,6 +153,8 @@ pub struct InnerTcp {
     /// The tasks of inbound connections waiting for their first bytes. `None` once `shut_down`
     /// has taken them: no connection waits after that.
     waiting_tasks: Mutex<Option<Vec<JoinHandle<()>>>>,
+    /// Held by `shut_down` for the whole call: calls made at the same time run one after another.
+    shutting_down: TMutex<()>,
     /// Contains objects related to the node's active connections.
     pub(crate) connections: Connections,
     /// Contains the set of currently banned peers.
@@ -196,6 +198,7 @@ impl Tcp {
             tls_sink: Default::default(),
             waiting: Default::default(),
             waiting_tasks: Mutex::new(Some(Vec::new())),
+            shutting_down: Default::default(),
             connections: Default::default(),
             banned_peers: Default::default(),
             stats: Stats::new(Instant::now()),
@@ -297,8 +300,12 @@ impl Tcp {
         assert!(self.tls_sink.set(sink).is_ok(), "The TLS sink was set more than once");
     }
 
-    /// Gracefully shuts down the stack.
+    /// Gracefully shuts down the stack. A call returns after the tasks of the connections waiting
+    /// for their first bytes have ended, also when it is made while another one runs to its end.
     pub async fn shut_down(&self) {
+        // A call waits here for the one that runs, and with it for the tasks that one waits for.
+        let _shutting_down = self.shutting_down.lock().await;
+
         debug!(parent: self.span(), "Shutting down the TCP stack");
 
         // Retrieve all tasks.
