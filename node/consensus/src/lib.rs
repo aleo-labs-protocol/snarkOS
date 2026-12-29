@@ -962,8 +962,8 @@ impl<N: Network> Consensus<N> {
         }
     }
 
-    /// Starts the hand-off of each given transaction. For a transaction taken from the queue, the caller holds the lock
-    /// on the queue (see [`Self::release_discarded_payers`]).
+    /// Starts the hand-off of each given transaction. The caller holds the lock on the queue (see
+    /// [`Self::release_discarded_payers`]).
     fn start_hand_offs<'a>(&self, transactions: impl IntoIterator<Item = &'a mut Queued<N>>) {
         for queued in transactions {
             queued.hand_off = Some(self.hand_offs.start(queued.transaction.id()));
@@ -1062,15 +1062,14 @@ impl<N: Network> Consensus<N> {
         self.release_discarded_payers();
         // Take the votes, and tally them on a blocking thread, without the lock on the queue. A vote that no
         // longer passes on the committed state is dropped.
-        let mut votes = {
+        let awaited_votes = self.take_awaited_votes().await;
+        let votes = {
             let mut tx_queue = self.transactions_queue.write();
             let mut votes = tx_queue.take_votes();
+            votes.extend(awaited_votes);
             self.start_hand_offs(votes.iter_mut().map(|vote| &mut vote.queued));
             votes
         };
-        let mut awaited_votes = self.take_awaited_votes().await;
-        self.start_hand_offs(awaited_votes.iter_mut().map(|vote| &mut vote.queued));
-        votes.extend(awaited_votes);
         // A vote last tallied on the latest block passes without a tally: on the same state, a tally decides the
         // same.
         let tip = self.ledger.latest_block_hash();
@@ -1103,14 +1102,13 @@ impl<N: Network> Consensus<N> {
         let capacity = Primary::<N>::MAX_TRANSMISSIONS_TOLERANCE.saturating_sub(num_unconfirmed_transmissions);
         // Retrieve the held-back transactions whose global state root this node now knows, then the queued ones.
         let mut transactions = self.take_awaited_transactions(capacity);
-        self.start_hand_offs(&mut transactions);
         let capacity = capacity.saturating_sub(transactions.len());
         // Held-back deployments count against the interval's deployment budget.
         let deployment_budget = MAX_DEPLOYMENTS_PER_INTERVAL
             .saturating_sub(transactions.iter().filter(|queued| queued.transaction.is_deploy()).count());
         let mut late_executions = Vec::new();
         let height = self.ledger.latest_block_height();
-        transactions.extend({
+        {
             // Acquire the lock on the transactions queue.
             let mut tx_queue = self.transactions_queue.write();
             // None of the deployments are sent while deployments are frozen or proofs are disabled.
@@ -1131,14 +1129,14 @@ impl<N: Network> Consensus<N> {
                     .executions
                     .remove_where(|transaction| AdmissionClass::of(transaction) != AdmissionClass::Signed);
             }
-            let mut queued = tx_queue.pop_interval(capacity, max_deployments);
+            let queued = tx_queue.pop_interval(capacity, max_deployments);
             // The age of a pending transaction counts from here.
             self.pending_payers.lock().left_queue(queued.iter().map(|queued| queued.transaction.id()), height);
             #[cfg(feature = "metrics")]
             tx_queue.update_metrics();
-            self.start_hand_offs(&mut queued);
-            queued
-        });
+            transactions.extend(queued);
+            self.start_hand_offs(&mut transactions);
+        }
         self.forget_dropped(&late_executions, "executions - proofs are disabled");
         sending.extend(transactions);
         Ok(sending)
@@ -1176,17 +1174,17 @@ impl<N: Network> Consensus<N> {
     async fn process_unconfirmed_transactions(&self) -> Result<()> {
         // Iterate over the transactions.
         for queued in self.take_interval(self.num_unconfirmed_transmissions()).await? {
+            let Queued { transaction, on_verified, hand_off: _hand_off } = queued;
             // Hold back a transaction whose global state root this node does not know yet: the worker's
             // check would fail on it.
-            if !self.knows_state_roots(&queued.transaction) {
+            if !self.knows_state_roots(&transaction) {
                 // A transaction that cannot be serialized counts as too large to hold back.
-                let size = queued.transaction.to_bytes_le().map_or(usize::MAX, |bytes| bytes.len());
+                let size = transaction.to_bytes_le().map_or(usize::MAX, |bytes| bytes.len());
                 // A held-back transaction does not hold its payer.
-                self.pending_payers.lock().release_id(&queued.transaction.id());
-                self.await_state_root(queued, size, None);
+                self.pending_payers.lock().release_id(&transaction.id());
+                self.await_state_root(Queued::new(transaction, on_verified), size, None);
                 continue;
             }
-            let Queued { transaction, on_verified, hand_off: _hand_off } = queued;
             let Some((transaction, payer_holder)) = self.hold_payer(transaction).await else { continue };
             // Releases the payer of a transaction that the BFT does not keep.
             let release_payer = || {
@@ -1448,9 +1446,7 @@ impl<N: Network> Consensus<N> {
     /// so that it can be resubmitted. A proof switch vote that passed its tally when it was admitted, with the
     /// hash of the latest block read before that tally (`tallied_on`), is held back apart, whatever those limits,
     /// unless another vote with its message is held back apart: then it is held back as any other transaction.
-    fn await_state_root(&self, mut queued: Queued<N>, size: usize, tallied_on: Option<N::BlockHash>) {
-        // A held-back transaction is not on its way to the worker.
-        queued.hand_off = None;
+    fn await_state_root(&self, queued: Queued<N>, size: usize, tallied_on: Option<N::BlockHash>) {
         let transaction_id = queued.transaction.id();
         let height = self.ledger.latest_block_height();
         let passing_vote = tallied_on.and_then(|tip| Some((queued.transaction.protocol_vote()?.vote, tip)));
@@ -2444,7 +2440,7 @@ mod tests {
         {
             let mut awaiting = consensus.awaiting_state_root.lock();
             for _ in 0..=MAX_DEPLOYMENTS_PER_INTERVAL {
-                assert!(awaiting.push(Queued::new(deployment.clone(), noop()), 0, size));
+                assert!(awaiting.push(queued(&deployment), 0, size));
             }
         }
         ledger.advance_height();
@@ -2472,7 +2468,7 @@ mod tests {
             for _ in 0..NUM_SIGNED_EXECUTIONS {
                 let signed_execution = sample_signed_execution_transaction(&mut rng);
                 let size = signed_execution.to_bytes_le().unwrap().len();
-                assert!(awaiting.push(Queued::new(signed_execution, noop()), 0, size));
+                assert!(awaiting.push(queued(&signed_execution), 0, size));
             }
         }
         ledger.advance_height();

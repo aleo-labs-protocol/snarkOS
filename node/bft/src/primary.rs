@@ -470,10 +470,7 @@ impl<N: Network> Primary<N> {
         &self,
         is_deferred: impl Fn(&TransmissionID<N>) -> bool,
     ) -> Vec<TransmissionID<N>> {
-        let mut discarded = self.discarded_transactions.lock();
-        let (deferred, taken) = std::mem::take(&mut *discarded).into_iter().partition(is_deferred);
-        *discarded = deferred;
-        taken
+        self.discarded_transactions.lock().extract_if(.., |id| !is_deferred(id)).collect()
     }
 
     /// Reports the given transaction as discarded by the batch proposal.
