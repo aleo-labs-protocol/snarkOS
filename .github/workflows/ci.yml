@@ -231,8 +231,13 @@ jobs:
     needs: schedule-due
     runs-on: [self-hosted, linux, x64, cpu]
     # A test that waits on a lock that shuttle does not see never returns.
-    timeout-minutes: 30
+    timeout-minutes: ${{ github.event_name == 'schedule' && 90 || 30 }}
     if: *fleet-if
+    env:
+      # A scheduled run has the time for more orders of the steps of each test.
+      # `snarkos_utilities::shuttle_test::check` reads the scale, and a failure
+      # prints it with what a replay needs.
+      SHUTTLE_ITERATIONS_SCALE: ${{ github.event_name == 'schedule' && 100 || 1 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
