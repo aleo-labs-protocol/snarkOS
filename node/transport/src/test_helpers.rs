@@ -42,6 +42,8 @@ use crate::{
     start_server,
 };
 
+use snarkos_utilities::locks::parking_lot::Mutex;
+
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame};
@@ -55,7 +57,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        Mutex,
+        LazyLock,
         OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
@@ -147,9 +149,11 @@ fn checksum(address: &[u8; 32], message: &[u8]) -> Vec<u8> {
     [first.to_le_bytes(), second.to_le_bytes()].concat()
 }
 
-/// By address: the signatures that it made, and those of it that were verified, in every test of
-/// the process.
-static SIGNATURES: Mutex<BTreeMap<[u8; 32], (usize, usize)>> = Mutex::new(BTreeMap::new());
+/// By address: the signatures that it made, and those of it that were verified.
+type SignatureCounts = BTreeMap<[u8; 32], (usize, usize)>;
+
+/// The counts of every test of the process.
+static SIGNATURES: LazyLock<Mutex<SignatureCounts>> = LazyLock::new(Mutex::default);
 
 /// How many signatures `fake(n)` made, and how many of its signatures were verified. A test that
 /// asks has identities of its own.
@@ -168,12 +172,12 @@ impl Identity for FakeIdentity {
     }
 
     fn sign(&self, message: &[u8]) -> Vec<u8> {
-        SIGNATURES.lock().unwrap().entry(self.0).or_default().0 += 1;
+        SIGNATURES.lock().entry(self.0).or_default().0 += 1;
         checksum(&self.0, message)
     }
 
     fn verify(address: &Self::Address, message: &[u8], signature: &[u8]) -> bool {
-        SIGNATURES.lock().unwrap().entry(*address).or_default().1 += 1;
+        SIGNATURES.lock().entry(*address).or_default().1 += 1;
         checksum(address, message) == signature
     }
 

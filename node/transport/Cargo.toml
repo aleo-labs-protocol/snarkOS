@@ -40,6 +40,9 @@ features = [ "tokio" ]
 workspace = true
 features = [ "aws_lc_rs", "std" ]
 
+[dependencies.snarkos-utilities]
+workspace = true
+
 [dependencies.thiserror]
 workspace = true
 

@@ -15,6 +15,10 @@ The layers of the crate, each built on the one before:
 its key in a signed hello bound to the session (`hello.rs`), within a deadline for the whole setup. The
 node says who it is with `Identity` and whom it admits with `Admission` (`identity.rs`).
 
+The TLS key exchange is X25519MLKEM768 and no other group, and the cipher suites are the two with
+256-bit keys. The accepting end signs the handshake with a throwaway ML-DSA-65 key, which the dialing
+end accepts whatever the key is. A peer is identified by the account signature in its hello alone.
+
 **Requests and replies** over one connection, as HTTP/2 (`conn.rs`). A connection carries requests one
 way. A `Route` (`route.rs`) states the class of its requests, their limits in bytes and time, and the
 largest item of a reply: a reply is a sequence of items, each with its length before it (`items.rs`). The
