@@ -1880,22 +1880,23 @@ impl<N: Network> Gateway<N> {
 
         /* Message 2: receive the responder's metadata, which deliberately carries no signature. */
 
-        let ResponderInfo { info: peer_info, trailer: peer_trailer } =
-            decode_responder_info(our_info.version, peer_addr, &noise.recv().await?)?;
+        // Check the peer over before signing anything for it.
+        let responder_info: Result<_, ConnectError> = async {
+            let responder_info = decode_responder_info(our_info.version, peer_addr, &noise.recv().await?)?;
+            let ResponderInfo { info, trailer } = &responder_info;
+            match self.verify_peer_info(peer_addr, info, trailer, restrictions_id, genesis_hash) {
+                Some(reason) => Err(reason.into_connect_error(peer_addr)),
+                None => Ok(responder_info),
+            }
+        }
+        .await;
+        self.check_first_answer(peer_addr, &responder_info);
+        let ResponderInfo { info: peer_info, trailer: peer_trailer } = responder_info?;
 
         // The handshake hash at this point already commits to both ephemeral keys, the responder's
         // static key and every payload exchanged so far, so a signature over it is only valid for
         // this session with this responder, and cannot be relayed into another one.
         let binding = binding_message(HANDSHAKE_DOMAIN, Role::Initiator, &noise.handshake_hash()?);
-
-        // Check the peer over before signing anything for it.
-        if let Some(reason) = self.verify_peer_info(peer_addr, &peer_info, &peer_trailer, restrictions_id, genesis_hash)
-        {
-            if reason == DisconnectReason::SelfConnect {
-                self.mark_as_self(peer_addr);
-            }
-            return Err(reason.into_connect_error(peer_addr));
-        }
 
         // A validator is expected to keep its Aleo address and change its listening address rather
         // than the other way around (the peer pool is pruned on that assumption), so a mismatch here
@@ -1974,14 +1975,14 @@ impl<N: Network> Gateway<N> {
         let hint: HandshakeHint<N> = decode_payload(peer_addr, pending.first_payload()?)?;
         let listener_addr = SocketAddr::new(peer_addr.ip(), hint.listener_port);
 
-        // If this node sent the first message, it dialed itself. The initiator side learns that from
-        // the second message.
+        // If this node sent the first message, it may have dialed itself. The initiator side decides,
+        // and does not depend on this reply, which may get lost.
         if hint.address == self.account.address() && self.take_dial_id(pending.first_message()) {
             let our_info =
                 PeerInfo::new(self.local_ip().port(), self.account.address(), restrictions_id, self.snarkos_sha());
             let schedule = ConsensusSchedule::of::<N>();
             let mut noise = pending.into_session()?;
-            noise.send(&encode_responder_info(hint.version, our_info, schedule, genesis_hash)?).await?;
+            let _ = noise.send(&encode_responder_info(hint.version, our_info, schedule, genesis_hash)?).await;
             return Err(DisconnectReason::SelfConnect.into_connect_error(peer_addr));
         }
 
