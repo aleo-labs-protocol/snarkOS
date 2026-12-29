@@ -172,7 +172,26 @@ if (( broadcast_status != 200 )); then
 fi
 
 log "✅ Static-query transfer_public verified: $(<"$broadcast_body")"
+static_query_tx=$(jq --raw-output '.' "$broadcast_body")
 rm -f "$broadcast_body"
+
+# A node admits one pending transaction with a signed fee for each payer, and answers 429 to the next one.
+# The deployment below pays from the same key, so wait until the transfer is in a block. The endpoint also
+# answers 200 for a rejected transaction, so check the status.
+static_query_tx_status=""
+for ((attempt = 0; attempt < 60; attempt++)); do
+  static_query_tx_confirmed=$(curl -s "http://$localhost:3030/v2/$network_name/transaction/confirmed/$static_query_tx")
+  static_query_tx_status=$(jq --raw-output '.status // empty' <<< "$static_query_tx_confirmed" 2>/dev/null || true)
+  if [[ -n "$static_query_tx_status" ]]; then
+    break
+  fi
+  sleep 0.5
+done
+if [[ "$static_query_tx_status" != "accepted" ]]; then
+  log "❌ Test failed! Static-query transfer_public '$static_query_tx' was not accepted in 30 seconds (status: '${static_query_tx_status:-not confirmed}')."
+  exit 1
+fi
+log "✅ Static-query transfer_public accepted"
 
 # Creates a test program.
 mkdir -p program
