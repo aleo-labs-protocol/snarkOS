@@ -241,18 +241,30 @@ pub(super) fn submit_protocol_vote<N: Network>(
     let report = tally.report();
 
     let private_key = options.private_key::<N>()?;
-    // The submission expires with the payload at the latest: the node rejects the vote from that block.
     let (_, payload_expires) = nonce_and_expiry(&tally.vote);
-    let expires_at = height
-        .checked_add(options.expires_in)
-        .ok_or_else(|| anyhow!("--transaction-expires-in is too large"))?
-        .min(payload_expires);
+    let expires_at = submission_expiry(height, options.expires_in, payload_expires)?;
     // With `--wait`, this fails if the vote was rejected and only its fee was paid (for example, when
     // another vote changed the nonce first).
     let action = tally.action()?;
     let result =
         options.sign_and_send(endpoint, &private_key, action, expires_at, PROTOCOL_VOTE_OPERATION.to_string())?;
     Ok(format!("{report}\n{result}"))
+}
+
+/// Returns the height before which a block must include a submission: `expires_in` blocks after the latest
+/// block, at `height`, and the expiry of the payload at the latest, since the node rejects the vote from that
+/// block. Fails unless the block after the latest one can include the submission.
+fn submission_expiry(height: u32, expires_in: u32, payload_expires: u32) -> Result<u32> {
+    let expires_at = height
+        .checked_add(expires_in)
+        .ok_or_else(|| anyhow!("--transaction-expires-in is too large"))?
+        .min(payload_expires);
+    let next_height = height.saturating_add(1);
+    ensure!(
+        next_height < expires_at,
+        "The submission would be valid before block {expires_at}, and the next block is {next_height}; nothing was submitted"
+    );
+    Ok(expires_at)
 }
 
 /// The payload, and how a validator signs it. The sign command quotes the payload for a shell: a
@@ -336,6 +348,19 @@ pub(super) mod tests {
     /// ends with a route gets the JSON body of that route; another path gets 404. Returns the base URL
     /// of the stub, and the paths that it is asked for.
     pub(crate) fn stub_node(routes: Vec<(String, String)>) -> (String, Receiver<String>) {
+        stub_node_with(move |path| body_of(&routes, path))
+    }
+
+    /// Returns the JSON body of the route that the path of a request ends with, if there is one.
+    pub(crate) fn body_of(routes: &[(String, String)], path: &str) -> Option<String> {
+        routes.iter().find(|(route, _)| path.ends_with(route.as_str())).map(|(_, body)| body.clone())
+    }
+
+    /// Starts a node stub that answers a GET request with the JSON body that `respond` gives for its path,
+    /// or with 404 if it gives none. Returns the base URL of the stub, and the paths that it is asked for.
+    pub(crate) fn stub_node_with(
+        respond: impl Fn(&str) -> Option<String> + Send + 'static,
+    ) -> (String, Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (sender, requested) = channel();
@@ -348,8 +373,8 @@ pub(super) mod tests {
                 // Read the headers, up to the empty line that ends them.
                 lines.by_ref().take_while(|line| !line.is_empty()).for_each(drop);
                 let path = request_line.split_whitespace().nth(1).unwrap_or_default().to_string();
-                let response = match routes.iter().find(|(route, _)| path.ends_with(route.as_str())) {
-                    Some((_, body)) => format!(
+                let response = match respond(&path) {
+                    Some(body) => format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     ),
@@ -441,6 +466,24 @@ pub(super) mod tests {
         let BuiltinAction::ProtocolVote(protocol_vote) = builtin.action().unwrap();
         let carried: Vec<_> = entries.iter().map(|(address, signature, _)| (*address, *signature)).collect();
         assert_eq!(protocol_vote.entries, carried);
+    }
+
+    /// A submission is valid for `--transaction-expires-in` blocks after the latest block, and no longer than
+    /// its payload. It is refused if the next block cannot include it.
+    #[test]
+    fn test_submission_expiry() {
+        let expiry = |height, expires_in, payload_expires| {
+            submission_expiry(height, expires_in, payload_expires).map_err(|error| error.to_string())
+        };
+        assert_eq!(expiry(100, 2, 1_000_000), Ok(102));
+        assert_eq!(expiry(100, 500, 1_000_000), Ok(600));
+        // The payload expires first.
+        assert_eq!(expiry(100, 500, 150), Ok(150));
+        assert_eq!(expiry(100, 500, 102), Ok(102));
+        // The next block, 101, is the first one that does not include the submission.
+        assert!(expiry(100, 500, 101).unwrap_err().contains("the next block is 101"));
+        assert!(expiry(100, 1, 1_000_000).unwrap_err().contains("valid before block 101"));
+        assert!(expiry(u32::MAX - 1, 2, u32::MAX).unwrap_err().contains("--transaction-expires-in is too large"));
     }
 
     /// A node on which the paying account has another signed transaction pending answers the broadcast of a
