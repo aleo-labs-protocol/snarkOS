@@ -57,6 +57,7 @@ use snarkos_node_bft_ledger_service::{
     check_deployment_not_frozen,
     deserialize_transaction_strict,
     is_deployment,
+    signature_fee_payer,
 };
 #[cfg(test)]
 use snarkos_node_network::ConnectionMode;
@@ -143,13 +144,21 @@ impl<N: Network> ProposedBatchState<N> {
 pub type ProposedBatch<N> = RwLock<ProposedBatchState<N>>;
 
 /// The primary's latest own proposal, and the resends of its pending proposal.
-#[derive(Default)]
-struct OwnProposalState {
+struct OwnProposalState<N: Network> {
     /// Holds the most recent round and timestamp that the primary proposed a batch for.
     latest_proposal: Option<(u64, i64)>,
     /// Cancels the resends launched by the latest recheck of the pending proposal when it is
     /// dropped. Replaced on every recheck, so at most one set of resends is in flight.
     resend_guard: Option<DropGuard>,
+    /// The payers of the signature-authorized fees in this node's batches, each with the transaction it pays for and
+    /// the block height at which the transaction was proposed.
+    proposed_payers: HashMap<Address<N>, (TransmissionID<N>, u32)>,
+}
+
+impl<N: Network> Default for OwnProposalState<N> {
+    fn default() -> Self {
+        Self { latest_proposal: None, resend_guard: None, proposed_payers: Default::default() }
+    }
 }
 
 /// This callback trait allows listening to changes in the Primary, such as round advancement.
@@ -199,7 +208,7 @@ pub struct Primary<N: Network> {
     /// The latest proposal and the resends of the pending proposal.
     /// TODO(kaimast): avoiding using an async lock here, so this can be merged with the `proposed_batch`,
     /// to have a unified `primary_state` field.
-    own_proposal: Arc<TRwLock<OwnProposalState>>,
+    own_proposal: Arc<TRwLock<OwnProposalState<N>>>,
 
     /// The recently-signed batch proposals.
     signed_proposals: Arc<RwLock<SignedProposals<N>>>,
@@ -233,6 +242,8 @@ pub struct Primary<N: Network> {
 
     /// Wakes the mempool refill task after a new proposal has drained the workers.
     proposal_notify: Arc<Notify>,
+    /// The transactions that the batch proposal discarded, until the memory pool takes them.
+    discarded_transactions: Arc<Mutex<Vec<TransmissionID<N>>>>,
     /// Factor applied to the batch spend limit while this primary builds a proposal.
     proposal_spent_limit_multiplier: u64,
 }
@@ -291,6 +302,7 @@ impl<N: Network> Primary<N> {
             proposal_task: Default::default(),
             round_increment_notify: Default::default(),
             proposal_notify: Default::default(),
+            discarded_transactions: Default::default(),
             proposal_spent_limit_multiplier,
         })
     }
@@ -450,6 +462,18 @@ impl<N: Network> Primary<N> {
     /// into one pending notification. Rebroadcasts do not notify the consumer.
     pub async fn wait_for_proposal(&self) {
         self.proposal_notify.notified().await;
+    }
+
+    /// Takes the transactions that the batch proposal discarded from the ready queue since the last call. A
+    /// transaction that the ledger or the storage already contains is not among them.
+    pub fn take_discarded_transactions(&self) -> Vec<TransmissionID<N>> {
+        std::mem::take(&mut *self.discarded_transactions.lock())
+    }
+
+    /// Reports the given transaction as discarded by the batch proposal.
+    #[cfg(feature = "test-helpers")]
+    pub fn report_discarded_transaction(&self, transmission_id: TransmissionID<N>) {
+        self.discarded_transactions.lock().push(transmission_id);
     }
 
     /// Returns the number of unconfirmed ratifications.
@@ -739,6 +763,12 @@ impl<N: Network> Primary<N> {
         let mut transmissions: IndexMap<_, _> = Default::default();
         // Track the total execution costs of the batch proposal as it is being constructed.
         let mut proposal_cost = 0u64;
+        // Forget the payers whose transaction was proposed too long ago to be in a block still.
+        lock_guard.proposed_payers.retain(|_, (_, height)| {
+            current_block_height.saturating_sub(*height) < BatchHeader::<N>::MAX_GC_ROUNDS as u32
+        });
+        // The transactions left for a later batch, as their payer has another one proposed.
+        let mut deferred = Vec::new();
         // Note: worker draining and transaction inclusion needs to be thought
         // through carefully when there is more than one worker. The fairness
         // provided by one worker (FIFO) is no longer guaranteed with multiple workers.
@@ -747,7 +777,7 @@ impl<N: Network> Primary<N> {
         // solution cutoff before it, so that none is left to certify once validators stop signing them.
         let is_solution_cutoff_reached = self.ledger.is_solution_cutoff_reached();
 
-        // Note: a drained transmission is held only in `transmissions` or the local variables below,
+        // Note: a drained transmission is held only in `transmissions`, `deferred` or the local variables below,
         // so an early return (e.g. `?`) in this loop drops every transmission drained so far.
         'outer: for worker in self.workers().iter() {
             let mut num_worker_transmissions = 0usize;
@@ -777,6 +807,7 @@ impl<N: Network> Primary<N> {
                     && let Err(e) = check_deployment_not_frozen(self.ledger.deployment_freeze_policy())
                 {
                     trace!("Proposing - Skipping and discarding transaction '{}' - {e}", fmt_id(id));
+                    self.discarded_transactions.lock().push(id);
                     continue;
                 }
 
@@ -845,6 +876,7 @@ impl<N: Network> Primary<N> {
                         if !matches!(transaction.to_checksum::<N>(), Ok(transaction_checksum) if transaction_checksum == checksum )
                         {
                             trace!("Proposing - Skipping transaction '{}' - Checksum mismatch", fmt_id(transaction_id));
+                            self.discarded_transactions.lock().push(id);
                             continue;
                         }
 
@@ -856,9 +888,28 @@ impl<N: Network> Primary<N> {
                                     "Proposing - Skipping and discarding transaction '{}' - Unable to deserialize transaction - {e}",
                                     fmt_id(transaction_id)
                                 );
+                                self.discarded_transactions.lock().push(id);
                                 continue;
                             }
                         };
+
+                        // Defer the transaction if the payer of its signature-authorized fee has another one in this
+                        // batch, or in an earlier batch of this node and not in a block yet.
+                        let signature_fee_payer = signature_fee_payer(&transaction);
+                        if let Some(payer) = &signature_fee_payer
+                            && let Some((proposed_id, _)) = lock_guard.proposed_payers.get(payer).copied()
+                        {
+                            if proposed_id == id || self.ledger.contains_transmission(&proposed_id).unwrap_or(false) {
+                                lock_guard.proposed_payers.remove(payer);
+                            } else {
+                                trace!(
+                                    "Proposing - Deferring transaction '{}' - Its fee payer has another transaction proposed",
+                                    fmt_id(transaction_id)
+                                );
+                                deferred.push((worker, id, transmission));
+                                continue;
+                            }
+                        }
 
                         // Compute the transaction spent cost (in microcredits).
                         // Note: We purposefully discard this transaction if we are unable to compute the spent cost.
@@ -868,6 +919,7 @@ impl<N: Network> Primary<N> {
                                 "Proposing - Skipping and discarding transaction '{}' - Unable to compute transaction spent cost",
                                 fmt_id(transaction_id)
                             );
+                            self.discarded_transactions.lock().push(id);
                             continue;
                         };
 
@@ -879,6 +931,7 @@ impl<N: Network> Primary<N> {
                         timer.finish(&result);
                         if let Err(e) = result {
                             trace!("Proposing - Skipping transaction '{}' - {e}", fmt_id(transaction_id));
+                            self.discarded_transactions.lock().push(id);
                             continue;
                         }
 
@@ -889,6 +942,7 @@ impl<N: Network> Primary<N> {
                                 "Proposing - Skipping and discarding transaction '{}' - Proposal cost overflowed",
                                 fmt_id(transaction_id)
                             );
+                            self.discarded_transactions.lock().push(id);
                             continue;
                         };
 
@@ -906,6 +960,10 @@ impl<N: Network> Primary<N> {
 
                         // Update the proposal cost.
                         proposal_cost = next_proposal_cost;
+                        // Track the payer, now that the transaction is part of the batch.
+                        if let Some(payer) = signature_fee_payer {
+                            lock_guard.proposed_payers.insert(payer, (id, current_block_height));
+                        }
                     }
 
                     // Note: We explicitly forbid including ratifications,
@@ -919,6 +977,11 @@ impl<N: Network> Primary<N> {
                 transmissions.insert(id, transmission);
                 num_worker_transmissions = num_worker_transmissions.saturating_add(1);
             }
+        }
+
+        // Return the deferred transactions to the back of the ready queue.
+        for (worker, id, transmission) in deferred {
+            worker.reinsert(id, transmission);
         }
 
         // Determine the current timestamp.
@@ -2478,11 +2541,12 @@ mod tests {
     use snarkvm::{
         ledger::{
             Ledger,
+            block::{Fee, SignedExecution, SignedExecutionBody, Transition},
             committee::{Committee, MIN_VALIDATOR_STAKE},
             store::{StorageMode, helpers::memory::ConsensusMemory},
-            test_helpers::sample_deployment_transaction,
+            test_helpers::{sample_deployment_transaction, sample_transfer_public_call},
         },
-        prelude::{Address, Signature, ToBytes},
+        prelude::{Address, PrivateKey, Signature, ToBytes, Uniform},
         synthesizer::process::aleo_protocol_controls::FreezeWindow,
     };
 
@@ -2532,9 +2596,9 @@ mod tests {
     fn primary_with_ledger(
         account_index: usize,
         accounts: &[(SocketAddr, Account<CurrentNetwork>)],
-        ledger: MockLedgerService<CurrentNetwork>,
+        ledger: impl Into<Arc<MockLedgerService<CurrentNetwork>>>,
     ) -> Primary<CurrentNetwork> {
-        let ledger = Arc::new(ledger);
+        let ledger = ledger.into();
         let storage = Storage::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 10).unwrap();
 
         // Initialize the primary.
@@ -3197,6 +3261,129 @@ mod tests {
         assert_eq!(primary.proposed_batch.read().as_proposal().unwrap().transmissions().len(), 3);
         // Check the transmissions were correctly drained from the workers.
         assert_eq!(primary.workers().iter().map(|worker| worker.transmissions().len()).sum::<usize>(), 3);
+    }
+
+    /// Samples a signed execution from the account of the given key, as a peer sends it.
+    fn sample_signed_execution_from(
+        key: &PrivateKey<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> (TransmissionID<CurrentNetwork>, Transmission<CurrentNetwork>) {
+        let body = SignedExecutionBody::new(
+            Field::<CurrentNetwork>::rand(rng).into(),
+            Field::<CurrentNetwork>::rand(rng).into(),
+            u32::MAX,
+            0,
+            rng.random(),
+            Address::try_from(key).unwrap(),
+            sample_transfer_public_call(Address::rand(rng), 1),
+        )
+        .unwrap();
+        let signed_execution = SignedExecution::sign_legacy(body, key, rng).unwrap();
+        let transaction = Transaction::from_signed_execution(signed_execution).unwrap();
+        let transaction_id = transaction.id();
+        let transaction = Data::Buffer(transaction.to_bytes_le().unwrap().into());
+        let checksum = transaction.to_checksum::<CurrentNetwork>().unwrap();
+        (TransmissionID::Transaction(transaction_id, checksum), Transmission::Transaction(transaction))
+    }
+
+    /// A batch has at most one transaction per payer of a signature-authorized fee. The others stay in the ready
+    /// queue until a block settles the first. A transaction that fails its check does not count for its payer.
+    #[test_log::test(tokio::test)]
+    async fn test_propose_batch_has_one_transaction_per_signature_fee_payer() {
+        let mut rng = TestRng::default();
+        let (accounts, committee) = sample_committee(&mut rng);
+        let (key, other_key) = (PrivateKey::new(&mut rng).unwrap(), PrivateKey::new(&mut rng).unwrap());
+        let (invalid_id, invalid) = sample_signed_execution_from(&key, &mut rng);
+        let TransmissionID::Transaction(invalid_transaction_id, _) = invalid_id else { unreachable!() };
+        let ledger = Arc::new(MockLedgerService::new(committee).with_invalid_fees([invalid_transaction_id]));
+        ledger.set_consensus_version(ConsensusVersion::V25);
+        let primary = primary_with_ledger(0, &accounts, ledger.clone());
+        let worker = &primary.workers()[0];
+
+        // The ready queue holds an invalid and two valid transactions of one payer, and one of another payer.
+        let (first_id, first) = sample_signed_execution_from(&key, &mut rng);
+        let (second_id, second) = sample_signed_execution_from(&key, &mut rng);
+        let (other_id, other) = sample_signed_execution_from(&other_key, &mut rng);
+        for (id, transmission) in [(invalid_id, invalid), (first_id, first), (second_id, second), (other_id, other)] {
+            worker.process_transmission_from_peer(accounts[1].0, id, transmission);
+        }
+        assert_eq!(worker.num_transmissions(), 4);
+
+        assert!(primary.propose_batch().await.unwrap());
+        let proposed: Vec<_> =
+            primary.proposed_batch.read().as_proposal().unwrap().transmissions().keys().copied().collect();
+        assert_eq!(proposed, [first_id, other_id]);
+        assert_eq!(worker.transmissions().into_keys().collect::<Vec<_>>(), [second_id]);
+        // Only the invalid transaction is reported as discarded, once.
+        assert_eq!(primary.take_discarded_transactions(), [invalid_id]);
+        assert!(primary.take_discarded_transactions().is_empty());
+
+        // The next batch leaves the second transaction out too, as no block has settled the first.
+        let propose_next = || async {
+            *primary.proposed_batch.write() = Default::default();
+            primary.own_proposal.write().await.latest_proposal = None;
+            assert!(primary.propose_batch().await.unwrap());
+            let proposed_batch = primary.proposed_batch.read();
+            proposed_batch.as_proposal().unwrap().transmissions().keys().copied().collect::<Vec<_>>()
+        };
+        assert!(propose_next().await.is_empty());
+        assert_eq!(worker.transmissions().into_keys().collect::<Vec<_>>(), [second_id]);
+
+        // Once the first is in a block, the second is proposed.
+        ledger.add_transmission_id(first_id);
+        assert_eq!(propose_next().await, [second_id]);
+        assert_eq!(worker.num_transmissions(), 0);
+
+        // The second never reaches a block, so it holds back the third for a limited number of blocks.
+        let (third_id, third) = sample_signed_execution_from(&key, &mut rng);
+        worker.process_transmission_from_peer(accounts[1].0, third_id, third);
+        (1..BatchHeader::<CurrentNetwork>::MAX_GC_ROUNDS).for_each(|_| ledger.advance_height());
+        assert!(propose_next().await.is_empty());
+        ledger.advance_height();
+        assert_eq!(propose_next().await, [third_id]);
+
+        // A transaction that returns to the ready queue is proposed again.
+        let (id, transmission) = {
+            let proposed_batch = primary.proposed_batch.read();
+            let (id, transmission) = proposed_batch.as_proposal().unwrap().transmissions().first().unwrap();
+            (*id, transmission.clone())
+        };
+        *primary.proposed_batch.write() = Default::default();
+        assert!(worker.reinsert(id, transmission));
+        assert_eq!(propose_next().await, [third_id]);
+    }
+
+    /// Transactions of one payer whose fees a proof authorizes share a batch.
+    #[test_log::test(tokio::test)]
+    async fn test_propose_batch_does_not_limit_proof_fee_payers() {
+        let mut rng = TestRng::default();
+        let (primary, _) = primary_without_handlers(&mut rng);
+        let (first_id, first) = sample_unconfirmed_transaction(&mut rng);
+        let Data::Object(transaction) = &first else { unreachable!() };
+        assert!(transaction.fee_transition().unwrap().payer().is_some());
+        // The same payer, in a transaction with another ID.
+        let fee = transaction.fee_transition().unwrap();
+        let transition = fee.transition();
+        let transition = Transition::new(
+            *transition.program_id(),
+            *transition.function_name(),
+            transition.inputs().to_vec(),
+            transition.outputs().to_vec(),
+            *transition.tpk(),
+            Field::rand(&mut rng),
+            *transition.scm(),
+        )
+        .unwrap();
+        let fee = Fee::from_unchecked(transition, fee.global_state_root(), fee.authorization().clone());
+        let second = Transaction::from_execution(transaction.execution().unwrap().clone(), Some(fee)).unwrap();
+        assert_ne!(second.id(), first_id);
+        assert_eq!(second.fee_transition().unwrap().payer(), transaction.fee_transition().unwrap().payer());
+
+        for (id, transaction) in [(first_id, first), (second.id(), Data::Object(second))] {
+            primary.workers()[0].process_unconfirmed_transaction(id, transaction).await.unwrap();
+        }
+        assert!(primary.propose_batch().await.unwrap());
+        assert_eq!(primary.proposed_batch.read().as_proposal().unwrap().transmissions().len(), 2);
     }
 
     /// From the solution cutoff, solutions are drained from the workers and discarded rather than
