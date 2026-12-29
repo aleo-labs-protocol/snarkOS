@@ -638,8 +638,8 @@ mod tests {
         assert_eq!(form(u32::MAX), SubmissionForm::Builtin);
     }
 
-    /// Before the version of the vote, `tally`, `status` and `payload` report a submission in an execution, and
-    /// `submit` takes `--record` and ignores `--transaction-expires-in`. `tally` reports as [`tally`] does.
+    /// Before the version of the vote, `tally`, `status` and `payload` report a submission in an execution.
+    /// `tally` reports as [`tally`] does.
     #[test]
     fn test_commands_before_the_vote_version() {
         let rng = &mut TestRng::default();
@@ -669,18 +669,49 @@ mod tests {
             output.lines().last(),
             Some(format!("At the next block, `submit` sends them in {execution}.").as_str())
         );
-        let (url, _) = stub_node(node_routes(height - 100, vote.nonce, &committee));
+        // The payload expires 100 blocks after the tip of its node. That tip is 100 blocks before `height`, or
+        // the genesis block under a schedule in which the version of the vote starts sooner.
+        let tip = height.saturating_sub(100);
+        let (url, _) = stub_node(node_routes(tip, vote.nonce, &committee));
         let output = run(&["payload", "--action", "thaw", "--expires-in", "100", "--endpoint", &url]).unwrap();
         let last = format!("At the next block, `submit` sends the signatures in {execution}.");
         assert_eq!(output.lines().last(), Some(last.as_str()), "{output}");
-        let thaw = FreezeVote { action: ACTION_THAW, duration: 0, expires: height, ..vote };
+        let thaw = FreezeVote { action: ACTION_THAW, duration: 0, expires: tip + 100, ..vote };
         assert_eq!(output.lines().nth(1), Some(format!("  {}", thaw.literal()).as_str()), "{output}");
+    }
 
-        // `submit` refuses neither option, and reads the signatures file next.
+    /// `submit` sends an execution of `submit_votes` from a tip that is at the freeze version and whose next
+    /// block is before the version of the vote. It then takes `--record`, ignores `--transaction-expires-in`,
+    /// and reads the signatures file next.
+    ///
+    /// A schedule in which the version of the vote starts one block after the freeze version has no such tip,
+    /// and no block takes the execution. The heights of `dev-network` are one. From the last tip before the
+    /// version of the vote, `submit` refuses before it reads the signatures file, and from the tip after it,
+    /// it sends the built-in transaction.
+    #[test]
+    fn test_submit_before_the_vote_version() {
+        let (_, _, committee) = sample_committee(3, &mut TestRng::default());
+        let literal = FreezeVote { expires: first_builtin_height(), ..sample_vote() }.literal();
+        let freeze_height = CurrentNetwork::CONSENSUS_HEIGHT(DEPLOYMENT_FREEZE_CONSENSUS_VERSION).unwrap();
+        // The next block is the last one before the version of the vote.
+        let height = first_builtin_height() - 2;
+        let (url, requested) = stub_node(node_routes(height, 3, &committee));
         let args = ["submit", "--signatures", "no-such-file", "--payload", &literal, "--dev-key", "0", "--dry-run"];
-        let options = ["--record", "{}", "--transaction-expires-in", "1", "--endpoint", &stub()];
-        let error = run(&[&args[..], &options[..]].concat()).unwrap_err();
-        assert!(error.to_string().contains("Failed to read no-such-file"), "{error:#}");
+        let options = ["--record", "{}", "--transaction-expires-in", "1", "--endpoint", &url];
+        let error = run(&[&args[..], &options[..]].concat()).unwrap_err().to_string();
+        match height >= freeze_height {
+            true => assert!(error.contains("Failed to read no-such-file"), "{error}"),
+            false => {
+                assert!(error.contains("accepts submissions from the block after the freeze version"), "{error}");
+                // The node is asked for its height only.
+                let requested: Vec<_> = requested.try_iter().collect();
+                assert!(requested.len() == 1 && requested[0].ends_with("block/height/latest"), "{requested:?}");
+                // The next tip is the first one at the freeze version, and its next block takes the built-in.
+                assert_eq!(height + 1, freeze_height);
+                let form = SubmissionForm::of_freeze_votes::<CurrentNetwork>(freeze_height + 1);
+                assert_eq!(form, SubmissionForm::Builtin);
+            }
+        }
     }
 
     /// From the version of the vote, `status` reports a submission in a built-in transaction, and `submit`
