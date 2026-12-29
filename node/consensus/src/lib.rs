@@ -1070,23 +1070,35 @@ impl<N: Network> Consensus<N> {
             trace!("Adding unconfirmed {tx_type_str} transaction '{}' to the memory pool...", fmt_id(transaction_id));
             // Send the unconfirmed transaction to the primary, and run the callback once it is verified.
             match self.primary_sender.send_unconfirmed_transaction(transaction_id, Data::Object(transaction)).await {
-                // A freeze can pass after the worker accepts a deployment, so read it again before the
-                // callback relays the deployment. The primary drops it from the ready queue instead of
-                // proposing it. It is forgotten as seen here, since the freeze's one pass over the seen
-                // cache may have run already, so its owner can send it again after the thaw.
-                Ok(true)
-                    if is_deploy
-                        && let Err(err) = check_deployment_not_frozen(self.ledger.deployment_freeze_policy()) =>
-                {
-                    release_payer();
-                    self.seen_transactions.lock().forget([&transaction_id]);
-                    debug!("Not relaying unconfirmed deployment '{}' - {err}", fmt_id(transaction_id))
-                }
-                // The worker accepted the transaction. Hazard: without the mark, a copy with the same fee and
-                // another execution proof passes the fee check and reaches the queue with no proof work.
+                // The worker accepted the transaction.
                 Ok(true) => {
-                    self.seen_transactions.lock().mark_verified(transaction_id, is_deploy);
-                    on_verified()
+                    // A freeze can pass after the worker accepts a deployment, so the freeze is read again before
+                    // the callback relays the deployment. Hazard: the freeze is read under the lock of the seen
+                    // cache. The freeze's one pass over the seen cache then runs before this read, which sees the
+                    // freeze, or after the mark, which the pass clears. A mark after the pass would keep the
+                    // deployment seen after the thaw.
+                    let mut seen_transactions = self.seen_transactions.lock();
+                    let frozen = match is_deploy {
+                        true => check_deployment_not_frozen(self.ledger.deployment_freeze_policy()).err(),
+                        false => None,
+                    };
+                    match frozen {
+                        // The primary drops the deployment from the ready queue instead of proposing it. It is
+                        // forgotten as seen here, so its owner can send it again after the thaw.
+                        Some(err) => {
+                            seen_transactions.forget([&transaction_id]);
+                            drop(seen_transactions);
+                            release_payer();
+                            debug!("Not relaying unconfirmed deployment '{}' - {err}", fmt_id(transaction_id))
+                        }
+                        // Hazard: without the mark, a copy with the same fee and another execution proof passes
+                        // the fee check and reaches the queue with no proof work.
+                        None => {
+                            seen_transactions.mark_verified(transaction_id, is_deploy);
+                            drop(seen_transactions);
+                            on_verified()
+                        }
+                    }
                 }
                 // The worker or the ledger holds a transaction with this ID, with these bytes or, in the ledger,
                 // any bytes. The worker did not check this one, so the ID is not marked as verified.
@@ -3516,6 +3528,31 @@ mod tests {
         consensus.drop_frozen_deployments();
         assert!(!consensus.contains_transaction(&deployment.id()));
         assert!(!is_seen(&consensus, &deployment.id()));
+    }
+
+    /// The worker accepts a deployment after a freeze made its one pass over the seen cache. The deployment is not
+    /// marked as verified, so its owner can send it again after the thaw.
+    #[tokio::test]
+    async fn a_deployment_the_worker_accepts_after_the_pass_of_a_freeze_is_forgotten() {
+        let mut rng = TestRng::default();
+        let block = sample_genesis_block(&mut rng);
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_block(block));
+        let (consensus, mut receiver) = sample_consensus_with_receiver(ledger.clone(), &mut rng).await;
+        let deployment = sample_deployment_transaction(&mut rng);
+        assert_eq!(offer(&consensus, &deployment).await, Some(TransactionAdmission::Inserted));
+
+        let (result, _) = tokio::join!(consensus.process_unconfirmed_transactions(), async {
+            let (_, _, callback) = receiver.rx_unconfirmed_transaction.recv().await.unwrap();
+            ledger.set_deployment_freeze(Some(FREEZE));
+            consensus.drop_frozen_deployments();
+            callback.send(Ok(true)).ok();
+        });
+        result.unwrap();
+        assert!(!is_seen(&consensus, &deployment.id()));
+
+        // After the thaw, the same deployment is checked and queued again.
+        ledger.set_deployment_freeze(None);
+        assert_eq!(offer(&consensus, &deployment).await, Some(TransactionAdmission::Inserted));
     }
 
     #[tokio::test]
