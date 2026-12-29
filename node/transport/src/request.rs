@@ -1246,6 +1246,33 @@ mod tests {
         assert_eq!(handler.calls(), 1);
     }
 
+    /// An empty DATA frame is no part of a request body: a request that is sent one every 50 ms is
+    /// given up after the 300 ms of its route, as one whose body does not come.
+    #[tokio::test]
+    async fn a_request_body_of_empty_data_frames_is_given_up() {
+        let (mut client, server, handler) = raw_link(&[]).await;
+
+        let id = client.post(STALL.path, 0).await;
+        let started = Instant::now();
+        let is_answer = |frame: &RawFrame| frame.stream_id == id && frame.kind != raw::WINDOW_UPDATE;
+        let answer = loop {
+            client.send(&frame(raw::DATA, 0, id, &[])).await;
+            if let Some(answer) = client.frame_within(Duration::from_millis(50), is_answer).await {
+                break answer;
+            }
+            assert!(started.elapsed() < WAIT, "the request was not given up");
+        };
+        let waited = started.elapsed();
+        assert_eq!(answer.kind, raw::RST_STREAM);
+        assert!((ALMOST_300_MS..Duration::from_secs(1)).contains(&waited), "{waited:?}");
+        assert_eq!(handler.calls(), 0);
+
+        // The connection goes on.
+        let id = client.post(ECHO.path, raw::END_STREAM).await;
+        client.answer_ok(id).await;
+        assert!(!server.is_closed());
+    }
+
     #[tokio::test]
     async fn nothing_is_served_before_the_ready_request() {
         let config = Config { start_deadline: Duration::from_millis(300), ..Config::default() };
