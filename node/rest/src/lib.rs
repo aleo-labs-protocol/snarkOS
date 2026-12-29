@@ -2134,6 +2134,35 @@ mod route_tests {
         }
     }
 
+    /// Ensures a failed read of the record commitments tree keeps the status of its cause when the store
+    /// advances before the response is built.
+    #[cfg(feature = "dev-network")]
+    #[tokio::test]
+    async fn a_failed_commitments_lookup_keeps_its_status_after_the_store_advances() {
+        use snarkvm::ledger::query::Query as LedgerQuery;
+
+        let (ledger, private_key) = funded_ledger().await;
+        let block_store = ledger.vm().block_store();
+        let anchor_height = block_store.commitments_anchor_height().expect("no root is an anchor");
+        let upgrade_height = CurrentNetwork::INCLUSION_UPGRADE_HEIGHT().unwrap();
+        let known = *ledger.latest_block().commitments().next().expect("the genesis block has no record commitment");
+
+        // The store holds no block at the upgrade height, and its root is not an anchor.
+        assert!(ledger.latest_height() < upgrade_height && upgrade_height <= anchor_height);
+        let no_count = LedgerQuery::upgrade_leaf_index_from_block_store(block_store).unwrap_err();
+        let not_anchor = block_store.get_commitment_paths(&[known]).unwrap_err();
+
+        // From the block at the anchor height on, both reads succeed.
+        while ledger.latest_height() < anchor_height {
+            advance(&ledger, &private_key, vec![]).await;
+        }
+        LedgerQuery::upgrade_leaf_index_from_block_store(block_store).unwrap();
+        block_store.get_commitment_paths(&[known]).unwrap();
+
+        assert_eq!(routes::commitments_tree_error::<CurrentNetwork>(no_count), StatusCode::NOT_FOUND);
+        assert_eq!(routes::commitments_tree_error::<CurrentNetwork>(not_anchor), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     #[tokio::test]
     async fn programs_summary_lists_deployed_programs() {
         let (ledger, private_key) = funded_ledger().await;
