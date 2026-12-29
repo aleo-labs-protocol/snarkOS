@@ -14,4 +14,8 @@ The layers of the crate, each built on the one before:
 its key in a signed hello bound to the session (`hello.rs`), within a deadline for the whole setup. The
 node says who it is with `Identity` and whom it admits with `Admission` (`identity.rs`).
 
+The TLS key exchange is X25519MLKEM768 and no other group, and the cipher suites are the two with
+256-bit keys. The accepting end signs the handshake with a throwaway ML-DSA-65 key, which the dialing
+end accepts whatever the key is. A peer is identified by the account signature in its hello alone.
+
 Tests share their files with the code. `test_helpers.rs` holds what they share.
