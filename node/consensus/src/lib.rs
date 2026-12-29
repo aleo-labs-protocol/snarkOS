@@ -987,15 +987,13 @@ impl<N: Network> Consensus<N> {
     fn release_discarded_payers(&self) {
         // The queue stays locked, so that no transaction moves from it to the worker, or into it, in between.
         let queue = self.transactions_queue.read();
-        let primary = self.bft.primary();
-        let discarded = primary.take_discarded_transactions(|transmission_id| {
+        let discarded = self.bft.primary().take_discarded_transactions(|transmission_id| {
             transmission_id.transaction().is_some_and(|transaction_id| self.hand_offs.contains(&transaction_id))
         });
+        let mut pending_payers = self.pending_payers.lock();
         for transmission_id in &discarded {
-            if transmission_id.transaction().is_some_and(|transaction_id| !queue.contains(&transaction_id))
-                && !primary.workers().iter().any(|worker| worker.contains_transmission(*transmission_id))
-            {
-                self.pending_payers.lock().release(transmission_id);
+            if transmission_id.transaction().is_some_and(|transaction_id| !queue.contains(&transaction_id)) {
+                pending_payers.release(transmission_id);
             }
         }
     }
@@ -2018,9 +2016,16 @@ impl<N: Network> Consensus<N> {
 
     /// Reinserts the given transmissions into the memory pool.
     async fn reinsert_transmissions(&self, transmissions: IndexMap<TransmissionID<N>, Transmission<N>>) {
+        // Start every hand-off first, under the lock on the queue (see `Self::release_discarded_payers`).
+        let transmissions: Vec<_> = {
+            let _queue = self.transactions_queue.read();
+            let start = |transmission_id: &TransmissionID<N>| {
+                transmission_id.transaction().map(|transaction_id| self.hand_offs.start(transaction_id))
+            };
+            transmissions.into_iter().map(|(id, transmission)| (start(&id), id, transmission)).collect()
+        };
         // Iterate over the transmissions.
-        for (transmission_id, transmission) in transmissions.into_iter() {
-            let _hand_off = transmission_id.transaction().map(|transaction_id| self.hand_offs.start(transaction_id));
+        for (_hand_off, transmission_id, transmission) in transmissions {
             // Reinsert the transmission into the memory pool.
             match self.reinsert_transmission(transmission_id, transmission).await {
                 Ok(true) => {}
@@ -3755,10 +3760,13 @@ mod tests {
         tokio::join!(consensus.reinsert_transmissions(transmissions), async {
             for (transaction, answer) in [(&rejected, Err(anyhow::anyhow!("invalid"))), (&taken, Ok(true))] {
                 let (_, _, callback) = receiver.rx_unconfirmed_transaction.recv().await.unwrap();
-                // The report of an earlier copy does not release the payer while the worker checks the transaction.
-                consensus.bft.primary().report_discarded_transaction(transmission_id_of(transaction));
+                // The report of an earlier copy does not release the payer while the worker checks the transaction, or
+                // one before it.
+                for transaction in [transaction, &taken] {
+                    consensus.bft.primary().report_discarded_transaction(transmission_id_of(transaction));
+                }
                 consensus.process_unconfirmed_transactions().await.unwrap();
-                assert!(holds_payer(&consensus, transaction));
+                assert!(holds_payer(&consensus, transaction) && holds_payer(&consensus, &taken));
                 callback.send(answer).ok();
             }
         });
