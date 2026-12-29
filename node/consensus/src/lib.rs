@@ -1458,12 +1458,20 @@ impl<N: Network> Consensus<N> {
             return;
         }
         self.seen_transactions.lock().forget(dropped);
-        self.release_dropped(dropped, reason);
+        {
+            let mut pending_payers = self.pending_payers.lock();
+            dropped.iter().for_each(|transaction_id| pending_payers.release_id(transaction_id));
+        }
+        self.untrack_dropped(dropped, reason);
     }
 
     /// Forgets the transactions dropped from the queue before the BFT worker checked them: the seen cache forgets
     /// the copy with each checksum, so that their owners can send them again. The other copies seen under an ID
-    /// stay seen, and a verified ID stays verified. Releases their payers, and stops tracking them.
+    /// stay seen, and a verified ID stays verified. Releases the payer that each copy holds, and stops tracking
+    /// the IDs that the memory pool no longer holds.
+    ///
+    /// Hazard: the memory pool can hold a transaction with the ID of a dropped copy and other bytes. That
+    /// transaction keeps its payer, so the payer is released by the ID and the checksum, not by the ID alone.
     fn forget_dropped_copies(&self, dropped: &[TransactionCopy<N>], reason: &str) {
         if dropped.is_empty() {
             return;
@@ -1474,17 +1482,22 @@ impl<N: Network> Consensus<N> {
                 .iter()
                 .for_each(|(transaction_id, checksum)| seen_transactions.forget_copy(transaction_id, checksum));
         }
-        let dropped = dropped.iter().map(|(transaction_id, _)| *transaction_id).collect::<Vec<_>>();
-        self.release_dropped(&dropped, reason);
-    }
-
-    /// Releases the payers of the transactions dropped from the queue, and stops tracking them.
-    fn release_dropped(&self, dropped: &[N::TransactionID], reason: &str) {
         {
             let mut pending_payers = self.pending_payers.lock();
-            dropped.iter().for_each(|transaction_id| pending_payers.release_id(transaction_id));
+            for (transaction_id, checksum) in dropped {
+                pending_payers.release(&TransmissionID::Transaction(*transaction_id, *checksum));
+            }
         }
-        // A dropped transaction can no longer reach a block from this node, so stop tracking it.
+        let dropped = dropped
+            .iter()
+            .map(|(transaction_id, _)| *transaction_id)
+            .filter(|transaction_id| !self.contains_transaction(transaction_id))
+            .collect::<Vec<_>>();
+        self.untrack_dropped(&dropped, reason);
+    }
+
+    /// Stops tracking the transactions dropped from the queue: they can no longer reach a block from this node.
+    fn untrack_dropped(&self, dropped: &[N::TransactionID], reason: &str) {
         #[cfg(feature = "metrics")]
         metrics::untrack_transmissions(
             &self.transmissions_tracker,
@@ -4436,6 +4449,31 @@ mod tests {
         assert_eq!(ids(consensus.take_interval(full).await.unwrap()), vec![later.id()]);
         assert!(consensus.admit_unconfirmed_transaction(last.clone(), noop()).await.is_err());
         assert_eq!(ledger.vote_tally_threads().len(), 3);
+    }
+
+    /// A vote that passes behind a sent vote with its message is queued as any signed execution. If the queue holds
+    /// a transaction with its ID and other bytes, the vote is dropped, and the queued transaction keeps its payer.
+    #[tokio::test]
+    async fn a_dropped_copy_of_a_queued_vote_leaves_the_payer_of_the_queued_one() {
+        let mut rng = TestRng::default();
+        let ledger = Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+        let message = sample_vote_message(0);
+        let [sent, vote] = std::array::from_fn(|_| sample_vote_transaction(&mut rng, message, 0));
+        // The queue holds the vote, with its payer.
+        let payer = signature_fee_payer(&vote).unwrap();
+        let priority_fee = vote.priority_fee_amount().unwrap();
+        let insertion =
+            consensus.transactions_queue.write().insert(vote.id(), vote.clone(), checksum(&vote), priority_fee, noop());
+        assert_eq!(insertion.unwrap(), QueueInsertion::Inserted);
+        assert!(consensus.pending_payers.lock().take(payer, transmission_id_of(&vote), None, 0));
+
+        // A copy of the vote with other bytes passes behind a vote with its message.
+        let copy = Queued { checksum: checksum(&vote).wrapping_add(1), ..queued(&vote) };
+        let sending = consensus.take_first_votes(ledger.latest_block_hash(), vec![queued(&sent), copy]);
+        assert_eq!(sending.iter().map(|queued| queued.transaction.id()).collect_vec(), vec![sent.id()]);
+        assert!(consensus.contains_transaction(&vote.id()));
+        assert!(holds_payer(&consensus, &vote));
     }
 
     /// A held vote that no longer passes when it is taken is dropped, and forgotten in the seen cache.
