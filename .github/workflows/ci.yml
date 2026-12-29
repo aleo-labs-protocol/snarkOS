@@ -355,8 +355,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The second line runs the CLI tests with the heights of `dev-network`,
+          # under which a block accepts a protocol vote, and `V25` starts one
+          # block after `V24`. It rebuilds the snarkvm crates.
           - name: services
-            runs: nextest run -p snarkos-node-consensus -p snarkos-cli
+            runs: |
+              nextest run -p snarkos-node-consensus -p snarkos-cli
+              nextest run -p snarkos-cli --features dev-network
           # The first two lines name the same packages, so they share one build, and
           # the filters split the run in two. A package named in `-p` but in neither
           # filter is built and never tested. `--no-tests=fail` makes a filter
