@@ -1525,10 +1525,13 @@ impl<N: Network> Consensus<N> {
         debug!("Dropped {} queued {reason}", dropped.len());
     }
 
-    /// Returns `false` if the ledger does not contain a global state root that the transaction refers to.
-    /// A failed lookup counts as known, so that the worker's check reports the error.
+    /// Returns `false` if the ledger does not contain a root that the execution or the fee of the transaction
+    /// refers to. The root is a record commitments root if the next block verifies inclusion V2, and a global
+    /// state root otherwise.
+    /// A failed lookup counts as unknown, so that the transaction waits. The ledger fails the lookup while it
+    /// builds its record commitments tree, and a fee check at that time would refuse a valid transaction.
     fn knows_state_roots(&self, transaction: &Transaction<N>) -> bool {
-        transaction.global_state_roots().all(|state_root| self.ledger.contains_state_root(&state_root).unwrap_or(true))
+        self.ledger.contains_transaction_roots(transaction).unwrap_or(false)
     }
 
     /// Forgets a transaction that the admission policy refused: the seen cache forgets its ID, with every copy seen
@@ -2658,6 +2661,33 @@ mod tests {
         assert_eq!(ready[0].transaction.id(), waiting.id());
         assert!(consensus.awaiting_state_root.lock().entries.is_empty());
         assert_eq!(consensus.awaiting_state_root.lock().num_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn a_transaction_waits_while_the_root_lookup_fails() {
+        let mut rng = TestRng::default();
+        let waiting = sample_execution_transaction(&mut rng);
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
+        ledger.set_root_lookup_fails(true);
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        // The transaction is held back, without a fee check.
+        consensus.admit_unconfirmed_transaction(waiting.clone(), noop()).await.unwrap();
+        assert!(!consensus.contains_transaction(&waiting.id()));
+        assert_eq!(ledger.num_fee_checks(), 0);
+        assert_eq!(consensus.awaiting_state_root.lock().entries.len(), 1);
+
+        // It is released once, after the lookup succeeds.
+        ledger.advance_height();
+        assert!(consensus.take_awaited_transactions(10).is_empty());
+        ledger.set_root_lookup_fails(false);
+        ledger.advance_height();
+        let ready = consensus.take_awaited_transactions(10);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].transaction.id(), waiting.id());
+        assert!(consensus.awaiting_state_root.lock().entries.is_empty());
+        ledger.advance_height();
+        assert!(consensus.take_awaited_transactions(10).is_empty());
     }
 
     #[tokio::test]

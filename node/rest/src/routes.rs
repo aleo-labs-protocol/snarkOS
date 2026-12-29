@@ -18,7 +18,16 @@ use snarkos_node_consensus::TransactionAdmission;
 use snarkos_node_network::PeerPoolHandling;
 use snarkos_node_sync::BftSyncMode;
 use snarkvm::{
-    ledger::store::{aleo_ledger_dir, min_authority_retention_blocks, oldest_retained_authority_height},
+    ledger::{
+        query::Query as LedgerQuery,
+        store::{
+            BlockStore,
+            CommitmentsTreeError,
+            aleo_ledger_dir,
+            min_authority_retention_blocks,
+            oldest_retained_authority_height,
+        },
+    },
     prelude::{
         Address,
         ConsensusVersion,
@@ -127,6 +136,26 @@ fn map_missing_resource_error(err: anyhow::Error) -> RestError {
     });
 
     if is_missing_resource { RestError::not_found(err) } else { RestError::from(err) }
+}
+
+/// Maps a failed read of the record commitments tree to a response, by the `CommitmentsTreeError` in `err`:
+/// - `503 Service Unavailable` while the tree is still being built, and while its root is not an anchor;
+/// - `404 Not Found` if no block holds a commitment, and if the store holds no block at the inclusion
+///   upgrade height;
+/// - `422 Unprocessable Entity` for more commitments than the store accepts.
+///
+/// A failure with another cause gets the status of `RestError::from`.
+pub(super) fn commitments_tree_error<N: Network>(err: anyhow::Error) -> RestError {
+    match err.downcast_ref::<CommitmentsTreeError<N>>() {
+        Some(CommitmentsTreeError::Behind | CommitmentsTreeError::RootNotAnchor { .. }) => {
+            RestError::service_unavailable(err)
+        }
+        Some(CommitmentsTreeError::CommitmentNotFound { .. } | CommitmentsTreeError::NoBlockAtUpgradeHeight { .. }) => {
+            RestError::not_found(err)
+        }
+        Some(CommitmentsTreeError::TooManyCommitments { .. }) => RestError::unprocessable_entity(err),
+        None => RestError::from(err),
+    }
 }
 
 /// Whether the store has pruned a range of blocks, by its authority-pruning watermark.
@@ -363,11 +392,34 @@ pub(crate) struct CheckTransaction {
     check_transaction: Option<bool>,
 }
 
-/// The query object for `get_state_paths_for_commitments`.
+/// The query object for `get_state_paths_for_commitments` and `get_commitment_paths`.
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Commitments {
     #[serde(deserialize_with = "de_csv")]
     commitments: Vec<String>,
+}
+
+impl Commitments {
+    /// Parses the commitments. Rejects an empty list, a list of more than `max` commitments, and a
+    /// commitment that is not a field element, with `422 Unprocessable Entity`.
+    fn parse<N: Network>(&self, max: usize) -> Result<Vec<Field<N>>, RestError> {
+        let num_commitments = self.commitments.len();
+        if num_commitments == 0 {
+            return Err(RestError::unprocessable_entity(anyhow!("No commitments provided")));
+        }
+        if num_commitments > max {
+            return Err(RestError::unprocessable_entity(anyhow!(
+                "Too many commitments provided (max: {max}, got: {num_commitments})"
+            )));
+        }
+        self.commitments
+            .iter()
+            .map(|s| {
+                s.parse::<Field<N>>()
+                    .map_err(|err| RestError::unprocessable_entity(err.context(format!("Invalid commitment: {s}"))))
+            })
+            .collect()
+    }
 }
 
 /// Resolves a `/history/` route's program and mapping to the upstream snapshot that serves it in
@@ -1290,31 +1342,9 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         State(rest): State<Self>,
         Query(commitments): Query<Commitments>,
     ) -> Result<ErasedJson, RestError> {
-        // Retrieve the number of commitments.
-        let num_commitments = commitments.commitments.len();
-        // Return an error if no commitments are provided.
-        if num_commitments == 0 {
-            return Err(RestError::unprocessable_entity(anyhow!("No commitments provided")));
-        }
-        // Return an error if the number of commitments exceeds the maximum allowed.
-        if num_commitments > N::MAX_INPUTS {
-            return Err(RestError::unprocessable_entity(anyhow!(format!(
-                "Too many commitments provided (max: {}, got: {num_commitments})",
-                N::MAX_INPUTS
-            ))));
-        }
-
         // Parse the commitments and retrieve their state paths in a blocking task.
         let get_json_state_paths = move || -> Result<ErasedJson, RestError> {
-            let commitments = commitments
-                .commitments
-                .iter()
-                .map(|s| {
-                    s.parse::<Field<N>>()
-                        .map_err(|err| RestError::unprocessable_entity(err.context(format!("Invalid commitment: {s}"))))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-
+            let commitments = commitments.parse::<N>(N::MAX_INPUTS)?;
             Ok(ErasedJson::new(rest.ledger.get_state_paths_for_commitments(&commitments)?))
         };
 
@@ -1323,6 +1353,64 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             Err(err) => {
                 let err: anyhow::Error = err.into();
                 Err(RestError::internal_server_error(err.context("Failed to get state paths for commitments")))
+            }
+        }
+    }
+
+    /// GET /<network>/commitmentPaths?commitments=cm1,cm2,...
+    ///
+    /// Answers with the pair of the current record commitments root and the path of each commitment to it.
+    pub(crate) async fn get_commitment_paths(
+        State(rest): State<Self>,
+        Query(commitments): Query<Commitments>,
+    ) -> Result<ErasedJson, RestError> {
+        // Parse the commitments and retrieve their paths in a blocking task.
+        let get_json_commitment_paths = move || -> Result<ErasedJson, RestError> {
+            let commitments = commitments.parse::<N>(BlockStore::<N, C::BlockStorage>::MAX_COMMITMENT_PATHS)?;
+            let root_and_paths = rest.ledger.vm().block_store().get_commitment_paths(&commitments);
+            Ok(ErasedJson::new(root_and_paths.map_err(commitments_tree_error::<N>)?))
+        };
+
+        match tokio::task::spawn_blocking(get_json_commitment_paths).await {
+            Ok(json) => json,
+            Err(err) => {
+                let err: anyhow::Error = err.into();
+                Err(RestError::internal_server_error(err.context("Failed to get commitment paths")))
+            }
+        }
+    }
+
+    /// GET /<network>/commitmentsRoot/latest
+    pub(crate) async fn get_commitments_root_latest(State(rest): State<Self>) -> Result<ErasedJson, RestError> {
+        // The read takes the lock of the store's trees, which a block commit holds while it writes.
+        let get_json_root = move || -> Result<ErasedJson, RestError> {
+            let root = rest.ledger.vm().block_store().current_commitments_root();
+            Ok(ErasedJson::new(root.map_err(commitments_tree_error::<N>)?))
+        };
+
+        match tokio::task::spawn_blocking(get_json_root).await {
+            Ok(json) => json,
+            Err(err) => {
+                let err: anyhow::Error = err.into();
+                Err(RestError::internal_server_error(err.context("Failed to get the commitments root")))
+            }
+        }
+    }
+
+    /// GET /<network>/commitmentsUpgradeLeafIndex
+    ///
+    /// Answers with the number of record commitments in the blocks up to the inclusion upgrade height.
+    pub(crate) async fn get_commitments_upgrade_leaf_index(State(rest): State<Self>) -> Result<ErasedJson, RestError> {
+        let get_json_leaf_index = move || -> Result<ErasedJson, RestError> {
+            let leaf_index = LedgerQuery::upgrade_leaf_index_from_block_store(rest.ledger.vm().block_store());
+            Ok(ErasedJson::new(leaf_index.map_err(commitments_tree_error::<N>)?))
+        };
+
+        match tokio::task::spawn_blocking(get_json_leaf_index).await {
+            Ok(json) => json,
+            Err(err) => {
+                let err: anyhow::Error = err.into();
+                Err(RestError::internal_server_error(err.context("Failed to get the upgrade leaf index")))
             }
         }
     }
@@ -1733,14 +1821,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         queued: QueuedVerification,
     ) -> Result<BroadcastResponse<N>, RestError> {
         // Wait a little for a global state root this node does not know yet; the check fails without it.
-        let knows_state_roots = || -> anyhow::Result<bool> {
-            for root in tx.global_state_roots() {
-                if !self.ledger.contains_state_root(&root)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        };
+        let knows_state_roots = || self.ledger.contains_transaction_roots(&tx);
         // A failed lookup ends the wait; the lookup after the wait returns its error.
         let deadline = tokio::time::Instant::now() + STATE_ROOT_WAIT;
         while !knows_state_roots().unwrap_or(true) && tokio::time::Instant::now() < deadline {
@@ -2362,6 +2443,8 @@ mod tests {
 #[cfg(test)]
 mod route_error_tests {
     use super::*;
+    use snarkvm::prelude::MainnetV0;
+
     use axum::{http::StatusCode, response::IntoResponse};
 
     #[test]
@@ -2369,6 +2452,32 @@ mod route_error_tests {
         let err = RestError::gone(anyhow::anyhow!("retired"));
         assert_eq!(err, StatusCode::GONE);
         assert_eq!(err.into_response().status(), StatusCode::GONE);
+    }
+
+    #[test]
+    fn commitments_tree_errors_map_to_the_status_of_their_cause() {
+        type Cause = CommitmentsTreeError<MainnetV0>;
+        let root = snarkvm::prelude::Field::<MainnetV0>::from_u64(1).into();
+        let commitment = snarkvm::prelude::Field::<MainnetV0>::from_u64(2);
+
+        for (cause, expected) in [
+            (Cause::Behind, StatusCode::SERVICE_UNAVAILABLE),
+            (Cause::RootNotAnchor { root, anchor_height: None }, StatusCode::SERVICE_UNAVAILABLE),
+            (Cause::RootNotAnchor { root, anchor_height: Some(27) }, StatusCode::SERVICE_UNAVAILABLE),
+            (Cause::CommitmentNotFound { commitment }, StatusCode::NOT_FOUND),
+            (Cause::NoBlockAtUpgradeHeight { height: 11 }, StatusCode::NOT_FOUND),
+            (Cause::TooManyCommitments { max: 512, found: 513 }, StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            // The cause decides the status, also under added context.
+            let err = anyhow::Error::from(cause.clone());
+            assert_eq!(commitments_tree_error::<MainnetV0>(err), expected, "{cause}");
+            let err = anyhow::Error::from(cause.clone()).context("Failed to read the tree");
+            assert_eq!(commitments_tree_error::<MainnetV0>(err), expected, "{cause} with context");
+        }
+
+        // A failure with another cause is a server error.
+        let err = commitments_tree_error::<MainnetV0>(anyhow::anyhow!("Failed to read the storage"));
+        assert_eq!(err, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]

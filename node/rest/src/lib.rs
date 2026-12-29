@@ -459,6 +459,9 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             .route("/memoryPool/transmissions", get(Self::get_memory_pool_transmissions))
             .route("/memoryPool/solutions", get(Self::get_memory_pool_solutions))
             .route("/memoryPool/transactions", get(Self::get_memory_pool_transactions))
+            .route("/commitmentPaths", get(Self::get_commitment_paths))
+            .route("/commitmentsRoot/latest", get(Self::get_commitments_root_latest))
+            .route("/commitmentsUpgradeLeafIndex", get(Self::get_commitments_upgrade_leaf_index))
             .route("/statePath/{commitment}", get(Self::get_state_path_for_commitment))
             .route("/statePaths", get(Self::get_state_paths_for_commitments))
             .route("/stateRoot/latest", get(Self::get_state_root_latest))
@@ -865,14 +868,32 @@ mod route_tests {
         ledger::{
             block::{Execution, Header, Transaction, Transactions},
             committee::test_helpers::sample_committee,
-            store::{StorageMode, helpers::memory::ConsensusMemory},
+            query::{QueryTrait, RestQuery},
+            store::{
+                BlockStore,
+                StorageMode,
+                helpers::memory::{BlockMemory, ConsensusMemory},
+            },
             test_helpers::{
                 sample_genesis_committee,
                 sample_signed_execution_transaction_of,
                 sample_transfer_public_call,
             },
         },
-        prelude::{Address, Identifier, MainnetV0, Plaintext, PrivateKey, Program, Uniform, Value},
+        prelude::{
+            Address,
+            COMMITMENTS_DEPTH,
+            CommitmentsRoot,
+            Identifier,
+            MainnetV0,
+            One,
+            Plaintext,
+            PrivateKey,
+            Program,
+            ToBits,
+            Uniform,
+            Value,
+        },
         synthesizer::{
             process::aleo_protocol_controls::{FreezeWindow, PROTOCOL_CONTROLS_PROGRAM_ID},
             program::FinalizeStoreTrait,
@@ -1864,6 +1885,282 @@ mod route_tests {
         })
         .await
         .expect("the ledger task panicked");
+    }
+
+    /// Returns a transaction for the next block of the ledger, which creates one record.
+    async fn record_transaction(
+        ledger: &Ledger<CurrentNetwork, ConsensusMemory<CurrentNetwork>>,
+        private_key: &PrivateKey<CurrentNetwork>,
+    ) -> Transaction<CurrentNetwork> {
+        let (ledger, private_key) = (ledger.clone(), *private_key);
+        tokio::task::spawn_blocking(move || {
+            let rng = &mut TestRng::default();
+            let inputs = [
+                Value::from_str(&Address::try_from(&private_key).unwrap().to_string()).unwrap(),
+                Value::from_str("1u64").unwrap(),
+            ];
+            let locator = ("credits.aleo", "transfer_public_to_private");
+            ledger.vm().execute(&private_key, locator, inputs.into_iter(), None, 0, None, rng).unwrap()
+        })
+        .await
+        .expect("the transaction task panicked")
+    }
+
+    /// The most commitments that one `commitmentPaths` request may hold.
+    const MAX_COMMITMENT_PATHS: usize = BlockStore::<CurrentNetwork, BlockMemory<CurrentNetwork>>::MAX_COMMITMENT_PATHS;
+
+    #[tokio::test]
+    async fn commitments_root_latest_is_the_root_of_the_tree_over_the_record_commitments() {
+        let (ledger, _) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+
+        // The ledger holds only the genesis block, so its record commitments are all the leaves.
+        let leaves = ledger.latest_block().commitments().map(|commitment| commitment.to_bits_le()).collect::<Vec<_>>();
+        assert!(!leaves.is_empty(), "the genesis block has no record commitment");
+        let tree = CurrentNetwork::merkle_tree_bhp::<COMMITMENTS_DEPTH>(&leaves).unwrap();
+
+        for prefix in ["/mainnet", "/v1/mainnet", "/v2/mainnet"] {
+            let (status, body) = get_versioned(&rest, &format!("{prefix}/commitmentsRoot/latest")).await;
+            assert_eq!(status, StatusCode::OK, "{prefix}: {body}");
+            let root = serde_json::from_str::<CommitmentsRoot<CurrentNetwork>>(&body).unwrap();
+            assert_eq!(*root, *tree.root(), "{prefix}");
+        }
+    }
+
+    #[tokio::test]
+    async fn commitment_paths_are_unavailable_while_no_root_is_an_anchor() {
+        let (ledger, _) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        let block_store = ledger.vm().block_store();
+        let root = block_store.current_commitments_root().unwrap();
+        assert!(!block_store.contains_commitments_root(&root).unwrap());
+
+        // The store checks the root before it looks for a commitment, so a commitment of the genesis
+        // block and a commitment of no block get the same answer.
+        let known = *ledger.latest_block().commitments().next().expect("the genesis block has no record commitment");
+        let unknown = Field::<CurrentNetwork>::from_u64(1);
+        for commitment in [known, unknown] {
+            let uri = format!("/v2/mainnet/commitmentPaths?commitments={commitment}");
+            let (status, body) = get_versioned(&rest, &uri).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert!(body.contains("is not an anchor"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn commitment_paths_rejects_absent_malformed_and_too_many_commitments() {
+        let (ledger, _) = funded_ledger().await;
+        let rest = sample_rest_with(ledger).await;
+        let commitments = |count: usize| format!("?commitments={}", vec!["1field"; count].join(","));
+
+        for (query, expected) in [
+            (String::new(), StatusCode::BAD_REQUEST),
+            (commitments(0), StatusCode::UNPROCESSABLE_ENTITY),
+            ("?commitments=1field,1".to_string(), StatusCode::UNPROCESSABLE_ENTITY),
+            (commitments(MAX_COMMITMENT_PATHS + 1), StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            let (status, body) = get_versioned(&rest, &format!("/v2/mainnet/commitmentPaths{query}")).await;
+            assert_eq!(status, expected, "the query '{query}' got: {body}");
+        }
+
+        // A request at the maximum reaches the store, which holds no anchor.
+        let uri = format!("/v2/mainnet/commitmentPaths{}", commitments(MAX_COMMITMENT_PATHS));
+        let (status, body) = get_versioned(&rest, &uri).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(body.contains("is not an anchor"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn commitments_upgrade_leaf_index_counts_the_record_commitments_up_to_the_upgrade_height() {
+        let (ledger, private_key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        let upgrade_height = CurrentNetwork::INCLUSION_UPGRADE_HEIGHT().unwrap();
+
+        // A ledger below the upgrade height holds no count for it.
+        assert!(ledger.latest_height() < upgrade_height);
+        let (status, body) = get_versioned(&rest, "/v2/mainnet/commitmentsUpgradeLeafIndex").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains(&format!("no record commitment count for block {upgrade_height}")), "{body}");
+
+        // Only a `dev-network` build puts the upgrade height within reach of a test ledger.
+        if cfg!(feature = "dev-network") {
+            while ledger.latest_height() < upgrade_height {
+                advance(&ledger, &private_key, vec![]).await;
+            }
+            // A block up to the upgrade height accepts only version 0 records, which `VM::execute` does
+            // not write. So below the next block, only the genesis block holds records.
+            let count = |height| ledger.get_block(height).unwrap().commitments().count();
+            let leaf_index = (0..=upgrade_height).map(count).sum::<usize>();
+            assert_ne!(leaf_index, 0);
+
+            // A record in each of the next two blocks does not change the answer.
+            for height in upgrade_height..=upgrade_height + 2 {
+                if height > upgrade_height {
+                    let transaction = record_transaction(&ledger, &private_key).await;
+                    advance(&ledger, &private_key, vec![transaction]).await;
+                    assert_eq!(count(height), 1, "block {height}");
+                }
+                assert_eq!(ledger.latest_height(), height);
+
+                for prefix in ["/mainnet", "/v1/mainnet", "/v2/mainnet"] {
+                    let (status, body) = get_versioned(&rest, &format!("{prefix}/commitmentsUpgradeLeafIndex")).await;
+                    assert_eq!(status, StatusCode::OK, "{prefix} at block {height}: {body}");
+                    assert_eq!(serde_json::from_str::<usize>(&body).unwrap(), leaf_index, "{prefix} at block {height}");
+                }
+            }
+        }
+    }
+
+    /// Serves the routes of `rest` over HTTP, as `spawn_server` does, and returns the address of the server.
+    async fn serve_over_http(rest: &CurrentRest) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = rest.build_versioned_router(TEST_RPS);
+        tokio::spawn(async move {
+            axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap()
+        });
+        address
+    }
+
+    /// Serves the routes over HTTP to snarkVM's REST query. Each commitment of its largest request has
+    /// the longest text a commitment can have.
+    #[tokio::test]
+    async fn a_snarkvm_rest_query_reads_the_record_commitments_routes() {
+        let (ledger, _) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        let address = serve_over_http(&rest).await;
+
+        // The query blocks on its requests.
+        tokio::task::spawn_blocking(move || {
+            let block_store = ledger.vm().block_store();
+            let commitments = vec![-Field::<CurrentNetwork>::one(); MAX_COMMITMENT_PATHS];
+
+            let query = RestQuery::<CurrentNetwork>::from_str(&format!("http://{address}")).unwrap();
+            assert_eq!(query.current_commitments_root().unwrap(), block_store.current_commitments_root().unwrap());
+
+            // The largest request reaches the store, which holds no anchor.
+            let error = query.get_commitment_paths(&commitments).unwrap_err();
+            assert!(format!("{error:#}").contains("is not an anchor"), "{error:#}");
+
+            let error = query.upgrade_leaf_index().unwrap_err();
+            assert!(format!("{error:#}").contains("no record commitment count"), "{error:#}");
+        })
+        .await
+        .expect("the query task panicked");
+    }
+
+    /// Asks the node at `address` for the paths of `MAX_COMMITMENT_PATHS` commitments, which repeat
+    /// the record commitments of the ledger in the order of their leaves, through the `/v2` routes.
+    /// Checks the answer against the store, and each distinct path against the root of the answer.
+    /// Then checks that a request with a commitment of no block is not found.
+    #[cfg(feature = "dev-network")]
+    async fn check_commitment_paths_over_http(
+        ledger: &Ledger<CurrentNetwork, ConsensusMemory<CurrentNetwork>>,
+        address: SocketAddr,
+    ) {
+        let ledger = ledger.clone();
+        // The query blocks on its requests.
+        tokio::task::spawn_blocking(move || {
+            let block_store = ledger.vm().block_store();
+            let height = ledger.latest_height();
+            let leaves = (0..=height)
+                .flat_map(|height| ledger.get_block(height).unwrap().commitments().copied().collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            let mut commitments = leaves.iter().copied().cycle().take(MAX_COMMITMENT_PATHS).collect::<Vec<_>>();
+            assert!(leaves.len() < commitments.len(), "the request repeats no commitment");
+
+            let query = RestQuery::<CurrentNetwork>::from_str(&format!("http://{address}/v2")).unwrap();
+            let (root, paths) = query.get_commitment_paths(&commitments).unwrap();
+            let (store_root, store_paths) = block_store.get_commitment_paths(&commitments).unwrap();
+            assert_eq!(root, store_root);
+            // Not `assert_eq`, which prints every path of both answers.
+            assert!(paths == store_paths, "the paths differ from the paths of the store");
+            assert_eq!(block_store.get_commitments_root(height).unwrap(), Some(root), "block {height}");
+            assert_eq!(paths.len(), commitments.len());
+            for (index, (commitment, path)) in commitments.iter().zip(&paths).enumerate() {
+                match index < leaves.len() {
+                    true => {
+                        assert_eq!(*path.leaf_index(), index as u64);
+                        assert!(CurrentNetwork::verify_merkle_path_bhp(path, &root, &commitment.to_bits_le()));
+                    }
+                    false => assert_eq!(path, &paths[index % leaves.len()], "the path of commitment {index}"),
+                }
+            }
+
+            commitments[1] = Field::from_u64(1);
+            let error = query.get_commitment_paths(&commitments).unwrap_err();
+            assert!(format!("{error:#}").contains("not_found: Commitment '1field' does not exist"), "{error:#}");
+        })
+        .await
+        .expect("the query task panicked");
+    }
+
+    /// Serves `commitmentPaths` over HTTP to snarkVM's REST query around the first anchor: the root
+    /// after the block below `ConsensusVersion::V25`. A transaction of the first block of that version
+    /// proves against this root.
+    #[cfg(feature = "dev-network")]
+    #[tokio::test]
+    async fn a_snarkvm_rest_query_reads_commitment_paths_from_the_first_anchor() {
+        use snarkvm::prelude::ConsensusVersion;
+
+        let (ledger, private_key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        let address = serve_over_http(&rest).await;
+        let anchor_height = ledger.vm().block_store().commitments_anchor_height().expect("no root is an anchor");
+        assert_eq!(anchor_height + 1, CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap());
+
+        // The root after the block below the anchor height is not an anchor.
+        while ledger.latest_height() < anchor_height - 1 {
+            advance(&ledger, &private_key, vec![]).await;
+        }
+        let known = *ledger.get_block(0).unwrap().commitments().next().expect("the genesis block has no record");
+        let error = tokio::task::spawn_blocking(move || {
+            let query = RestQuery::<CurrentNetwork>::from_str(&format!("http://{address}/v2")).unwrap();
+            query.get_commitment_paths(&[known]).unwrap_err()
+        })
+        .await
+        .expect("the query task panicked");
+        let message = format!("{error:#}");
+        assert!(message.contains("service_unavailable: The record commitments root"), "{message}");
+        assert!(message.contains("is not an anchor"), "{message}");
+
+        // The block at the anchor height and the first block of `ConsensusVersion::V25` each hold a record.
+        for height in [anchor_height, anchor_height + 1] {
+            let transaction = record_transaction(&ledger, &private_key).await;
+            advance(&ledger, &private_key, vec![transaction]).await;
+            assert_eq!(ledger.latest_height(), height);
+            assert_eq!(ledger.latest_block().commitments().count(), 1, "block {height}");
+            check_commitment_paths_over_http(&ledger, address).await;
+        }
+    }
+
+    /// Ensures a failed read of the record commitments tree keeps the status of its cause when the store
+    /// advances before the response is built.
+    #[cfg(feature = "dev-network")]
+    #[tokio::test]
+    async fn a_failed_commitments_lookup_keeps_its_status_after_the_store_advances() {
+        use snarkvm::ledger::query::Query as LedgerQuery;
+
+        let (ledger, private_key) = funded_ledger().await;
+        let block_store = ledger.vm().block_store();
+        let anchor_height = block_store.commitments_anchor_height().expect("no root is an anchor");
+        let upgrade_height = CurrentNetwork::INCLUSION_UPGRADE_HEIGHT().unwrap();
+        let known = *ledger.latest_block().commitments().next().expect("the genesis block has no record commitment");
+
+        // The store holds no block at the upgrade height, and its root is not an anchor.
+        assert!(ledger.latest_height() < upgrade_height && upgrade_height <= anchor_height);
+        let no_count = LedgerQuery::upgrade_leaf_index_from_block_store(block_store).unwrap_err();
+        let not_anchor = block_store.get_commitment_paths(&[known]).unwrap_err();
+
+        // From the block at the anchor height on, both reads succeed.
+        while ledger.latest_height() < anchor_height {
+            advance(&ledger, &private_key, vec![]).await;
+        }
+        LedgerQuery::upgrade_leaf_index_from_block_store(block_store).unwrap();
+        block_store.get_commitment_paths(&[known]).unwrap();
+
+        assert_eq!(routes::commitments_tree_error::<CurrentNetwork>(no_count), StatusCode::NOT_FOUND);
+        assert_eq!(routes::commitments_tree_error::<CurrentNetwork>(not_anchor), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

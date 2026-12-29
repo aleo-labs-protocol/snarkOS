@@ -137,12 +137,24 @@ fi
 # version has stabilized, so proving uses that same consensus version.
 # Devnet consensus passes ConsensusVersion::V10 before the version stabilizes.
 # The transaction is generated against the stable consensus version.
+# From ConsensusVersion::V25, the root of a transaction is a record commitments root.
+# The query takes that root from the header of the block at its height.
 log "● Testing static-query transfer_public against the dev genesis state root..."
 txs_target_state_root="sr1qyqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqquwxeur"
 txs_target_consensus_version_height=$(get_block_height 0 "$network_name")
 txs_target_consensus_version=$(get_consensus_version 0 "$network_name")
-query=$(printf '{"state_root": "%s",\n"height": %s}' \
-  "$txs_target_state_root" "$txs_target_consensus_version_height")
+txs_target_block=$(curl -sf "http://$localhost:3030/v2/$network_name/block/$txs_target_consensus_version_height") || {
+  log "❌ Test failed! Could not retrieve block $txs_target_consensus_version_height for the static query."
+  exit 1
+}
+txs_target_commitments_root=$(jq -r '.header.commitments_root // empty' <<<"$txs_target_block")
+if [ -n "$txs_target_commitments_root" ]; then
+  query=$(printf '{"state_root": "%s",\n"height": %s,\n"commitments_root": "%s"}' \
+    "$txs_target_state_root" "$txs_target_consensus_version_height" "$txs_target_commitments_root")
+else
+  query=$(printf '{"state_root": "%s",\n"height": %s}' \
+    "$txs_target_state_root" "$txs_target_consensus_version_height")
+fi
 log "Static query at consensus version ${txs_target_consensus_version}, height ${txs_target_consensus_version_height}"
 
 recipient=$(curl -s "http://$localhost:3030/v2/$network_name/committee/latest" | jq -r '.members | keys[1]')

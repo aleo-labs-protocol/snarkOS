@@ -540,14 +540,14 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                             _node.num_verifying_deploys.fetch_sub(1, Relaxed);
                             return;
                         }
-                        // First collect the state root.
-                        let Some(state_root) = transaction.fee_transition().map(|t| t.global_state_root()) else {
+                        // A deployment without a fee has no state root.
+                        if transaction.fee_transition().is_none() {
                             debug!("Failed to access global state root for deployment from peer_ip {peer_ip}");
                             _node.num_verifying_deploys.fetch_sub(1, Relaxed);
                             return;
-                        };
+                        }
                         // Check if the state root is in the ledger; if not, re-check later, or drop.
-                        if !_node.ledger().contains_state_root(&state_root).unwrap_or(false) {
+                        if !_node.ledger().contains_transaction_roots(&transaction).unwrap_or(false) {
                             _node.num_verifying_deploys.fetch_sub(1, Relaxed);
                             let retried = _node.retry_unknown_state_root(
                                 &_node.deploy_queue,
@@ -635,24 +635,19 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                             _node.num_verifying_executions.fetch_sub(1, Relaxed);
                             return;
                         }
-                        // First collect the state roots.
-                        let state_roots = transaction.global_state_roots();
-
                         // Check if the state roots are in the ledger; if not, re-check later, or drop.
-                        for state_root in state_roots {
-                            if !_node.ledger().contains_state_root(&state_root).unwrap_or(false) {
-                                _node.num_verifying_executions.fetch_sub(1, Relaxed);
-                                let retried = _node.retry_unknown_state_root(
-                                    &_node.execute_queue,
-                                    (peer_ip, serialized, transaction, attempts),
+                        if !_node.ledger().contains_transaction_roots(&transaction).unwrap_or(false) {
+                            _node.num_verifying_executions.fetch_sub(1, Relaxed);
+                            let retried = _node.retry_unknown_state_root(
+                                &_node.execute_queue,
+                                (peer_ip, serialized, transaction, attempts),
+                            );
+                            if !retried {
+                                debug!(
+                                    "Dropping execution from peer_ip {peer_ip}: global state root unknown after {attempts} re-checks, or too many waiting"
                                 );
-                                if !retried {
-                                    debug!(
-                                        "Dropping execution from peer_ip {peer_ip}: global state root unknown after {attempts} re-checks, or too many waiting"
-                                    );
-                                }
-                                return;
                             }
+                            return;
                         }
                         // Check the execution.
                         #[cfg(feature = "metrics")]
