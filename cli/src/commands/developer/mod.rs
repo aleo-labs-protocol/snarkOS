@@ -28,8 +28,14 @@ pub use execute::*;
 mod scan;
 pub use scan::*;
 
+mod staking;
+pub use staking::*;
+
 mod transfer_private;
 pub use transfer_private::*;
+
+mod transfer_public;
+pub use transfer_public::*;
 
 use crate::helpers::{
     args::{api_version_of, network_id_parser, prepare_endpoint},
@@ -83,6 +89,15 @@ struct ParsedQuery<N: Network> {
 /// Commands to deploy and execute transactions
 #[derive(Debug, Parser)]
 pub enum DeveloperCommand {
+    /// Bond credits to a validator with a signed execution: one signature, no proof. Runs the finalize of
+    /// `credits.aleo/bond_public`.
+    BondPublic(BondPublic),
+    /// Bond credits as a validator with a signed execution: one signature, no proof. Runs the finalize of
+    /// `credits.aleo/bond_validator`.
+    BondValidator(BondValidator),
+    /// Claim unbonded credits with a signed execution: one signature, no proof. Runs the finalize of
+    /// `credits.aleo/claim_unbond_public`.
+    ClaimUnbondPublic(ClaimUnbondPublic),
     /// Decrypt a ciphertext.
     Decrypt(Decrypt),
     /// Deploy a program.
@@ -93,8 +108,16 @@ pub enum DeveloperCommand {
     Execute(Execute),
     /// Scan the node for records.
     Scan(Scan),
+    /// Open or close a validator to new stakers with a signed execution: one signature, no proof. Runs
+    /// the finalize of `credits.aleo/set_validator_state`.
+    SetValidatorState(SetValidatorState),
     /// Execute the `credits.aleo/transfer_private` function.
     TransferPrivate(TransferPrivate),
+    /// Transfer public credits with a signed execution: one signature, no proof.
+    TransferPublic(TransferPublic),
+    /// Unbond credits with a signed execution: one signature, no proof. Runs the finalize of
+    /// `credits.aleo/unbond_public`.
+    UnbondPublic(UnbondPublic),
 }
 
 /// Use the Provable explorer's API by default.
@@ -229,12 +252,18 @@ impl Developer {
         use DeveloperCommand::*;
 
         match self.command {
+            BondPublic(bond_public) => bond_public.parse::<N>(),
+            BondValidator(bond_validator) => bond_validator.parse::<N>(),
+            ClaimUnbondPublic(claim_unbond_public) => claim_unbond_public.parse::<N>(),
             Decrypt(decrypt) => decrypt.parse::<N>(),
             Deploy(deploy) => deploy.parse::<N>(),
             DeploymentFreeze(deployment_freeze) => deployment_freeze.parse::<N>(),
             Execute(execute) => execute.parse::<N>(),
             Scan(scan) => scan.parse::<N>(),
+            SetValidatorState(set_validator_state) => set_validator_state.parse::<N>(),
             TransferPrivate(transfer_private) => transfer_private.parse::<N>(),
+            TransferPublic(transfer_public) => transfer_public.parse::<N>(),
+            UnbondPublic(unbond_public) => unbond_public.parse::<N>(),
         }
     }
 
