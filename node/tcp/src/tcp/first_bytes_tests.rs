@@ -671,6 +671,49 @@ async fn sink_shut_down_ends_waiting_tasks() {
     assert_eq!(tcp.num_connecting(), 0);
 }
 
+/// A sink whose `accept` says that it has begun, and returns when the test lets it.
+struct HeldSink {
+    begun: mpsc::UnboundedSender<()>,
+    let_go: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl TlsSink for HeldSink {
+    fn accept(&self, _stream: TcpStream, _addr: SocketAddr) {
+        let _ = self.begun.send(());
+        let _ = self.let_go.lock().recv();
+    }
+}
+
+/// Two calls of `shut_down` at the same time, while an `accept` is in progress on one of the two
+/// workers: neither call returns in the 200 ms before `accept` does, and both return after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sink_shut_down_calls_at_the_same_time_both_wait_for_accept() {
+    let tcp = tcp_with_limits(4, 4, NO_DEADLINE_MS);
+    let (begun, mut has_begun) = mpsc::unbounded_channel();
+    let (let_go, held) = std::sync::mpsc::channel();
+    tcp.set_tls_sink(Arc::new(HeldSink { begun, let_go: Mutex::new(held) }));
+    let mut inbound = Inbound::new(&tcp).await;
+    establish(&tcp, IP_A).await;
+
+    let _client = inbound.connect(IP_A, TLS).await;
+    handed_off(&mut has_begun).await;
+
+    let call = || {
+        let tcp = tcp.clone();
+        tokio::spawn(async move { tcp.shut_down().await })
+    };
+    let calls = [call(), call()];
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(calls.each_ref().map(|call| call.is_finished()), [false, false]);
+
+    let_go.send(()).unwrap();
+    for call in calls {
+        timeout(WAIT, call).await.expect("shut_down did not return").unwrap();
+    }
+    assert!(!inbound.busy());
+    assert_eq!(tcp.num_connected(), 0);
+}
+
 /// A disconnect handler that reports how many connections are waiting when it runs.
 #[derive(Clone)]
 struct NumWaitingAtDisconnect {

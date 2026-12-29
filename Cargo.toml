@@ -157,7 +157,8 @@ version = "0.7"
 version = "1.5"
 
 [workspace.dependencies.h2]
-version = "0.4"
+# The waits between a body's bytes rely on h2 dropping empty DATA frames without END_STREAM (0.4.16 on).
+version = "0.4.18"
 
 [workspace.dependencies.http-body-util]
 version = "0.1.5"

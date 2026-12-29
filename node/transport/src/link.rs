@@ -500,10 +500,11 @@ impl Tally {
     /// Counts an inbound connection of `ip`, if the rate of its IP and both caps allow one more:
     /// the checks and the counting are one step. One that is turned away counts nowhere.
     fn admit(self: &Arc<Self>, ip: IpAddr, config: &LinkConfig) -> Result<(Place, Held), TurnedAway> {
-        let now = Instant::now();
-        let is_recent = |taken: &Instant| now.duration_since(*taken) < config.attempt_window;
         let (max_setups, max_attempts) = config.max_per_ip(ip);
         let mut counts = self.counts();
+        // The time is read with the lock held: every time in `taken` is at or before it.
+        let now = Instant::now();
+        let is_recent = |taken: &Instant| now.duration_since(*taken) < config.attempt_window;
         if !counts.swept.as_ref().is_some_and(is_recent) {
             counts.taken.retain(|_, taken| taken.back().is_some_and(is_recent));
             counts.swept = Some(now);
