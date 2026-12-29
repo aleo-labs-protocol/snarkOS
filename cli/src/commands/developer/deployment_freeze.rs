@@ -745,6 +745,45 @@ mod tests {
         assert!(error.to_string().contains("Failed to read no-such-file"), "{error:#}");
     }
 
+    /// `submit` reads the height of the node once, so that the form of the submission, the tally and the expiry
+    /// of the transaction are for the block after the same height. The node here is one block higher each time
+    /// that it is asked for its height, and the payload is valid in the block after the first height only.
+    /// `submit` passes every check of the votes, and stops when it asks for the genesis block, which the node
+    /// here does not have.
+    ///
+    /// The test needs a block that takes the vote in a built-in transaction. No network schedules `V25`, so
+    /// only the heights of `dev-network` have one.
+    #[cfg(feature = "dev-network")]
+    #[test]
+    fn test_submit_reads_the_height_once() {
+        use super::super::protocol_vote::tests::{body_of, stub_node_with};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        // The heights of `dev-network` can be set to leave the version of the vote out.
+        let Some(height) = first_builtin_height().checked_add(100) else { return };
+        let rng = &mut TestRng::default();
+        let (keys, addresses, committee) = sample_committee(3, rng);
+        let vote = FreezeVote { expires: height + 2, ..sample_vote() };
+        let fields = vote.to_fields::<CurrentNetwork>().unwrap();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for (key, address) in keys.iter().zip(&addresses) {
+            writeln!(file, "{address} {}", key.sign(&fields, rng).unwrap()).unwrap();
+        }
+        let routes = node_routes(height, vote.nonce, &committee);
+        let latest = AtomicU32::new(height);
+        let (url, requested) = stub_node_with(move |path| match path.ends_with("block/height/latest") {
+            true => Some(latest.fetch_add(1, Ordering::SeqCst).to_string()),
+            false => body_of(&routes, path),
+        });
+
+        let literal = vote.literal();
+        let signatures = file.path().to_str().unwrap();
+        let args = ["submit", "--payload", &literal, "--signatures", signatures, "--dev-key", "0", "--dry-run"];
+        let error = run(&[&args[..], &["--transaction-expires-in", "2", "--endpoint", &url]].concat()).unwrap_err();
+        assert!(format!("{error:#}").contains("The node did not return the genesis block"), "{error:#}");
+        let reads = requested.try_iter().filter(|path| path.ends_with("block/height/latest")).count();
+        assert_eq!(reads, 1);
+    }
+
     /// The options of the built-in transaction are the key, fee and broadcast options of `submit`, with the
     /// expiry of the transaction.
     #[test]
