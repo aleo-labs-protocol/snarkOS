@@ -1821,14 +1821,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         queued: QueuedVerification,
     ) -> Result<BroadcastResponse<N>, RestError> {
         // Wait a little for a global state root this node does not know yet; the check fails without it.
-        let knows_state_roots = || -> anyhow::Result<bool> {
-            for root in tx.global_state_roots() {
-                if !self.ledger.contains_state_root(&root)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        };
+        let knows_state_roots = || self.ledger.contains_transaction_roots(&tx);
         // A failed lookup ends the wait; the lookup after the wait returns its error.
         let deadline = tokio::time::Instant::now() + STATE_ROOT_WAIT;
         while !knows_state_roots().unwrap_or(true) && tokio::time::Instant::now() < deadline {

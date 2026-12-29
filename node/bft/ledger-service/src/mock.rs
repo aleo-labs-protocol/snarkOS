@@ -51,7 +51,7 @@ use std::{
         Arc,
         Barrier,
         Condvar,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::ThreadId,
     time::Duration,
@@ -121,6 +121,8 @@ pub struct MockLedgerService<N: Network> {
     /// A global state root whose next lookup, once answered, waits twice on the barrier: once to signal the
     /// caller, and once to resume.
     paused_state_root: Mutex<Option<(N::StateRoot, Arc<Barrier>)>>,
+    /// Whether the lookup of the roots of a transaction fails.
+    root_lookup_fails: AtomicBool,
     /// The number of fee checks run.
     num_fee_checks: AtomicUsize,
     /// The admission policy the ledger reports for the next block, apart from its vote state.
@@ -169,6 +171,7 @@ impl<N: Network> MockLedgerService<N> {
             spent_serial_numbers: Default::default(),
             unknown_state_roots: Default::default(),
             paused_state_root: Default::default(),
+            root_lookup_fails: Default::default(),
             num_fee_checks: Default::default(),
             admission_policy: Default::default(),
             passing_votes: Default::default(),
@@ -292,6 +295,11 @@ impl<N: Network> MockLedgerService<N> {
     /// Makes the ledger contain the given global state root.
     pub fn learn_state_root(&self, state_root: &N::StateRoot) {
         self.unknown_state_roots.lock().remove(state_root);
+    }
+
+    /// Makes the lookup of the roots of a transaction fail, or succeed again.
+    pub fn set_root_lookup_fails(&self, fails: bool) {
+        self.root_lookup_fails.store(fails, Ordering::Relaxed);
     }
 
     /// Pauses the next lookup of the given global state root after it is answered (see `paused_state_root`).
@@ -554,21 +562,31 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         Ok(contains)
     }
 
-    /// Returns `true`, unless the mock was configured not to know the global state root.
-    fn contains_state_root(&self, state_root: &N::StateRoot) -> Result<bool> {
-        let contains = !self.unknown_state_roots.lock().contains(state_root);
-        let barrier = {
-            let mut paused = self.paused_state_root.lock();
-            match paused.as_ref() {
-                Some((paused_root, _)) if paused_root == state_root => paused.take().map(|(_, barrier)| barrier),
-                _ => None,
+    /// Returns `true`, unless the mock was configured not to know a root of the transaction.
+    fn contains_transaction_roots(&self, transaction: &Transaction<N>) -> Result<bool> {
+        anyhow::ensure!(
+            !self.root_lookup_fails.load(Ordering::Relaxed),
+            "The lookup of the roots of a transaction failed"
+        );
+        for state_root in transaction.global_state_roots() {
+            let state_root = &state_root;
+            let contains = !self.unknown_state_roots.lock().contains(state_root);
+            let barrier = {
+                let mut paused = self.paused_state_root.lock();
+                match paused.as_ref() {
+                    Some((paused_root, _)) if paused_root == state_root => paused.take().map(|(_, barrier)| barrier),
+                    _ => None,
+                }
+            };
+            if let Some(barrier) = barrier {
+                barrier.wait();
+                barrier.wait();
             }
-        };
-        if let Some(barrier) = barrier {
-            barrier.wait();
-            barrier.wait();
+            if !contains {
+                return Ok(false);
+            }
         }
-        Ok(contains)
+        Ok(true)
     }
 
     /// Ensures that the given transmission is not a fee and matches the given transmission ID.
