@@ -28,7 +28,7 @@ use snarkvm::{
     synthesizer::process::aleo_protocol_controls::{ProofSwitchVote, ProtocolVote},
 };
 
-use crate::{CAPACITY_FOR_DEPLOYMENTS, CAPACITY_FOR_EXECUTIONS};
+use crate::{CAPACITY_FOR_DEPLOYMENTS, CAPACITY_FOR_EXECUTIONS, hand_offs::HandOff};
 
 /// The result of a successful insertion into the transactions queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +49,15 @@ pub type OnVerified = Box<dyn FnOnce() + Send + Sync>;
 pub struct Queued<N: Network> {
     pub transaction: Transaction<N>,
     pub on_verified: OnVerified,
+    /// The hand-off to the BFT worker, once the transaction is taken to be sent.
+    pub hand_off: Option<HandOff<N>>,
+}
+
+impl<N: Network> Queued<N> {
+    /// Returns a transaction that is not on its way to the BFT worker.
+    pub fn new(transaction: Transaction<N>, on_verified: OnVerified) -> Self {
+        Self { transaction, on_verified, hand_off: None }
+    }
 }
 
 /// A transaction that carries a proof switch vote that passed its tally.
@@ -308,7 +317,7 @@ impl<N: Network> TransactionsQueueInner<N> {
         priority_fee: U64<N>,
         on_verified: OnVerified,
     ) -> Result<QueueInsertion<N::TransactionID>> {
-        let queued = Queued { transaction, on_verified };
+        let queued = Queued::new(transaction, on_verified);
         // Duplicates are a no-op: they must not evict anything or refresh recency.
         // Note: the transaction ID is the root of the transaction tree, which includes a leaf for the fee
         // transition. A transaction with the same ID therefore always has the same priority fee, and a
@@ -1247,7 +1256,7 @@ pub(crate) mod tests {
             [1, 2].map(|i| Field::<CurrentNetwork>::from_u32(i).into());
         let held = |transaction: &Transaction<CurrentNetwork>, tallied_on| HeldVote {
             transaction_id: transaction.id(),
-            queued: Queued { transaction: transaction.clone(), on_verified: noop() },
+            queued: Queued::new(transaction.clone(), noop()),
             tallied_on,
         };
         let messages = [0, 1, 2].map(sample_vote_message);
@@ -1302,10 +1311,7 @@ pub(crate) mod tests {
         let mut queue = TransactionsQueue::<CurrentNetwork>::default();
         let [tip, next_tip]: [<CurrentNetwork as Network>::BlockHash; 2] =
             [1, 2].map(|i| Field::<CurrentNetwork>::from_u32(i).into());
-        let queued = |transaction: &Transaction<CurrentNetwork>| Queued {
-            transaction: transaction.clone(),
-            on_verified: noop(),
-        };
+        let queued = |transaction: &Transaction<CurrentNetwork>| Queued::new(transaction.clone(), noop());
         let ids = |(first, others): (Vec<Queued<CurrentNetwork>>, Vec<Queued<CurrentNetwork>>)| {
             [first, others].map(|votes| votes.iter().map(|queued| queued.transaction.id()).collect::<Vec<_>>())
         };

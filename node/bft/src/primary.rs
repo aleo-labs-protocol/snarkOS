@@ -463,10 +463,17 @@ impl<N: Network> Primary<N> {
         self.proposal_notify.notified().await;
     }
 
-    /// Takes the transactions that the batch proposal discarded from the ready queue since the last call. A
-    /// transaction that the ledger or the storage already contains is not among them.
-    pub fn take_discarded_transactions(&self) -> Vec<TransmissionID<N>> {
-        std::mem::take(&mut *self.discarded_transactions.lock())
+    /// Takes the transactions that the batch proposal discarded from the ready queue, except those for which
+    /// `is_deferred` is `true`: they stay for a later call. A transaction that the ledger or the storage already
+    /// contained is not among them.
+    pub fn take_discarded_transactions(
+        &self,
+        is_deferred: impl Fn(&TransmissionID<N>) -> bool,
+    ) -> Vec<TransmissionID<N>> {
+        let mut discarded = self.discarded_transactions.lock();
+        let (deferred, taken) = std::mem::take(&mut *discarded).into_iter().partition(is_deferred);
+        *discarded = deferred;
+        taken
     }
 
     /// Reports the given transaction as discarded by the batch proposal.
@@ -3424,9 +3431,10 @@ mod tests {
             primary.proposed_batch.read().as_proposal().unwrap().transmissions().keys().copied().collect();
         assert_eq!(proposed, [first_id, other_id]);
         assert_eq!(worker.transmissions().into_keys().collect::<Vec<_>>(), [second_id]);
-        // Only the invalid transaction is reported as discarded, once.
-        assert_eq!(primary.take_discarded_transactions(), [invalid_id]);
-        assert!(primary.take_discarded_transactions().is_empty());
+        // Only the invalid transaction is reported as discarded, once. A deferred report stays.
+        assert!(primary.take_discarded_transactions(|id| *id == invalid_id).is_empty());
+        assert_eq!(primary.take_discarded_transactions(|_| false), [invalid_id]);
+        assert!(primary.take_discarded_transactions(|_| false).is_empty());
 
         // The next batch leaves the second transaction out too, as no block has settled the first.
         let propose_next = || async {

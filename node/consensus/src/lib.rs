@@ -15,9 +15,11 @@
 
 #![forbid(unsafe_code)]
 
+mod hand_offs;
 mod pending_payers;
 mod seen_transactions;
 mod transactions_queue;
+use hand_offs::HandOffs;
 use pending_payers::PendingPayers;
 use seen_transactions::SeenTransactions;
 use transactions_queue::{HeldVote, OnVerified, QueueInsertion, Queued, TransactionsQueue};
@@ -266,6 +268,8 @@ pub struct Consensus<N: Network> {
     /// The payers with a pending transaction whose fee a signature authorizes: it is in the memory pool or the BFT,
     /// and no block has settled it. When both are locked, the transactions queue is locked first.
     pending_payers: Arc<Mutex<PendingPayers<N>>>,
+    /// The transactions on their way to the BFT worker, until consensus has handled the worker's answer.
+    hand_offs: HandOffs<N>,
     /// Bounds the fee checks that run at once.
     fee_check_slots: Arc<Semaphore>,
     /// Bounds the transactions that wait for a fee check or run one.
@@ -339,6 +343,7 @@ impl<N: Network> Consensus<N> {
             seen_transactions: Arc::new(Mutex::new(SeenTransactions::new(NonZeroUsize::new(1 << 16).unwrap()))),
             awaiting_state_root: Default::default(),
             pending_payers: Default::default(),
+            hand_offs: Default::default(),
             fee_check_slots: Arc::new(Semaphore::new(MAX_PARALLEL_FEE_CHECKS)),
             pending_fee_checks: Arc::new(Semaphore::new(MAX_PENDING_FEE_CHECKS)),
             vote_tally_slots: Arc::new(Semaphore::new(MAX_PARALLEL_VOTE_TALLIES)),
@@ -804,7 +809,7 @@ impl<N: Network> Consensus<N> {
                     #[cfg(feature = "metrics")]
                     metrics::record_mempool_transaction(kind, "awaiting_state_root");
                     let tallied_on = vote.exempt.map(|(_, tallied_on)| tallied_on);
-                    self.await_state_root(Queued { transaction, on_verified }, size, tallied_on);
+                    self.await_state_root(Queued::new(transaction, on_verified), size, tallied_on);
                     return Ok(None);
                 }
                 if vote.is_fee_checked {
@@ -850,7 +855,7 @@ impl<N: Network> Consensus<N> {
             {
                 Err(pending)
             } else {
-                let queued = Queued { transaction, on_verified };
+                let queued = Queued::new(transaction, on_verified);
                 let held = match vote.exempt {
                     Some((message, tallied_on)) => {
                         tx_queue.try_insert_vote(message, HeldVote { transaction_id, queued, tallied_on })
@@ -859,7 +864,7 @@ impl<N: Network> Consensus<N> {
                 };
                 let insertion = match held {
                     Ok(insertion) => Ok(insertion),
-                    Err(Queued { transaction, on_verified }) => {
+                    Err(Queued { transaction, on_verified, .. }) => {
                         tx_queue.insert(transaction_id, transaction, priority_fee, on_verified)
                     }
                 };
@@ -938,21 +943,30 @@ impl<N: Network> Consensus<N> {
         Ok(Some(pending))
     }
 
-    /// Releases the payers of the transactions that the primary discarded from its ready queue. A transaction that is
-    /// also in the memory pool keeps its payer.
-    ///
-    /// This runs only between two hand-offs to the primary, so no transaction is on its way there.
+    /// Releases the payers of the transactions that the primary discarded from its ready queue. A transaction that was
+    /// sent again keeps its payer while it is in the memory pool or the BFT. While it is on its way to the BFT worker,
+    /// its report waits for a later call.
     fn release_discarded_payers(&self) {
-        let discarded = self.bft.primary().take_discarded_transactions();
-        if discarded.is_empty() {
-            return;
-        }
+        // The queue stays locked, so that no transaction moves from it to the worker, or into it, in between.
         let queue = self.transactions_queue.read();
-        let mut pending_payers = self.pending_payers.lock();
+        let primary = self.bft.primary();
+        let discarded = primary.take_discarded_transactions(|transmission_id| {
+            transmission_id.transaction().is_some_and(|transaction_id| self.hand_offs.contains(&transaction_id))
+        });
         for transmission_id in &discarded {
-            if transmission_id.transaction().is_some_and(|transaction_id| !queue.contains(&transaction_id)) {
-                pending_payers.release(transmission_id);
+            if transmission_id.transaction().is_some_and(|transaction_id| !queue.contains(&transaction_id))
+                && !primary.workers().iter().any(|worker| worker.contains_transmission(*transmission_id))
+            {
+                self.pending_payers.lock().release(transmission_id);
             }
+        }
+    }
+
+    /// Starts the hand-off of each given transaction. For a transaction taken from the queue, the caller holds the lock
+    /// on the queue (see [`Self::release_discarded_payers`]).
+    fn start_hand_offs<'a>(&self, transactions: impl IntoIterator<Item = &'a mut Queued<N>>) {
+        for queued in transactions {
+            queued.hand_off = Some(self.hand_offs.start(queued.transaction.id()));
         }
     }
 
@@ -1048,8 +1062,15 @@ impl<N: Network> Consensus<N> {
         self.release_discarded_payers();
         // Take the votes, and tally them on a blocking thread, without the lock on the queue. A vote that no
         // longer passes on the committed state is dropped.
-        let mut votes = self.transactions_queue.write().take_votes();
-        votes.extend(self.take_awaited_votes().await);
+        let mut votes = {
+            let mut tx_queue = self.transactions_queue.write();
+            let mut votes = tx_queue.take_votes();
+            self.start_hand_offs(votes.iter_mut().map(|vote| &mut vote.queued));
+            votes
+        };
+        let mut awaited_votes = self.take_awaited_votes().await;
+        self.start_hand_offs(awaited_votes.iter_mut().map(|vote| &mut vote.queued));
+        votes.extend(awaited_votes);
         // A vote last tallied on the latest block passes without a tally: on the same state, a tally decides the
         // same.
         let tip = self.ledger.latest_block_hash();
@@ -1082,6 +1103,7 @@ impl<N: Network> Consensus<N> {
         let capacity = Primary::<N>::MAX_TRANSMISSIONS_TOLERANCE.saturating_sub(num_unconfirmed_transmissions);
         // Retrieve the held-back transactions whose global state root this node now knows, then the queued ones.
         let mut transactions = self.take_awaited_transactions(capacity);
+        self.start_hand_offs(&mut transactions);
         let capacity = capacity.saturating_sub(transactions.len());
         // Held-back deployments count against the interval's deployment budget.
         let deployment_budget = MAX_DEPLOYMENTS_PER_INTERVAL
@@ -1109,11 +1131,12 @@ impl<N: Network> Consensus<N> {
                     .executions
                     .remove_where(|transaction| AdmissionClass::of(transaction) != AdmissionClass::Signed);
             }
-            let queued = tx_queue.pop_interval(capacity, max_deployments);
+            let mut queued = tx_queue.pop_interval(capacity, max_deployments);
             // The age of a pending transaction counts from here.
             self.pending_payers.lock().left_queue(queued.iter().map(|queued| queued.transaction.id()), height);
             #[cfg(feature = "metrics")]
             tx_queue.update_metrics();
+            self.start_hand_offs(&mut queued);
             queued
         });
         self.forget_dropped(&late_executions, "executions - proofs are disabled");
@@ -1130,7 +1153,7 @@ impl<N: Network> Consensus<N> {
         let sending = {
             let mut tx_queue = self.transactions_queue.write();
             let (sending, others) = tx_queue.first_votes_on(tip, passing);
-            for Queued { transaction, on_verified } in others {
+            for Queued { transaction, on_verified, .. } in others {
                 let transaction_id = transaction.id();
                 // A vote whose priority fee cannot be read is dropped.
                 let insertion = transaction
@@ -1163,7 +1186,7 @@ impl<N: Network> Consensus<N> {
                 self.await_state_root(queued, size, None);
                 continue;
             }
-            let Queued { transaction, on_verified } = queued;
+            let Queued { transaction, on_verified, hand_off: _hand_off } = queued;
             let Some((transaction, payer_holder)) = self.hold_payer(transaction).await else { continue };
             // Releases the payer of a transaction that the BFT does not keep.
             let release_payer = || {
@@ -1425,7 +1448,9 @@ impl<N: Network> Consensus<N> {
     /// so that it can be resubmitted. A proof switch vote that passed its tally when it was admitted, with the
     /// hash of the latest block read before that tally (`tallied_on`), is held back apart, whatever those limits,
     /// unless another vote with its message is held back apart: then it is held back as any other transaction.
-    fn await_state_root(&self, queued: Queued<N>, size: usize, tallied_on: Option<N::BlockHash>) {
+    fn await_state_root(&self, mut queued: Queued<N>, size: usize, tallied_on: Option<N::BlockHash>) {
+        // A held-back transaction is not on its way to the worker.
+        queued.hand_off = None;
         let transaction_id = queued.transaction.id();
         let height = self.ledger.latest_block_height();
         let passing_vote = tallied_on.and_then(|tip| Some((queued.transaction.protocol_vote()?.vote, tip)));
@@ -1552,11 +1577,11 @@ impl<N: Network> Consensus<N> {
         // ledger runs on a blocking thread. A built-in has no fee record. The check takes no fee check slot: at
         // most one vote per vote message waits, and each passed a tally when it was admitted.
         let mut ready = Vec::with_capacity(resolved.len());
-        for (Queued { transaction, on_verified }, tallied_on) in resolved {
+        for (Queued { transaction, on_verified, .. }, tallied_on) in resolved {
             let transaction_id = transaction.id();
             match self.ledger.check_fee(transaction).await {
                 Ok(transaction) => {
-                    ready.push(HeldVote { transaction_id, queued: Queued { transaction, on_verified }, tallied_on })
+                    ready.push(HeldVote { transaction_id, queued: Queued::new(transaction, on_verified), tallied_on })
                 }
                 Err(err) => {
                     self.forget_unchecked_transaction(transaction_id);
@@ -1887,6 +1912,7 @@ impl<N: Network> Consensus<N> {
     async fn reinsert_transmissions(&self, transmissions: IndexMap<TransmissionID<N>, Transmission<N>>) {
         // Iterate over the transmissions.
         for (transmission_id, transmission) in transmissions.into_iter() {
+            let _hand_off = transmission_id.transaction().map(|transaction_id| self.hand_offs.start(transaction_id));
             // Reinsert the transmission into the memory pool.
             match self.reinsert_transmission(transmission_id, transmission).await {
                 Ok(true) => {}
@@ -2418,7 +2444,7 @@ mod tests {
         {
             let mut awaiting = consensus.awaiting_state_root.lock();
             for _ in 0..=MAX_DEPLOYMENTS_PER_INTERVAL {
-                assert!(awaiting.push(Queued { transaction: deployment.clone(), on_verified: noop() }, 0, size));
+                assert!(awaiting.push(Queued::new(deployment.clone(), noop()), 0, size));
             }
         }
         ledger.advance_height();
@@ -2446,7 +2472,7 @@ mod tests {
             for _ in 0..NUM_SIGNED_EXECUTIONS {
                 let signed_execution = sample_signed_execution_transaction(&mut rng);
                 let size = signed_execution.to_bytes_le().unwrap().len();
-                assert!(awaiting.push(Queued { transaction: signed_execution, on_verified: noop() }, 0, size));
+                assert!(awaiting.push(Queued::new(signed_execution, noop()), 0, size));
             }
         }
         ledger.advance_height();
@@ -3144,11 +3170,21 @@ mod tests {
         ledger: Arc<MockLedgerService<CurrentNetwork>>,
         rng: &mut TestRng,
     ) -> (Consensus<CurrentNetwork>, PrimaryReceiver<CurrentNetwork>) {
+        let (consensus, receiver, _) = sample_consensus_with_channels(ledger, rng).await;
+        (consensus, receiver)
+    }
+
+    /// Returns a consensus instance over the given mock ledger, the receiver of what it sends to the BFT, and a sender
+    /// to the primary of the BFT.
+    async fn sample_consensus_with_channels(
+        ledger: Arc<MockLedgerService<CurrentNetwork>>,
+        rng: &mut TestRng,
+    ) -> (Consensus<CurrentNetwork>, PrimaryReceiver<CurrentNetwork>, PrimarySender<CurrentNetwork>) {
         let consensus = sample_consensus_at(ledger, Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))), rng).await;
         let (_, receiver) = consensus.bft_run_args.lock().take().expect("the BFT has not run yet");
         let (bft_sender, bft_receiver) = init_primary_channels();
-        consensus.bft.clone().run(None, None, bft_sender, bft_receiver).await.expect("couldn't run the BFT");
-        (consensus, receiver)
+        consensus.bft.clone().run(None, None, bft_sender.clone(), bft_receiver).await.expect("couldn't run the BFT");
+        (consensus, receiver, bft_sender)
     }
 
     /// The age of a pending transaction counts from the moment it leaves the queue, also while the worker checks a
@@ -3198,8 +3234,12 @@ mod tests {
             .into_iter()
             .collect();
         tokio::join!(consensus.reinsert_transmissions(transmissions), async {
-            for answer in [Err(anyhow::anyhow!("invalid")), Ok(true)] {
+            for (transaction, answer) in [(&rejected, Err(anyhow::anyhow!("invalid"))), (&taken, Ok(true))] {
                 let (_, _, callback) = receiver.rx_unconfirmed_transaction.recv().await.unwrap();
+                // The report of an earlier copy does not release the payer while the worker checks the transaction.
+                consensus.bft.primary().report_discarded_transaction(transmission_id_of(transaction));
+                consensus.process_unconfirmed_transactions().await.unwrap();
+                assert!(holds_payer(&consensus, transaction));
                 callback.send(answer).ok();
             }
         });
@@ -3240,6 +3280,60 @@ mod tests {
         assert_eq!(ledger.num_fee_checks(), num_fee_checks);
         assert_eq!(offer(&consensus, &next).await, Some(TransactionAdmission::Inserted));
         assert!(holds_payer(&consensus, &queued) && holds_payer(&consensus, &kept));
+    }
+
+    /// A discarded transaction that is sent again keeps its payer while the worker checks it. Then it keeps the payer
+    /// only if the worker holds it.
+    #[tokio::test]
+    async fn a_discarded_transaction_that_is_sent_again_keeps_its_payer() {
+        /// What becomes of the transaction that is sent again.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Retry {
+            Accepted,
+            Rejected,
+            DiscardedAgain,
+        }
+
+        let mut rng = TestRng::default();
+        for retry in [Retry::Accepted, Retry::Rejected, Retry::DiscardedAgain] {
+            let block = sample_genesis_block(&mut rng);
+            let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_block(block));
+            let (consensus, mut receiver, primary_sender) = sample_consensus_with_channels(ledger, &mut rng).await;
+            let (key, _) = sample_payer(&mut rng);
+            let [transaction, next] = [(); 2].map(|_| sample_signed(&key, &mut rng));
+            // The BFT took the transaction, and the primary drained it. Then a client sends it again.
+            assert!(consensus.hold_payer(transaction.clone()).await.is_some());
+            let admission = consensus.queue_unconfirmed_transaction(transaction.clone(), Via::Client, noop()).await;
+            assert_eq!(admission.unwrap(), Some(TransactionAdmission::Inserted));
+
+            let (result, _) = tokio::join!(consensus.process_unconfirmed_transactions(), async {
+                let (id, data, callback) = receiver.rx_unconfirmed_transaction.recv().await.unwrap();
+                // The primary discards the first copy, and another run starts while the worker checks the second.
+                consensus.bft.primary().report_discarded_transaction(transmission_id_of(&transaction));
+                consensus.process_unconfirmed_transactions().await.unwrap();
+                let pending = Some(TransactionAdmission::PayerPending(transaction.id()));
+                assert_eq!(offer(&consensus, &next).await, pending, "{retry:?}");
+                let answer = match retry {
+                    Retry::Accepted => primary_sender.send_unconfirmed_transaction(id, data).await,
+                    Retry::Rejected => Err(anyhow::anyhow!("invalid")),
+                    // The worker accepted the transaction, and the primary has drained it since.
+                    Retry::DiscardedAgain => Ok(true),
+                };
+                assert_eq!(answer.is_ok(), retry != Retry::Rejected, "{answer:?}");
+                callback.send(answer).ok();
+            });
+            result.unwrap();
+            assert_eq!(holds_payer(&consensus, &transaction), retry != Retry::Rejected);
+
+            // The next run handles the report.
+            consensus.process_unconfirmed_transactions().await.unwrap();
+            assert_eq!(holds_payer(&consensus, &transaction), retry == Retry::Accepted, "{retry:?}");
+            let expected = match retry {
+                Retry::Accepted => TransactionAdmission::PayerPending(transaction.id()),
+                Retry::Rejected | Retry::DiscardedAgain => TransactionAdmission::Inserted,
+            };
+            assert_eq!(offer(&consensus, &next).await, Some(expected), "{retry:?}");
+        }
     }
 
     /// A freeze that passes while the worker checks a deployment releases the payer, whether the worker accepts the
@@ -4612,6 +4706,9 @@ mod tests {
             let (result, _) = tokio::join!(consensus.process_unconfirmed_transactions(), async {
                 let (id, _, callback) = receiver.rx_unconfirmed_transaction.recv().await.unwrap();
                 assert_eq!(id, vote.id());
+                // The report of an earlier copy does not release the payer while the worker checks the vote.
+                consensus.bft.primary().report_discarded_transaction(transmission_id_of(vote));
+                consensus.release_discarded_payers();
                 assert!(holds_payer(&consensus, vote));
                 callback.send(answer).ok();
             });
@@ -4661,7 +4758,7 @@ mod tests {
     }
 
     fn queued(transaction: &Transaction<CurrentNetwork>) -> Queued<CurrentNetwork> {
-        Queued { transaction: transaction.clone(), on_verified: Box::new(|| ()) }
+        Queued::new(transaction.clone(), Box::new(|| ()))
     }
 
     /// A freeze drops the held-back deployments, whether or not their global state root is known yet,
