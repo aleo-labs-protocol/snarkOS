@@ -1089,10 +1089,11 @@ impl<N: Network, I: Identity, S: BlockSink<N>> Shared<N, I, S> {
             }
             // The reply to a request that block sync no longer awaits says nothing of the peer now.
             let is_awaited = self.sink.awaited(peer_ip, issue, start_height..start_height + 1).await;
-            self.sink.block_unavailable(peer_ip, issue, request, status).await;
+            // The wait is in place before block sync is told, which releases the requests.
             if is_awaited && let Some(peer) = self.peers.lock().get_mut(&peer_ip) {
                 peer.not_yet_at = Some(Instant::now());
             }
+            self.sink.block_unavailable(peer_ip, issue, request, status).await;
             if has_another_item(response).await {
                 invalid(&"an item after the status");
             }
@@ -1499,6 +1500,10 @@ mod tests {
         wire_bytes: Mutex<Vec<u64>>,
         /// Whether it has room for a height, if that is not said by the fields above.
         room: Option<Box<dyn Fn(u32) -> bool + Send + Sync>>,
+        /// What it asks each time it is told that a peer does not serve a range, if anything, and
+        /// the answers.
+        asks_when_unavailable: Mutex<Option<Box<dyn Fn() -> bool + Send>>>,
+        answers_when_unavailable: Mutex<Vec<bool>>,
     }
 
     impl Recorder {
@@ -1546,6 +1551,9 @@ mod tests {
             status: BlockResponseStatus,
         ) {
             self.check(peer_ip, issue);
+            if let Some(ask) = &*self.asks_when_unavailable.lock().unwrap() {
+                self.answers_when_unavailable.lock().unwrap().push(ask());
+            }
             self.unavailable.lock().unwrap().push((request, status));
         }
 
@@ -1873,6 +1881,24 @@ mod tests {
         eventually(|| fetch.num_fetching() == 0).await;
         assert_eq!((seen.counts(), sink.unavailable.lock().unwrap().len()), ((3, 0), 3));
         assert!(!fetch.shared.brought_no_block_within(serving.addr, Duration::MAX));
+        shut_down([&serving, &requesting]).await;
+    }
+
+    /// Tests that the wait of a peer which answers that it does not have the blocks of a request
+    /// is in place when block sync is told of the answer.
+    #[tokio::test]
+    async fn the_wait_of_a_peer_that_answers_not_yet_is_set_when_block_sync_is_told() {
+        let canned =
+            |start, _| Canned::Items(vec![encode_status(BlockResponseStatus::NotYet { latest_height: start })]);
+        let (serving, requesting, fetch, sink, _seen) = linked(canned).await;
+        let (shared, peer_ip) = (Arc::downgrade(&fetch.shared), serving.addr);
+        let waits = move || {
+            shared.upgrade().unwrap().peers.lock().get(&peer_ip).is_some_and(|peer| peer.not_yet_until().is_some())
+        };
+        *sink.asks_when_unavailable.lock().unwrap() = Some(Box::new(waits));
+
+        fetch_to_the_end(&fetch, &serving, 11, 16).await;
+        assert_eq!(*sink.answers_when_unavailable.lock().unwrap(), [true]);
         shut_down([&serving, &requesting]).await;
     }
 
@@ -4419,6 +4445,25 @@ mod tests {
         assert!(others_run_while_the_requests_are_locked(&sync, sleep_until(next_try.into())).await);
         eventually(|| response_heights(&sync) == [1_003]).await;
         shut_down([&serving, &requesting]).await;
+    }
+
+    /// Tests that the sink of block sync, when it releases requests, does not wait for the requests
+    /// of block sync on a worker of the runtime: this runtime has one.
+    #[tokio::test]
+    async fn the_sink_of_block_sync_releases_requests_off_the_one_worker() {
+        let sync = Arc::new(sample_sync_at_height(1_000));
+        let peer_ip = SocketAddr::from(([127, 0, 0, 1], 4130));
+        sync.update_peer_locators(peer_ip, &crate::locators::test_helpers::sample_block_locators(1_200), Some(0))
+            .unwrap();
+        let issue = insert_requests_to(&sync, peer_ip, 1_001..1_006);
+        let sink = SyncSink::new(&sync, |peer_ip, error| panic!("refused a block of '{peer_ip}': {error}"));
+
+        let mut released = None;
+        let release =
+            async { released = Some(tokio::spawn(async move { sink.release(peer_ip, issue, 1_001..1_006).await })) };
+        assert!(others_run_while_the_requests_are_locked(&sync, release).await);
+        released.unwrap().await.unwrap();
+        assert!(outstanding_heights(&sync).is_empty());
     }
 
     /// Tests the wait for the end of a reply after its last item: an end is no item, an item is

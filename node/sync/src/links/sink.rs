@@ -81,6 +81,8 @@ impl<N: Network, F: Fn(SocketAddr, InsertBlockResponseError<N>) + Send + Sync + 
         on_blocking_thread(insert).await.unwrap_or(Inserted::Stop)
     }
 
+    /// Tells block sync on a blocking thread: what it does there waits for the locks of its
+    /// requests and of its peers' locators.
     async fn block_unavailable(
         &self,
         peer_ip: SocketAddr,
@@ -88,15 +90,15 @@ impl<N: Network, F: Fn(SocketAddr, InsertBlockResponseError<N>) + Send + Sync + 
         request: BlockRequest,
         status: BlockResponseStatus,
     ) {
-        if let Some(sync) = self.sync.upgrade() {
-            sync.insert_fetched_block_unavailable(peer_ip, issue, request, status);
-        }
+        let Some(sync) = self.sync.upgrade() else { return };
+        on_blocking_thread(move || sync.insert_fetched_block_unavailable(peer_ip, issue, request, status)).await;
     }
 
+    /// Releases the requests on a blocking thread: the release waits for the lock of the requests
+    /// of block sync.
     async fn release(&self, peer_ip: SocketAddr, issue: u64, heights: Range<u32>) {
-        if let Some(sync) = self.sync.upgrade() {
-            sync.release_block_requests(peer_ip, issue, heights);
-        }
+        let Some(sync) = self.sync.upgrade() else { return };
+        on_blocking_thread(move || sync.release_block_requests(peer_ip, issue, heights)).await;
     }
 
     /// Tells block sync on a blocking thread: removing a peer waits for the lock under which the

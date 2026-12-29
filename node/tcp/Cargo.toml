@@ -65,9 +65,9 @@ workspace = true
 
 [target.'cfg(not(shuttle))'.dev-dependencies.tokio]
 workspace = true
-features = [ "macros" ]
+features = [ "macros", "rt-multi-thread" ]
 
 [target.'cfg(shuttle)'.dev-dependencies.tokio]
 package = "shuttle-tokio-impl"
 version = "0.1.2"
-features = [ "macros" ]
+features = [ "macros", "rt-multi-thread" ]

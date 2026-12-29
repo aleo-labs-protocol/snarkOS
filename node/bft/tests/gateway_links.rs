@@ -213,13 +213,19 @@ async fn a_gateway_whose_links_are_not_enabled_makes_none() {
 }
 
 /// A gateway whose links do not start does not run: `run` returns the error. Here the budget is too
-/// small for links that serve the blocks route.
+/// small for links that serve the blocks route. The gateway is shut down by then: it has given its
+/// links up, and it is freed with its last handle.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gateway_whose_links_do_not_start_returns_the_error() {
     let (gateway, _data_dir) = gateway_not_run(Budget::default()).await;
     let (primary_tx, _primary_rx) = init_primary_channels();
     let error = gateway.run(primary_tx, [].into(), None).await.unwrap_err();
     assert!(format!("{error:#}").starts_with("Failed to start the links of the gateway: "), "{error:#}");
+    assert!(gateway.links().is_none());
+
+    let inner = Arc::downgrade(&gateway);
+    drop(gateway);
+    eventually(SOON, "the gateway is freed", || inner.strong_count() == 0).await;
 }
 
 /// A gateway that dials links opens none to a validator whose handshake had no `links` key, as

@@ -152,7 +152,11 @@ pub trait Heartbeat<N: Network>: Outbound<N> {
                 && peer.node_type != NodeType::BootstrapClient
                 && !self.router().cache.contains_inbound_block_request(&peer.listener_addr) // This peer is currently syncing from us.
                 && (is_block_synced || self.router().cache.num_outbound_block_requests(&peer.listener_addr) == 0) // We are currently syncing from this peer.
-                && !self.is_syncing_with(peer.listener_addr, is_block_synced)
+                && !self.is_syncing_with(
+                    // The address that the peer pool holds the peer at.
+                    self.router().resolve_to_listener(peer.connected_addr).unwrap_or(peer.listener_addr),
+                    is_block_synced,
+                )
                 && !self.is_newly_connected(peer.first_seen)
         });
         peers.sort_by_key(|peer| peer.last_seen);
