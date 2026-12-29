@@ -26,7 +26,17 @@ use crate::{
 use snarkvm::{
     circuit::{Aleo, AleoTestnetV0, AleoV0},
     console::network::{MainnetV0, Network, TestnetV0},
-    ledger::block::{Block, SignedCall, SignedExecution, SignedExecutionBody, SignedFunction, Transaction},
+    ledger::block::{
+        Block,
+        BuiltinAction,
+        BuiltinBody,
+        SignedBuiltin,
+        SignedCall,
+        SignedExecution,
+        SignedExecutionBody,
+        SignedFunction,
+        Transaction,
+    },
     prelude::{Address, Identifier, Literal, Plaintext, PrivateKey, Process, ProgramID, U64},
     synthesizer::program::StackTrait,
 };
@@ -41,9 +51,10 @@ use zeroize::Zeroize;
 
 /// The default number of blocks, from the latest block, before the transaction expires (about 15 minutes).
 const DEFAULT_EXPIRES_IN: u32 = 300;
-/// The smallest `--expires-in`, in blocks: the transaction can enter the block after the latest one
-/// only if it expires later than that block.
-const MIN_EXPIRES_IN: u32 = 2;
+/// The smallest expiry of a signed transaction, in blocks from the latest block (`--expires-in`, and
+/// `--transaction-expires-in` of a vote submission): the transaction can enter the block after the latest
+/// one only if it expires later than that block.
+pub(super) const MIN_TRANSACTION_EXPIRES_IN: u32 = 2;
 /// The edition of `credits.aleo` that the commands call.
 const CREDITS_EDITION: u16 = 0;
 
@@ -137,7 +148,7 @@ impl Drop for SignedOptions {
 
 impl SignedOptions {
     /// Returns the key that signs the transaction. Unlike [`parse_private_key`], this prints no key.
-    fn private_key<N: Network>(&self) -> Result<PrivateKey<N>> {
+    pub(super) fn private_key<N: Network>(&self) -> Result<PrivateKey<N>> {
         match self.dev_key {
             Some(index) => get_development_key(index),
             None => parse_private_key::<N>(self.private_key.clone(), self.private_key_file.clone(), None),
@@ -150,26 +161,48 @@ impl SignedOptions {
     /// The command refuses a call that the network refuses for this signer whatever the ledger state
     /// is. It does so before it queries the node.
     pub(super) fn send<N: Network>(&self, call: SignedCall<N>) -> Result<String> {
-        ensure!(self.expires_in >= MIN_EXPIRES_IN, "--expires-in must be at least {MIN_EXPIRES_IN} blocks");
+        ensure!(
+            self.expires_in >= MIN_TRANSACTION_EXPIRES_IN,
+            "--expires-in must be at least {MIN_TRANSACTION_EXPIRES_IN} blocks"
+        );
         let endpoint = endpoint_uri::<N>(&self.endpoint)?;
         let private_key = self.private_key::<N>()?;
-        let signer = Address::try_from(&private_key)?;
         let operation = format!("{}/{}", call.program_id, call.function_name);
-        ensure_call_is_valid(&call, &signer)?;
+        ensure_call_is_valid(&call, &Address::try_from(&private_key)?)?;
 
-        // Read the latest height, the genesis hash and the latest global state root.
+        // Read the latest height.
         let height = fetch_height::<N>(&endpoint)?;
         ensure_signed_executions_accepted(&call, height)?;
         let expires_at = height.checked_add(self.expires_in).ok_or_else(|| anyhow!("--expires-in is too large"))?;
-        let genesis = fetch_genesis_hash::<N>(&endpoint)?;
-        let state_root = Developer::http_get_json::<N, N::StateRoot>(&endpoint, "stateRoot/latest")?
-            .ok_or_else(|| anyhow!("The node returned 404 for the latest state root"))?;
 
         println!("📦 Creating signed execution for '{}'...\n", operation.bold());
-        let debit = debit_of(&call)?;
+        self.sign_and_send(&endpoint, &private_key, call, expires_at, operation)
+    }
+
+    /// Builds a signed transaction for `payload` with the minimum base fee, for the genesis
+    /// hash and the latest global state root of the node at `endpoint`. Checks that the public balance of
+    /// the signer covers the fee and what the payload takes. Then stores, prints or broadcasts the
+    /// transaction as `operation`.
+    pub(super) fn sign_and_send<N: Network>(
+        &self,
+        endpoint: &Uri,
+        private_key: &PrivateKey<N>,
+        payload: impl Into<Payload<N>>,
+        expires_at: u32,
+        operation: String,
+    ) -> Result<String> {
+        let payload = payload.into();
+        let genesis = fetch_genesis_hash::<N>(endpoint)?;
+        let state_root = Developer::http_get_json::<N, N::StateRoot>(endpoint, "stateRoot/latest")?
+            .ok_or_else(|| anyhow!("The node returned 404 for the latest state root"))?;
+        let signer = Address::try_from(private_key)?;
+        let (kind, debit) = match &payload {
+            Payload::Call(call) => ("signed execution", debit_of(call)?),
+            Payload::Builtin(_) => ("built-in transaction", 0),
+        };
         let transaction = build_transaction::<N, _>(
-            &private_key,
-            call,
+            private_key,
+            payload,
             self.priority_fee,
             genesis,
             state_root,
@@ -178,8 +211,8 @@ impl SignedOptions {
             &mut rand::rng(),
         )?;
 
-        // Check that the public balance covers the fee and what the call takes.
-        let public_balance = Developer::get_public_balance::<N>(&endpoint, &signer)
+        // Check that the public balance covers the fee and what the payload takes.
+        let public_balance = Developer::get_public_balance::<N>(endpoint, &signer)
             .with_context(|| "Failed to check for sufficient funds to send transaction")?
             .ok_or_else(|| {
                 anyhow!(
@@ -191,11 +224,11 @@ impl SignedOptions {
         ensure_balance_covers(debit, total_fee, public_balance)?;
 
         println!(
-            "✅ Created signed execution {} (fee {total_fee} microcredits, valid before block {expires_at})",
+            "✅ Created {kind} {} (fee {total_fee} microcredits, valid before block {expires_at})",
             transaction.id()
         );
         Developer::handle_transaction(
-            Some(&endpoint),
+            Some(endpoint),
             &self.broadcast,
             self.dry_run,
             &self.store,
@@ -283,11 +316,30 @@ pub(super) fn ensure_balance_covers(debit: u64, total_fee: u64, public_balance: 
     Ok(())
 }
 
-/// Builds a signed execution of the given call, with the minimum base fee.
+/// What a signed transaction carries: the call of a signed execution, or the action of a built-in
+/// transaction.
+pub(super) enum Payload<N: Network> {
+    Call(SignedCall<N>),
+    Builtin(BuiltinAction<N>),
+}
+
+impl<N: Network> From<SignedCall<N>> for Payload<N> {
+    fn from(call: SignedCall<N>) -> Self {
+        Self::Call(call)
+    }
+}
+
+impl<N: Network> From<BuiltinAction<N>> for Payload<N> {
+    fn from(action: BuiltinAction<N>) -> Self {
+        Self::Builtin(action)
+    }
+}
+
+/// Builds a signed transaction for the given payload, with the minimum base fee.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_transaction<N: Network, R: Rng + CryptoRng>(
     private_key: &PrivateKey<N>,
-    call: SignedCall<N>,
+    payload: impl Into<Payload<N>>,
     priority_fee: u64,
     genesis: N::BlockHash,
     state_root: N::StateRoot,
@@ -295,16 +347,17 @@ pub(super) fn build_transaction<N: Network, R: Rng + CryptoRng>(
     salt: [u8; 32],
     rng: &mut R,
 ) -> Result<Transaction<N>> {
-    let body = SignedExecutionBody::new(
-        genesis,
-        state_root,
-        expires_at,
-        priority_fee,
-        salt,
-        Address::try_from(private_key)?,
-        call,
-    )?;
-    Transaction::from_signed_execution(SignedExecution::sign_legacy(body, private_key, rng)?)
+    let signer = Address::try_from(private_key)?;
+    match payload.into() {
+        Payload::Call(call) => {
+            let body = SignedExecutionBody::new(genesis, state_root, expires_at, priority_fee, salt, signer, call)?;
+            Transaction::from_signed_execution(SignedExecution::sign_legacy(body, private_key, rng)?)
+        }
+        Payload::Builtin(action) => {
+            let body = BuiltinBody::new(genesis, state_root, expires_at, priority_fee, salt, signer, action)?;
+            Transaction::from_builtin(SignedBuiltin::sign_legacy(body, private_key, rng)?)
+        }
+    }
 }
 
 fn fetch_genesis_hash<N: Network>(endpoint: &Uri) -> Result<N::BlockHash> {

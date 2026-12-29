@@ -18,7 +18,7 @@ use crate::commands::aleo_literal_to_fields;
 
 use snarkvm::{
     ledger::committee::Committee,
-    prelude::{Address, ConsensusVersion, Literal, Network, Plaintext, Signature, Value},
+    prelude::{Address, ConsensusVersion, Field, Literal, Network, Plaintext, Signature, Value},
     synthesizer::process::aleo_protocol_controls::{
         ACTION_FREEZE,
         ACTION_THAW,
@@ -74,21 +74,21 @@ enum Action {
 
 /// The node to query.
 #[derive(Debug, Args)]
-struct EndpointArgs {
+pub(super) struct EndpointArgs {
     /// The base URL of the node to query.
     #[clap(short, long, alias = "query", default_value = DEFAULT_ENDPOINT)]
-    endpoint: String,
+    pub(super) endpoint: String,
 }
 
 /// The collected votes.
 #[derive(Debug, Args)]
-struct VoteArgs {
+pub(super) struct VoteArgs {
     /// A file with one `<address> <signature>` per line, as validators returned them.
     #[clap(long)]
-    signatures: String,
+    pub(super) signatures: String,
     /// The payload the validators signed, as `payload` printed it.
     #[clap(long)]
-    payload: String,
+    pub(super) payload: String,
 }
 
 #[derive(Debug, Subcommand)]
@@ -192,7 +192,7 @@ struct Tally<N: Network> {
     vote: FreezeVote,
     committee: Committee<N>,
     /// The valid signatures from committee members, with each member's stake.
-    signed: IndexMap<Address<N>, (Signature<N>, u64)>,
+    signed: SignedStake<N>,
     /// One line per signature that does not count, saying why.
     problems: Vec<String>,
 }
@@ -231,7 +231,7 @@ impl<N: Network> Tally<N> {
 }
 
 /// Parses `<address> <signature>` lines. Blank lines and lines starting with `#` are skipped.
-fn parse_signature_lines<N: Network>(text: &str) -> Result<Vec<(Address<N>, Signature<N>)>> {
+pub(super) fn parse_signature_lines<N: Network>(text: &str) -> Result<Vec<(Address<N>, Signature<N>)>> {
     text.lines()
         .map(str::trim)
         .enumerate()
@@ -258,6 +258,21 @@ fn tally<N: Network>(
 ) -> Result<Tally<N>> {
     // The fields `snarkos account sign --message` signs for the payload.
     let fields = aleo_literal_to_fields::<N>(&vote.literal())?;
+    let (signed, problems) = check_signatures(&committee, &fields, entries);
+    Ok(Tally { vote, committee, signed, problems })
+}
+
+/// The valid signatures from committee members, with each member's stake.
+pub(super) type SignedStake<N> = IndexMap<Address<N>, (Signature<N>, u64)>;
+
+/// Checks each signature over `fields` against `committee`: it must come from a committee member and
+/// verify; a member counts once. Returns the valid signatures, and one line per signature that does not
+/// count, saying why.
+pub(super) fn check_signatures<N: Network>(
+    committee: &Committee<N>,
+    fields: &[Field<N>],
+    entries: Vec<(Address<N>, Signature<N>)>,
+) -> (SignedStake<N>, Vec<String>) {
     let mut signed = IndexMap::new();
     let mut problems = vec![];
     for (address, signature) in entries {
@@ -269,13 +284,13 @@ fn tally<N: Network>(
             problems.push(format!("{address}: not in the committee"));
             continue;
         };
-        if signature.verify(&address, &fields) {
+        if signature.verify(&address, fields) {
             signed.insert(address, (signature, *stake));
         } else {
             problems.push(format!("{address}: the signature does not match the payload"));
         }
     }
-    Ok(Tally { vote, committee, signed, problems })
+    (signed, problems)
 }
 
 /// Parses the payload, checks it against the node's nonce and height, reads the signatures file, and
@@ -287,7 +302,7 @@ fn tally_from_node<N: Network>(endpoint: &str, votes: &VoteArgs) -> Result<Tally
         std::fs::read_to_string(&votes.signatures).with_context(|| format!("Failed to read {}", votes.signatures))?;
     let entries = parse_signature_lines::<N>(&text)?;
     let endpoint = endpoint_uri::<N>(endpoint)?;
-    let nonce = fetch_nonce::<N>(&endpoint)?;
+    let nonce = fetch_nonce::<N>(&endpoint, "0u8")?;
     ensure!(vote.nonce == nonce, "The payload is for nonce {}, but the current nonce is {nonce}", vote.nonce);
     let next_height = fetch_height::<N>(&endpoint)?.saturating_add(1);
     ensure!(
@@ -319,22 +334,24 @@ fn payload<N: Network>(endpoint: &str, action: Action, duration: u32, expires_in
         "--expires-in must be at least {MIN_EXPIRES_IN} blocks, to leave time to collect and submit the signatures"
     );
     let endpoint = endpoint_uri::<N>(endpoint)?;
-    let nonce = fetch_nonce::<N>(&endpoint)?;
+    let nonce = fetch_nonce::<N>(&endpoint, "0u8")?;
     let height = fetch_height::<N>(&endpoint)?;
     let expires = height.checked_add(expires_in).ok_or_else(|| anyhow!("--expires-in is too large"))?;
     let vote = FreezeVote { network_id: N::ID, action, duration, nonce, expires };
     Ok(payload_instructions(&vote.literal(), N::ID))
 }
 
-/// The payload, and how a validator signs it.
-fn payload_instructions(literal: &str, network: u16) -> String {
+/// The payload, and how a validator signs it. The sign command quotes the payload for a shell: a
+/// payload that holds a single quote goes inside double quotes.
+pub(super) fn payload_instructions(literal: &str, network: u16) -> String {
+    let quote = if literal.contains('\'') { '"' } else { '\'' };
     [
         "Payload:".to_string(),
         format!("  {literal}"),
         String::new(),
         "Each validator signs it with its validator key:".to_string(),
         format!(
-            "  snarkos account sign --network {network} --private-key-file <validator key file> --message '{literal}'"
+            "  snarkos account sign --network {network} --private-key-file <validator key file> --message {quote}{literal}{quote}"
         ),
         "and returns one line: `<validator address> <signature>`.".to_string(),
     ]
@@ -345,13 +362,13 @@ pub(super) fn endpoint_uri<N: Network>(endpoint: &str) -> Result<Uri> {
     Developer::parse_query::<N>(endpoint)?.endpoint.context("The endpoint must be a node URL, not a static query")
 }
 
-fn fetch_committee<N: Network>(endpoint: &Uri) -> Result<Committee<N>> {
+pub(super) fn fetch_committee<N: Network>(endpoint: &Uri) -> Result<Committee<N>> {
     Developer::http_get_json::<N, Committee<N>>(endpoint, "committee/latest")?
         .ok_or_else(|| anyhow!("The node returned 404 for the latest committee"))
 }
 
 /// Reads `aleo_protocol_controls.aleo/{mapping}[{key}]`.
-fn get_mapping_value<N: Network>(endpoint: &Uri, mapping: &str, key: &str) -> Result<Option<Value<N>>> {
+pub(super) fn get_mapping_value<N: Network>(endpoint: &Uri, mapping: &str, key: &str) -> Result<Option<Value<N>>> {
     Developer::get_mapping_value(endpoint, PROTOCOL_CONTROLS_PROGRAM_ID, mapping, key)
 }
 
@@ -360,9 +377,10 @@ pub(super) fn fetch_height<N: Network>(endpoint: &Uri) -> Result<u32> {
         .ok_or_else(|| anyhow!("The node returned 404 for the latest height"))
 }
 
-/// Reads the vote nonce, which is 0 until a vote passes.
-fn fetch_nonce<N: Network>(endpoint: &Uri) -> Result<u64> {
-    match get_mapping_value::<N>(endpoint, NONCE_MAPPING, "0u8")? {
+/// Reads `aleo_protocol_controls.aleo/nonce[key]`, the vote nonce of a control, which is 0 until a vote on
+/// that control passes.
+pub(super) fn fetch_nonce<N: Network>(endpoint: &Uri, key: &str) -> Result<u64> {
+    match get_mapping_value::<N>(endpoint, NONCE_MAPPING, key)? {
         Some(Value::Plaintext(Plaintext::Literal(Literal::U64(nonce), _))) => Ok(*nonce),
         Some(value) => bail!("Unexpected nonce value: {value}"),
         None => Ok(0),
@@ -397,7 +415,7 @@ fn status<N: Network>(endpoint: &str) -> Result<String> {
     let freeze = get_mapping_value::<N>(&endpoint, FREEZE_MAPPING, "0u8")?
         .map(|value| FreezeWindow::from_value(&value))
         .transpose()?;
-    let nonce = fetch_nonce::<N>(&endpoint)?;
+    let nonce = fetch_nonce::<N>(&endpoint, "0u8")?;
     let committee = fetch_committee::<N>(&endpoint)?;
 
     let next_height = height.saturating_add(1);

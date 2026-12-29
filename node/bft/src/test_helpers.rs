@@ -20,10 +20,11 @@ use snarkvm::{
     ledger::{
         Block,
         Transaction,
-        block::{Fee, Transition},
-        test_helpers,
+        block::{BuiltinAction, Fee, Transition},
+        test_helpers::{self, sample_builtin_transaction_of},
     },
-    prelude::{Field, FromBytes, TestRng, ToBytes, Uniform},
+    prelude::{Address, Field, FromBytes, Network, PrivateKey, TestRng, ToBytes, Uniform},
+    synthesizer::process::aleo_protocol_controls::{ProofSwitchVote, ProofSystem, ProtocolVote},
 };
 
 use std::sync::OnceLock;
@@ -83,4 +84,23 @@ pub(crate) fn sample_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwor
     let fee = Fee::from_unchecked(transition, fee.global_state_root(), fee.authorization().clone());
 
     Transaction::from_execution(execution.as_ref().clone(), Some(fee)).unwrap()
+}
+
+/// Samples a built-in `protocol_vote` transaction with a vote to disable proofs at the given nonce, signed
+/// by one random key. Nothing in these tests tallies it.
+pub(crate) fn sample_vote_transaction(rng: &mut TestRng, nonce: u64) -> Transaction<CurrentNetwork> {
+    let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+    let signer = Address::try_from(&key).unwrap();
+    let message = ProofSwitchVote {
+        network_id: CurrentNetwork::ID,
+        system: ProofSystem::Varuna,
+        action: ProofSwitchVote::ACTION_DISABLE,
+        nonce,
+        expires: 1_000_000,
+    };
+    let signature = key.sign(&message.to_fields::<CurrentNetwork>().unwrap(), rng).unwrap();
+    let vote = ProtocolVote::new(message, vec![(signer, signature)]).unwrap();
+    let genesis = Field::<CurrentNetwork>::rand(rng).into();
+    let state_root = Field::<CurrentNetwork>::rand(rng).into();
+    sample_builtin_transaction_of(genesis, state_root, BuiltinAction::ProtocolVote(Box::new(vote)), rng)
 }
