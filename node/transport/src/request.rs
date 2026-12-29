@@ -194,7 +194,7 @@ pub(crate) const MIN_ITEM_BYTES: usize = 64 * 1024;
 
 /// An item of a bulk reply from its charge until it is returned, and the window of its rate.
 struct Assembly {
-    _charge: Charge,
+    charge: Charge,
     /// How much of the item had arrived when the window began.
     counted: usize,
     /// How long the reply has waited for the peer in the window.
@@ -215,7 +215,7 @@ impl Drop for Waiting<'_> {
 
 impl Assembly {
     fn new(charge: Charge) -> Self {
-        Self { _charge: charge, counted: 0, waited: Duration::ZERO }
+        Self { charge, counted: 0, waited: Duration::ZERO }
     }
 
     /// Waits for the peer's next `step` towards the item, of which `received` bytes have arrived:
@@ -288,6 +288,7 @@ impl Requester {
                 decoder: ItemDecoder::new(route.max_response_bytes, route.max_item_bytes),
                 share: (route.class == Class::Bulk).then(|| self.share.clone()),
                 assembly: None,
+                returned: None,
                 _slot: slot,
             }),
             limits,
@@ -301,8 +302,10 @@ impl Requester {
 /// A reply being read. Dropping it cancels the stream. Nothing times out a `Response` that is not
 /// polled: it holds its stream until the whole reply has arrived, and its slot until the reply has
 /// ended (`next` returned `None` or an error) or it is dropped. It also holds what an item is
-/// charged to the `Budget`, and to the share of its connection, until `next` returns the item or
-/// the reply ends: a `Response` left unread in the middle of an item keeps that charge.
+/// charged to the `Budget`, and to the share of its connection, until the call of `next` after
+/// the one that returned the item, or until the reply ends. So the item stays charged while the
+/// caller works on it, and a `Response` that is no longer read keeps the charge of the item it
+/// returned last, or of the one in the middle of which it was left.
 pub struct Response {
     /// `None` once the reply has ended or failed.
     reading: Option<Reading>,
@@ -323,19 +326,23 @@ struct Reading {
     share: Option<Share>,
     /// The item that has started, if it is charged.
     assembly: Option<Assembly>,
+    /// What the item that `next` returned last is charged: kept until the next call.
+    returned: Option<Charge>,
     _slot: Slot,
 }
 
 impl Response {
     /// The next item; `None` after the last one.
     ///
-    /// On a route of `Class::Bulk`, an item whose length has arrived is charged until it is
-    /// returned here: first to the share that its connection has of the `Budget` of the node
-    /// (`Budget::share_bytes`), then to the budget. While either does not cover it, no more of
-    /// the reply is read (the chunk that carried the length is held). The reply fails if a call
-    /// waits for the two longer than `progress` or until the `deadline`, with `Share` or
-    /// `Budget` for the one it waited for then; and with `Link` if the connection ends in that
-    /// wait. The peer's reset of the reply does not end that wait.
+    /// On a route of `Class::Bulk`, an item whose length has arrived is charged until the call
+    /// after the one that returns it, or until the reply ends: first to the share that its
+    /// connection has of the `Budget` of the node (`Budget::share_bytes`), then to the budget. A
+    /// call first gives back the charge of the item that the call before it returned, so one
+    /// reply is charged for one item at a time. While the share or the budget does not cover an
+    /// item, no more of the reply is read (the chunk that carried the length is held). The reply
+    /// fails if a call waits for the two longer than `progress` or until the `deadline`, with
+    /// `Share` or `Budget` for the one it waited for then; and with `Link` if the connection ends
+    /// in that wait. The peer's reset of the reply does not end that wait.
     ///
     /// From its charge on, in each `progress` that a call of `next` waits for the peer, 64 KiB
     /// of the item must arrive, or its end: otherwise the reply fails with `Deadline`. So an
@@ -384,6 +391,9 @@ impl Reading {
         lifetime: &Lifetime,
         body_bytes: &AtomicU64,
     ) -> Result<Option<Bytes>, RequestError> {
+        // The caller asks for the next item: the one it has is no longer charged. This comes before
+        // the charge of the next item, which may need all of the share.
+        self.returned = None;
         loop {
             if let Some(share) = &self.share
                 && self.assembly.is_none()
@@ -392,7 +402,7 @@ impl Reading {
                 self.assembly = limits.charge(share, length as u64, lifetime).await?.map(Assembly::new);
             }
             if let Some(item) = self.decoder.next()? {
-                self.assembly = None;
+                self.returned = self.assembly.take().map(|assembly| assembly.charge);
                 return Ok(Some(item));
             }
             let (received, frame) = (self.decoder.received(), self.body.frame());
@@ -2939,9 +2949,46 @@ mod tests {
         assert_eq!(budget.available_bytes(), 768 * KIB as u64);
 
         feeder.send(Bytes::from(vec![7; 128 * KIB])).unwrap();
-        let (_response, item) = soon(reader).await.unwrap();
+        let (response, item) = soon(reader).await.unwrap();
         assert!(item.unwrap().unwrap() == vec![7; 256 * KIB]);
+        drop(response);
         assert_eq!(budget.available_bytes(), MIB as u64);
+    }
+
+    /// The item that `next` returned stays charged, to the share and to the budget, until the
+    /// next call, which gives the charge back before it charges the next item: two items of the
+    /// whole share follow each other in one reply.
+    #[tokio::test]
+    async fn a_returned_item_is_charged_until_the_next_one_is_asked_for() {
+        let budget = one_mib();
+        let mut link = fed(&budget).await;
+        let charged = (0, 768 * KIB as u64);
+        let not_charged = (256 * KIB as u64, MIB as u64);
+        let (reader, feeder) = link.half_read(&BULK_ECHO).await;
+        feeder.send(Bytes::from(vec![7; 128 * KIB])).unwrap();
+        let (response, item) = soon(reader).await.unwrap();
+        assert!(item.unwrap().unwrap() == vec![7; 256 * KIB]);
+        // The caller has the item and has not asked for the next one.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!((link.share(), budget.available_bytes()), charged);
+
+        // The next call gives the charge back, before anything of the next item has come.
+        let reader = reading(response);
+        until(|| (link.share(), budget.available_bytes()) == not_charged).await;
+        assert!(!reader.is_finished());
+
+        // The second item needs the whole share as well.
+        feeder.send(item_start(256 * KIB, 256 * KIB)).unwrap();
+        let (response, item) = soon(reader).await.unwrap();
+        assert!(item.unwrap().unwrap() == vec![7; 256 * KIB]);
+        assert_eq!((link.share(), budget.available_bytes()), charged);
+
+        // The end of the reply gives the charge of the last item back.
+        drop(feeder);
+        let (response, end) = soon(reading(response)).await.unwrap();
+        assert!(matches!(end, Ok(None)), "{end:?}");
+        assert_eq!((link.share(), budget.available_bytes()), not_charged);
+        drop(response);
     }
 
     #[tokio::test]
@@ -3010,12 +3057,18 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!second.is_finished());
 
-        // The first item is handed over, and the budget covers the second.
+        // The first item is handed over: it is charged until its reply is read on or dropped.
         shared.first_feeder.send(Bytes::from(vec![7; 128 * KIB])).unwrap();
-        let (_first, item) = soon(shared.first).await.unwrap();
+        let (first, item) = soon(shared.first).await.unwrap();
         assert!(item.unwrap().unwrap() == vec![7; 256 * KIB]);
-        let (_second, item) = soon(second).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!second.is_finished());
+
+        // The budget covers the second.
+        drop(first);
+        let (second, item) = soon(second).await.unwrap();
         assert!(item.unwrap().unwrap() == vec![7; 256 * KIB]);
+        drop(second);
         assert_eq!(shared.budget.available_bytes(), SHARED_BYTES as u64);
     }
 
@@ -3040,12 +3093,12 @@ mod tests {
         let budget = &one_mib();
         let mut link = fed(budget).await;
 
-        // The item handed over. Each `Response` is kept.
+        // The item handed over is still charged. Each `Response` is kept.
         let (reader, feeder) = link.half_read(&TIGHT).await;
         feeder.send(Bytes::from(vec![7; 128 * KIB])).unwrap();
         let (handed_over, item) = soon(reader).await.unwrap();
         assert!(matches!(item, Ok(Some(_))), "{item:?}");
-        assert_eq!(budget.available_bytes(), MIB as u64);
+        assert_eq!(budget.available_bytes(), 768 * KIB as u64);
 
         // The next item is above what is left of the limit of the route.
         feeder.send(item_start(256 * KIB, 0)).unwrap();
@@ -3070,6 +3123,15 @@ mod tests {
         let (reader, _feeder) = link.half_read(&BULK_ECHO).await;
         reader.abort();
         assert!(soon(reader).await.is_err_and(|ended| ended.is_cancelled()));
+        assert_eq!(budget.available_bytes(), MIB as u64);
+
+        // The `Response` dropped with the item that it handed over.
+        let (reader, feeder) = link.half_read(&BULK_ECHO).await;
+        feeder.send(Bytes::from(vec![7; 128 * KIB])).unwrap();
+        let (handed_over, item) = soon(reader).await.unwrap();
+        assert!(matches!(item, Ok(Some(_))), "{item:?}");
+        assert_eq!(budget.available_bytes(), 768 * KIB as u64);
+        drop(handed_over);
         assert_eq!(budget.available_bytes(), MIB as u64);
         drop((too_large, malformed, late));
     }
@@ -3420,13 +3482,20 @@ mod tests {
                     }
                 };
                 // A `Response` that is not dropped is kept until the check.
+                let mut asks_on = None;
                 let kept = match exit {
                     Exit::Returned => {
                         release(&mut before, &mut elsewhere).await;
                         feeder.send(Bytes::from(vec![7; ITEM / 2])).unwrap();
                         let (response, item) = soon(reader).await.unwrap();
                         assert!(item.unwrap().unwrap() == vec![7; ITEM], "{cell}");
-                        Some(response)
+                        // The item is charged until its reply is asked for the next one.
+                        until(|| {
+                            (link.share(), budget.available_bytes()) == (quarter - ITEM as u64, total - ITEM as u64)
+                        })
+                        .await;
+                        asks_on = Some(reading(response));
+                        None
                     }
                     Exit::Failed => {
                         // The wait runs out, or the body ends inside the item.
@@ -3461,6 +3530,7 @@ mod tests {
                 };
                 let given_back = tokio::time::timeout(WAIT, given_back).await;
                 assert!(given_back.is_ok(), "{cell}: the share and the budget have {:?}", left());
+                assert!(asks_on.is_none_or(|reader| !reader.is_finished()), "{cell}");
                 drop(kept);
             }
         }
@@ -3643,8 +3713,9 @@ mod tests {
         flow.abort();
         assert!(soon(flow).await.is_err_and(|ended| ended.is_cancelled()));
         fast_feeder.send(Bytes::from(vec![7; FAST - sent.load(Ordering::Relaxed)])).unwrap();
-        let (_response, item) = soon(fast).await.unwrap();
+        let (response, item) = soon(fast).await.unwrap();
         assert_eq!(item.unwrap().unwrap().len(), FAST);
+        drop(response);
         assert_eq!(budget.available_bytes(), 16 * MIB as u64);
     }
 

@@ -24,8 +24,8 @@ way. A `Route` (`route.rs`) states the class of its requests, their limits in by
 largest item of a reply: a reply is a sequence of items, each with its length before it (`items.rs`). The
 requesting end is in `request.rs` (`Response`), the serving end in `serve.rs`: the node's `Handler`, the
 places of the requests in service, and the counts of what was served and refused. A `Budget`
-(`budget.rs`) bounds the bytes of the items that the node's connections hold in assembly. `rt.rs` runs
-hyper on the crate's tokio.
+(`budget.rs`) bounds the bytes of the items that the node's connections hold in assembly, and of the
+item that each reply returned last. `rt.rs` runs hyper on the crate's tokio.
 
 Tests share their files with the code. Those in `request.rs` cover the whole path of a request and its
 reply, the serving end included. `test_helpers.rs` holds what they share.
