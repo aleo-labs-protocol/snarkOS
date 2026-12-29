@@ -483,6 +483,11 @@ mod tests {
     /// The vote message of ARC-53: a disable of `varuna` on mainnet, at nonce 0.
     const ARC_LITERAL: &str = "{ aleo_proof_switch: true, network_id: 0u16, system: 'varuna', action: 1u8, nonce: 0u64, expires: 25000000u32 }";
 
+    /// Returns the first height of the version of the proof switch.
+    fn first_switch_height() -> u32 {
+        CurrentNetwork::CONSENSUS_HEIGHT(PROOF_SWITCH_CONSENSUS_VERSION).unwrap()
+    }
+
     fn sample_vote() -> ProofSwitchVote {
         ProofSwitchVote {
             network_id: CurrentNetwork::ID,
@@ -892,16 +897,21 @@ mod tests {
         assert!(check(&enable, 3, enabled, 600).unwrap_err().contains("not disabled"));
     }
 
-    /// Submit refuses to send before the switch version, `V25`. No network schedules it, so every height is
-    /// before it. Submit asks the node for its height only.
+    /// Submit refuses to send while the next block is before the switch version, `V25`, and then asks the node
+    /// for its height only. It accepts from the tip before the first block of that version.
     #[test]
     fn test_submit_refuses_before_the_switch_version() {
         assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, snarkvm::prelude::ConsensusVersion::V25);
-        let error = ensure_votes_accepted::<CurrentNetwork>(1_000_000).unwrap_err().to_string();
+        // The next block is the last one before the switch version.
+        let height = first_switch_height() - 2;
+        let error = ensure_votes_accepted::<CurrentNetwork>(height).unwrap_err().to_string();
         assert!(error.contains("accepts votes on the proof switch from V25"), "{error}");
+        assert!(ensure_votes_accepted::<CurrentNetwork>(0).is_err());
+        // The next block is the first one of the switch version.
+        ensure_votes_accepted::<CurrentNetwork>(height + 1).unwrap();
 
         let (_, _, committee) = sample_committee(3, &mut TestRng::default());
-        let (url, requested) = stub_node(node_routes(700, ProofSystem::Varuna, None, Some(0), &committee));
+        let (url, requested) = stub_node(node_routes(height, ProofSystem::Varuna, None, Some(0), &committee));
         let args = ["submit", "--signatures", "votes.txt", "--payload", ARC_LITERAL, "--dev-key", "0", "--dry-run"];
         let error = run(&[&args[..], &["--endpoint", &url]].concat()).unwrap_err();
         assert!(format!("{error:#}").contains("accepts votes on the proof switch from V25"), "{error:#}");
@@ -935,7 +945,12 @@ mod tests {
         let enabled = [(ProofSystem::Varuna, FreezeWindow::default(), 2)];
         let report = status_report::<CurrentNetwork>(700, &enabled, &committee);
         assert!(report.contains("  Enabled\n  Vote nonce (nonce[1u8]): 2"), "{report}");
-        assert!(report.contains("not active yet"), "{report}");
+        // The report says that the switch is not active while the next block is before the switch version.
+        let first = first_switch_height();
+        let report = status_report::<CurrentNetwork>(first - 2, &enabled, &committee);
+        assert!(report.contains("The proof switch is not active yet: votes can be submitted from V25"), "{report}");
+        let report = status_report::<CurrentNetwork>(first - 1, &enabled, &committee);
+        assert!(!report.contains("not active yet"), "{report}");
     }
 
     /// `status` reads the switch window and the nonce of every proof system from the node, under the
