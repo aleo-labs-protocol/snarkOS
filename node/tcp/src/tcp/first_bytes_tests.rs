@@ -714,6 +714,91 @@ async fn sink_shut_down_calls_at_the_same_time_both_wait_for_accept() {
     assert_eq!(tcp.num_connected(), 0);
 }
 
+/// A call of `shut_down` that is dropped while an `accept` is in progress, and a call after it:
+/// the second does not return in the 200 ms before `accept` does, and returns after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sink_shut_down_after_a_dropped_call_waits_for_accept() {
+    let tcp = tcp_with_limits(4, 4, NO_DEADLINE_MS);
+    let (begun, mut has_begun) = mpsc::unbounded_channel();
+    let (let_go, held) = std::sync::mpsc::channel();
+    tcp.set_tls_sink(Arc::new(HeldSink { begun, let_go: Mutex::new(held) }));
+    let mut inbound = Inbound::new(&tcp).await;
+    establish(&tcp, IP_A).await;
+
+    let _client = inbound.connect(IP_A, TLS).await;
+    handed_off(&mut has_begun).await;
+
+    // The first call is dropped while it waits for the task of the connection.
+    assert!(timeout(Duration::from_millis(200), tcp.shut_down()).await.is_err());
+    assert!(inbound.busy());
+
+    let second = tokio::spawn({
+        let tcp = tcp.clone();
+        async move { tcp.shut_down().await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!second.is_finished());
+
+    let_go.send(()).unwrap();
+    timeout(WAIT, second).await.expect("shut_down did not return").unwrap();
+    assert!(!inbound.busy());
+    assert_eq!(tcp.num_connected(), 0);
+}
+
+/// A disconnect handler that says that it has begun, and returns when the test lets it.
+#[derive(Clone)]
+struct HeldDisconnect {
+    tcp: Tcp,
+    begun: mpsc::UnboundedSender<()>,
+    let_go: Arc<Semaphore>,
+}
+
+impl P2P for HeldDisconnect {
+    fn tcp(&self) -> &Tcp {
+        &self.tcp
+    }
+}
+
+#[async_trait::async_trait]
+impl Disconnect for HeldDisconnect {
+    async fn handle_disconnect(&self, _addr: SocketAddr, _origin: DisconnectOrigin) {
+        let _ = self.begun.send(());
+        let _ = self.let_go.acquire().await;
+    }
+}
+
+/// A call of `shut_down` that is dropped while the disconnect handler runs for a peer, and a call
+/// after it: the second does not return in the 200 ms before the handler does, and the peer is
+/// disconnected when it returns.
+#[tokio::test]
+async fn shut_down_after_a_dropped_call_waits_for_the_disconnect() {
+    // The listener starts before the handler: `shut_down` takes the first task the `Tcp` keeps
+    // to be the listener's.
+    let tcp = tcp_with_limits(4, 4, NO_DEADLINE_MS);
+    tcp.enable_listener().await.unwrap();
+    let (begun, mut has_begun) = mpsc::unbounded_channel();
+    let let_go = Arc::new(Semaphore::new(0));
+    HeldDisconnect { tcp: tcp.clone(), begun, let_go: let_go.clone() }.enable_disconnect().await;
+    establish(&tcp, IP_A).await;
+
+    // The first call is dropped while the handler runs.
+    assert!(timeout(Duration::from_millis(200), tcp.shut_down()).await.is_err());
+    handed_off(&mut has_begun).await;
+    assert_eq!(tcp.num_connected(), 1);
+
+    let second = tokio::spawn({
+        let tcp = tcp.clone();
+        async move { tcp.shut_down().await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!second.is_finished());
+
+    let_go.add_permits(1);
+    timeout(WAIT, second).await.expect("shut_down did not return").unwrap();
+    assert_eq!(tcp.num_connected(), 0);
+    assert!(has_begun.try_recv().is_err());
+}
+
 /// A disconnect handler that reports how many connections are waiting when it runs.
 #[derive(Clone)]
 struct NumWaitingAtDisconnect {
