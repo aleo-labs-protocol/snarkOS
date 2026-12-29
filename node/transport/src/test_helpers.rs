@@ -893,12 +893,12 @@ pub(crate) struct Pipes {
 
 impl Pipes {
     pub(crate) fn route(&self, addr: SocketAddr, target: Target) {
-        self.targets.lock().unwrap().insert(addr, target);
+        self.targets.lock().insert(addr, target);
     }
 
     /// The wires of the dials that reached a target, in their order.
     pub(crate) fn wires(&self) -> Vec<Arc<WireState>> {
-        self.wires.lock().unwrap().clone()
+        self.wires.lock().clone()
     }
 
     pub(crate) fn dials(&self) -> usize {
@@ -907,7 +907,7 @@ impl Pipes {
 
     /// Whether both ends of every wire have been dropped.
     pub(crate) fn all_dropped(&self) -> bool {
-        self.wires.lock().unwrap().iter().all(|wire| wire.is_dropped(DIALER) && wire.is_dropped(ACCEPTOR))
+        self.wires.lock().iter().all(|wire| wire.is_dropped(DIALER) && wire.is_dropped(ACCEPTOR))
     }
 }
 
@@ -916,18 +916,18 @@ impl Connector for Arc<Pipes> {
 
     async fn connect(&self, peer: SocketAddr, local_ip: Option<IpAddr>) -> io::Result<Wire> {
         self.dials.fetch_add(1, Ordering::Relaxed);
-        self.asked.lock().unwrap().push((peer, local_ip));
-        self.times.lock().unwrap().push(tokio::time::Instant::now());
+        self.asked.lock().push((peer, local_ip));
+        self.times.lock().push(tokio::time::Instant::now());
         if self.panics.swap(false, Ordering::Relaxed) {
             std::panic::resume_unwind(Box::new("the connector panics"));
         }
-        let target = self.targets.lock().unwrap().get(&peer).cloned();
+        let target = self.targets.lock().get(&peer).cloned();
         let Some(target) = target else { return Err(io::ErrorKind::ConnectionRefused.into()) };
         if matches!(target, Target::Pending) {
             std::future::pending::<()>().await;
         }
         let (dialer, acceptor, state) = wire();
-        self.wires.lock().unwrap().push(state);
+        self.wires.lock().push(state);
         match target {
             Target::Node(links, from) => links.hand_over(acceptor, from),
             Target::Hand(wires) => wires.send(acceptor).map_err(|_| io::ErrorKind::ConnectionRefused)?,
@@ -960,7 +960,7 @@ impl Observer<FakeIdentity> for Seen {
         if let Some(first) = self.first.get() {
             first(&event);
         }
-        self.events.lock().unwrap().push(event);
+        self.events.lock().push(event);
         self.told.send_modify(|told| *told += 1);
     }
 }
@@ -968,21 +968,21 @@ impl Observer<FakeIdentity> for Seen {
 impl Seen {
     /// How many of the events are `wanted`.
     pub(crate) fn count(&self, wanted: impl Fn(&LinkEvent<FakeIdentity>) -> bool) -> usize {
-        self.events.lock().unwrap().iter().filter(|event| wanted(event)).count()
+        self.events.lock().iter().filter(|event| wanted(event)).count()
     }
 
     /// What `of` gives for the events, in their order.
     pub(crate) fn collect<T>(&self, of: impl Fn(&LinkEvent<FakeIdentity>) -> Option<T>) -> Vec<T> {
-        self.events.lock().unwrap().iter().filter_map(of).collect()
+        self.events.lock().iter().filter_map(of).collect()
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.events.lock().unwrap().len()
+        self.events.lock().len()
     }
 
     /// Whether `Up` and `Down` took turns in the events, from an `Up`.
     pub(crate) fn alternates(&self) -> bool {
-        let events = self.events.lock().unwrap();
+        let events = self.events.lock();
         let ups = events.iter().filter_map(|event| match event {
             LinkEvent::Up { .. } => Some(true),
             LinkEvent::Down { .. } => Some(false),
@@ -993,7 +993,7 @@ impl Seen {
 
     /// The events, for the text of a failed assertion.
     pub(crate) fn text(&self) -> String {
-        format!("{:?}", self.events.lock().unwrap())
+        format!("{:?}", *self.events.lock())
     }
 
     /// Waits until `count` of the events are `wanted`.
@@ -1126,7 +1126,7 @@ impl Drop for CountDrop {
 
 impl Handler<FakeIdentity> for LinkHandler {
     async fn handle(&self, peer: &Peer<FakeIdentity>, route: &'static Route, body: Bytes, place: Place) -> Reply {
-        self.calls.lock().unwrap().push((peer.listener_addr, peer.address, route.path));
+        self.calls.lock().push((peer.listener_addr, peer.address, route.path));
         match route.path {
             "/echo" => Reply::items(vec![body]),
             "/hold" => {
