@@ -1173,6 +1173,7 @@ mod route_tests {
             let (status, body) = post(second).await;
             assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
             assert_eq!(error_code(&body).as_deref(), Some(codes::PAYER_PENDING), "{body}");
+            assert!(body.contains(&first.id().to_string()), "{body}");
         }
 
         // A block settles the first, and the payer is free again.

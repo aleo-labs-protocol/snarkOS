@@ -180,10 +180,11 @@ fn pruned_error(start: u32, pruned_below: u32) -> RestError {
     ))
 }
 
-/// Returns the `429 Too Many Requests` for a transaction whose fee payer has another transaction pending on this node.
-fn payer_pending_error<N: Network>(transaction_id: &N::TransactionID) -> RestError {
+/// Returns the `429 Too Many Requests` for a transaction whose fee payer has the transaction `pending_id` pending on
+/// this node.
+fn payer_pending_error<N: Network>(transaction_id: &N::TransactionID, pending_id: &N::TransactionID) -> RestError {
     RestError::too_many_requests(anyhow!(
-        "The fee payer of transaction '{transaction_id}' has another transaction pending on this node"
+        "The fee payer of transaction '{transaction_id}' has transaction '{pending_id}' pending on this node"
     ))
     .with_code(codes::PAYER_PENDING)
     .with_retry_after(PAYER_PENDING_RETRY_AFTER)
@@ -1852,7 +1853,9 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                         .with_code(codes::POOL_FULL)
                         .with_retry_after(POOL_FULL_RETRY_AFTER));
                     }
-                    TransactionAdmission::PayerPending => return Err(payer_pending_error::<N>(&tx_id)),
+                    TransactionAdmission::PayerPending(pending_id) => {
+                        return Err(payer_pending_error::<N>(&tx_id, &pending_id));
+                    }
                 }
             }
             // A client relays the transaction, and must write it to at least one peer.
@@ -2391,13 +2394,16 @@ mod route_error_tests {
         use axum::{body::to_bytes, http::header::RETRY_AFTER, response::IntoResponse};
 
         let transaction_id: <snarkvm::prelude::MainnetV0 as Network>::TransactionID = Default::default();
-        let response = payer_pending_error::<snarkvm::prelude::MainnetV0>(&transaction_id).into_response();
+        let pending_id = snarkvm::prelude::Field::<snarkvm::prelude::MainnetV0>::from_u64(1).into();
+        let response = payer_pending_error::<snarkvm::prelude::MainnetV0>(&transaction_id, &pending_id).into_response();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(response.headers().get(RETRY_AFTER).unwrap(), "5");
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: crate::helpers::SerializedRestError = serde_json::from_slice(&body).unwrap();
         assert_eq!(body.code.as_deref(), Some(codes::PAYER_PENDING));
-        assert!(body.message.contains(&transaction_id.to_string()), "{}", body.message);
+        for id in [transaction_id, pending_id] {
+            assert!(body.message.contains(&id.to_string()), "{}", body.message);
+        }
     }
 
     /// A deployment refused because deployments are frozen is answered with 422 when the error is
