@@ -36,7 +36,10 @@ use std::{
     net::SocketAddr,
     time::{Duration, Instant},
 };
-use tokio::time::sleep;
+use tokio::{
+    net::{TcpListener, TcpStream},
+    time::sleep,
+};
 
 #[derive(Clone)]
 struct HeartbeatTest {
@@ -239,6 +242,61 @@ async fn peer_priority_syncing_peers() {
     // The peer that the node syncs with is not removable; the other one still is.
     heartbeat.syncing_with = Some(client_peer1.local_ip());
     assert_eq!(removable(&heartbeat), [client_peer2.local_ip()]);
+}
+
+/// Forwards the connections of a new loopback port to `to`, as a port mapping does. Returns the
+/// address of that port.
+async fn forward_to(to: SocketAddr) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let from = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                if let Ok(mut outbound) = TcpStream::connect(to).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    });
+    from
+}
+
+/// Checks that the node is asked whether it syncs with a peer at the address that the peer pool
+/// holds the peer at: for a peer that the node dialed, the address it dialed, also when the peer
+/// states another port.
+#[tokio::test]
+async fn peer_priority_syncing_peer_dialed_at_another_port_than_it_states() {
+    let mut rng = TestRng::default();
+
+    let router = client(0, 10, &mut rng).await;
+    router.enable_listener().await;
+    router.enable_handshake().await;
+    router.enable_on_connect().await;
+
+    let client_peer = client(0, 5, &mut rng).await;
+    client_peer.enable_listener().await;
+    client_peer.enable_handshake().await;
+
+    let dialed = forward_to(client_peer.local_ip()).await;
+    assert!(router.connect(dialed).unwrap().await.unwrap().is_ok(), "Connection failed");
+    while !(router.is_connected(dialed) && client_peer.is_connected(router.local_ip())) {
+        sleep(Duration::from_millis(10)).await;
+    }
+    let stated = router.get_connected_peer(dialed).unwrap().listener_addr;
+    assert_eq!(stated, client_peer.local_ip());
+    assert_ne!(stated, dialed);
+
+    let mut heartbeat = HeartbeatTest { router, syncing_with: None, new_for: Duration::ZERO };
+    let removable = |heartbeat: &HeartbeatTest| -> Vec<_> {
+        heartbeat.get_removable_peers().iter().map(|peer| peer.listener_addr).collect()
+    };
+
+    // The node syncs with no peer, so the peer is removable.
+    assert_eq!(removable(&heartbeat), [stated]);
+
+    // The node syncs with the peer at the address it dialed: the peer is not removable.
+    heartbeat.syncing_with = Some(dialed);
+    assert_eq!(removable(&heartbeat), []);
 }
 
 /// Checks that a peer that the node says is newly connected is not marked as removable: the node
