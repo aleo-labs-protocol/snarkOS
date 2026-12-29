@@ -18,7 +18,7 @@ use crate::commands::aleo_literal_to_fields;
 
 use snarkvm::{
     ledger::committee::Committee,
-    prelude::{Address, Literal, Network, Plaintext, Signature, Value},
+    prelude::{Address, ConsensusVersion, Literal, Network, Plaintext, Signature, Value},
     synthesizer::process::aleo_protocol_controls::{
         ACTION_FREEZE,
         ACTION_THAW,
@@ -341,7 +341,7 @@ fn payload_instructions(literal: &str, network: u16) -> String {
     .join("\n")
 }
 
-fn endpoint_uri<N: Network>(endpoint: &str) -> Result<Uri> {
+pub(super) fn endpoint_uri<N: Network>(endpoint: &str) -> Result<Uri> {
     Developer::parse_query::<N>(endpoint)?.endpoint.context("The endpoint must be a node URL, not a static query")
 }
 
@@ -355,7 +355,7 @@ fn get_mapping_value<N: Network>(endpoint: &Uri, mapping: &str, key: &str) -> Re
     Developer::get_mapping_value(endpoint, PROTOCOL_CONTROLS_PROGRAM_ID, mapping, key)
 }
 
-fn fetch_height<N: Network>(endpoint: &Uri) -> Result<u32> {
+pub(super) fn fetch_height<N: Network>(endpoint: &Uri) -> Result<u32> {
     Developer::http_get_json::<N, u32>(endpoint, "block/height/latest")?
         .ok_or_else(|| anyhow!("The node returned 404 for the latest height"))
 }
@@ -369,13 +369,11 @@ fn fetch_nonce<N: Network>(endpoint: &Uri) -> Result<u64> {
     }
 }
 
-/// Describes when the freeze version activates on this network.
-fn activation<N: Network>() -> String {
-    match N::CONSENSUS_HEIGHT(DEPLOYMENT_FREEZE_CONSENSUS_VERSION) {
-        Ok(activation) if activation != u32::MAX => {
-            format!("{DEPLOYMENT_FREEZE_CONSENSUS_VERSION:?}, block {activation}")
-        }
-        _ => format!("{DEPLOYMENT_FREEZE_CONSENSUS_VERSION:?}, once it is scheduled"),
+/// Describes when the given consensus version activates on this network.
+pub(super) fn activation<N: Network>(version: ConsensusVersion) -> String {
+    match N::CONSENSUS_HEIGHT(version) {
+        Ok(activation) if activation != u32::MAX => format!("{version:?}, block {activation}"),
+        _ => format!("{version:?}, once it is scheduled"),
     }
 }
 
@@ -386,7 +384,7 @@ fn ensure_submissions_accepted<N: Network>(endpoint: &str) -> Result<()> {
     ensure!(
         is_deployment_freeze_enforced::<N>(height),
         "{PROTOCOL_CONTROLS_PROGRAM_ID} accepts submissions from the block after the freeze version activates ({}); the latest block is {height}",
-        activation::<N>()
+        activation::<N>(DEPLOYMENT_FREEZE_CONSENSUS_VERSION)
     );
     Ok(())
 }
@@ -406,7 +404,7 @@ fn status<N: Network>(endpoint: &str) -> Result<String> {
     if !is_deployment_freeze_enforced::<N>(height) {
         lines.push(format!(
             "The deployment freeze is not active yet: votes can be submitted from the block after {} activates",
-            activation::<N>()
+            activation::<N>(DEPLOYMENT_FREEZE_CONSENSUS_VERSION)
         ));
     }
     lines.push(match freeze {
