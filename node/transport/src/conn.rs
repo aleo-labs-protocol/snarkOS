@@ -1295,7 +1295,7 @@ mod tests {
     /// sends a PING every 100 ms, so the reads are polled.
     async fn reason_of_a_fault(requester_fails: bool, fault: Fault) -> EndReason {
         let (requester, server, stalls) = started_over_a_stall(requester_fails, &fast_keep_alive()).await;
-        *stalls.fault.lock().unwrap() = Some(fault);
+        *stalls.fault.lock() = Some(fault);
         if requester_fails { soon(requester.closed()).await } else { soon(server.closed()).await }
     }
 
