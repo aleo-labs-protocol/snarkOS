@@ -158,7 +158,7 @@ static SIGNATURES: LazyLock<Mutex<SignatureCounts>> = LazyLock::new(Mutex::defau
 /// How many signatures `fake(n)` made, and how many of its signatures were verified. A test that
 /// asks has identities of its own.
 pub(crate) fn signatures(n: u8) -> (usize, usize) {
-    SIGNATURES.lock().unwrap().get(&[n; 32]).copied().unwrap_or_default()
+    SIGNATURES.lock().get(&[n; 32]).copied().unwrap_or_default()
 }
 
 impl Identity for FakeIdentity {
@@ -361,7 +361,7 @@ impl Stalls {
     /// Lets the reads through again.
     pub(crate) fn resume_reads(&self) {
         self.reads.store(false, Ordering::Relaxed);
-        if let Some(waker) = self.read_waker.lock().unwrap().take() {
+        if let Some(waker) = self.read_waker.lock().take() {
             waker.wake();
         }
     }
@@ -393,13 +393,13 @@ impl<T> Drop for Stall<T> {
 
 impl<T: AsyncRead + Unpin> AsyncRead for Stall<T> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        let mut read_waker = self.stalls.read_waker.lock().unwrap();
+        let mut read_waker = self.stalls.read_waker.lock();
         if self.stalls.reads.load(Ordering::Relaxed) {
             *read_waker = Some(cx.waker().clone());
             return Poll::Pending;
         }
         drop(read_waker);
-        let fault = *self.stalls.fault.lock().unwrap();
+        let fault = *self.stalls.fault.lock();
         match fault {
             Some(Fault::Garbage) => {
                 let length = buf.remaining().min(64);
@@ -799,7 +799,7 @@ impl WireState {
     /// Fails every later read and write of both ends.
     pub(crate) fn cut(&self) {
         self.cut.store(true, Ordering::Relaxed);
-        self.readers.lock().unwrap().iter_mut().filter_map(Option::take).for_each(Waker::wake);
+        self.readers.lock().iter_mut().filter_map(Option::take).for_each(Waker::wake);
     }
 
     /// Whether `end` has been dropped.
@@ -830,7 +830,7 @@ impl Drop for Wire {
 
 impl AsyncRead for Wire {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        let mut readers = self.state.readers.lock().unwrap();
+        let mut readers = self.state.readers.lock();
         if self.state.cut.load(Ordering::Relaxed) {
             return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
         }
@@ -886,7 +886,7 @@ pub(crate) fn logged(peer: SocketAddr) -> Vec<String> {
         tracing::subscriber::set_global_default(Lines(lines.clone())).unwrap();
         lines
     });
-    lines.lock().unwrap().iter().filter(|line| line.contains(&format!("'{peer}'"))).cloned().collect()
+    lines.lock().iter().filter(|line| line.contains(&format!("'{peer}'"))).cloned().collect()
 }
 
 /// Runs `hook` as each TRACE line of this crate that names `peer` is written, from now on: a
@@ -894,13 +894,13 @@ pub(crate) fn logged(peer: SocketAddr) -> Vec<String> {
 pub(crate) fn at_each_line_of(peer: SocketAddr, hook: impl Fn() + Send + Sync + 'static) {
     // The subscriber is there from the first call of `logged`.
     logged(peer);
-    LINE_HOOKS.lock().unwrap().push((format!("'{peer}'"), Box::new(hook)));
+    LINE_HOOKS.lock().push((format!("'{peer}'"), Box::new(hook)));
 }
 
 /// The name of a peer as its lines have it, and what runs at each of them.
 type LineHook = (String, Box<dyn Fn() + Send + Sync>);
 
-static LINE_HOOKS: Mutex<Vec<LineHook>> = Mutex::new(Vec::new());
+static LINE_HOOKS: LazyLock<Mutex<Vec<LineHook>>> = LazyLock::new(Mutex::default);
 
 struct Lines(Arc<Mutex<Vec<String>>>);
 
@@ -929,8 +929,8 @@ impl tracing::Subscriber for Lines {
         let mut message = Message(None);
         event.record(&mut message);
         let Some(line) = message.0 else { return };
-        LINE_HOOKS.lock().unwrap().iter().filter(|(peer, _)| line.contains(peer)).for_each(|(_, hook)| hook());
-        self.0.lock().unwrap().push(line);
+        LINE_HOOKS.lock().iter().filter(|(peer, _)| line.contains(peer)).for_each(|(_, hook)| hook());
+        self.0.lock().push(line);
     }
 
     fn enter(&self, _: &tracing::span::Id) {}
