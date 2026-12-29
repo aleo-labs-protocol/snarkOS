@@ -37,7 +37,7 @@ use snarkvm::{
         narwhal::{BatchHeader, Data, Transmission, TransmissionID},
         puzzle::{Solution, SolutionID},
     },
-    synthesizer::process::aleo_protocol_controls::ProofSwitchVote,
+    synthesizer::process::aleo_protocol_controls::ProtocolVoteMessage,
 };
 
 use anyhow::Context;
@@ -81,7 +81,7 @@ pub struct Worker<N: Network> {
     /// one vote per message (see [`Self::takes_front_place`]). Each of those votes passed a tally, so the set
     /// holds only messages that a quorum of the committee signed and that pass on one state. The first vote
     /// that passes on another block empties it.
-    front_votes: Arc<Mutex<(N::BlockHash, HashSet<ProofSwitchVote>)>>,
+    front_votes: Arc<Mutex<(N::BlockHash, HashSet<ProtocolVoteMessage>)>>,
     /// The pending transmissions queue.
     pending: Arc<Pending<TransmissionID<N>, Transmission<N>>>,
     /// The spawned handles.
@@ -265,14 +265,14 @@ impl<N: Network> Worker<N> {
     }
 
     /// Returns `true` if a vote with the given message went to the front of the ready queue on `tip`.
-    fn has_front_vote(&self, message: &ProofSwitchVote, tip: N::BlockHash) -> bool {
+    fn has_front_vote(&self, message: &ProtocolVoteMessage, tip: N::BlockHash) -> bool {
         let front_votes = self.front_votes.lock();
         front_votes.0 == tip && front_votes.1.contains(message)
     }
 
     /// Records that a vote with the given message goes to the front of the ready queue on `tip`, the latest
     /// block read before the tally of the vote. Returns `false` if one did already on `tip`.
-    fn takes_front_place(&self, message: ProofSwitchVote, tip: N::BlockHash) -> bool {
+    fn takes_front_place(&self, message: ProtocolVoteMessage, tip: N::BlockHash) -> bool {
         let mut front_votes = self.front_votes.lock();
         if front_votes.0 != tip {
             *front_votes = (tip, HashSet::new());
@@ -587,7 +587,7 @@ impl<N: Network> Worker<N> {
         class.check(|| self.ledger.admission_policy())?;
         // Deserialize the transaction. If the transaction exceeds the maximum size, then return an error.
         let transaction = spawn_blocking!(deserialize_transaction_strict(transaction))?;
-        // A proof switch vote goes to the front of the ready queue if it passes on the committed state, and is the
+        // A protocol vote goes to the front of the ready queue if it passes on the committed state, and is the
         // first one with its message to do so on the latest block.
         let vote = transaction.protocol_vote().cloned();
 
@@ -812,7 +812,7 @@ mod tests {
     use super::*;
     use crate::{
         helpers::CALLBACK_EXPIRATION_IN_SECS,
-        test_helpers::{sample_transaction, sample_vote_transaction},
+        test_helpers::{sample_freeze_vote_transaction, sample_transaction, sample_vote_transaction},
     };
     use snarkos_node_bft_ledger_service::{
         AdmissionPolicy,
@@ -836,7 +836,7 @@ mod tests {
             test_helpers::{sample_deployment_transaction, sample_signed_execution_transaction},
         },
         prelude::{Address, ToBytes},
-        synthesizer::process::aleo_protocol_controls::{FreezeWindow, ProtocolVote},
+        synthesizer::process::aleo_protocol_controls::{FreezeWindow, ProtocolVote, ProtocolVoteMessage},
     };
 
     use bytes::Bytes;
@@ -1719,7 +1719,7 @@ mod tests {
         let tally_threads_clone = tally_threads.clone();
         mock_ledger.expect_check_protocol_vote().times(2).returning(move |vote| {
             tally_threads_clone.lock().push(std::thread::current().id());
-            Ok(vote.vote.nonce == 1)
+            Ok(matches!(vote.vote, ProtocolVoteMessage::ProofSwitch(message) if message.nonce == 1))
         });
         let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(mock_ledger);
         // Initialize the storage.
@@ -1755,7 +1755,8 @@ mod tests {
 
     /// On one latest block, one passing vote per vote message goes to the front of the ready queue. A copy is not
     /// tallied and goes to the back, as any signed execution does, even after the first vote left the queue.
-    /// A vote with another message goes to the front. After a block, one copy goes to the front again.
+    /// A vote with another message goes to the front, also if it is of another kind and has the same nonce.
+    /// After a block, one copy goes to the front again.
     #[cfg_attr(not(shuttle), tokio::test)]
     async fn test_one_vote_per_message_goes_to_the_front_on_one_block() {
         let rng = &mut TestRng::default();
@@ -1794,20 +1795,20 @@ mod tests {
         let drain = || std::iter::from_fn(|| worker.remove_front()).map(|(id, _)| id).collect::<Vec<_>>();
 
         let plain = add(sample_signed_execution_transaction(rng)).await;
-        let first = add(sample_vote_transaction(rng, 1)).await;
-        let copy = add(sample_vote_transaction(rng, 1)).await;
-        let other = add(sample_vote_transaction(rng, 2)).await;
+        let first = add(sample_freeze_vote_transaction(rng, 1)).await;
+        let copy = add(sample_freeze_vote_transaction(rng, 1)).await;
+        let other = add(sample_vote_transaction(rng, 1)).await;
         assert_eq!(drain(), vec![other, first, plain, copy]);
 
         // The first vote left the ready queue, as it does for a proposal. The latest block is the same.
         let plain = add(sample_signed_execution_transaction(rng)).await;
-        let copy = add(sample_vote_transaction(rng, 1)).await;
+        let copy = add(sample_freeze_vote_transaction(rng, 1)).await;
         assert_eq!(drain(), vec![plain, copy]);
 
         *tip.lock() = Field::<CurrentNetwork>::from_u32(1).into();
         let plain = add(sample_signed_execution_transaction(rng)).await;
-        let later = add(sample_vote_transaction(rng, 1)).await;
-        let copy = add(sample_vote_transaction(rng, 1)).await;
+        let later = add(sample_freeze_vote_transaction(rng, 1)).await;
+        let copy = add(sample_freeze_vote_transaction(rng, 1)).await;
         assert_eq!(drain(), vec![later, plain, copy]);
     }
 

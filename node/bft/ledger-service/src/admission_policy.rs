@@ -32,14 +32,17 @@
 
 use snarkvm::{
     ledger::{Transaction, narwhal::Data},
-    prelude::{Identifier, Literal, Network, Plaintext, Result, Value, bail},
+    prelude::{ConsensusVersion, Identifier, Literal, Network, Plaintext, Result, Value, bail},
     synthesizer::process::aleo_protocol_controls::{
+        DEPLOYMENT_FREEZE_KEY,
+        DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION,
         FreezeWindow,
         NONCE_MAPPING,
-        ProofSwitchVote,
+        PROOF_SWITCH_CONSENSUS_VERSION,
         ProofSystem,
+        ProtocolVoteMessage,
+        apply_freeze_vote,
         control_key,
-        is_proof_switch_enforced,
         protocol_controls_program_id,
     },
 };
@@ -155,18 +158,18 @@ pub fn carries_proof<N: Network>(transaction: &Data<Transaction<N>>) -> bool {
     AdmissionClass::of_data(transaction) != AdmissionClass::Signed
 }
 
-/// The committed state of the switch of the `varuna` proof system that a proof switch vote on it is tallied
-/// against in the next block, apart from the switch window.
+/// The committed state of one control of `aleo_protocol_controls.aleo` that a protocol vote on it is tallied
+/// against in the next block, apart from the window of the control.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SwitchVoteState {
+pub struct VoteState {
     /// The height of the next block.
     pub height: u32,
-    /// The committed `nonce[1u8]`, which is zero until a vote on `varuna` passes.
+    /// The committed `nonce[k]` of the control, which is zero until a vote on it passes.
     pub nonce: u64,
 }
 
 /// The node policy for the next block: the committed windows that turn transactions away, and the state that
-/// decides which proof switch votes the memory pool can exempt from its limits. A window that this node could
+/// decides which protocol votes the memory pool can exempt from its limits. A window that this node could
 /// not read is `None`, as one that is not set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdmissionPolicy {
@@ -177,35 +180,57 @@ pub struct AdmissionPolicy {
     pub proofs: Option<FreezeWindow>,
     /// The state of the switch of `varuna` for the votes on it, or `None` if no vote passes in the next block:
     /// the proof switch is not enforced in it, or this node could not read the state.
-    pub votes: Option<SwitchVoteState>,
+    pub switch_votes: Option<VoteState>,
+    /// The state of the deployment freeze for the votes on it that a built-in transaction carries, or `None` if
+    /// no such vote passes in the next block: the block is before
+    /// `DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION`, or this node could not read the state.
+    pub freeze_votes: Option<VoteState>,
 }
 
 impl AdmissionPolicy {
     /// Returns the policy of a deployment freeze with proofs enabled.
     pub const fn deployments_frozen(freeze: FreezeWindow) -> Self {
-        Self { deployments: Some(freeze), proofs: None, votes: None }
+        Self { deployments: Some(freeze), proofs: None, switch_votes: None, freeze_votes: None }
     }
 
     /// Returns the policy of disabled proofs without a deployment freeze.
     pub const fn proofs_disabled(window: FreezeWindow) -> Self {
-        Self { deployments: None, proofs: Some(window), votes: None }
+        Self { deployments: None, proofs: Some(window), switch_votes: None, freeze_votes: None }
     }
 
-    /// Returns `false` if a proof switch vote with the given message fails in the next block whatever its
-    /// entries, as the tally decides from the committed state: the message is for another network, carries a
-    /// reserved action, has expired, is not on the committed nonce, or does not change the switch state. A
-    /// disable changes it while proofs are enabled, and an enable while they are disabled.
-    pub fn may_pass_vote<N: Network>(&self, message: &ProofSwitchVote) -> bool {
-        // `votes` and `proofs` are the state of `varuna`. A second proof system needs a state of its own.
-        let ProofSystem::Varuna = message.system;
-        let Some(state) = self.votes else {
-            return false;
-        };
-        message.validate().is_ok()
-            && message.network_id == N::ID
-            && state.height < message.expires
-            && message.nonce == state.nonce
-            && message.disables() != self.proofs.is_some()
+    /// Returns `false` if a protocol vote with the given message fails in the next block whatever its entries,
+    /// as the tally decides from the committed state. The policy has no state for a control whose votes do not
+    /// pass in the next block, and then no message on that control may pass.
+    ///
+    /// A proof switch vote fails if the message is for another network, carries a reserved action, has expired,
+    /// is not on the committed nonce, or does not change the switch state. A disable changes it while proofs
+    /// are enabled, and an enable while they are disabled.
+    ///
+    /// A deployment freeze vote fails if `apply_freeze_vote` refuses the message: it is for another network,
+    /// has expired, is not on the committed nonce, or carries an action or a duration that is not valid. A
+    /// thaw may pass while no freeze is set, and a freeze while one is.
+    pub fn may_pass_vote<N: Network>(&self, message: &ProtocolVoteMessage) -> bool {
+        match message {
+            ProtocolVoteMessage::DeploymentFreeze(message) => self.freeze_votes.is_some_and(|state| {
+                // The rule reads the window only for the start that a passing freeze writes, so the window that
+                // the policy holds serves: the committed one while it turns deployments away, and none otherwise.
+                let window = self.deployments.unwrap_or_default();
+                apply_freeze_vote::<N>(message, state.height, state.nonce, window).is_some()
+            }),
+            ProtocolVoteMessage::ProofSwitch(message) => {
+                // `switch_votes` and `proofs` are the state of `varuna`. A second proof system needs a state of its
+                // own.
+                let ProofSystem::Varuna = message.system;
+                let Some(state) = self.switch_votes else {
+                    return false;
+                };
+                message.validate().is_ok()
+                    && message.network_id == N::ID
+                    && state.height < message.expires
+                    && message.nonce == state.nonce
+                    && message.disables() != self.proofs.is_some()
+            }
+        }
     }
 
     /// Returns `true` if the policy turns deployments away.
@@ -314,7 +339,7 @@ impl<N: Network> AdmissionPolicyCache<N> {
             let next_height = height.saturating_add(1);
             let deployments = ledger.vm().deployment_freeze_policy_at(next_height);
             let proofs = ledger.vm().proof_switch_policy_at(ProofSystem::Varuna, next_height);
-            read_policy::<N>(next_height, deployments, proofs, || read_switch_nonce(ledger, ProofSystem::Varuna))
+            read_policy::<N>(next_height, deployments, proofs, |key| read_nonce(ledger, key))
         })
     }
 
@@ -328,19 +353,20 @@ impl<N: Network> AdmissionPolicyCache<N> {
 
 /// Returns the admission policy for the block at `next_height`, and the error of the first read that failed.
 /// `deployments` is the read of the deployment freeze, and `proofs` the read of the switch window of `varuna`.
-/// `switch_nonce` reads the committed nonce of that switch, and is called only if a vote on the switch can
-/// pass at `next_height` and the switch window could be read.
+/// `nonce` reads the committed nonce of the control under a key, and is called only for a control whose
+/// votes can pass at `next_height` and whose window could be read.
 ///
 /// Each read stands alone: the policy holds every part that could be read. A window that could not be read
 /// is `None`, so the node turns nothing away for that control, since this is node policy and consensus still
-/// enforces the freeze and the switch. A vote on the switch is tallied against the switch window and the
-/// nonce. If either could not be read, the policy holds no vote state: the node exempts no vote on the switch
-/// from its limits on a state that it could not read.
+/// enforces the freeze and the switch. A vote on a control is tallied against the window and the nonce of
+/// that control. If either could not be read, the policy holds no vote state of that control, and it keeps
+/// the vote state of the other control: the node exempts no vote from its limits on a state that it could
+/// not read.
 fn read_policy<N: Network>(
     next_height: u32,
     deployments: Result<Option<FreezeWindow>>,
     proofs: Result<Option<FreezeWindow>>,
-    switch_nonce: impl FnOnce() -> Result<u64>,
+    nonce: impl Fn(u8) -> Result<u64>,
 ) -> (AdmissionPolicy, Result<()>) {
     /// Returns what was read, or `None` for a read that failed. `outcome` keeps the first error.
     fn keep<T>(read: Result<T>, outcome: &mut Result<()>) -> Option<T> {
@@ -357,23 +383,31 @@ fn read_policy<N: Network>(
     let mut outcome = Ok(());
     let deployments = keep(deployments, &mut outcome);
     let proofs = keep(proofs, &mut outcome);
-    let reads_nonce = proofs.is_some() && is_proof_switch_enforced::<N>(next_height);
-    let votes = reads_nonce
-        .then(switch_nonce)
-        .and_then(|nonce| keep(nonce, &mut outcome))
-        .map(|nonce| SwitchVoteState { height: next_height, nonce });
-    (AdmissionPolicy { deployments: deployments.flatten(), proofs: proofs.flatten(), votes }, outcome)
+    // Reads the vote state of the control under `key`, if its window was read and the next block is at the
+    // consensus version from which votes on it pass.
+    let mut vote_state = |key: u8, is_window_read: bool, from: ConsensusVersion| {
+        let reads_nonce = is_window_read && N::CONSENSUS_VERSION(next_height).is_ok_and(|version| version >= from);
+        reads_nonce
+            .then(|| nonce(key))
+            .and_then(|nonce| keep(nonce, &mut outcome))
+            .map(|nonce| VoteState { height: next_height, nonce })
+    };
+    let switch_votes = vote_state(ProofSystem::Varuna.control_key(), proofs.is_some(), PROOF_SWITCH_CONSENSUS_VERSION);
+    let freeze_votes =
+        vote_state(DEPLOYMENT_FREEZE_KEY, deployments.is_some(), DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION);
+    let (deployments, proofs) = (deployments.flatten(), proofs.flatten());
+    (AdmissionPolicy { deployments, proofs, switch_votes, freeze_votes }, outcome)
 }
 
-/// Returns the committed `nonce[k]` of the switch of `system`, or zero if none is set, as the tally of a proof
-/// switch vote reads it.
-fn read_switch_nonce<N: Network, C: snarkvm::ledger::store::ConsensusStorage<N>>(
+/// Returns the committed `nonce[key]` of a control, or zero if none is set, as the tally of a protocol vote on
+/// the control reads it.
+fn read_nonce<N: Network, C: snarkvm::ledger::store::ConsensusStorage<N>>(
     ledger: &snarkvm::ledger::Ledger<N, C>,
-    system: ProofSystem,
+    key: u8,
 ) -> Result<u64> {
     let program_id = protocol_controls_program_id::<N>();
     let mapping = Identifier::from_str(NONCE_MAPPING)?;
-    let key = control_key::<N>(system.control_key());
+    let key = control_key::<N>(key);
     match ledger.vm().finalize_store().get_value_confirmed(program_id, mapping, &key)? {
         None => Ok(0),
         Some(Value::Plaintext(Plaintext::Literal(Literal::U64(nonce), _))) => Ok(*nonce),
@@ -392,6 +426,14 @@ mod tests {
             sample_signed_execution_transaction_of,
         },
         prelude::{Field, MainnetV0, TestRng, ToBytes, Uniform, anyhow},
+        synthesizer::process::aleo_protocol_controls::{
+            ACTION_FREEZE,
+            ACTION_THAW,
+            FREEZE_DELAY,
+            FreezeVote,
+            MAX_FREEZE_BLOCKS,
+            ProofSwitchVote,
+        },
     };
 
     type CurrentNetwork = MainnetV0;
@@ -469,7 +511,7 @@ mod tests {
             test_helpers::sample_set_validator_state_call(true),
         ];
         let disabled = AdmissionPolicy::proofs_disabled(DISABLED);
-        let both = AdmissionPolicy { deployments: Some(FREEZE), proofs: Some(DISABLED), votes: None };
+        let both = AdmissionPolicy { deployments: Some(FREEZE), proofs: Some(DISABLED), ..Default::default() };
         let mut functions = vec![];
         for call in calls {
             functions.push(call.function_name.to_string());
@@ -509,14 +551,14 @@ mod tests {
         ]);
     }
 
-    /// A vote message may pass only on the committed state of the switch, as the tally decides: for this network,
-    /// with a known action, before its expiry height, on the committed nonce, and changing the switch state. No
-    /// message may pass while the policy has no vote state.
+    /// A proof switch vote may pass only on the committed state of the switch, as the tally decides: for this
+    /// network, with a known action, before its expiry height, on the committed nonce, and changing the switch
+    /// state. No message may pass while the policy has no vote state of the switch.
     #[test]
     fn test_may_pass_vote() {
-        let state = SwitchVoteState { height: 100, nonce: 3 };
-        let enabled = AdmissionPolicy { votes: Some(state), ..Default::default() };
-        let disabled = AdmissionPolicy { votes: Some(state), ..AdmissionPolicy::proofs_disabled(DISABLED) };
+        let state = VoteState { height: 100, nonce: 3 };
+        let enabled = AdmissionPolicy { switch_votes: Some(state), ..Default::default() };
+        let disabled = AdmissionPolicy { switch_votes: Some(state), ..AdmissionPolicy::proofs_disabled(DISABLED) };
         let disable = ProofSwitchVote {
             network_id: CurrentNetwork::ID,
             system: ProofSystem::Varuna,
@@ -525,7 +567,8 @@ mod tests {
             expires: 101,
         };
         let enable = ProofSwitchVote { action: ProofSwitchVote::ACTION_ENABLE, ..disable };
-        let may_pass = |policy: AdmissionPolicy, message| policy.may_pass_vote::<CurrentNetwork>(&message);
+        let may_pass =
+            |policy: AdmissionPolicy, message: ProofSwitchVote| policy.may_pass_vote::<CurrentNetwork>(&message.into());
 
         assert!(may_pass(enabled, disable) && may_pass(disabled, enable));
         // A vote that does not change the switch state.
@@ -540,7 +583,63 @@ mod tests {
             assert!(!may_pass(enabled, message), "{message:?}");
         }
         assert!(!may_pass(AdmissionPolicy::default(), disable));
-        assert!(!may_pass(AdmissionPolicy { votes: None, ..disabled }, enable));
+        assert!(!may_pass(AdmissionPolicy { switch_votes: None, ..disabled }, enable));
+        // The vote state of the deployment freeze does not serve a proof switch vote.
+        assert!(!may_pass(AdmissionPolicy { freeze_votes: Some(state), ..Default::default() }, disable));
+    }
+
+    /// A deployment freeze vote may pass only as `apply_freeze_vote` decides on the committed nonce: for this
+    /// network, with a valid action and duration, before its expiry height, and on the committed nonce. The
+    /// freeze window does not decide. No message may pass while the policy has no vote state of the freeze, as
+    /// it has none before `DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION`.
+    #[test]
+    fn test_may_pass_freeze_vote() {
+        let state = VoteState { height: 100, nonce: 3 };
+        let thawed = AdmissionPolicy { freeze_votes: Some(state), ..Default::default() };
+        let frozen = AdmissionPolicy { freeze_votes: Some(state), ..AdmissionPolicy::deployments_frozen(FREEZE) };
+        let freeze = FreezeVote {
+            network_id: CurrentNetwork::ID,
+            action: ACTION_FREEZE,
+            duration: FREEZE_DELAY + 1,
+            nonce: 3,
+            expires: 101,
+        };
+        let thaw = FreezeVote { action: ACTION_THAW, duration: 0, ..freeze };
+        let may_pass =
+            |policy: AdmissionPolicy, message: FreezeVote| policy.may_pass_vote::<CurrentNetwork>(&message.into());
+
+        // A freeze may renew a freeze, and a thaw may pass with no freeze to end.
+        for policy in [thawed, frozen] {
+            assert!(may_pass(policy, freeze) && may_pass(policy, thaw));
+            assert!(may_pass(policy, FreezeVote { duration: MAX_FREEZE_BLOCKS, ..freeze }));
+        }
+        for message in [
+            FreezeVote { network_id: CurrentNetwork::ID + 1, ..freeze },
+            FreezeVote { action: 0, ..freeze },
+            FreezeVote { action: 3, ..freeze },
+            FreezeVote { duration: FREEZE_DELAY, ..freeze },
+            FreezeVote { duration: MAX_FREEZE_BLOCKS + 1, ..freeze },
+            FreezeVote { duration: 1, ..thaw },
+            FreezeVote { expires: 100, ..freeze },
+            FreezeVote { nonce: 2, ..freeze },
+            FreezeVote { nonce: 4, ..freeze },
+        ] {
+            assert!(!may_pass(thawed, message) && !may_pass(frozen, message), "{message:?}");
+        }
+        // A vote fails at a height whose delayed start does not fit a block height, a thaw too.
+        let last_heights = VoteState { height: u32::MAX - FREEZE_DELAY + 1, nonce: 3 };
+        let late = AdmissionPolicy { freeze_votes: Some(last_heights), ..Default::default() };
+        assert!(!may_pass(late, FreezeVote { expires: u32::MAX, ..freeze }));
+        assert!(!may_pass(late, FreezeVote { expires: u32::MAX, ..thaw }));
+        // The nonce must have a successor.
+        let last_nonce =
+            AdmissionPolicy { freeze_votes: Some(VoteState { height: 100, nonce: u64::MAX }), ..Default::default() };
+        assert!(!may_pass(last_nonce, FreezeVote { nonce: u64::MAX, ..freeze }));
+
+        assert!(!may_pass(AdmissionPolicy::default(), freeze));
+        assert!(!may_pass(AdmissionPolicy::deployments_frozen(FREEZE), thaw));
+        // The vote state of the proof switch does not serve a deployment freeze vote.
+        assert!(!may_pass(AdmissionPolicy { switch_votes: Some(state), ..Default::default() }, freeze));
     }
 
     #[test]
@@ -549,7 +648,7 @@ mod tests {
         let none = AdmissionPolicy::default();
         let frozen = AdmissionPolicy::deployments_frozen(FREEZE);
         let disabled = AdmissionPolicy::proofs_disabled(DISABLED);
-        let both = AdmissionPolicy { deployments: Some(FREEZE), proofs: Some(DISABLED), votes: None };
+        let both = AdmissionPolicy { deployments: Some(FREEZE), proofs: Some(DISABLED), ..Default::default() };
 
         // No window turns nothing away.
         assert!(!none.turns_away_deployments() && !none.turns_away_proofs());
@@ -576,7 +675,7 @@ mod tests {
     fn test_policy_reads_once_per_tip() {
         let cache = AdmissionPolicyCache::<CurrentNetwork>::default();
         let tip = Default::default();
-        let policy = AdmissionPolicy { deployments: Some(FREEZE), proofs: Some(DISABLED), votes: None };
+        let policy = AdmissionPolicy { deployments: Some(FREEZE), proofs: Some(DISABLED), ..Default::default() };
         let mut reads = 0;
         assert_eq!(
             cache.policy_at(tip, || {
@@ -623,7 +722,7 @@ mod tests {
         // A read whose windows fail gives a policy that turns nothing away, which is not cached. The error is
         // logged as a warning at most once every FAILURE_WARNING_INTERVAL.
         let error = || Err(anyhow!("storage error"));
-        let failed = || read_policy::<CurrentNetwork>(u32::MAX, error(), error(), || panic!("not read"));
+        let failed = || read_policy::<CurrentNetwork>(u32::MAX, error(), error(), |_| panic!("not read"));
         assert_eq!(cache.policy_at(tip, failed), AdmissionPolicy::default());
         let warned_at = cache.last_failure_warning.read().unwrap().unwrap();
         assert_eq!(cache.policy_at(tip, failed), AdmissionPolicy::default());
@@ -633,58 +732,90 @@ mod tests {
         assert_eq!(cache.policy_at(tip, || panic!("the cached value must be used")), policy);
     }
 
-    /// While the nonce of the switch cannot be read, the policy keeps both windows and holds no vote state, so
-    /// that no vote on the switch may pass. That policy is not cached: the next call for the same tip reads
-    /// again, and caches the complete policy.
+    /// While the nonce of a control cannot be read, the policy keeps both windows and the vote state of the
+    /// other control, and holds no vote state of that control, so that no vote on it may pass. That policy is
+    /// not cached: the next call for the same tip reads again, and caches the complete policy.
     #[test]
-    fn test_policy_keeps_the_windows_without_the_switch_nonce() {
-        let cache = AdmissionPolicyCache::<CurrentNetwork>::default();
-        let tip = Default::default();
-        // The last height is at the switch version under every schedule.
+    fn test_policy_keeps_the_windows_without_the_nonce_of_a_control() {
+        // The last height is at the version of the votes under every schedule.
         let next_height = u32::MAX;
-        assert!(is_proof_switch_enforced::<CurrentNetwork>(next_height));
-        let read = |nonce: Result<u64>| {
-            read_policy::<CurrentNetwork>(next_height, Ok(Some(FREEZE)), Ok(Some(DISABLED)), || nonce)
+        let switch_key = ProofSystem::Varuna.control_key();
+        assert_ne!(switch_key, DEPLOYMENT_FREEZE_KEY);
+        let state = |nonce| Some(VoteState { height: next_height, nonce });
+        // The node holds nonce 3 for the switch, and nonce 5 for the deployment freeze.
+        let complete = AdmissionPolicy {
+            deployments: Some(FREEZE),
+            proofs: Some(DISABLED),
+            switch_votes: state(3),
+            freeze_votes: state(5),
         };
-        let both = AdmissionPolicy { deployments: Some(FREEZE), proofs: Some(DISABLED), votes: None };
+        let read = |unreadable: &[u8]| {
+            read_policy::<CurrentNetwork>(next_height, Ok(Some(FREEZE)), Ok(Some(DISABLED)), |key| match key {
+                key if unreadable.contains(&key) => Err(anyhow!("storage error")),
+                key if key == switch_key => Ok(3),
+                _ => Ok(5),
+            })
+        };
+        for (unreadable, partial) in [
+            (&[DEPLOYMENT_FREEZE_KEY][..], AdmissionPolicy { freeze_votes: None, ..complete }),
+            (&[switch_key][..], AdmissionPolicy { switch_votes: None, ..complete }),
+            (&[DEPLOYMENT_FREEZE_KEY, switch_key][..], AdmissionPolicy {
+                switch_votes: None,
+                freeze_votes: None,
+                ..complete
+            }),
+        ] {
+            let cache = AdmissionPolicyCache::<CurrentNetwork>::default();
+            let tip = Default::default();
+            let policy = cache.policy_at(tip, || read(unreadable));
+            assert_eq!(policy, partial, "{unreadable:?}");
+            assert!(policy.check(AdmissionClass::Deployment).is_err() && policy.check(AdmissionClass::Proof).is_err());
+            assert!(cache.last_failure_warning.read().unwrap().is_some());
+            assert_eq!(cache.policy_at(tip, || read(&[])), complete, "{unreadable:?}");
+            assert_eq!(cache.policy_at(tip, || panic!("the cached value must be used")), complete);
+        }
 
-        assert_eq!(cache.policy_at(tip, || read(Err(anyhow!("storage error")))), both);
-        assert!(cache.last_failure_warning.read().unwrap().is_some());
-        let complete = AdmissionPolicy { votes: Some(SwitchVoteState { height: next_height, nonce: 3 }), ..both };
-        assert_eq!(cache.policy_at(tip, || read(Ok(3))), complete);
-        assert_eq!(cache.policy_at(tip, || panic!("the cached value must be used")), complete);
-
-        // Before the switch version, the policy holds no vote state, and the nonce is not read.
+        // Before the version of the votes, the policy holds no vote state, and no nonce is read.
         let (policy, outcome) =
-            read_policy::<CurrentNetwork>(1, Ok(Some(FREEZE)), Ok(Some(DISABLED)), || panic!("not read"));
-        assert!(!is_proof_switch_enforced::<CurrentNetwork>(1));
-        assert_eq!((policy, outcome.is_ok()), (both, true));
+            read_policy::<CurrentNetwork>(1, Ok(Some(FREEZE)), Ok(Some(DISABLED)), |_| panic!("not read"));
+        let windows_only = AdmissionPolicy { switch_votes: None, freeze_votes: None, ..complete };
+        assert_eq!((policy, outcome.is_ok()), (windows_only, true));
     }
 
-    /// While one window cannot be read, the policy keeps the other window. Without the switch window it holds no
-    /// vote state (see `test_may_pass_vote`), and it does not read the nonce. Without the deployment freeze it
-    /// keeps the vote state. That policy is not cached: the next call for the same tip reads again, and caches the
+    /// While the window of one control cannot be read, the policy keeps the other window. It holds no vote state
+    /// of that control (see `test_may_pass_vote`), whose nonce it does not read, and it keeps the vote state of
+    /// the other control. That policy is not cached: the next call for the same tip reads again, and caches the
     /// complete policy.
     #[test]
     fn test_policy_keeps_the_window_that_it_could_read() {
         fn error<T>(message: &'static str) -> Result<T> {
             Err(anyhow!(message))
         }
-        // The last height is at the switch version under every schedule.
+        // The last height is at the version of the votes under every schedule.
         let next_height = u32::MAX;
-        assert!(is_proof_switch_enforced::<CurrentNetwork>(next_height));
-        let votes = Some(SwitchVoteState { height: next_height, nonce: 3 });
-        let complete = AdmissionPolicy { deployments: Some(FREEZE), proofs: Some(DISABLED), votes };
-        let read_complete =
-            || read_policy::<CurrentNetwork>(next_height, Ok(Some(FREEZE)), Ok(Some(DISABLED)), || Ok(3));
+        let switch_key = ProofSystem::Varuna.control_key();
+        assert_ne!(switch_key, DEPLOYMENT_FREEZE_KEY);
+        let state = |nonce| Some(VoteState { height: next_height, nonce });
+        // The node holds nonce 3 for the switch, and nonce 5 for the deployment freeze.
+        let complete = AdmissionPolicy {
+            deployments: Some(FREEZE),
+            proofs: Some(DISABLED),
+            switch_votes: state(3),
+            freeze_votes: state(5),
+        };
+        let nonce = |key: u8| -> Result<u64> { Ok(if key == switch_key { 3 } else { 5 }) };
+        let read_complete = || read_policy::<CurrentNetwork>(next_height, Ok(Some(FREEZE)), Ok(Some(DISABLED)), nonce);
 
         // The switch window cannot be read while deployments are frozen.
         let cache = AdmissionPolicyCache::<CurrentNetwork>::default();
         let tip = Default::default();
         let partial = cache.policy_at(tip, || {
-            read_policy::<CurrentNetwork>(next_height, Ok(Some(FREEZE)), error("storage error"), || panic!("not read"))
+            read_policy::<CurrentNetwork>(next_height, Ok(Some(FREEZE)), error("storage error"), |key| {
+                assert_eq!(key, DEPLOYMENT_FREEZE_KEY, "the nonce of the switch must not be read");
+                nonce(key)
+            })
         });
-        assert_eq!(partial, AdmissionPolicy::deployments_frozen(FREEZE));
+        assert_eq!(partial, AdmissionPolicy { proofs: None, switch_votes: None, ..complete });
         assert!(partial.check(AdmissionClass::Deployment).is_err());
         assert!(cache.last_failure_warning.read().unwrap().is_some());
         assert_eq!(cache.policy_at(tip, read_complete), complete);
@@ -693,9 +824,12 @@ mod tests {
         // The deployment freeze cannot be read while proofs are disabled.
         let cache = AdmissionPolicyCache::<CurrentNetwork>::default();
         let partial = cache.policy_at(tip, || {
-            read_policy::<CurrentNetwork>(next_height, error("storage error"), Ok(Some(DISABLED)), || Ok(3))
+            read_policy::<CurrentNetwork>(next_height, error("storage error"), Ok(Some(DISABLED)), |key| {
+                assert_eq!(key, switch_key, "the nonce of the deployment freeze must not be read");
+                nonce(key)
+            })
         });
-        assert_eq!(partial, AdmissionPolicy { deployments: None, ..complete });
+        assert_eq!(partial, AdmissionPolicy { deployments: None, freeze_votes: None, ..complete });
         assert!(partial.check(AdmissionClass::Proof).is_err());
         assert!(cache.last_failure_warning.read().unwrap().is_some());
         assert_eq!(cache.policy_at(tip, read_complete), complete);
@@ -703,13 +837,20 @@ mod tests {
 
         // Neither window can be read: the error of the first read is the one reported.
         let (policy, outcome) =
-            read_policy::<CurrentNetwork>(next_height, error("first"), error("second"), || panic!("not read"));
+            read_policy::<CurrentNetwork>(next_height, error("first"), error("second"), |_| panic!("not read"));
         assert_eq!(policy, AdmissionPolicy::default());
         assert_eq!(outcome.unwrap_err().to_string(), "first");
-        // The deployment freeze and the nonce cannot be read.
+        // The deployment freeze and the nonce of the switch cannot be read.
         let (policy, outcome) =
-            read_policy::<CurrentNetwork>(next_height, error("first"), Ok(Some(DISABLED)), || error("second"));
+            read_policy::<CurrentNetwork>(next_height, error("first"), Ok(Some(DISABLED)), |_| error("second"));
         assert_eq!(policy, AdmissionPolicy::proofs_disabled(DISABLED));
+        assert_eq!(outcome.unwrap_err().to_string(), "first");
+        // Neither nonce can be read: the nonce of the switch is read first.
+        let (policy, outcome) =
+            read_policy::<CurrentNetwork>(next_height, Ok(Some(FREEZE)), Ok(Some(DISABLED)), |key| {
+                error(if key == switch_key { "first" } else { "second" })
+            });
+        assert_eq!(policy, AdmissionPolicy { switch_votes: None, freeze_votes: None, ..complete });
         assert_eq!(outcome.unwrap_err().to_string(), "first");
     }
 
