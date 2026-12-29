@@ -884,6 +884,7 @@ mod route_tests {
         prelude::{
             Address,
             COMMITMENTS_DEPTH,
+            CommitmentsRoot,
             Identifier,
             MainnetV0,
             One,
@@ -1711,7 +1712,8 @@ mod route_tests {
         for prefix in ["/mainnet", "/v1/mainnet", "/v2/mainnet"] {
             let (status, body) = get_versioned(&rest, &format!("{prefix}/commitmentsRoot/latest")).await;
             assert_eq!(status, StatusCode::OK, "{prefix}: {body}");
-            assert_eq!(serde_json::from_str::<Field<CurrentNetwork>>(&body).unwrap(), *tree.root(), "{prefix}");
+            let root = serde_json::from_str::<CommitmentsRoot<CurrentNetwork>>(&body).unwrap();
+            assert_eq!(*root, *tree.root(), "{prefix}");
         }
     }
 
@@ -1719,7 +1721,9 @@ mod route_tests {
     async fn commitment_paths_are_unavailable_while_no_root_is_an_anchor() {
         let (ledger, _) = funded_ledger().await;
         let rest = sample_rest_with(ledger.clone()).await;
-        assert_eq!(ledger.vm().block_store().commitments_anchor_height(), None);
+        let block_store = ledger.vm().block_store();
+        let root = block_store.current_commitments_root().unwrap();
+        assert!(!block_store.contains_commitments_root(&root).unwrap());
 
         // The store checks the root before it looks for a commitment, so a commitment of the genesis
         // block and a commitment of no block get the same answer.
