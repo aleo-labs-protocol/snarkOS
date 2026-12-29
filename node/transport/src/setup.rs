@@ -243,7 +243,9 @@ mod tests {
     use super::*;
     use crate::test_helpers::{AdmitOnly, FakeIdentity, IP, LINK, assert_data_flows_both_ways, fake, setup};
 
-    use std::{sync::Mutex, time::Instant};
+    use snarkos_utilities::locks::parking_lot::Mutex;
+
+    use std::time::Instant;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
     use tokio_rustls::server;
 
@@ -334,7 +336,7 @@ mod tests {
             }
 
             fn admit_peer(&self, listener_addr: SocketAddr, address: &[u8; 32]) -> bool {
-                self.0.lock().unwrap().push((listener_addr, *address));
+                self.0.lock().push((listener_addr, *address));
                 true
             }
         }
@@ -342,7 +344,7 @@ mod tests {
         let recorder = Recorder(Mutex::new(Vec::new()));
         let (dialed, accepted) = connect(Role::Forward, &ACCEPTOR, &recorder).await;
         assert!(dialed.is_ok() && accepted.is_ok());
-        assert_eq!(*recorder.0.lock().unwrap(), vec![(SocketAddr::new(IP, 4001), fake(1).address())]);
+        assert_eq!(*recorder.0.lock(), vec![(SocketAddr::new(IP, 4001), fake(1).address())]);
     }
 
     #[tokio::test]

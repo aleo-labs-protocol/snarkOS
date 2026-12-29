@@ -249,7 +249,7 @@ mod tests {
         for (from, to, served) in [(&a, addr_b, &b), (&b, addr_a, &a)] {
             let echo = async { from.links.request(to, &LINK_ECHO, Bytes::from_static(b"ping")).await?.collect().await };
             assert_eq!(soon(echo).await.unwrap(), [&b"ping"[..]]);
-            assert_eq!(served.handler.calls.lock().unwrap().len(), 1);
+            assert_eq!(served.handler.calls.lock().len(), 1);
         }
         soon(a.links.shutdown()).await;
         soon(b.links.shutdown()).await;

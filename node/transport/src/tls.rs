@@ -14,10 +14,16 @@
 // limitations under the License.
 
 //! TLS 1.3 for a connection, and the exported value that its hellos are signed over.
+//!
+//! Both ends offer and accept one key exchange group, X25519MLKEM768, and the cipher suites with
+//! 256-bit keys: `TLS13_AES_256_GCM_SHA384` and `TLS13_CHACHA20_POLY1305_SHA256`. The acceptor
+//! signs the handshake with an ML-DSA-65 key that its process makes at start and sends as a raw
+//! public key (RFC 7250). The dialer accepts that scheme only, with any key: the key identifies
+//! nobody.
 
 use crate::SetupError;
 
-use aws_lc_rs::{rand::SystemRandom, signature::Ed25519KeyPair};
+use aws_lc_rs::signature::{ML_DSA_65_SIGNING, PqdsaKeyPair};
 use rustls::{
     ClientConfig,
     ConnectionCommon,
@@ -31,10 +37,14 @@ use rustls::{
     crypto::{
         CryptoProvider,
         WebPkiSupportedAlgorithms,
-        aws_lc_rs::{default_provider, sign::any_eddsa_type},
+        aws_lc_rs::{
+            cipher_suite::{TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256},
+            default_provider,
+            kx_group::X25519MLKEM768,
+        },
         verify_tls13_signature_with_raw_key,
     },
-    pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, SubjectPublicKeyInfoDer, UnixTime},
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, SubjectPublicKeyInfoDer, UnixTime},
     server::{AlwaysResolvesServerRawPublicKeys, NoServerSessionStorage},
     sign::CertifiedKey,
     version::TLS13,
@@ -54,6 +64,9 @@ pub(crate) const EXPORTER_BYTES: usize = 32;
 /// The name the dialer passes to rustls. It is not sent (SNI is off) and names nobody.
 const SERVER_NAME: &str = "snarkos-link.invalid";
 
+/// The signature scheme of the key that an acceptor signs the handshake with.
+const KEY_SCHEME: SignatureScheme = SignatureScheme::ML_DSA_65;
+
 /// The TLS client and server configurations of one process. Cheap to clone.
 #[derive(Clone)]
 pub(crate) struct TlsConfigs {
@@ -62,7 +75,7 @@ pub(crate) struct TlsConfigs {
 }
 
 impl TlsConfigs {
-    /// Generates a throwaway Ed25519 key and builds both configurations.
+    /// Generates a throwaway ML-DSA-65 key and builds both configurations.
     pub fn generate() -> Result<Self, SetupError> {
         Self::build(ALPN)
     }
@@ -92,27 +105,50 @@ impl TlsConfigs {
     }
 
     fn build(alpn: &[u8]) -> Result<Self, SetupError> {
-        // A default snarkOS build compiles two rustls providers, so the provider is named.
-        let provider = Arc::new(default_provider());
+        let provider = Arc::new(provider()?);
         Ok(Self { client: client_config(provider.clone(), alpn)?, server: server_config(provider, alpn)? })
     }
 }
 
-/// A fresh Ed25519 key, with its SubjectPublicKeyInfo in the place of a certificate (RFC 7250).
-fn throwaway_key() -> Result<Arc<CertifiedKey>, SetupError> {
-    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
-        .map_err(|_| SetupError::Tls("cannot generate a key".into()))?;
-    let key = any_eddsa_type(&PrivatePkcs8KeyDer::from(pkcs8.as_ref())).map_err(tls_error)?;
+/// The provider of both configurations: the one of aws-lc-rs, with the one key exchange group,
+/// the cipher suites with 256-bit keys, and the verification of the one signature scheme. The
+/// lists are set here, so they do not depend on the features that the build gives rustls. A
+/// default snarkOS build compiles two rustls providers, so the provider is named.
+fn provider() -> Result<CryptoProvider, SetupError> {
+    let base = default_provider();
+    // The entry of the scheme in the provider's table is the whole table.
+    let mapping = base.signature_verification_algorithms.mapping;
+    let at = mapping
+        .iter()
+        .position(|(scheme, _)| *scheme == KEY_SCHEME)
+        .ok_or_else(|| SetupError::Tls(format!("the provider does not verify {KEY_SCHEME:?}")))?;
+    let mapping = &mapping[at..=at];
+    Ok(CryptoProvider {
+        cipher_suites: vec![TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256],
+        kx_groups: vec![X25519MLKEM768],
+        signature_verification_algorithms: WebPkiSupportedAlgorithms { all: mapping[0].1, mapping },
+        ..base
+    })
+}
+
+/// A fresh ML-DSA-65 key, with its SubjectPublicKeyInfo in the place of a certificate (RFC 7250).
+fn throwaway_key(provider: &CryptoProvider) -> Result<Arc<CertifiedKey>, SetupError> {
+    let cannot_generate = |_| SetupError::Tls("cannot generate a key".into());
+    let pkcs8 =
+        PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).and_then(|pair| pair.to_pkcs8v1()).map_err(cannot_generate)?;
+    let pkcs8 = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec()));
+    let key = provider.key_provider.load_private_key(pkcs8).map_err(tls_error)?;
     let spki = key.public_key().ok_or_else(|| SetupError::Tls("the key has no public key".into()))?;
     Ok(Arc::new(CertifiedKey::new(vec![CertificateDer::from(spki.to_vec())], key)))
 }
 
 fn server_config(provider: Arc<CryptoProvider>, alpn: &[u8]) -> Result<Arc<ServerConfig>, SetupError> {
+    let key = throwaway_key(&provider)?;
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])
         .map_err(tls_error)?
         .with_no_client_auth()
-        .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(throwaway_key()?)));
+        .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(key)));
     // No resumption: every connection has its own exporter value.
     config.send_tls13_tickets = 0;
     config.session_storage = Arc::new(NoServerSessionStorage {});
@@ -134,10 +170,11 @@ fn client_config(provider: Arc<CryptoProvider>, alpn: &[u8]) -> Result<Arc<Clien
     Ok(Arc::new(config))
 }
 
-/// Accepts any raw public key and checks that the peer holds its private half. The key
+/// Accepts any raw ML-DSA-65 public key and checks that the peer holds its private half. The key
 /// authenticates nobody; the hello does.
 #[derive(Debug)]
 struct AnyRawKey {
+    /// The verification of `KEY_SCHEME`, and of no other scheme.
     algorithms: WebPkiSupportedAlgorithms,
 }
 
@@ -224,6 +261,15 @@ mod tests {
     use super::*;
     use crate::test_helpers::assert_data_flows_both_ways;
 
+    use aws_lc_rs::{rand::SystemRandom, signature::Ed25519KeyPair};
+    use rustls::{
+        CipherSuite,
+        NamedGroup,
+        SignatureAlgorithm,
+        crypto::aws_lc_rs::{cipher_suite::TLS13_AES_128_GCM_SHA256, kx_group::X25519, sign::any_eddsa_type},
+        sign::{Signer, SigningKey},
+    };
+    use std::{io, sync::OnceLock};
     use tokio::io::DuplexStream;
 
     async fn pair(cfg: &TlsConfigs) -> (client::TlsStream<DuplexStream>, server::TlsStream<DuplexStream>) {
@@ -318,5 +364,180 @@ mod tests {
         let (c, s) = tokio::join!(connect(&none, a), accept(&cfg, b));
         assert!(matches!(s, Err(SetupError::Alpn)));
         assert!(matches!(c, Err(SetupError::Alpn)));
+    }
+
+    type Handshake = (io::Result<client::TlsStream<DuplexStream>>, io::Result<server::TlsStream<DuplexStream>>);
+
+    /// Runs the TLS handshake between a dialer with `client` and an acceptor with `server`.
+    async fn handshake(client: Arc<ClientConfig>, server: Arc<ServerConfig>) -> Handshake {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let name = ServerName::try_from(SERVER_NAME).unwrap();
+        tokio::join!(TlsConnector::from(client).connect(name, a), TlsAcceptor::from(server).accept(b))
+    }
+
+    /// The rustls error that ended a handshake.
+    fn tls_failure<T>(end: io::Result<T>) -> rustls::Error {
+        let error = end.err().expect("the handshake succeeded");
+        error.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()).expect("not a TLS error").clone()
+    }
+
+    /// The provider of the crate with `change` made to it.
+    fn provider_with(change: impl FnOnce(&mut CryptoProvider)) -> Arc<CryptoProvider> {
+        let mut provider = provider().unwrap();
+        change(&mut provider);
+        Arc::new(provider)
+    }
+
+    /// The crate's verifier, which also records the scheme of the signature it is asked to verify.
+    #[derive(Debug)]
+    struct Recording {
+        inner: AnyRawKey,
+        scheme: OnceLock<SignatureScheme>,
+    }
+
+    impl ServerCertVerifier for Recording {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            intermediates: &[CertificateDer<'_>],
+            server_name: &ServerName<'_>,
+            ocsp_response: &[u8],
+            now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            self.inner.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            self.inner.verify_tls12_signature(message, cert, dss)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            self.scheme.set(dss.scheme).unwrap();
+            self.inner.verify_tls13_signature(message, cert, dss)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.inner.supported_verify_schemes()
+        }
+
+        fn requires_raw_public_keys(&self) -> bool {
+            self.inner.requires_raw_public_keys()
+        }
+    }
+
+    #[test]
+    fn both_configurations_have_one_group_256_bit_suites_and_one_scheme() {
+        let cfg = TlsConfigs::generate().unwrap();
+        for provider in [cfg.client.crypto_provider(), cfg.server.crypto_provider()] {
+            let groups: Vec<_> = provider.kx_groups.iter().map(|group| group.name()).collect();
+            assert_eq!(groups, [NamedGroup::X25519MLKEM768]);
+            let suites: Vec<_> = provider.cipher_suites.iter().map(|suite| suite.suite()).collect();
+            assert_eq!(suites, [CipherSuite::TLS13_AES_256_GCM_SHA384, CipherSuite::TLS13_CHACHA20_POLY1305_SHA256]);
+            assert_eq!(provider.signature_verification_algorithms.supported_schemes(), [SignatureScheme::ML_DSA_65]);
+        }
+        let verifier = AnyRawKey { algorithms: cfg.client.crypto_provider().signature_verification_algorithms };
+        assert_eq!(verifier.supported_verify_schemes(), [SignatureScheme::ML_DSA_65]);
+    }
+
+    #[tokio::test]
+    async fn connection_has_the_one_group_and_the_one_signature_scheme() {
+        let cfg = TlsConfigs::generate().unwrap();
+        let algorithms = cfg.client.crypto_provider().signature_verification_algorithms;
+        let verifier = Arc::new(Recording { inner: AnyRawKey { algorithms }, scheme: OnceLock::new() });
+        let mut client = (*cfg.client).clone();
+        client.dangerous().set_certificate_verifier(verifier.clone());
+
+        let (c, s) = handshake(Arc::new(client), cfg.server.clone()).await;
+        let (c, s) = (c.unwrap(), s.unwrap());
+        let groups = [c.get_ref().1.negotiated_key_exchange_group(), s.get_ref().1.negotiated_key_exchange_group()];
+        assert_eq!(groups.map(|group| group.map(|group| group.name())), [Some(NamedGroup::X25519MLKEM768); 2]);
+        let suites = [c.get_ref().1.negotiated_cipher_suite(), s.get_ref().1.negotiated_cipher_suite()];
+        assert_eq!(
+            suites.map(|suite| suite.map(|suite| suite.suite())),
+            [Some(CipherSuite::TLS13_AES_256_GCM_SHA384); 2]
+        );
+        assert_eq!(verifier.scheme.get(), Some(&SignatureScheme::ML_DSA_65));
+    }
+
+    #[tokio::test]
+    async fn an_end_with_only_x25519_is_refused() {
+        let cfg = TlsConfigs::generate().unwrap();
+        let x25519 = provider_with(|provider| provider.kx_groups = vec![X25519]);
+
+        // A dialer that offers only X25519.
+        let (c, s) = handshake(client_config(x25519.clone(), ALPN).unwrap(), cfg.server.clone()).await;
+        assert_eq!(tls_failure(s), rustls::PeerIncompatible::NoKxGroupsInCommon.into());
+        assert_eq!(tls_failure(c), rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure));
+
+        // An acceptor that takes only X25519.
+        let (c, s) = handshake(cfg.client.clone(), server_config(x25519, ALPN).unwrap()).await;
+        assert_eq!(tls_failure(s), rustls::PeerIncompatible::NoKxGroupsInCommon.into());
+        assert_eq!(tls_failure(c), rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure));
+    }
+
+    #[tokio::test]
+    async fn a_client_with_only_a_128_bit_suite_is_refused() {
+        let cfg = TlsConfigs::generate().unwrap();
+        let aes_128 = provider_with(|provider| provider.cipher_suites = vec![TLS13_AES_128_GCM_SHA256]);
+        let (c, s) = handshake(client_config(aes_128, ALPN).unwrap(), cfg.server.clone()).await;
+        assert_eq!(tls_failure(s), rustls::PeerIncompatible::NoCipherSuitesInCommon.into());
+        assert_eq!(tls_failure(c), rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure));
+    }
+
+    /// An Ed25519 key that signs with its scheme whatever the dialer offers.
+    #[derive(Debug)]
+    struct SignsAnyway(Arc<dyn SigningKey>);
+
+    impl SigningKey for SignsAnyway {
+        fn choose_scheme(&self, _offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+            self.0.choose_scheme(&[SignatureScheme::ED25519])
+        }
+
+        fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
+            self.0.public_key()
+        }
+
+        fn algorithm(&self) -> SignatureAlgorithm {
+            self.0.algorithm()
+        }
+    }
+
+    /// The crate's server configuration with an Ed25519 key in place of its own: one that signs
+    /// only if the dialer offers its scheme, or one that signs anyway.
+    fn ed25519_server(signs_anyway: bool) -> Arc<ServerConfig> {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let mut key = any_eddsa_type(&PrivatePkcs8KeyDer::from(pkcs8.as_ref())).unwrap();
+        let spki = key.public_key().unwrap().to_vec();
+        if signs_anyway {
+            key = Arc::new(SignsAnyway(key));
+        }
+        let key = Arc::new(CertifiedKey::new(vec![CertificateDer::from(spki)], key));
+        let mut config = (*TlsConfigs::generate().unwrap().server).clone();
+        config.cert_resolver = Arc::new(AlwaysResolvesServerRawPublicKeys::new(key));
+        Arc::new(config)
+    }
+
+    #[tokio::test]
+    async fn an_ed25519_server_key_is_refused() {
+        let cfg = TlsConfigs::generate().unwrap();
+
+        // The dialer does not offer the scheme of the key: rustls ends the handshake at the acceptor.
+        let (c, s) = handshake(cfg.client.clone(), ed25519_server(false)).await;
+        assert_eq!(tls_failure(s), rustls::PeerIncompatible::NoSignatureSchemesInCommon.into());
+        assert_eq!(tls_failure(c), rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure));
+
+        // The acceptor signs with the key anyway: the dialer refuses the signature.
+        let (c, _s) = handshake(cfg.client.clone(), ed25519_server(true)).await;
+        assert_eq!(tls_failure(c), rustls::PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme.into());
     }
 }

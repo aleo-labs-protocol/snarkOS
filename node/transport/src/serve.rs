@@ -28,6 +28,8 @@ use crate::{
     items::{BODY_CHUNK_BYTES, item_prefix},
 };
 
+use snarkos_utilities::locks::parking_lot::Mutex;
+
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::{
@@ -44,8 +46,6 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        Mutex,
-        PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll, ready},
@@ -718,7 +718,7 @@ impl Serving {
 
     /// As `edit`, at the time `now`.
     fn edit_at<T>(&self, key: SocketAddr, now: Instant, change: impl FnOnce(&mut Places) -> T) -> T {
-        let mut places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut places = self.places.lock();
         let changed = change(&mut places);
         places.sweep(key, now, &self.limits);
         changed
@@ -801,7 +801,7 @@ impl Serving {
 
     /// How many peers and how many IPs have what `Sizes` names.
     pub(crate) fn sizes(&self) -> Sizes {
-        let places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
+        let places = self.places.lock();
         Sizes {
             peers_with_places: places.peers.values().filter(|peer| peer.connections > 0 || peer.out > 0).count(),
             ips_with_places: places.ips.values().filter(|ip| ip.links_up > 0 || ip.out > 0).count(),
@@ -813,7 +813,7 @@ impl Serving {
     /// The most places that were out at once since the last call, of all peers and of one peer.
     /// Both start again at what is out now, so a place that stays out is in the next ones too.
     pub(crate) fn take_most_in_service(&self) -> MostInService {
-        let mut places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut places = self.places.lock();
         let of_a_peer = places.peers.values().map(|peer| peer.out).max().unwrap_or(0);
         MostInService {
             of_all: std::mem::replace(&mut places.most_out, self.in_service.load(Ordering::Relaxed)),
@@ -1777,7 +1777,7 @@ mod tests {
     fn body_and_taken(reply: Reply, route: &Route) -> (ReplyBody, Taken) {
         let taken = Arc::new(Mutex::new(Vec::new()));
         let told = taken.clone();
-        let Reply(source, on_taken) = reply.on_taken(move |bytes| told.lock().unwrap().push(bytes));
+        let Reply(source, on_taken) = reply.on_taken(move |bytes| told.lock().push(bytes));
         (ReplyBody::of_reply(source.unwrap(), route, Place::none(), Arc::default(), on_taken), taken)
     }
 
@@ -1801,13 +1801,13 @@ mod tests {
         for (bytes, reply) in replies {
             let (mut body, taken) = body_and_taken(reply, &LINK_BULK_WORK);
             let first = soon(body.frame()).await.unwrap().unwrap().into_data().unwrap().len();
-            assert_eq!(*taken.lock().unwrap(), [first]);
+            assert_eq!(*taken.lock(), [first]);
             frames(&mut body).await;
             // A body that is polled after its end tells nothing more.
             assert!(soon(body.frame()).await.is_none() && soon(body.frame()).await.is_none());
             drop(body);
-            let taken = taken.lock().unwrap();
-            assert!(taken.iter().sum::<usize>() == bytes && taken.iter().all(|bytes| *bytes > 0), "{taken:?}");
+            let taken = taken.lock();
+            assert!(taken.iter().sum::<usize>() == bytes && taken.iter().all(|bytes| *bytes > 0), "{:?}", *taken);
         }
     }
 
@@ -1818,12 +1818,12 @@ mod tests {
         let (mut body, taken) = body_and_taken(Reply::items(vec![Bytes::from(vec![7; 1000]); 200]), &LINK_BULK_WORK);
         let first = soon(body.frame()).await.unwrap().unwrap().into_data().unwrap().len();
         drop(body);
-        assert_eq!(*taken.lock().unwrap(), [first]);
+        assert_eq!(*taken.lock(), [first]);
     }
 
     /// How many peers and how many IPs the places keep.
     fn kept(serving: &Serving) -> (usize, usize) {
-        let places = serving.places.lock().unwrap();
+        let places = serving.places.lock();
         (places.peers.len(), places.ips.len())
     }
 
@@ -1835,7 +1835,7 @@ mod tests {
 
     /// What the window of the peer `key` holds, and that of its IP.
     fn in_windows(serving: &Serving, key: SocketAddr) -> (usize, usize) {
-        let places = serving.places.lock().unwrap();
+        let places = serving.places.lock();
         let of_peer = places.peers.get(&key).map_or(0, |peer| peer.unread.len());
         (of_peer, places.ips.get(&key.ip()).map_or(0, |ip| ip.unread.len()))
     }
@@ -2053,7 +2053,7 @@ mod tests {
         let key = SocketAddr::from(([10, 0, 0, 1], 4001));
         let (served, _state) = served_by_hand(&serving, key);
         let route = &LINK_BULK_WORK;
-        let oldest = || serving.places.lock().unwrap().peers[&key].unread.0.front().copied();
+        let oldest = || serving.places.lock().peers[&key].unread.0.front().copied();
 
         let mut unanswered = Unanswered::of(&served.counts, route);
         let place = served.admit(route, &mut unanswered).await.ok().unwrap();
@@ -2097,7 +2097,7 @@ mod tests {
             let (of_peer, of_all) = (permits_of(&served).clone(), serving.of_all.clone());
             move || {
                 let free = (of_peer.available_permits(), of_all.available_permits());
-                at_the_line.lock().unwrap().push((serving.counts().in_service, free));
+                at_the_line.lock().push((serving.counts().in_service, free));
             }
         });
 
@@ -2108,7 +2108,7 @@ mod tests {
         assert_eq!(serving.counts().in_service, 1);
         drop(unanswered);
         assert_eq!((serving.counts().in_service, serving.counts().not_read), (0, 1));
-        assert_eq!(*at_the_line.lock().unwrap(), [(1, (3, 7))]);
+        assert_eq!(*at_the_line.lock(), [(1, (3, 7))]);
         assert_eq!(free(&served, &serving), (4, 8));
     }
 

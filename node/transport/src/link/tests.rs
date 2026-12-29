@@ -217,9 +217,9 @@ async fn a_link_comes_up_and_carries_requests_both_ways() {
     assert_eq!(a.pipes.dials(), 2);
 
     assert_eq!(ask(&a, b.addr, &LINK_ECHO, b"ping").await.unwrap(), [&b"ping"[..]]);
-    assert_eq!(*b.handler.calls.lock().unwrap(), [(a.addr, [1; 32], "/echo")]);
+    assert_eq!(*b.handler.calls.lock(), [(a.addr, [1; 32], "/echo")]);
     assert_eq!(ask(&b, a.addr, &LINK_ECHO, b"pong").await.unwrap(), [&b"pong"[..]]);
-    assert_eq!(*a.handler.calls.lock().unwrap(), [(b.addr, [2; 32], "/echo")]);
+    assert_eq!(*a.handler.calls.lock(), [(b.addr, [2; 32], "/echo")]);
 }
 
 #[tokio::test]
@@ -243,7 +243,7 @@ async fn nothing_is_served_on_an_unpaired_connection() {
     until(|| wire.is_dropped(ACCEPTOR)).await;
     assert!(soon(start).await.unwrap().is_err());
     assert_eq!(b.seen.len(), 1, "{}", b.seen.text());
-    assert!(b.handler.calls.lock().unwrap().is_empty());
+    assert!(b.handler.calls.lock().is_empty());
 }
 
 #[tokio::test]
@@ -379,7 +379,7 @@ async fn one_connection_ending_ends_the_link() {
             Role::Reverse => (&a, b.addr, &b),
         };
         let in_flight = ask_in_vain(asking, asked);
-        until(|| !served.handler.calls.lock().unwrap().is_empty()).await;
+        until(|| !served.handler.calls.lock().is_empty()).await;
 
         let wires = a.pipes.wires();
         let (cut_wire, other_wire) = if cut == Role::Forward { (&wires[0], &wires[1]) } else { (&wires[1], &wires[0]) };
@@ -553,7 +553,7 @@ impl Admission<FakeIdentity> for BoundNoting {
     fn admit_peer(&self, listener_addr: SocketAddr, address: &[u8; 32]) -> bool {
         let admitted = self.bound.admit_peer(listener_addr, address);
         if !admitted && let Some(inner) = self.links.get().and_then(std::sync::Weak::upgrade) {
-            self.placed.lock().unwrap().push(inner.gauges().peers_in_setup);
+            self.placed.lock().push(inner.gauges().peers_in_setup);
         }
         admitted
     }
@@ -595,7 +595,7 @@ async fn an_identity_bound_to_one_listener_holds_one_key() {
     b.seen.wait(HELLOS as usize, &refused).await;
     until(|| hellos.iter().all(|(wire, _)| wire.is_dropped(ACCEPTOR)) && b.links.gauges() == one_link).await;
     // No peer had a place when the admission refused.
-    assert_eq!(*admission.placed.lock().unwrap(), vec![0; HELLOS as usize]);
+    assert_eq!(*admission.placed.lock(), vec![0; HELLOS as usize]);
 
     // The link of the identity is as it was.
     assert_eq!(b.seen.len(), 1 + HELLOS as usize, "{}", b.seen.text());
@@ -618,7 +618,7 @@ impl Admission<FakeIdentity> for Parks {
 
     fn admit_peer(&self, _listener_addr: SocketAddr, _address: &[u8; 32]) -> bool {
         self.asked.fetch_add(1, Ordering::Relaxed);
-        self.answers.lock().unwrap().recv_timeout(WAIT).unwrap_or(false)
+        self.answers.lock().recv_timeout(WAIT).unwrap_or(false)
     }
 }
 
@@ -699,7 +699,7 @@ async fn mapped_and_native_ips_are_one_peer() {
     assert!(b.links.is_up(native) && b.links.is_up(mapped(4007)));
     assert_eq!(ask(&b, native, &LINK_ECHO, b"native").await.unwrap(), [&b"native"[..]]);
     assert_eq!(ask(&b, mapped(4007), &LINK_ECHO, b"mapped").await.unwrap(), [&b"mapped"[..]]);
-    assert_eq!(hand.handler.calls.lock().unwrap().len(), 2);
+    assert_eq!(hand.handler.calls.lock().len(), 2);
     b.links.close(mapped(4007));
     assert!(!b.links.is_up(native));
     assert_eq!(soon(hand.requester.closed()).await, EndReason::PeerClosed);
@@ -1412,7 +1412,7 @@ async fn shutdown_ends_links_in_every_state() {
         let requester = hand.requester.clone();
         async move { requester.request(&LINK_NEVER, Bytes::new()).await.map(drop) }
     });
-    until(|| b.handler.calls.lock().unwrap().len() == 1 && hand.handler.calls.lock().unwrap().len() == 2).await;
+    until(|| b.handler.calls.lock().len() == 1 && hand.handler.calls.lock().len() == 2).await;
     assert_eq!((b.links.connections(), b.seen.len(), b.pipes.dials()), (11, 2, 4), "{}", b.seen.text());
 
     soon(b.links.shutdown()).await;
@@ -1459,7 +1459,7 @@ async fn dropping_every_handle_ends_every_link() {
         let requester = hand.requester.clone();
         async move { requester.request(&LINK_NEVER, Bytes::new()).await.map(drop) }
     });
-    until(|| b.handler.calls.lock().unwrap().len() == 1).await;
+    until(|| b.handler.calls.lock().len() == 1).await;
 
     let Node { links, pipes, seen, handler, .. } = b;
     drop(links);
@@ -1480,7 +1480,7 @@ async fn nothing_keeps_the_handler_after_shutdown() {
     assert_eq!(ask(&a, b.addr, &LINK_ECHO, b"ping").await.unwrap(), [&b"ping"[..]]);
     let never = ask_in_vain(&a, addr_of(2));
     let _unpaired = dial_by_hand(&b, 7, source_of(7), Role::Forward, LINK).await;
-    until(|| b.handler.calls.lock().unwrap().len() == 2).await;
+    until(|| b.handler.calls.lock().len() == 2).await;
     assert!(Arc::strong_count(&b.handler) > 1);
 
     soon(b.links.shutdown()).await;
@@ -1522,12 +1522,8 @@ fn calls_at(node: &Node, wanted: fn(&Event) -> bool) -> Arc<AtomicUsize> {
     let (noted, handler) = (calls.clone(), node.handler.clone());
     let _ = node.seen.first.set(Box::new(move |event| {
         if wanted(event) {
-            let _ = noted.compare_exchange(
-                usize::MAX,
-                handler.calls.lock().unwrap().len(),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
+            let _ =
+                noted.compare_exchange(usize::MAX, handler.calls.lock().len(), Ordering::Relaxed, Ordering::Relaxed);
         }
     }));
     calls
@@ -1580,7 +1576,7 @@ async fn nothing_is_served_on_a_link_that_never_comes_up() {
     let asked = echoes(&requester, 8);
     b.seen.wait(1, timed_out).await;
     assert_eq!(answered(asked).await, 0);
-    assert!(b.handler.calls.lock().unwrap().is_empty());
+    assert!(b.handler.calls.lock().is_empty());
     assert_eq!(b.seen.len(), 1, "{}", b.seen.text());
 
     // An acceptor by hand does the same to a node that dials: its requests go on the reverse
@@ -1596,7 +1592,7 @@ async fn nothing_is_served_on_a_link_that_never_comes_up() {
         |event: &Event| matches!(event, LinkEvent::SetupFailed { dialed: true, why: SetupFailure::Timeout, .. });
     a.seen.wait(1, timed_out).await;
     assert_eq!(answered(asked).await, 0);
-    assert!(a.handler.calls.lock().unwrap().is_empty());
+    assert!(a.handler.calls.lock().is_empty());
     assert_eq!(a.seen.len(), 1, "{}", a.seen.text());
 }
 
@@ -1615,11 +1611,11 @@ async fn a_second_link_that_fails_leaves_the_first() {
     b.seen.wait(1, failed_for(|_| true)).await;
     // Nothing was served on it.
     assert_eq!(answered(asked).await, 0);
-    assert!(b.handler.calls.lock().unwrap().is_empty());
+    assert!(b.handler.calls.lock().is_empty());
     // The first link is up and serves.
     assert!(b.links.is_up(addr_of(1)));
     assert_eq!(answered(echoes(&up.requester, 1)).await, 1);
-    assert_eq!(b.handler.calls.lock().unwrap().len(), 1);
+    assert_eq!(b.handler.calls.lock().len(), 1);
     assert_eq!((b.seen.count(is_up), b.seen.count(is_down), b.seen.len()), (1, 0, 2), "{}", b.seen.text());
 }
 
@@ -1636,7 +1632,7 @@ async fn early_requests_are_served_once_the_link_is_up_and_only_then() {
             client.post_with("/echo", b"x").await;
         }
         tokio::time::sleep(150 * MS).await;
-        assert!(b.handler.calls.lock().unwrap().is_empty());
+        assert!(b.handler.calls.lock().is_empty());
 
         let (_reverse, reverse) = dial_by_hand(&b, 1, source_of(1), Role::Reverse, LINK).await;
         let reverse = reverse.unwrap();
@@ -1653,12 +1649,12 @@ async fn early_requests_are_served_once_the_link_is_up_and_only_then() {
                 assert_eq!((answer.kind, &answer.payload[..1]), (raw::HEADERS, raw::STATUS_200));
             }
             assert_eq!(calls_at_up.load(Ordering::Relaxed), 0);
-            assert_eq!(b.handler.calls.lock().unwrap().len(), 3);
+            assert_eq!(b.handler.calls.lock().len(), 3);
         } else {
             // The partner never becomes ready.
             b.seen.wait(1, timed_out).await;
             assert!(client.frame_within(50 * MS, is_answer).await.is_none());
-            assert!(b.handler.calls.lock().unwrap().is_empty());
+            assert!(b.handler.calls.lock().is_empty());
             assert_eq!(b.seen.len(), 1, "{}", b.seen.text());
         }
     }
@@ -1680,7 +1676,7 @@ async fn a_waiting_request_holds_no_place() {
     // A request that held a place while it waits would have the others refused after a second.
     let is_answer = |frame: &RawFrame| frame.kind == raw::HEADERS || frame.kind == raw::RST_STREAM;
     assert!(client.frame_within(1500 * MS, is_answer).await.is_none());
-    assert!(b.handler.calls.lock().unwrap().is_empty());
+    assert!(b.handler.calls.lock().is_empty());
     assert_eq!(b.seen.len(), 0, "{}", b.seen.text());
 }
 
@@ -1733,7 +1729,7 @@ async fn a_request_that_arrives_after_the_end_of_its_link_is_not_handed_over() {
         until(|| forward_wire.is_dropped(ACCEPTOR)).await;
         tokio::time::sleep(20 * MS).await;
 
-        let calls = b.handler.calls.lock().unwrap().len();
+        let calls = b.handler.calls.lock().len();
         assert_eq!(calls, calls_at_down.load(Ordering::Relaxed), "round {round}");
     }
 }
@@ -1800,7 +1796,7 @@ async fn ups_after_the_end(dialer: bool, drops: bool, rounds: usize) -> usize {
         let acceptor = b_links.clone();
         let hand_overs = tokio::spawn(async move {
             while let Some(wire) = dialed.recv().await {
-                if let Some(links) = &*acceptor.lock().unwrap() {
+                if let Some(links) = &*acceptor.lock() {
                     links.hand_over(wire, source_of(1));
                 }
             }
@@ -1824,9 +1820,9 @@ async fn ups_after_the_end(dialer: bool, drops: bool, rounds: usize) -> usize {
                     std::hint::spin_loop();
                 }
                 if drops {
-                    drop(links.lock().unwrap().take());
+                    drop(links.lock().take());
                 } else {
-                    let links = links.lock().unwrap().clone();
+                    let links = links.lock().clone();
                     // The first poll of `shutdown` ends everything.
                     let _ = poll_once(links.unwrap().shutdown());
                 }
@@ -1834,7 +1830,7 @@ async fn ups_after_the_end(dialer: bool, drops: bool, rounds: usize) -> usize {
             })
         });
         let _ = started.set(Instant::now());
-        if let Some(links) = &*a_links.lock().unwrap() {
+        if let Some(links) = &*a_links.lock() {
             links.open(addr_of(2), [2; 32], None);
         }
         // No sleep in a round: the workers would be parked, and the next link would come up later
@@ -1845,7 +1841,7 @@ async fn ups_after_the_end(dialer: bool, drops: bool, rounds: usize) -> usize {
                 seen.wait(1, is_up).await;
                 times.push(started.get().unwrap().elapsed());
                 times.sort();
-                let links = links.lock().unwrap().take();
+                let links = links.lock().take();
                 soon(links.unwrap().shutdown()).await;
             }
         }
@@ -1857,7 +1853,7 @@ async fn ups_after_the_end(dialer: bool, drops: bool, rounds: usize) -> usize {
         let otherwise =
             |event: &Event| matches!(event, LinkEvent::SetupFailed { why, .. } if !matches!(why, SetupFailure::Closed));
         assert_eq!(seen.count(otherwise), 0, "round {round}: {}", seen.text());
-        let other = other.lock().unwrap().take();
+        let other = other.lock().take();
         if let Some(other) = other {
             soon(other.shutdown()).await;
         }
@@ -1975,7 +1971,7 @@ async fn the_connector_is_given_canonical_addresses() {
     a.links.open(mapped(4002), [2; 32], Some(mapped(0).ip()));
     a.seen.wait(1, |event| matches!(event, LinkEvent::SetupFailed { dialed: true, .. })).await;
     let native = Ipv4Addr::new(192, 0, 2, 7);
-    assert_eq!(*a.pipes.asked.lock().unwrap(), [(SocketAddr::new(native.into(), 4002), Some(native.into()))]);
+    assert_eq!(*a.pipes.asked.lock(), [(SocketAddr::new(native.into(), 4002), Some(native.into()))]);
 }
 
 #[tokio::test]
@@ -2054,7 +2050,7 @@ fn noting(node: &Node, panics: impl Fn(&Event) -> bool + Send + Sync + 'static) 
             LinkEvent::Up { .. } => "Up".into(),
             LinkEvent::Down { why, .. } => format!("Down {why:?}"),
         };
-        noted.lock().unwrap().push(brief);
+        noted.lock().push(brief);
         if panics(event) {
             std::panic::resume_unwind(Box::new("the observer panics"));
         }
@@ -2136,7 +2132,7 @@ async fn a_panic_while_a_link_is_up_is_told_as_its_down() {
                 let links = state.peers.get(&peer.listener_addr);
                 let is_up = links.is_some_and(|links| links.up.is_some());
                 let next_waits = links.and_then(|links| links.told.as_ref()).is_some_and(|told| !*told.borrow());
-                *noted.lock().unwrap() = Some((is_up, next_waits));
+                *noted.lock() = Some((is_up, next_waits));
             }
             is_up(event) && !panicked.swap(true, Ordering::Relaxed)
         });
@@ -2146,8 +2142,8 @@ async fn a_panic_while_a_link_is_up_is_told_as_its_down() {
         node.seen.wait(1, is_up).await;
         until(|| a.links.is_up(b.addr) && b.links.is_up(a.addr)).await;
         assert_eq!(a.pipes.dials(), 4, "{dialed}");
-        assert_eq!(*told.lock().unwrap(), ["Up", "Down Panicked", "Up"], "{dialed}");
-        assert_eq!(*inside.lock().unwrap(), Some((false, true)), "{dialed}");
+        assert_eq!(*told.lock(), ["Up", "Down Panicked", "Up"], "{dialed}");
+        assert_eq!(*inside.lock(), Some((false, true)), "{dialed}");
         let down = |event: &Event| {
             let of = match event {
                 LinkEvent::Down { peer: of, dialed: by, why: LinkEnd::Panicked, .. } if *by == dialed => Some(of),
@@ -2169,7 +2165,7 @@ async fn a_panic_in_an_attempt_is_told_as_a_failed_setup() {
         let at_the_hello = panics == "the admission at the hello";
         let (node, peer, told, told_peer) =
             if at_the_hello { (&b, &a, told_b, told_a) } else { (&a, &b, told_a, told_b) };
-        assert_eq!(*told.lock().unwrap(), ["SetupFailed Panicked", "Up"], "{panics}");
+        assert_eq!(*told.lock(), ["SetupFailed Panicked", "Up"], "{panics}");
         let panicked = |event: &Event| {
             let of = match event {
                 LinkEvent::SetupFailed { ip, listener_addr, dialed, why: SetupFailure::Panicked } => {
@@ -2180,7 +2176,7 @@ async fn a_panic_in_an_attempt_is_told_as_a_failed_setup() {
             of == Some((peer.addr.ip(), Some(peer.addr), !at_the_hello))
         };
         assert_eq!(node.seen.count(panicked), 1, "{}", node.seen.text());
-        assert!(!told_peer.lock().unwrap().iter().any(|told| told.contains("Panicked")), "{}", peer.seen.text());
+        assert!(!told_peer.lock().iter().any(|told| told.contains("Panicked")), "{}", peer.seen.text());
         unlinked(&a, &b).await;
     }
 }
@@ -2204,7 +2200,7 @@ async fn a_panic_of_the_observer_in_down_is_the_end_of_it() {
         b.seen.wait(2, is_up).await;
         assert_eq!(a.pipes.dials(), 4, "{dialed}");
         // Nothing but the `Down` that panicked was told of the end of the first link.
-        let told = told.lock().unwrap().clone();
+        let told = told.lock().clone();
         let [up, down, next] = &told[..] else { panic!("{told:?}") };
         assert!(up == "Up" && down.starts_with("Down Connection") && next == "Up", "{told:?}");
         unlinked(&a, &b).await;
@@ -2216,7 +2212,7 @@ async fn an_observer_that_panics_at_every_call_stops_nothing() {
     const REFUSED: &str = "SetupFailed Connect(ConnectionRefused)";
     let (a, b) = (node_with(1, redialing(1, 20 * MS, 80 * MS)), node(2));
     let told = noting(&a, |_| true);
-    let count = |wanted: &str| told.lock().unwrap().iter().filter(|told| *told == wanted).count();
+    let count = |wanted: &str| told.lock().iter().filter(|told| *told == wanted).count();
 
     // Without a target every dial is refused. Then every link ends by the panic in its `Up`, and
     // the `Down` that tells it panics too.
@@ -2232,14 +2228,14 @@ async fn an_observer_that_panics_at_every_call_stops_nothing() {
 
     // Every call was made once: nothing is told of a panic in the call for a failed setup, and
     // after the `Up` of each link comes its `Down`.
-    let told = told.lock().unwrap().clone();
+    let told = told.lock().clone();
     let refused = told.iter().take_while(|told| *told == REFUSED).count();
     let (links, closed) = told[refused..].as_chunks::<2>();
     assert!(refused >= 4 && links.len() >= 3, "{told:?}");
     assert!(links.iter().all(|link| link == &["Up", "Down Panicked"]), "{told:?}");
     assert!(closed.iter().all(|closed| closed == "SetupFailed Closed"), "{told:?}");
     // The dialing kept the pace of the backoff: a refused attempt is one dial, any other two.
-    let times = a.pipes.times.lock().unwrap();
+    let times = a.pipes.times.lock();
     let starts: Vec<Instant> = times[..refused].iter().chain(times[refused..].iter().step_by(2)).copied().collect();
     let gaps = gaps(&starts);
     assert!(gaps.len() >= 6, "{gaps:?}");
@@ -2312,14 +2308,14 @@ async fn a_link_that_leaves_by_a_panic_is_marked_as_ended() {
         if let LinkEvent::Up { peer, .. } = event {
             let inner = inner.upgrade().unwrap();
             let serving = inner.state().peers[&peer.listener_addr].up.as_ref().map(|up| up.serving.subscribe());
-            *noted.lock().unwrap() = serving;
+            *noted.lock() = serving;
             std::panic::resume_unwind(Box::new("the observer panics"));
         }
     }));
     a.links.open(b.addr, [2; 32], None);
-    until(|| gate.lock().unwrap().is_some()).await;
+    until(|| gate.lock().is_some()).await;
     nothing_left(&b).await;
-    let state = gate.lock().unwrap().as_ref().map(|gate| *gate.borrow());
+    let state = gate.lock().as_ref().map(|gate| *gate.borrow());
     assert_eq!(state, Some(LinkState::Ended));
 }
 
@@ -2350,7 +2346,7 @@ async fn a_link_is_not_up_inside_its_down() {
             if let LinkEvent::Down { peer, .. } = event {
                 let asked = poll_once(links.request(peer.listener_addr, &LINK_ECHO, Bytes::new()));
                 let no_link = matches!(asked, Poll::Ready(Err(RequestError::NoLink)));
-                *noted.lock().unwrap() = Some((links.is_up(peer.listener_addr), no_link));
+                *noted.lock() = Some((links.is_up(peer.listener_addr), no_link));
             }
         }));
         match end {
@@ -2365,7 +2361,7 @@ async fn a_link_is_not_up_inside_its_down() {
             }
         }
         a.seen.wait(1, is_down).await;
-        assert_eq!(*inside.lock().unwrap(), Some((false, true)), "{end}");
+        assert_eq!(*inside.lock(), Some((false, true)), "{end}");
         // The observer holds the links.
         soon(a.links.shutdown()).await;
     }
@@ -2402,7 +2398,7 @@ async fn the_handler_of_the_dialer_is_given_the_address_dialed() {
         soon(start_requester(reverse, &Config::default(), &Budget::default(), Arc::default())).await.unwrap();
     a.seen.wait(1, is_up).await;
     assert_eq!(answered(echoes(&requester, 1)).await, 1);
-    assert_eq!(*a.handler.calls.lock().unwrap(), [(addr_of(2), [2; 32], "/echo")]);
+    assert_eq!(*a.handler.calls.lock(), [(addr_of(2), [2; 32], "/echo")]);
 }
 
 const REDIAL_MIN: Duration = Duration::from_millis(100);
@@ -2426,7 +2422,7 @@ fn gaps(times: &[Instant]) -> Vec<Duration> {
 fn event_times(node: &Node) -> Arc<Mutex<Vec<Instant>>> {
     let times = Arc::new(Mutex::new(Vec::new()));
     let noted = times.clone();
-    let _ = node.seen.first.set(Box::new(move |_| noted.lock().unwrap().push(Instant::now())));
+    let _ = node.seen.first.set(Box::new(move |_| noted.lock().push(Instant::now())));
     times
 }
 
@@ -2437,8 +2433,7 @@ async fn what_one_unreachable_peer_costs() {
     // What the links hold when an event is told, which ends a round.
     let held = Arc::new(Mutex::new(Vec::new()));
     let (noted, inner) = (held.clone(), Arc::downgrade(&a.links.inner));
-    let _ =
-        a.seen.first.set(Box::new(move |_| noted.lock().unwrap().extend(inner.upgrade().map(|inner| inner.gauges()))));
+    let _ = a.seen.first.set(Box::new(move |_| noted.lock().extend(inner.upgrade().map(|inner| inner.gauges()))));
 
     a.links.open(addr_of(2), [2; 32], None);
     a.seen.wait(ROUNDS, |_| true).await;
@@ -2448,8 +2443,8 @@ async fn what_one_unreachable_peer_costs() {
     // The dialer and its task, and nothing else, after each round: no stream is alive, and none
     // was ever made.
     let waits = Gauges { peers: 1, dialed: 1, tasks: 1, live: 1, ..a.links.at_rest() };
-    let held = held.lock().unwrap();
-    assert!(held.iter().all(|gauges| *gauges == waits), "{held:?}");
+    let held = held.lock();
+    assert!(held.iter().all(|gauges| *gauges == waits), "{:?}", *held);
     assert!(a.pipes.wires().is_empty());
     // One call of the connector and one call of the observer a round.
     let refused = |event: &Event| {
@@ -2521,7 +2516,7 @@ async fn redials_follow_the_backoff() {
     let a = node_with(1, redialing(1, REDIAL_MIN, REDIAL_MAX));
     a.links.open(addr_of(2), [2; 32], None);
     a.seen.wait(6, |_| true).await;
-    let gaps = gaps(&a.pipes.times.lock().unwrap()[..6]);
+    let gaps = gaps(&a.pipes.times.lock()[..6]);
     for (gap, delay) in gaps.iter().zip([100, 200, 400, 800, 800]) {
         assert!(is_delay(*gap, delay * MS), "{gaps:?}");
     }
@@ -2621,7 +2616,7 @@ async fn a_link_that_flaps_does_not_reset_the_backoff() {
         b.links.close(a.addr);
     }
     // An attempt is two dials: the waits between the attempts still double.
-    let starts: Vec<Instant> = a.pipes.times.lock().unwrap().iter().step_by(2).copied().collect();
+    let starts: Vec<Instant> = a.pipes.times.lock().iter().step_by(2).copied().collect();
     let gaps = gaps(&starts[..4]);
     for (gap, delay) in gaps.iter().zip([100, 200, 400]) {
         assert!(is_delay(*gap, delay * MS), "{gaps:?}");
@@ -2644,7 +2639,7 @@ async fn a_link_that_lasted_is_redialed_after_the_shortest_delay() {
     a.pipes.wires()[0].cut();
     a.seen.wait(1, is_down).await;
     until(|| a.pipes.dials() > 4).await;
-    let gap = a.pipes.times.lock().unwrap()[4] - told.lock().unwrap()[3];
+    let gap = a.pipes.times.lock()[4] - told.lock()[3];
     assert!(is_delay(gap, REDIAL_MIN), "{gap:?}");
     a.seen.wait(2, is_up).await;
     a.links.close(b.addr);
@@ -2670,7 +2665,7 @@ async fn a_link_that_spent_its_resets_is_redialed() {
     // The link is dialed again like any other, and comes up.
     let _link = accept_link_by_hand(&mut dialed).await;
     a.seen.wait(2, is_up).await;
-    let gap = a.pipes.times.lock().unwrap()[2] - told.lock().unwrap()[1];
+    let gap = a.pipes.times.lock()[2] - told.lock()[1];
     assert!(is_delay(gap, REDIAL_MIN), "{gap:?}");
     assert!(a.seen.len() == 3 && a.seen.alternates(), "{}", a.seen.text());
 }
@@ -2759,7 +2754,7 @@ async fn open_twice_is_one_dialer() {
     a.links.open(addr_of(2), [2; 32], None);
     a.seen.wait(1, closed).await;
     until(|| a.pipes.dials() == 2 && a.links.gauges().tasks == 1).await;
-    assert_eq!(*a.pipes.asked.lock().unwrap(), [(addr_of(2), Some(local_ip.into())), (addr_of(2), None)]);
+    assert_eq!(*a.pipes.asked.lock(), [(addr_of(2), Some(local_ip.into())), (addr_of(2), None)]);
     a.links.close(addr_of(2));
     nothing_left(&a).await;
     assert_eq!((a.seen.count(closed), a.seen.len()), (2, 2), "{}", a.seen.text());
@@ -2790,7 +2785,7 @@ async fn open_takes_the_key_from_anything_inbound() {
         };
         a.seen.wait(1, ended).await;
         a.seen.wait(1, |event| matches!(event, LinkEvent::Up { dialed: true, .. })).await;
-        assert!(a.pipes.times.lock().unwrap()[0] - opened <= 100 * MS, "{inbound}");
+        assert!(a.pipes.times.lock()[0] - opened <= 100 * MS, "{inbound}");
         assert!(a.seen.alternates(), "{}", a.seen.text());
         assert_eq!(a.seen.len(), if inbound == "a link" { 3 } else { 2 }, "{}", a.seen.text());
         assert_eq!(ask(&a, b.addr, &LINK_ECHO, b"ping").await.unwrap(), [&b"ping"[..]]);
@@ -3029,7 +3024,7 @@ async fn what_one_admitted_peer_can_hold() {
         noted.fetch_max(connections as usize, Ordering::Relaxed);
         if matches!(event, LinkEvent::Up { .. }) && parks.swap(false, Ordering::Relaxed) {
             parking.store(true, Ordering::Relaxed);
-            let _ = parked.lock().unwrap().recv();
+            let _ = parked.lock().recv();
         }
     }));
     let note = || most.fetch_max(b.links.connections() as usize, Ordering::Relaxed);
@@ -3244,16 +3239,16 @@ async fn a_second_link_replaces_the_first_once_it_is_up() {
     let _ = b.seen.first.set(Box::new(move |event| {
         let Some(inner) = inner.upgrade() else { return };
         let is_up = inner.state().peers.get(&addr_of(1)).is_some_and(|links| links.up.is_some());
-        noted.lock().unwrap().push((matches!(event, LinkEvent::Up { .. }), is_up));
+        noted.lock().push((matches!(event, LinkEvent::Up { .. }), is_up));
     }));
     let in_flight = ask_in_vain(&b, a.addr);
-    until(|| a.handler.calls.lock().unwrap().len() == 1).await;
+    until(|| a.handler.calls.lock().len() == 1).await;
 
     // The peer dials a second link, by hand.
     let second = soon(link_by_hand(&b, 1, source_of(1), [1; 16])).await;
     b.seen.wait(2, is_up).await;
     // The first link was up until the second took its place, and a link was up throughout.
-    assert_eq!(*ups.lock().unwrap(), [(false, true), (true, true)]);
+    assert_eq!(*ups.lock(), [(false, true), (true, true)]);
     assert_eq!((b.seen.count(is_replaced), b.seen.len()), (1, 3), "{}", b.seen.text());
     assert!(b.seen.alternates() && b.links.is_up(a.addr));
     // The request in flight on the first link failed with it.
@@ -3262,7 +3257,7 @@ async fn a_second_link_replaces_the_first_once_it_is_up() {
     a.seen.wait(1, is_down).await;
     // The second link carries the requests of both ends.
     assert_eq!(ask(&b, a.addr, &LINK_ECHO, b"ping").await.unwrap(), [&b"ping"[..]]);
-    assert_eq!(second.handler.calls.lock().unwrap().len(), 1);
+    assert_eq!(second.handler.calls.lock().len(), 1);
     assert_eq!(answered(echoes(&second.requester, 1)).await, 1);
 }
 
@@ -3282,7 +3277,7 @@ async fn two_nodes_that_dial_each_other() {
         assert!(node.seen.count(&refused) >= 4, "{}", node.seen.text());
         assert_eq!(node.seen.count(is_up), 0, "{}", node.seen.text());
         // An attempt is one dial, and the attempts keep the pace.
-        let gaps = gaps(&node.pipes.times.lock().unwrap()[..5]);
+        let gaps = gaps(&node.pipes.times.lock()[..5]);
         for (gap, delay) in gaps.iter().zip([50, 100, 200, 200]) {
             assert!(*gap >= delay * MS, "{gaps:?}");
         }
@@ -3395,7 +3390,7 @@ async fn a_link_is_out_of_the_way_whatever_the_observer_does() {
             let told = if matches!(event, LinkEvent::Up { .. }) { "Up" } else { "Down" };
             if told == parked_in && parks.swap(false, Ordering::Relaxed) {
                 noted.store(true, Ordering::Relaxed);
-                let _ = parked.lock().unwrap().recv();
+                let _ = parked.lock().recv();
             }
         }));
 
@@ -3415,7 +3410,7 @@ async fn a_link_is_out_of_the_way_whatever_the_observer_does() {
         assert_eq!(b.seen.len(), usize::from(parked_in == "Down"), "{}", b.seen.text());
         // The first link serves nothing more, also while its connections are open.
         assert_eq!(answered(echoes(&first.requester, 1)).await, 0, "{parked_in}");
-        assert_eq!(b.handler.calls.lock().unwrap().len(), 1, "{parked_in}");
+        assert_eq!(b.handler.calls.lock().len(), 1, "{parked_in}");
         // The second link keeps its two places until the first is done.
         assert_eq!(b.links.places(addr_of(1)), 2, "{parked_in}");
         assert!(b.links.connections() <= 4, "{parked_in}");
@@ -3556,7 +3551,7 @@ struct Told(Mutex<Vec<String>>);
 
 impl Observer<TouchyIdentity> for Told {
     fn event(&self, event: LinkEvent<TouchyIdentity>) {
-        self.0.lock().unwrap().push(format!("{event:?}"));
+        self.0.lock().push(format!("{event:?}"));
     }
 }
 
@@ -3692,17 +3687,14 @@ fn touchy_run(inbound: bool, panics: Option<(usize, usize)>) -> ([usize; 3], boo
         .unwrap();
         let inner = links.inner.clone();
         TOUCHES_HERE.with_borrow_mut(|touches| {
-            let locked = move || {
-                matches!(inner.state.try_lock(), Err(std::sync::TryLockError::WouldBlock))
-                    || matches!(inner.tally.counts.try_lock(), Err(std::sync::TryLockError::WouldBlock))
-            };
+            let locked = move || inner.state.try_lock().is_none() || inner.tally.counts.try_lock().is_none();
             *touches =
                 Touches { locked: Some(Box::new(locked)), panics, panicked: flags.0.clone(), ..Touches::default() };
         });
         let _ = started.send((links.clone(), runtime.handle().clone()));
         let left = runtime.block_on(touchy_life(links, pipes, inbound, flags.0, flags.1));
         let made = TOUCHES_HERE.with_borrow_mut(|touches| mem::take(touches).made);
-        let told = told.0.lock().unwrap().clone();
+        let told = told.0.lock().clone();
         let _ = ended.send((left, made, told));
     });
     let (links, runtime) = starts.recv_timeout(WAIT).unwrap();
@@ -3803,7 +3795,7 @@ async fn a_drop_that_panics_in_open_leaves_the_peer_dialed() {
     assert!(opened.is_err() && panicked.load(Ordering::Relaxed));
     let dial = tokio::time::timeout(WAIT, dialed.recv()).await;
     assert!(matches!(dial, Ok(Some(_))), "nobody dials the peer after the `open` that panicked");
-    assert_eq!(*pipes.asked.lock().unwrap(), [(addr_of(2), None), (addr_of(2), Some(ip_of(1)))]);
+    assert_eq!(*pipes.asked.lock(), [(addr_of(2), None), (addr_of(2), Some(ip_of(1)))]);
 
     links.close(addr_of(2));
     soon(links.shutdown()).await;
@@ -3819,7 +3811,7 @@ async fn a_drop_that_panics_at_a_replacement_is_told_as_the_down_of_the_link() {
         fn event(&self, event: LinkEvent<TouchyIdentity>) {
             // The event is dropped in this call.
             self.0.event(event);
-            let ups = self.0.0.lock().unwrap().iter().filter(|event| event.starts_with("Up")).count();
+            let ups = self.0.0.lock().iter().filter(|event| event.starts_with("Up")).count();
             self.1.store(ups == 2, Ordering::Relaxed);
         }
     }
@@ -3827,7 +3819,7 @@ async fn a_drop_that_panics_at_a_replacement_is_told_as_the_down_of_the_link() {
     let armed = Arc::new(AtomicBool::new(false));
     let observer = Arc::new(ArmsAtTheSecondUp(Told::default(), armed.clone()));
     let (links, _pipes, panicked) = touchy_node(observer.clone(), &armed);
-    let told = || observer.0.0.lock().unwrap().clone();
+    let told = || observer.0.0.lock().clone();
 
     // The peer links, and replaces that link: the next drop of an address in the task of the
     // second link, after its `Up`, is that of the link whose place it took.
@@ -3892,7 +3884,7 @@ fn waiting_in_down(node: &Node, panics: bool) -> (Arc<AtomicBool>, std::sync::mp
     let _ = node.seen.first.set(Box::new(move |event| {
         if is_down(event) && downs.fetch_add(1, Ordering::Relaxed) == 0 {
             waiting.store(true, Ordering::Relaxed);
-            let _ = released.lock().unwrap().recv();
+            let _ = released.lock().recv();
         } else if is_up(event) && panics && downs.load(Ordering::Relaxed) == 1 {
             std::panic::resume_unwind(Box::new("the observer panics"));
         }
@@ -3919,7 +3911,7 @@ async fn a_panic_in_the_task_of_a_link_ends_the_requests_on_it() {
     let ([_first, second], release) = replaced_and_waiting(&b, true).await;
     // A request of the node is with the handler of the peer when the observer panics in `Up`.
     let asked = ask_in_vain(&b, addr_of(1));
-    until(|| !second.handler.calls.lock().unwrap().is_empty()).await;
+    until(|| !second.handler.calls.lock().is_empty()).await;
     drop(release);
     let panicked = |event: &Event| matches!(event, LinkEvent::Down { why: LinkEnd::Panicked, .. });
     b.seen.wait(1, panicked).await;
@@ -3952,7 +3944,7 @@ async fn nothing_is_handed_to_the_handler_once_shutdown_began() {
     drop(release);
     soon(shutdown).await.unwrap();
     assert_eq!(b.links.gauges(), b.links.at_rest());
-    assert_eq!(b.handler.calls.lock().unwrap().len(), 1);
+    assert_eq!(b.handler.calls.lock().len(), 1);
 }
 
 #[tokio::test]
@@ -3996,7 +3988,7 @@ async fn a_panic_at_the_hand_over_does_not_reach_its_caller() {
     admission.0.store(true, Ordering::Relaxed);
     let (_dialer, wire) = silent(&b, source_of(1));
     assert!(wire.is_dropped(ACCEPTOR));
-    assert_eq!(*told.lock().unwrap(), ["SetupFailed Panicked"]);
+    assert_eq!(*told.lock(), ["SetupFailed Panicked"]);
     let panicked = |event: &Event| {
         let failed = matches!(event, LinkEvent::SetupFailed { listener_addr: None, dialed: false, .. });
         failed && failed_for(|why| matches!(why, SetupFailure::Panicked))(event)
@@ -4019,7 +4011,7 @@ async fn a_panic_at_the_hand_over_does_not_reach_its_caller() {
     let (_dialer, acceptor, wire) = self::wire();
     b.links.take(acceptor, source_of(3), |_| Err(io::ErrorKind::InvalidInput.into()));
     assert!(wire.is_dropped(ACCEPTOR));
-    assert_eq!(*told.lock().unwrap(), ["TurnedAway TooManyFromIp", "SetupFailed Socket(InvalidInput)"]);
+    assert_eq!(*told.lock(), ["TurnedAway TooManyFromIp", "SetupFailed Socket(InvalidInput)"]);
     assert_eq!((held(&waiting), b.links.setups(ip_of(1)), b.links.connections()), (2, 2, 2));
     drop(waiting);
     emptied(&b, 1).await;
@@ -4175,9 +4167,9 @@ async fn a_ready_request_after_the_first_is_refused_as_to_no_route() {
         let answer = counting.client.answer(ready).await;
         assert_eq!((answer.kind, answer.payload[0]), (raw::HEADERS, 0x8d));
     }
-    assert!(counting.b.handler.calls.lock().unwrap().is_empty());
+    assert!(counting.b.handler.calls.lock().is_empty());
     counting.counted(LinkStats { refused_unknown_route: READY_AGAIN, ..LinkStats::default() }).await;
-    assert_eq!(counting.b.handler.calls.lock().unwrap().len(), 1);
+    assert_eq!(counting.b.handler.calls.lock().len(), 1);
     assert_eq!(counting.b.seen.count(is_down), 0, "{}", counting.b.seen.text());
 }
 
@@ -4190,7 +4182,7 @@ async fn a_link_counts_the_requests_that_are_too_large() {
     }
     counting.counted(LinkStats { refused_too_large: 2, ..LinkStats::default() }).await;
     // Only the request of `counted` reached the handler.
-    assert_eq!(counting.b.handler.calls.lock().unwrap().len(), 1);
+    assert_eq!(counting.b.handler.calls.lock().len(), 1);
 }
 
 #[tokio::test]
@@ -4285,7 +4277,7 @@ async fn the_places_of_a_peer_do_not_grow_with_its_links() {
     let again = soon(link_by_hand(&b, 1, from, [2; 16])).await;
     b.seen.wait(3, is_up).await;
     assert_eq!(four_in_service(&again).await, 0);
-    assert_eq!(b.handler.calls.lock().unwrap().len(), 4);
+    assert_eq!(b.handler.calls.lock().len(), 4);
     assert_eq!(b.links.serving().in_service, 4);
 
     producers_end(&b).await;
@@ -4306,7 +4298,7 @@ async fn a_peer_gets_its_places_back_when_the_old_producers_end() {
 
     producers_end(&b).await;
     assert_eq!(four_in_service(&second).await, 4);
-    assert_eq!(b.handler.calls.lock().unwrap().len(), 8);
+    assert_eq!(b.handler.calls.lock().len(), 8);
     // The producers end at once now.
     until(|| b.links.serving().in_service == 0).await;
     drop((first, second));
@@ -4331,7 +4323,7 @@ async fn the_places_of_an_ip_do_not_grow_with_the_peers_that_left_it() {
     let stats = b.links.link_stats(SocketAddr::new(from.ip(), addr_of(3).port())).unwrap();
     // A request that is refused does not count as not read: only the four of the peer that left.
     assert_eq!((stats.refused_serving_limit, stats.not_read, b.links.serving().not_read), (4, 0, 4));
-    assert_eq!(b.handler.calls.lock().unwrap().len(), 4);
+    assert_eq!(b.handler.calls.lock().len(), 4);
 
     producers_end(&b).await;
     assert_eq!(four_in_service(&other).await, 4);
@@ -4352,7 +4344,7 @@ async fn two_peers_of_one_ip_have_four_places_each() {
         assert_eq!(four_in_service(link).await, 4);
         assert!(!is_in_service(link).await);
     }
-    assert_eq!((b.links.serving().in_service, b.handler.calls.lock().unwrap().len()), (8, 8));
+    assert_eq!((b.links.serving().in_service, b.handler.calls.lock().len()), (8, 8));
 
     producers_end(&b).await;
     drop((one, other));
@@ -4363,7 +4355,7 @@ async fn two_peers_of_one_ip_have_four_places_each() {
 /// A request to `LINK_BULK_LATE` on `link` that is given up once the handler of `node` has it.
 /// Its producer has its place until the handler is told to finish.
 async fn give_up_in_the_handler(node: &Node, link: &HandLink) {
-    let calls = || node.handler.calls.lock().unwrap().len();
+    let calls = || node.handler.calls.lock().len();
     let (called, dropped) = (calls(), node.handler.dropped.load(Ordering::Relaxed));
     {
         let mut request = pin!(link.requester.request(&LINK_BULK_LATE, Bytes::new()));
@@ -4455,7 +4447,7 @@ async fn a_peer_at_the_count_is_answered_429_and_the_handler_is_not_called() {
     assert_eq!((stats.served, stats.refused_rate_limit, stats.refused_serving_limit, stats.not_read), (4, 1, 0, 4));
     let of_listener = b.links.serving();
     assert_eq!((of_listener.rate_limited, of_listener.not_read), (1, 4));
-    assert_eq!(b.handler.calls.lock().unwrap().len(), 4);
+    assert_eq!(b.handler.calls.lock().len(), 4);
     // A request to a control route is served.
     let echo = soon(link.requester.request(&LINK_ECHO, Bytes::from_static(b"ping"))).await.unwrap();
     assert_eq!(soon(echo.collect()).await.unwrap(), [&b"ping"[..]]);
@@ -4545,7 +4537,7 @@ async fn the_links_give_the_peers_of_their_listener_its_places() {
     let (stats, of_listener) = (b.links.link_stats(addr_of(3)).unwrap(), b.links.serving());
     assert_eq!((stats.served, stats.refused_serving_limit), (1, 1));
     assert_eq!((of_listener.refused_for_listener, of_listener.refused_for_place, of_listener.in_service), (1, 0, 5));
-    assert_eq!(b.handler.calls.lock().unwrap().len(), 5);
+    assert_eq!(b.handler.calls.lock().len(), 5);
     assert_eq!(b.links.take_most_in_service(), MostInService { of_all: 5, of_a_peer: 4 });
 
     producers_end(&b).await;
@@ -4636,7 +4628,7 @@ async fn the_count_frees_after_its_window() {
 async fn a_request_that_waited_for_its_place_is_refused_at_the_limit() {
     let b = counting_to(4);
     let (mut client, _server, ..) = raw_link(&b).await;
-    let calls = || b.handler.calls.lock().unwrap().len();
+    let calls = || b.handler.calls.lock().len();
     let stats = || b.links.link_stats(addr_of(1)).unwrap();
     // Three requests are given up, one after the other.
     for given_up in 0..3 {
@@ -4755,7 +4747,7 @@ async fn the_requests_in_flight_at_a_links_end_are_counted_once_each() {
             })
             .collect();
         let begun = [reply_begun(&link).await, reply_begun(&link).await];
-        until(|| b.handler.calls.lock().unwrap().len() == 4).await;
+        until(|| b.handler.calls.lock().len() == 4).await;
         assert_eq!((b.links.serving().in_service, b.links.serving().not_read), (4, 0), "{end}");
 
         match end {
@@ -4859,7 +4851,7 @@ async fn a_request_to_a_bulk_route_that_is_too_large_is_not_counted() {
     assert_eq!(counting.client.answer(id).await.kind, raw::HEADERS);
     counting.counted(LinkStats { refused_too_large: 1, ..LinkStats::default() }).await;
     assert_eq!((counting.b.links.serving().not_read, counting.b.links.gauges().unread_ips), (0, 0));
-    assert!(counting.b.handler.calls.lock().unwrap().iter().all(|(.., path)| *path == "/echo"));
+    assert!(counting.b.handler.calls.lock().iter().all(|(.., path)| *path == "/echo"));
 }
 
 #[tokio::test]
@@ -4960,7 +4952,7 @@ async fn an_honest_requester_moves_no_count_that_names_the_peer() {
 
     // A request that its caller cancels, and a reply that its caller gives up.
     let cancelled = ask_in_vain(&a, b.addr);
-    until(|| b.handler.calls.lock().unwrap().len() == 1).await;
+    until(|| b.handler.calls.lock().len() == 1).await;
     cancelled.abort();
     drop(soon(a.links.request(b.addr, &LINK_HOLD, Bytes::new())).await.unwrap());
     // A request that is cut by its own deadline.
@@ -5214,7 +5206,7 @@ async fn the_down_of_a_link_that_ends_beside_callers_tells_what_the_handler_did(
                     })
                 })
                 .collect();
-            let calls = || b.handler.calls.lock().unwrap().len();
+            let calls = || b.handler.calls.lock().len();
             until(|| calls() >= 3 + round % 5).await;
             sampler.first_read(&case).await;
 
@@ -5426,7 +5418,7 @@ async fn the_gauges_are_at_rest_after_each_ending() {
     // A request that the end of its link cuts.
     let (a, b) = linked().await;
     let in_flight = ask_in_vain(&a, b.addr);
-    until(|| b.handler.calls.lock().unwrap().len() == 1).await;
+    until(|| b.handler.calls.lock().len() == 1).await;
     a.links.close(b.addr);
     let cut = soon(in_flight).await.unwrap();
     assert!(matches!(cut, Err(RequestError::Link(_))), "{cut:?}");
