@@ -33,7 +33,7 @@ use tokio::{
     io::split,
     net::{TcpListener, TcpSocket, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore, oneshot},
-    task::{JoinHandle, JoinSet},
+    task::JoinHandle,
     time::timeout,
 };
 use tracing::*;
@@ -154,7 +154,9 @@ pub struct InnerTcp {
     /// has taken them: no connection waits after that.
     waiting_tasks: Mutex<Option<Vec<JoinHandle<()>>>>,
     /// Held by `shut_down` for the whole call: calls made at the same time run one after another.
-    shutting_down: TMutex<()>,
+    /// It keeps the tasks that a call waits for until each has ended: a call that is dropped in
+    /// its wait leaves them to the next call.
+    shutting_down: TMutex<Ending>,
     /// Contains objects related to the node's active connections.
     pub(crate) connections: Connections,
     /// Contains the set of currently banned peers.
@@ -163,6 +165,23 @@ pub struct InnerTcp {
     stats: Stats,
     /// The node's tasks.
     pub(crate) tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// The tasks that `shut_down` waits for, each kept until it has ended.
+#[derive(Default)]
+struct Ending {
+    /// The tasks of the connections that waited for their first bytes.
+    waiting: Vec<JoinHandle<()>>,
+    /// The disconnects of the connected peers.
+    disconnects: Vec<JoinHandle<()>>,
+}
+
+/// Waits until each of the tasks has ended, and takes it out of the list then.
+async fn join_each(tasks: &mut Vec<JoinHandle<()>>) {
+    while let Some(task) = tasks.last_mut() {
+        let _ = task.await;
+        tasks.pop();
+    }
 }
 
 impl Tcp {
@@ -300,11 +319,13 @@ impl Tcp {
         assert!(self.tls_sink.set(sink).is_ok(), "The TLS sink was set more than once");
     }
 
-    /// Gracefully shuts down the stack. A call returns after the tasks of the connections waiting
-    /// for their first bytes have ended, also when it is made while another one runs to its end.
+    /// Gracefully shuts down the stack. Every call returns after the tasks of the connections
+    /// waiting for their first bytes have ended, and after the disconnects that `shut_down` began:
+    /// also a call made while another one runs, or after one that was dropped before its end.
     pub async fn shut_down(&self) {
-        // A call waits here for the one that runs, and with it for the tasks that one waits for.
-        let _shutting_down = self.shutting_down.lock().await;
+        // A call waits here for the one that runs. It finds the tasks that a call before it was
+        // still waiting for, and waits for them.
+        let mut ending = self.shutting_down.lock().await;
 
         debug!(parent: self.span(), "Shutting down the TCP stack");
 
@@ -318,22 +339,21 @@ impl Tcp {
 
         // End the connections waiting for their first bytes, and wait until their tasks have ended.
         let waiting_tasks = self.waiting_tasks.lock().take().unwrap_or_default();
-        for task in &waiting_tasks {
+        ending.waiting.extend(waiting_tasks);
+        for task in &ending.waiting {
             task.abort();
         }
-        for task in waiting_tasks {
-            let _ = task.await;
-        }
+        join_each(&mut ending.waiting).await;
 
-        // Disconnect from all connected peers.
-        let mut disconnect_tasks = JoinSet::new();
+        // Disconnect from all connected peers. The disconnects are tasks of their own: they go on
+        // if this call is dropped.
         for addr in self.connected_addrs() {
             let node = self.clone();
-            disconnect_tasks.spawn(async move {
+            ending.disconnects.push(tokio::spawn(async move {
                 node.disconnect_w_origin(addr, DisconnectOrigin::Shutdown).await;
-            });
+            }));
         }
-        while disconnect_tasks.join_next().await.is_some() {}
+        join_each(&mut ending.disconnects).await;
 
         // Abort all remaining tasks.
         for handle in tasks {
