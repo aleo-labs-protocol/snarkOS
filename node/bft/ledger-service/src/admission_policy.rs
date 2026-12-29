@@ -721,40 +721,61 @@ mod tests {
         assert_eq!(cache.policy_at(tip, || panic!("the cached value must be used")), policy);
     }
 
-    /// While the nonce of the switch cannot be read, the policy keeps both windows and the vote state of the
-    /// deployment freeze, and holds no vote state of the switch, so that no vote on the switch may pass. That
-    /// policy is not cached: the next call for the same tip reads again, and caches the complete policy.
+    /// While the nonce of a control cannot be read, the policy keeps both windows and the vote state of the
+    /// other control, and holds no vote state of that control, so that no vote on it may pass. That policy is
+    /// not cached: the next call for the same tip reads again, and caches the complete policy.
     #[test]
-    fn test_policy_keeps_the_windows_without_the_switch_nonce() {
-        let cache = AdmissionPolicyCache::<CurrentNetwork>::default();
-        let tip = Default::default();
+    fn test_policy_keeps_the_windows_without_the_nonce_of_a_control() {
         // The last height is at the version of the votes under every schedule.
         let next_height = u32::MAX;
         let switch_key = ProofSystem::Varuna.control_key();
+        assert_ne!(switch_key, DEPLOYMENT_FREEZE_KEY);
         let windows = || Ok((Some(FREEZE), Some(DISABLED)));
-        let read = |switch_nonce: fn() -> Result<u64>| {
-            read_policy::<CurrentNetwork>(next_height, windows(), |key| match key == switch_key {
-                true => switch_nonce(),
-                false => Ok(5),
-            })
-        };
         let state = |nonce| Some(VoteState { height: next_height, nonce });
-        let partial = AdmissionPolicy {
+        // The node holds nonce 3 for the switch, and nonce 5 for the deployment freeze.
+        let complete = AdmissionPolicy {
             deployments: Some(FREEZE),
             proofs: Some(DISABLED),
-            switch_votes: None,
+            switch_votes: state(3),
             freeze_votes: state(5),
         };
-
-        assert_eq!(cache.policy_at(tip, || read(|| Err(anyhow!("storage error")))), partial);
-        assert!(cache.last_failure_warning.read().unwrap().is_some());
-        let complete = AdmissionPolicy { switch_votes: state(3), ..partial };
-        assert_eq!(cache.policy_at(tip, || read(|| Ok(3))), complete);
-        assert_eq!(cache.policy_at(tip, || panic!("the cached value must be used")), complete);
+        let read = |unreadable: &[u8]| {
+            read_policy::<CurrentNetwork>(next_height, windows(), |key| match key {
+                key if unreadable.contains(&key) => Err(anyhow!("storage error")),
+                key if key == switch_key => Ok(3),
+                _ => Ok(5),
+            })
+        };
+        let freeze = FreezeVote {
+            network_id: CurrentNetwork::ID,
+            action: ACTION_THAW,
+            duration: 0,
+            nonce: 5,
+            expires: u32::MAX,
+        };
+        for (unreadable, partial) in [
+            (&[DEPLOYMENT_FREEZE_KEY][..], AdmissionPolicy { freeze_votes: None, ..complete }),
+            (&[switch_key][..], AdmissionPolicy { switch_votes: None, ..complete }),
+            (&[DEPLOYMENT_FREEZE_KEY, switch_key][..], AdmissionPolicy {
+                switch_votes: None,
+                freeze_votes: None,
+                ..complete
+            }),
+        ] {
+            let cache = AdmissionPolicyCache::<CurrentNetwork>::default();
+            let tip = Default::default();
+            let policy = cache.policy_at(tip, || read(unreadable));
+            assert_eq!(policy, partial, "{unreadable:?}");
+            assert!(policy.check(AdmissionClass::Deployment).is_err() && policy.check(AdmissionClass::Proof).is_err());
+            assert!(!policy.may_pass_vote::<CurrentNetwork>(&freeze.into()) || policy.freeze_votes.is_some());
+            assert!(cache.last_failure_warning.read().unwrap().is_some());
+            assert_eq!(cache.policy_at(tip, || read(&[])), complete, "{unreadable:?}");
+            assert_eq!(cache.policy_at(tip, || panic!("the cached value must be used")), complete);
+        }
 
         // Before the version of the votes, the policy holds no vote state, and no nonce is read.
         let (policy, outcome) = read_policy::<CurrentNetwork>(1, windows(), |_| panic!("not read"));
-        let windows_only = AdmissionPolicy { freeze_votes: None, ..partial };
+        let windows_only = AdmissionPolicy { switch_votes: None, freeze_votes: None, ..complete };
         assert_eq!((policy, outcome.is_ok()), (windows_only, true));
     }
 
