@@ -83,6 +83,10 @@ workspace = true
 [dev-dependencies.once_cell]
 workspace = true
 
+[dev-dependencies.snarkos-node-bft]
+workspace = true
+features = [ "test-helpers" ]
+
 [dev-dependencies.snarkos-node-bft-ledger-service]
 workspace = true
 features = [ "mock" ]
