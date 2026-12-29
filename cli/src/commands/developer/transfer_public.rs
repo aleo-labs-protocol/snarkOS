@@ -16,7 +16,7 @@
 use super::{
     DEFAULT_ENDPOINT,
     Developer,
-    deployment_freeze::{activation, endpoint_uri, fetch_height},
+    protocol_vote::{activation, endpoint_uri, fetch_height},
 };
 use crate::{
     commands::StoreFormat,
@@ -50,11 +50,19 @@ use ureq::http::Uri;
 use zeroize::Zeroize;
 
 /// The default number of blocks, from the latest block, before the transaction expires (about 15 minutes).
-const DEFAULT_EXPIRES_IN: u32 = 300;
+pub(super) const DEFAULT_TRANSACTION_EXPIRES_IN: u32 = 300;
 /// The smallest expiry of a signed transaction, in blocks from the latest block (`--expires-in`, and
 /// `--transaction-expires-in` of a vote submission): the transaction can enter the block after the latest
 /// one only if it expires later than that block.
 pub(super) const MIN_TRANSACTION_EXPIRES_IN: u32 = 2;
+
+/// Fails unless a signed transaction that expires `expires_in` blocks after the latest block can enter
+/// the next block. `flag` names the option that sets `expires_in`.
+pub(super) fn ensure_transaction_expires_in(expires_in: u32, flag: &str) -> Result<()> {
+    ensure!(expires_in >= MIN_TRANSACTION_EXPIRES_IN, "{flag} must be at least {MIN_TRANSACTION_EXPIRES_IN} blocks");
+    Ok(())
+}
+
 /// The edition of `credits.aleo` that the commands call.
 const CREDITS_EDITION: u16 = 0;
 
@@ -94,7 +102,7 @@ impl TransferPublic {
 )]
 pub(super) struct SignedOptions {
     /// The number of blocks, from the latest block, after which the transaction can no longer be included.
-    #[clap(long, default_value_t = DEFAULT_EXPIRES_IN)]
+    #[clap(long, default_value_t = DEFAULT_TRANSACTION_EXPIRES_IN)]
     pub(super) expires_in: u32,
     /// The private key that signs the transaction and pays its fee.
     #[clap(short = 'p', long, group = "key", value_parser=NonEmptyStringValueParser::default())]
@@ -161,10 +169,7 @@ impl SignedOptions {
     /// The command refuses a call that the network refuses for this signer whatever the ledger state
     /// is. It does so before it queries the node.
     pub(super) fn send<N: Network>(&self, call: SignedCall<N>) -> Result<String> {
-        ensure!(
-            self.expires_in >= MIN_TRANSACTION_EXPIRES_IN,
-            "--expires-in must be at least {MIN_TRANSACTION_EXPIRES_IN} blocks"
-        );
+        ensure_transaction_expires_in(self.expires_in, "--expires-in")?;
         let endpoint = endpoint_uri::<N>(&self.endpoint)?;
         let private_key = self.private_key::<N>()?;
         let operation = format!("{}/{}", call.program_id, call.function_name);
@@ -565,7 +570,10 @@ mod tests {
         let DeveloperCommand::TransferPublic(command) = developer.command else { panic!("expected transfer-public") };
         assert_eq!(command.recipient, RECIPIENT);
         let options = &command.options;
-        assert_eq!((command.amount, options.priority_fee, options.expires_in), (1_000_000, 0, DEFAULT_EXPIRES_IN));
+        assert_eq!(
+            (command.amount, options.priority_fee, options.expires_in),
+            (1_000_000, 0, DEFAULT_TRANSACTION_EXPIRES_IN)
+        );
         assert_eq!(options.private_key_file.as_deref(), Some("key"));
         assert_eq!(options.broadcast, Some(None));
         assert!(options.wait);
