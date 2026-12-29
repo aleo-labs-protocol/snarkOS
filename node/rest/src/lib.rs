@@ -1696,6 +1696,25 @@ mod route_tests {
         .expect("the ledger task panicked");
     }
 
+    /// Returns a transaction for the next block of the ledger, which creates one record.
+    async fn record_transaction(
+        ledger: &Ledger<CurrentNetwork, ConsensusMemory<CurrentNetwork>>,
+        private_key: &PrivateKey<CurrentNetwork>,
+    ) -> Transaction<CurrentNetwork> {
+        let (ledger, private_key) = (ledger.clone(), *private_key);
+        tokio::task::spawn_blocking(move || {
+            let rng = &mut TestRng::default();
+            let inputs = [
+                Value::from_str(&Address::try_from(&private_key).unwrap().to_string()).unwrap(),
+                Value::from_str("1u64").unwrap(),
+            ];
+            let locator = ("credits.aleo", "transfer_public_to_private");
+            ledger.vm().execute(&private_key, locator, inputs.into_iter(), None, 0, None, rng).unwrap()
+        })
+        .await
+        .expect("the transaction task panicked")
+    }
+
     /// The most commitments that one `commitmentPaths` request may hold.
     const MAX_COMMITMENT_PATHS: usize = BlockStore::<CurrentNetwork, BlockMemory<CurrentNetwork>>::MAX_COMMITMENT_PATHS;
 
@@ -1777,14 +1796,26 @@ mod route_tests {
             while ledger.latest_height() < upgrade_height {
                 advance(&ledger, &private_key, vec![]).await;
             }
+            // A block up to the upgrade height accepts only version 0 records, which `VM::execute` does
+            // not write. So below the next block, only the genesis block holds records.
             let count = |height| ledger.get_block(height).unwrap().commitments().count();
             let leaf_index = (0..=upgrade_height).map(count).sum::<usize>();
             assert_ne!(leaf_index, 0);
 
-            for prefix in ["/mainnet", "/v1/mainnet", "/v2/mainnet"] {
-                let (status, body) = get_versioned(&rest, &format!("{prefix}/commitmentsUpgradeLeafIndex")).await;
-                assert_eq!(status, StatusCode::OK, "{prefix}: {body}");
-                assert_eq!(serde_json::from_str::<usize>(&body).unwrap(), leaf_index, "{prefix}");
+            // A record in each of the next two blocks does not change the answer.
+            for height in upgrade_height..=upgrade_height + 2 {
+                if height > upgrade_height {
+                    let transaction = record_transaction(&ledger, &private_key).await;
+                    advance(&ledger, &private_key, vec![transaction]).await;
+                    assert_eq!(count(height), 1, "block {height}");
+                }
+                assert_eq!(ledger.latest_height(), height);
+
+                for prefix in ["/mainnet", "/v1/mainnet", "/v2/mainnet"] {
+                    let (status, body) = get_versioned(&rest, &format!("{prefix}/commitmentsUpgradeLeafIndex")).await;
+                    assert_eq!(status, StatusCode::OK, "{prefix} at block {height}: {body}");
+                    assert_eq!(serde_json::from_str::<usize>(&body).unwrap(), leaf_index, "{prefix} at block {height}");
+                }
             }
         }
     }
