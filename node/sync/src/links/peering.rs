@@ -485,7 +485,8 @@ impl<N: Network, P: PeerPoolHandling<N> + Clone + Send + Sync + 'static> Listene
     /// they take it if the link to the peer is up, or if the peer connected a moment ago and is
     /// one that gets a link. A peer whose last fetch brought no block gets no block request for a
     /// while, over its link or as a message, and the links take every request for a block that a
-    /// peer said is too large for the route, link or not (see `LinkBlockFetch`).
+    /// peer said is too large for the route if its peer has a link or is expected to get one (see
+    /// `LinkBlockFetch`).
     ///
     /// `refused` is called with the peer and the error when block sync refuses a fetched block:
     /// the node does there what it does about a block response that block sync refuses. `hooks`
