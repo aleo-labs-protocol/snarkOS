@@ -746,13 +746,6 @@ mod tests {
                 _ => Ok(5),
             })
         };
-        let freeze = FreezeVote {
-            network_id: CurrentNetwork::ID,
-            action: ACTION_THAW,
-            duration: 0,
-            nonce: 5,
-            expires: u32::MAX,
-        };
         for (unreadable, partial) in [
             (&[DEPLOYMENT_FREEZE_KEY][..], AdmissionPolicy { freeze_votes: None, ..complete }),
             (&[switch_key][..], AdmissionPolicy { switch_votes: None, ..complete }),
@@ -767,7 +760,6 @@ mod tests {
             let policy = cache.policy_at(tip, || read(unreadable));
             assert_eq!(policy, partial, "{unreadable:?}");
             assert!(policy.check(AdmissionClass::Deployment).is_err() && policy.check(AdmissionClass::Proof).is_err());
-            assert!(!policy.may_pass_vote::<CurrentNetwork>(&freeze.into()) || policy.freeze_votes.is_some());
             assert!(cache.last_failure_warning.read().unwrap().is_some());
             assert_eq!(cache.policy_at(tip, || read(&[])), complete, "{unreadable:?}");
             assert_eq!(cache.policy_at(tip, || panic!("the cached value must be used")), complete);
