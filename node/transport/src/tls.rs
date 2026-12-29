@@ -17,9 +17,9 @@
 //!
 //! Both ends offer and accept one key exchange group, X25519MLKEM768, and the cipher suites with
 //! 256-bit keys: `TLS13_AES_256_GCM_SHA384` and `TLS13_CHACHA20_POLY1305_SHA256`. The acceptor
-//! signs the handshake with an ML-DSA-65 key that its process makes at start and sends as a raw
-//! public key (RFC 7250). The dialer accepts that scheme only, with any key: the key identifies
-//! nobody.
+//! signs the handshake with a throwaway ML-DSA-65 key, which is made with its configurations
+//! (see [`TlsConfigs::generate`]) and sent as a raw public key (RFC 7250). The dialer accepts that
+//! scheme only, with any key: the key identifies nobody.
 
 use crate::SetupError;
 
@@ -75,7 +75,8 @@ pub(crate) struct TlsConfigs {
 }
 
 impl TlsConfigs {
-    /// Generates a throwaway ML-DSA-65 key and builds both configurations.
+    /// Generates a throwaway ML-DSA-65 key and builds both configurations. Each call makes a key
+    /// of its own: the connections that are set up with these configurations share it.
     pub fn generate() -> Result<Self, SetupError> {
         Self::build(ALPN)
     }
