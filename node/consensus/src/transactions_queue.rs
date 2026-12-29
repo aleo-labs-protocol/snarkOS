@@ -28,7 +28,7 @@ use snarkvm::{
     synthesizer::process::aleo_protocol_controls::{ProtocolVote, ProtocolVoteMessage},
 };
 
-use crate::{CAPACITY_FOR_DEPLOYMENTS, CAPACITY_FOR_EXECUTIONS};
+use crate::{CAPACITY_FOR_DEPLOYMENTS, CAPACITY_FOR_EXECUTIONS, hand_offs::HandOff};
 
 /// The result of a successful insertion into the transactions queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +56,15 @@ pub struct Queued<N: Network> {
     pub transaction: Transaction<N>,
     pub checksum: N::TransmissionChecksum,
     pub on_verified: OnVerified,
+    /// The hand-off to the BFT worker, once the transaction is taken to be sent.
+    pub hand_off: Option<HandOff<N>>,
+}
+
+impl<N: Network> Queued<N> {
+    /// Returns a transaction that is not on its way to the BFT worker.
+    pub fn new(transaction: Transaction<N>, checksum: N::TransmissionChecksum, on_verified: OnVerified) -> Self {
+        Self { transaction, checksum, on_verified, hand_off: None }
+    }
 }
 
 /// A transaction that carries a protocol vote that passed its tally.
@@ -341,7 +350,7 @@ impl<N: Network> TransactionsQueueInner<N> {
             let is_same = queued.checksum == checksum;
             return Ok(if is_same { QueueInsertion::Duplicate } else { QueueInsertion::IdTaken });
         }
-        let queued = Queued { transaction, checksum, on_verified };
+        let queued = Queued::new(transaction, checksum, on_verified);
 
         // If the queue is not full, insert in the appropriate queue.
         if self.len() < self.capacity {
@@ -1394,7 +1403,7 @@ pub(crate) mod tests {
             [1, 2].map(|i| Field::<CurrentNetwork>::from_u32(i).into());
         let held = |transaction: &Transaction<CurrentNetwork>, tallied_on| HeldVote {
             transaction_id: transaction.id(),
-            queued: Queued { transaction: transaction.clone(), checksum: checksum(transaction), on_verified: noop() },
+            queued: Queued::new(transaction.clone(), checksum(transaction), noop()),
             tallied_on,
         };
         let messages: [ProtocolVoteMessage; 3] =
@@ -1455,11 +1464,8 @@ pub(crate) mod tests {
         let mut queue = TransactionsQueue::<CurrentNetwork>::default();
         let [tip, next_tip]: [<CurrentNetwork as Network>::BlockHash; 2] =
             [1, 2].map(|i| Field::<CurrentNetwork>::from_u32(i).into());
-        let queued = |transaction: &Transaction<CurrentNetwork>| Queued {
-            transaction: transaction.clone(),
-            checksum: checksum(transaction),
-            on_verified: noop(),
-        };
+        let queued =
+            |transaction: &Transaction<CurrentNetwork>| Queued::new(transaction.clone(), checksum(transaction), noop());
         let ids = |(first, others): (Vec<Queued<CurrentNetwork>>, Vec<Queued<CurrentNetwork>>)| {
             [first, others].map(|votes| votes.iter().map(|queued| queued.transaction.id()).collect::<Vec<_>>())
         };

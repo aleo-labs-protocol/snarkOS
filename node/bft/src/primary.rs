@@ -463,10 +463,25 @@ impl<N: Network> Primary<N> {
         self.proposal_notify.notified().await;
     }
 
-    /// Takes the transactions that the batch proposal discarded from the ready queue since the last call. A
-    /// transaction that the ledger or the storage already contains is not among them.
-    pub fn take_discarded_transactions(&self) -> Vec<TransmissionID<N>> {
-        std::mem::take(&mut *self.discarded_transactions.lock())
+    /// Takes the transactions that the batch proposal discarded from the ready queue, except those for which
+    /// `is_deferred` is `true`: they stay for a later call. Leaves out a transaction that a worker holds again.
+    ///
+    /// Takes nothing while a batch is built, or is inserted into storage: no worker reports the transactions of the
+    /// batch then.
+    pub fn take_discarded_transactions(
+        &self,
+        is_deferred: impl Fn(&TransmissionID<N>) -> bool,
+    ) -> Vec<TransmissionID<N>> {
+        // `propose_batch` holds this lock for writing from before it drains the workers.
+        let Ok(_own_proposal) = self.own_proposal.try_read() else { return Vec::new() };
+        if matches!(*self.proposed_batch.read(), ProposedBatchState::Certified(_)) {
+            return Vec::new();
+        }
+        self.discarded_transactions
+            .lock()
+            .extract_if(.., |id| !is_deferred(id))
+            .filter(|id| !self.workers().iter().any(|worker| worker.contains_transmission(*id)))
+            .collect()
     }
 
     /// Reports the given transaction as discarded by the batch proposal.
@@ -3424,9 +3439,21 @@ mod tests {
             primary.proposed_batch.read().as_proposal().unwrap().transmissions().keys().copied().collect();
         assert_eq!(proposed, [first_id, other_id]);
         assert_eq!(worker.transmissions().into_keys().collect::<Vec<_>>(), [second_id]);
-        // Only the invalid transaction is reported as discarded, once.
-        assert_eq!(primary.take_discarded_transactions(), [invalid_id]);
-        assert!(primary.take_discarded_transactions().is_empty());
+        // Only the invalid transaction is reported as discarded, once. A deferred report stays.
+        assert!(primary.take_discarded_transactions(|id| *id == invalid_id).is_empty());
+        // The report also stays while a batch is built, and while one is inserted into storage.
+        {
+            let _own_proposal = primary.own_proposal.write().await;
+            assert!(primary.take_discarded_transactions(|_| false).is_empty());
+        }
+        let certifying =
+            std::mem::replace(&mut *primary.proposed_batch.write(), ProposedBatchState::Certified(Field::from_u8(0)));
+        assert!(primary.take_discarded_transactions(|_| false).is_empty());
+        *primary.proposed_batch.write() = certifying;
+        // A transaction of the proposed batch is left out.
+        primary.discarded_transactions.lock().push(first_id);
+        assert_eq!(primary.take_discarded_transactions(|_| false), [invalid_id]);
+        assert!(primary.take_discarded_transactions(|_| false).is_empty());
 
         // The next batch leaves the second transaction out too, as no block has settled the first.
         let propose_next = || async {
