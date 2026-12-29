@@ -1001,7 +1001,8 @@ mod route_tests {
 
         // The refusal comes before the route takes a verification lane or waits for a global state root.
         let disabled = AdmissionPolicy::proofs_disabled(DISABLED);
-        let disabled_and_frozen = AdmissionPolicy { deployments: Some(FREEZE), proofs: Some(DISABLED), votes: None };
+        let disabled_and_frozen =
+            AdmissionPolicy { deployments: Some(FREEZE), proofs: Some(DISABLED), ..Default::default() };
         for policy in [disabled, disabled_and_frozen] {
             rest.admission_policy.set_policy_at(rest.ledger.latest_hash(), policy);
             for transaction in &transactions {
@@ -1063,7 +1064,7 @@ mod route_tests {
         rest.admission_policy.set_policy_at(rest.ledger.latest_hash(), AdmissionPolicy {
             deployments: Some(FREEZE),
             proofs: Some(DISABLED),
-            votes: None,
+            ..Default::default()
         });
         let executions_queued = rest.verification_slots.executions.queued.available_permits();
         let deploys_queued = rest.verification_slots.deploys.queued.available_permits();
