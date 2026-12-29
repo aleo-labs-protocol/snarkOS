@@ -291,14 +291,15 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
         }
 
         // Set up everything else after CDN sync is done.
-        let cdn_fallback = match crate::finish_cdn_sync(cdn_sync, &ledger, &node.sync, &node.ping).await {
-            Ok(cdn_fallback) => cdn_fallback,
-            Err(error) => {
-                crate::log_clean_error(&storage_mode);
-                node.shut_down().await;
-                return Err(error);
-            }
-        };
+        let cdn_fallback =
+            match crate::finish_cdn_sync(cdn_sync, &ledger, &node.sync, &node.ping, &node.signal_handler).await {
+                Ok(cdn_fallback) => cdn_fallback,
+                Err(error) => {
+                    crate::log_clean_error(&storage_mode);
+                    node.shut_down().await;
+                    return Err(error);
+                }
+            };
 
         // Initialize the routing.
         node.initialize_routing().await;
@@ -771,9 +772,35 @@ impl<N: Network, C: ConsensusStorage<N>> NodeInterface<N> for Client<N, C> {
         trace!("Shutting down the client...");
         self.handles.lock().iter().for_each(|handle| handle.abort());
 
-        // Shut down the router.
-        self.router.shut_down().await;
+        // Shut down the router. A block that a sync task checks or adds outlives the task's abort, so the
+        // build that it can wait for is stopped too.
+        tokio::join!(crate::stop_commitments_build(&self.ledger), self.router.shut_down());
 
         info!("Node has shut down.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{router::tests::sample_client_with, *};
+    use crate::tests::BuildingLedger;
+
+    /// Tests that the shutdown of a client stops the build of the record commitments tree.
+    #[tokio::test]
+    async fn shut_down_stops_the_commitments_build() {
+        let building = BuildingLedger::new(0).await;
+        let mut client = sample_client_with(building.genesis.clone()).await;
+        client.ledger = building.ledger.clone();
+        building.check_shut_down_stops_build(client.shut_down()).await;
+    }
+
+    /// Tests that the shutdown of a client ends the wait of a block for the record commitments tree.
+    #[cfg(feature = "dev-network")]
+    #[tokio::test]
+    async fn shut_down_ends_a_wait_for_the_commitments_tree() {
+        let building = BuildingLedger::below_v25().await;
+        let mut client = sample_client_with(building.genesis.clone()).await;
+        client.ledger = building.ledger.clone();
+        building.check_shut_down_ends_wait(client.shut_down()).await;
     }
 }

@@ -68,7 +68,10 @@ use snarkvm::{
 };
 
 use anyhow::{Context, Result};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, pin::pin, sync::Arc, time::Duration};
+
+/// How often [`wait_for_advances`] checks whether the node is stopped.
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// How many recent blocks' authority data this node keeps (see `--prune-authority-data`). The
 /// default keeps all of it.
@@ -101,6 +104,40 @@ pub enum CdnFallback {
     Failed,
 }
 
+/// Stops the thread that builds the record commitments tree of `ledger`, and waits until it has ended.
+///
+/// This also ends every wait for the tree, with an error. The step in progress finishes first, which can
+/// take minutes on a large ledger. The next start of the node resumes the build.
+async fn stop_commitments_build<N: Network, C: ConsensusStorage<N>>(ledger: &Ledger<N, C>) {
+    let ledger = ledger.clone();
+    if let Err(error) = tokio::task::spawn_blocking(move || ledger.stop_commitments_build()).await {
+        error!("Failed to stop the build of the record commitments tree - {error}");
+    }
+}
+
+/// Waits for `advances`, which adds blocks to `ledger` before the node can be shut down.
+///
+/// A block from `ConsensusVersion::V25` on waits for the build of the record commitments tree, and does
+/// not see that the node is stopped meanwhile. So this stops the build once `stoppable` is stopped.
+async fn wait_for_advances<N: Network, C: ConsensusStorage<N>, T>(
+    advances: impl Future<Output = T>,
+    ledger: &Ledger<N, C>,
+    stoppable: &impl Stoppable,
+) -> T {
+    let mut advances = pin!(advances);
+    let stop_build = async {
+        while !stoppable.is_stopped() {
+            tokio::time::sleep(STOP_POLL_INTERVAL).await;
+        }
+        stop_commitments_build(ledger).await;
+    };
+    tokio::select! {
+        output = &mut advances => return output,
+        () = stop_build => {}
+    }
+    advances.await
+}
+
 /// Waits for the startup CDN sync, if any, then records the ledger height in `sync` and advertises
 /// it through `ping`. Returns whether a restart could repeat the CDN sync.
 async fn finish_cdn_sync<N: Network, C: ConsensusStorage<N>>(
@@ -108,14 +145,20 @@ async fn finish_cdn_sync<N: Network, C: ConsensusStorage<N>>(
     ledger: &Ledger<N, C>,
     sync: &BlockSync<N>,
     ping: &Ping<N>,
+    signal_handler: &SignalHandler,
 ) -> Result<CdnFallback> {
     let cdn_fallback = match cdn_sync {
         None => CdnFallback::Disabled,
         // A failed sync was logged by the CDN sync task.
-        Some(cdn_sync) => match cdn_sync.wait().await.with_context(|| "Failed to synchronize from the CDN")? {
-            Ok(_) => CdnFallback::Available,
-            Err(_) => CdnFallback::Failed,
-        },
+        Some(cdn_sync) => {
+            match wait_for_advances(cdn_sync.wait(), ledger, signal_handler)
+                .await
+                .with_context(|| "Failed to synchronize from the CDN")?
+            {
+                Ok(_) => CdnFallback::Available,
+                Err(_) => CdnFallback::Failed,
+            }
+        }
     };
     // Blocks added by CDN sync do not pass through block sync.
     sync.set_sync_height(ledger.latest_height());
@@ -298,7 +341,161 @@ pub fn notification_message() -> String {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "dev-network")]
+    use snarkvm::prelude::ConsensusVersion;
+    use snarkvm::prelude::{
+        PrivateKey,
+        TestRng,
+        VM,
+        block::Block,
+        store::{
+            BlockMetadataKey,
+            BlockStorage,
+            ConsensusStore,
+            helpers::{
+                Map,
+                memory::ConsensusMemory,
+                rocksdb::{BlockDB, ConsensusDB},
+            },
+        },
+    };
+
     type CurrentNetwork = snarkvm::prelude::MainnetV0;
+
+    /// The time after which a test fails instead of waiting for a shutdown.
+    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
+
+    /// A ledger that builds its record commitments tree. The build runs, and cannot end by itself before
+    /// [`Self::release`].
+    pub(crate) struct BuildingLedger {
+        pub(crate) ledger: Ledger<CurrentNetwork, ConsensusDB<CurrentNetwork>>,
+        pub(crate) genesis: Block<CurrentNetwork>,
+        /// The block after the latest one.
+        #[cfg(feature = "dev-network")]
+        next_block: Block<CurrentNetwork>,
+    }
+
+    impl BuildingLedger {
+        /// Returns a ledger with beacon blocks up to `tip`.
+        pub(crate) async fn new(tip: u32) -> Self {
+            tokio::task::spawn_blocking(move || Self::new_blocking(tip)).await.unwrap()
+        }
+
+        /// Returns a ledger whose next block is the first of `ConsensusVersion::V25`, which needs the tree.
+        #[cfg(feature = "dev-network")]
+        pub(crate) async fn below_v25() -> Self {
+            Self::new(CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap() - 1).await
+        }
+
+        fn new_blocking(tip: u32) -> Self {
+            let rng = &mut TestRng::default();
+            let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+            let store = ConsensusStore::<_, ConsensusMemory<_>>::open(StorageMode::new_test(None)).unwrap();
+            let genesis = VM::from(store).unwrap().genesis_beacon(&key, rng).unwrap();
+            let storage_mode = StorageMode::new_test(None);
+
+            let ledger = Ledger::<_, ConsensusDB<_>>::load(genesis.clone(), storage_mode.clone()).unwrap();
+            let mut next_block =
+                || ledger.prepare_advance_to_next_beacon_block(&key, vec![], vec![], vec![], rng).unwrap();
+            while ledger.latest_height() < tip {
+                ledger.advance_to_next_block(&next_block()).unwrap();
+            }
+            let next_block = next_block();
+            drop(ledger);
+
+            // The build ends only while no block is between its insert and its commit. It can end before the
+            // insert below, so this tries again until the insert comes first.
+            for _ in 0..100 {
+                // Without the watermark, the next load builds the tree from the first block.
+                let storage = BlockDB::<CurrentNetwork>::open(storage_mode.clone()).unwrap();
+                storage.block_metadata_map().remove(&BlockMetadataKey::CommitmentsTree).unwrap();
+                drop(storage);
+
+                let ledger = Ledger::load(genesis.clone(), storage_mode.clone()).unwrap();
+                ledger.vm().block_store().pause_atomic_writes().unwrap();
+                ledger.vm().block_store().insert_deferring_block_tree(&next_block).unwrap();
+                let building = Self {
+                    ledger,
+                    genesis: genesis.clone(),
+                    #[cfg(feature = "dev-network")]
+                    next_block: next_block.clone(),
+                };
+                if !building.is_ready() {
+                    return building;
+                }
+                building.release();
+            }
+            panic!("the build of the record commitments tree always ended before the insert");
+        }
+
+        /// Returns whether the record commitments tree is ready.
+        fn is_ready(&self) -> bool {
+            self.ledger.vm().block_store().commitments_progress().unwrap().ready
+        }
+
+        /// Discards the inserted block, so that a build that still runs can end.
+        fn release(&self) {
+            let store = self.ledger.vm().block_store();
+            store.abort_atomic();
+            store.discard_prepared_block_tree();
+            store.unpause_atomic_writes::<true>().unwrap();
+        }
+
+        /// Runs `shut_down`, and checks that it returns and that the build does not go on after it.
+        pub(crate) async fn check_shut_down_stops_build(&self, shut_down: impl Future<Output = ()>) {
+            assert!(!self.is_ready());
+            tokio::time::timeout(SHUTDOWN_TIMEOUT, shut_down).await.expect("the shutdown did not return");
+            // A build that still runs makes the tree ready within milliseconds.
+            self.release();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(!self.is_ready(), "the build went on after the shutdown");
+        }
+
+        /// Adds the next block on a thread, which waits for the tree, and returns the receiver of the result.
+        ///
+        /// It is not a blocking task of the runtime, as the runtime of a failed test would wait for it.
+        #[cfg(feature = "dev-network")]
+        fn advance(&self) -> tokio::sync::oneshot::Receiver<Result<()>> {
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            let (ledger, block) = (self.ledger.clone(), self.next_block.clone());
+            std::thread::spawn(move || sender.send(ledger.advance_to_next_block(&block)));
+            receiver
+        }
+
+        /// Checks that `result`, of [`Self::advance`], is the error of a stopped build, and that the ledger
+        /// has not advanced.
+        #[cfg(feature = "dev-network")]
+        fn check_stopped(&self, result: Result<()>) {
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(error.contains("The build of the record commitments tree was stopped"), "{error}");
+            assert_eq!(self.ledger.latest_height() + 1, self.next_block.height());
+        }
+
+        /// Runs `shut_down` while a block waits for the tree, and checks that the wait ends.
+        #[cfg(feature = "dev-network")]
+        pub(crate) async fn check_shut_down_ends_wait(&self, shut_down: impl Future<Output = ()>) {
+            let mut advance = self.advance();
+            assert!(tokio::time::timeout(Duration::from_secs(1), &mut advance).await.is_err());
+            tokio::time::timeout(SHUTDOWN_TIMEOUT, shut_down).await.expect("the shutdown did not return");
+            let result = tokio::time::timeout(SHUTDOWN_TIMEOUT, advance).await.expect("the block still waits");
+            self.check_stopped(result.unwrap());
+        }
+    }
+
+    /// Tests that a block of the CDN sync that waits for the record commitments tree waits until the node is
+    /// stopped, and no longer.
+    #[cfg(feature = "dev-network")]
+    #[tokio::test]
+    async fn stop_ends_the_wait_of_cdn_sync_for_the_commitments_tree() {
+        let building = BuildingLedger::below_v25().await;
+        let stoppable = snarkos_utilities::SimpleStoppable::new();
+        let mut advances = pin!(wait_for_advances(building.advance(), &building.ledger, &*stoppable));
+        assert!(tokio::time::timeout(4 * STOP_POLL_INTERVAL, &mut advances).await.is_err());
+
+        stoppable.stop();
+        let result = tokio::time::timeout(SHUTDOWN_TIMEOUT, advances).await.expect("the block still waits");
+        building.check_stopped(result.unwrap());
+    }
 
     #[test]
     fn authority_retention_load_options() {
