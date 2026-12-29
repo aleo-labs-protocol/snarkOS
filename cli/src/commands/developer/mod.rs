@@ -25,6 +25,12 @@ pub use deployment_freeze::*;
 mod execute;
 pub use execute::*;
 
+mod proof_switch;
+pub use proof_switch::*;
+
+mod protocol_vote;
+pub use protocol_vote::*;
+
 mod scan;
 pub use scan::*;
 
@@ -106,6 +112,9 @@ pub enum DeveloperCommand {
     DeploymentFreeze(DeploymentFreeze),
     /// Execute a program function.
     Execute(Execute),
+    /// Vote on, or show, the proof switch: the validator vote that stops the acceptance of the proofs of a
+    /// named proof system.
+    ProofSwitch(ProofSwitch),
     /// Scan the node for records.
     Scan(Scan),
     /// Open or close a validator to new stakers with a signed execution: one signature, no proof. Runs
@@ -210,6 +219,9 @@ struct RestError {
     error_type: String,
     /// The top-level error message.
     message: String,
+    /// A machine-readable refinement of the type of error, if the node gave one.
+    #[serde(default)]
+    code: Option<String>,
     /// The chain of errors that led to the top-level error.
     /// Default to an empty vector if no error chain was given.
     #[serde(default)]
@@ -228,7 +240,10 @@ impl RestError {
             }
         }
 
-        let toplevel = format!("{}: {}", self.error_type, self.message);
+        let toplevel = match self.code {
+            Some(code) => format!("{} ({code}): {}", self.error_type, self.message),
+            None => format!("{}: {}", self.error_type, self.message),
+        };
         if let Some(error) = error { error.context(toplevel) } else { anyhow!(toplevel) }
     }
 }
@@ -259,6 +274,7 @@ impl Developer {
             Deploy(deploy) => deploy.parse::<N>(),
             DeploymentFreeze(deployment_freeze) => deployment_freeze.parse::<N>(),
             Execute(execute) => execute.parse::<N>(),
+            ProofSwitch(proof_switch) => proof_switch.parse::<N>(),
             Scan(scan) => scan.parse::<N>(),
             SetValidatorState(set_validator_state) => set_validator_state.parse::<N>(),
             TransferPrivate(transfer_private) => transfer_private.parse::<N>(),
@@ -512,7 +528,8 @@ impl Developer {
         match confirmed {
             ConfirmedTransaction::AcceptedDeploy(..)
             | ConfirmedTransaction::AcceptedExecute(..)
-            | ConfirmedTransaction::AcceptedSignedExecution(..) => Ok(()),
+            | ConfirmedTransaction::AcceptedSignedExecution(..)
+            | ConfirmedTransaction::AcceptedBuiltin(..) => Ok(()),
             ConfirmedTransaction::RejectedDeploy(..) => {
                 bail!("❌ Deployment {transaction_id} was rejected, and only its fee was paid")
             }
@@ -521,6 +538,9 @@ impl Developer {
             }
             ConfirmedTransaction::RejectedSignedExecution(..) => {
                 bail!("❌ Signed execution {transaction_id} was rejected, and only its fee was paid")
+            }
+            ConfirmedTransaction::RejectedBuiltin(..) => {
+                bail!("❌ Built-in transaction {transaction_id} was rejected, and only its fee was paid")
             }
         }
     }
@@ -657,6 +677,13 @@ impl Developer {
                                 broadcast_endpoint
                             )
                         }
+                        Transaction::Builtin(..) => {
+                            println!(
+                                "⌛ Built-in transaction {transaction_id} ('{}') has been broadcast to {}.",
+                                operation.bold(),
+                                broadcast_endpoint
+                            )
+                        }
                         Transaction::Fee(..) => unreachable!(),
                     }
 
@@ -679,6 +706,9 @@ impl Developer {
                             Transaction::SignedExecution(..) => {
                                 println!("✅ Signed execution {transaction_id} ('{}') confirmed!", operation.bold())
                             }
+                            Transaction::Builtin(..) => {
+                                println!("✅ Built-in transaction {transaction_id} ('{}') confirmed!", operation.bold())
+                            }
                             Transaction::Fee(..) => unreachable!(),
                         }
                     }
@@ -699,6 +729,12 @@ impl Developer {
                     Transaction::SignedExecution(..) => {
                         return Err(error.context(anyhow!(
                             "Failed to broadcast signed execution '{op}' to {broadcast_endpoint}",
+                            op = operation.bold()
+                        )));
+                    }
+                    Transaction::Builtin(..) => {
+                        return Err(error.context(anyhow!(
+                            "Failed to broadcast built-in transaction '{op}' to {broadcast_endpoint}",
                             op = operation.bold()
                         )));
                     }
