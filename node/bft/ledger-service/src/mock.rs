@@ -387,11 +387,8 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
             !self.root_lookup_fails.load(Ordering::Relaxed),
             "The lookup of the roots of a transaction failed"
         );
-        let state_roots = [
-            transaction.execution().map(|execution| execution.global_state_root()),
-            transaction.fee_transition().map(|fee| fee.global_state_root()),
-        ];
-        for state_root in state_roots.iter().flatten() {
+        for state_root in transaction.global_state_roots() {
+            let state_root = &state_root;
             let contains = !self.unknown_state_roots.lock().contains(state_root);
             let barrier = {
                 let mut paused = self.paused_state_root.lock();
