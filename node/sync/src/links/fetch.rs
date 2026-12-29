@@ -368,7 +368,8 @@ struct Shared<N: Network, I: Identity, S: BlockSink<N>> {
     /// time, since a fetch that brought no block (see [`Fetching`]).
     peers: Mutex<HashMap<SocketAddr, PeerFetches>>,
     /// The heights of the blocks that a peer said are too large for the route, and when each may
-    /// be asked for next (see [`TOO_LARGE_WAIT`]). A height leaves when its block comes.
+    /// be asked for next over a link (see [`TOO_LARGE_WAIT`]). A height leaves when its block
+    /// comes.
     too_large: Mutex<BTreeMap<u32, Instant>>,
     _network: PhantomData<N>,
 }
@@ -617,7 +618,9 @@ impl<N: Network, I: Identity, S: BlockSink<N>> BlockFetch for LinkBlockFetch<N, 
     ///
     /// Returns `false` only for a range that is none, and for a peer that has no link, is not
     /// expected to get one, and is in none of these waits: block sync sends that request as a
-    /// message.
+    /// message, with all its heights. The block response that answers it holds at most 128 MiB as
+    /// a message of the router (its `MAXIMUM_MESSAGE_SIZE`), and at most 256 MiB as an event of
+    /// the gateway (its `MAX_EVENT_SIZE`).
     ///
     /// Called in a tokio runtime.
     fn fetch(&self, peer_ip: SocketAddr, start: u32, end: u32, issue: u64) -> bool {
@@ -753,7 +756,7 @@ impl<N: Network, I: Identity, S: BlockSink<N>> Shared<N, I, S> {
     }
 
     /// The lowest height in `request` of a block that a peer said is too large for the route,
-    /// and when it may be asked for next.
+    /// and when it may be asked for next over a link.
     fn too_large_in(&self, request: BlockRequest) -> Option<(u32, Instant)> {
         let too_large = self.too_large.lock();
         too_large.range(request.start_height..request.end_height).next().map(|(height, next)| (*height, *next))
@@ -807,13 +810,14 @@ impl<N: Network, I: Identity, S: BlockSink<N>> Shared<N, I, S> {
     }
 
     /// Notes that `peer_ip` said the block at `height` is too large for the route: it is not
-    /// asked for again before `wait` has passed. Logged once, until the block comes.
+    /// asked for again over a link before `wait` has passed. Logged once, until the block comes.
     fn block_is_too_large(&self, peer_ip: SocketAddr, height: u32, wait: Duration) {
         let mut too_large = self.too_large.lock();
         if too_large.insert(height, Instant::now() + wait).is_none() {
             warn!(
                 "Peer '{peer_ip}' cannot send block {height}: it is too large for the blocks route. \
-                 Asking for it again over a link every {wait:?}"
+                 Asking for it again over a link every {wait:?}, and not by message of a peer \
+                 that has a link or is expected to get one"
             );
             if too_large.len() > MAX_TOO_LARGE_HEIGHTS {
                 too_large.pop_first();
@@ -4064,18 +4068,21 @@ mod tests {
         requesting.links.close(serving.addr);
         eventually(|| !requesting.links.is_up(serving.addr) && !serving.links.is_up(requesting.addr)).await;
         *seen.connected_since.lock().unwrap() = Some(Instant::now());
-        let taken = Instant::now();
+        let offered = Instant::now();
         assert!(fetch.fetch(serving.addr, 3, 4, ISSUE));
-        eventually(|| fetch.shared.too_large.lock()[&3] > taken).await;
+        // The task takes the try: the wait for the next one counts from then.
+        eventually(|| fetch.shared.too_large.lock()[&3] >= offered + wait).await;
+        let due = fetch.shared.too_large.lock()[&3];
         *seen.connected_since.lock().unwrap() = None;
         eventually(|| fetch.num_fetching() == 0).await;
-        assert!(taken.elapsed() < wait / 4, "{:?}", taken.elapsed());
+        // The task has ended before the next try is due, and it asked nothing.
+        assert!(Instant::now() < due, "the task ended {:?} after the next try was due", due.elapsed());
         assert_eq!(requests.lock().unwrap().len(), 1);
-        // The link is up again at once. The next task could ask now, and waits.
+        // The link is up again at once. The next task could ask now, and waits until the try is due.
         link(&requesting, &serving, 1).await;
         fetch_to_the_end(&fetch, &serving, 3, 4).await;
         assert_eq!(requests.lock().unwrap().len(), 2);
-        assert!(taken.elapsed() >= wait, "{:?}", taken.elapsed());
+        assert!(Instant::now() >= due);
         shut_down([&serving, &requesting]).await;
     }
 
