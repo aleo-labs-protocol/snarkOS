@@ -2473,7 +2473,11 @@ mod tests {
 
     use snarkos_node_bft_ledger_service::{CoreLedgerService, MockLedgerService};
     use snarkos_node_bft_storage_service::BFTMemoryService;
-    use snarkos_node_sync::BlockSync;
+    use snarkos_node_sync::{
+        BlockSync,
+        links::{LinkOptions, route::BUDGET_BYTES},
+    };
+    use snarkos_node_transport::Budget;
     use snarkos_utilities::SimpleStoppable;
     use snarkvm::{
         ledger::{
@@ -5093,6 +5097,26 @@ mod tests {
     /// and a BFT that is dropped without `shut_down` must release the ledger once its tasks are gone.
     #[test]
     fn test_bft_callbacks_do_not_keep_the_ledger_alive() {
+        check_a_dropped_bft_releases_the_ledger(None);
+    }
+
+    /// The same with the links of the gateway enabled: the links hold the gateway, which holds the
+    /// ledger, so the gateway must not hold its links.
+    #[test]
+    fn test_gateway_links_do_not_keep_the_ledger_alive() {
+        check_a_dropped_bft_releases_the_ledger(Some(LinkOptions::default()));
+    }
+
+    /// The same with links that fetch blocks for block sync, which then holds the links.
+    #[test]
+    fn test_gateway_links_that_fetch_blocks_do_not_keep_the_ledger_alive() {
+        check_a_dropped_bft_releases_the_ledger(Some(LinkOptions::new(false, true)));
+    }
+
+    /// Runs a BFT whose gateway has links with the options `links`, if any, checks that the primary
+    /// reaches the BFT, drops the BFT without `shut_down` and then the runtime, and checks that
+    /// nothing holds the ledger any more.
+    fn check_a_dropped_bft_releases_the_ledger(links: Option<LinkOptions>) {
         type CurrentLedger = Ledger<CurrentNetwork, ConsensusMemory<CurrentNetwork>>;
 
         let rng = &mut TestRng::default();
@@ -5112,7 +5136,7 @@ mod tests {
                 Account::new(rng).unwrap(),
                 storage,
                 ledger.clone(),
-                block_sync,
+                block_sync.clone(),
                 Some("127.0.0.1:0".parse().unwrap()),
                 &[],
                 false,
@@ -5121,6 +5145,13 @@ mod tests {
                 1,
             )
             .unwrap();
+            // As a validator whose build advertises links does, before the BFT runs.
+            if let Some(options) = links {
+                let gateway = bft.primary().gateway();
+                gateway.enable_links(options, Budget::new(BUDGET_BYTES));
+                gateway.fetch_blocks_for(&block_sync);
+            }
+            drop(block_sync);
 
             // Run a clone and keep the original, as `Consensus` does.
             let (primary_sender, primary_receiver) = init_primary_channels();
@@ -5133,6 +5164,8 @@ mod tests {
             let round = primary.current_round();
             primary.try_increment_to_the_next_round(round + 1).await.unwrap();
             assert_eq!(primary.current_round(), round, "the primary advanced the round without the BFT");
+            // The gateway has its links, and the callbacks of the gateway reach them.
+            assert_eq!(primary.gateway().links().map(|links| links.options()), links);
 
             Arc::downgrade(&ledger)
         });

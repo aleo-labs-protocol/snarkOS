@@ -81,7 +81,7 @@ use snarkos_node_sync::{
     InsertBlockResponseError,
     MAX_BLOCKS_BEHIND,
     communication_service::CommunicationService,
-    links::{FetchHooks, LinkOptions, ListenerLinks},
+    links::{FetchHooks, LinkOptions, ListenerLinks, WeakListenerLinks},
     serve_block_request,
 };
 use snarkos_node_tcp::{
@@ -239,8 +239,10 @@ pub struct InnerGateway<N: Network> {
     dev: Option<u16>,
     /// The options and the node's budget for the links, if `enable_links` turned links on.
     links_enabled: OnceCell<(LinkOptions, Budget)>,
-    /// The links of the gateway, from `run` to `shut_down`. They hold the gateway.
-    links: Mutex<Option<ListenerLinks<N, Gateway<N>>>>,
+    /// The links of the gateway, from `run` to `shut_down`, and the task that holds them. The
+    /// links hold the gateway, so the gateway does not hold its links: the task does, and it
+    /// ends at `shut_down` or with the runtime, as the other tasks of the gateway do.
+    links: Mutex<Option<(WeakListenerLinks<N, Gateway<N>>, JoinHandle<()>)>>,
     /// The block sync that the links fetch blocks for, if `fetch_blocks_for` named one. The block
     /// sync holds the links once they fetch for it, so the gateway does not hold the block sync.
     block_sync: OnceCell<Weak<BlockSync<N>>>,
@@ -375,7 +377,7 @@ impl<N: Network> Gateway<N> {
 
     /// Returns the links of the gateway, if they are enabled and the gateway runs.
     pub fn links(&self) -> Option<ListenerLinks<N, Self>> {
-        self.links.lock().clone()
+        self.links.lock().as_ref().and_then(|(links, _)| links.upgrade())
     }
 
     /// Run the gateway. Fails if its links are enabled and do not start: the gateway is shut down
@@ -406,10 +408,17 @@ impl<N: Network> Gateway<N> {
             self.spawn(telemetry_worker.run());
         }
 
-        // Make the links, which the callbacks of the protocols call.
+        // Make the links, which the callbacks of the protocols call. A task holds them.
         let enabled = self.links_enabled.get();
         let links = enabled.map(|(options, _)| ListenerLinks::new(*options, self.clone()));
-        *self.links.lock() = links.clone();
+        *self.links.lock() = links.as_ref().map(|links| {
+            let held = links.clone();
+            let holder = tokio::spawn(async move {
+                let _held = held;
+                std::future::pending::<()>().await
+            });
+            (links.downgrade(), holder)
+        });
 
         // Enable the TCP protocols.
         self.enable_handshake().await;
@@ -1160,10 +1169,16 @@ impl<N: Network> Gateway<N> {
         }
         // Abort the tasks.
         self.handles.lock().iter().for_each(|handle| handle.abort());
-        // The gateway gives its links up: they hold it.
+        // The links are given up: they hold the gateway. This call holds them while it shuts them
+        // down, and returns after the task that held them has ended.
         let links = self.links.lock().take();
-        if let Some(links) = links {
-            links.shutdown().await;
+        if let Some((links, holder)) = links {
+            let links = links.upgrade();
+            holder.abort();
+            let _ = holder.await;
+            if let Some(links) = links {
+                links.shutdown().await;
+            }
         }
         // Close the listener.
         self.tcp.shut_down().await;

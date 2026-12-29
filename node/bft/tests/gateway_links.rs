@@ -213,8 +213,8 @@ async fn a_gateway_whose_links_are_not_enabled_makes_none() {
 }
 
 /// A gateway whose links do not start does not run: `run` returns the error. Here the budget is too
-/// small for links that serve the blocks route. The gateway is shut down by then: it has given its
-/// links up, and it is freed with its last handle.
+/// small for links that serve the blocks route. The gateway is shut down by then: its links are
+/// given up, and it is freed with its last handle.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gateway_whose_links_do_not_start_returns_the_error() {
     let (gateway, _data_dir) = gateway_not_run(Budget::default()).await;
@@ -515,8 +515,9 @@ async fn a_link_dialed_from_the_ip_of_a_connected_validator_goes_to_the_links() 
     }
 }
 
-/// The gateway and its links hold each other while it runs. It gives the links up at its
-/// shutdown, and its listener's sink lets go of them, so the gateway is freed with its last handle.
+/// The links hold the gateway while it runs, and a task of the gateway holds the links. The task
+/// ends at the shutdown, and the listener's sink lets go of the links, so the gateway is freed with
+/// its last handle.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gateway_is_freed_after_its_shutdown() {
     let (accounts, gateways, _data_dir) = new_test_gateways(2, DIALS, &mut TestRng::default()).await;

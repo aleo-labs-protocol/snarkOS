@@ -290,8 +290,9 @@ impl<N: Network> TlsSink for LinkSink<N> {
 }
 
 /// The links of one listener of a node: of its router, or of its gateway. Cheap to clone; clones
-/// are the links of the same listener. They hold the listener: one that keeps its own links gives
-/// them up when it shuts down.
+/// are the links of the same listener. They hold the listener, so a listener that reaches its own
+/// links keeps a [`WeakListenerLinks`], and what holds the links gives them up when the listener
+/// shuts down.
 ///
 /// The node makes this when it makes the listener, starts it once the listener is enabled, and
 /// calls `on_connect` and `on_disconnect` from the listener's callbacks of the same names. Of the
@@ -307,6 +308,26 @@ pub struct ListenerLinks<N: Network, P: PeerPoolHandling<N>> {
 impl<N: Network, P: PeerPoolHandling<N>> Clone for ListenerLinks<N, P> {
     fn clone(&self) -> Self {
         Self { inner: self.inner.clone() }
+    }
+}
+
+impl<N: Network, P: PeerPoolHandling<N>> ListenerLinks<N, P> {
+    /// A handle that does not keep the links.
+    pub fn downgrade(&self) -> WeakListenerLinks<N, P> {
+        WeakListenerLinks { inner: Arc::downgrade(&self.inner) }
+    }
+}
+
+/// A handle to the links of a listener that does not keep them: the one of the listener itself,
+/// which the links hold.
+pub struct WeakListenerLinks<N: Network, P: PeerPoolHandling<N>> {
+    inner: Weak<Inner<N, P>>,
+}
+
+impl<N: Network, P: PeerPoolHandling<N>> WeakListenerLinks<N, P> {
+    /// The links, while a [`ListenerLinks`] of them is left.
+    pub fn upgrade(&self) -> Option<ListenerLinks<N, P>> {
+        self.inner.upgrade().map(|inner| ListenerLinks { inner })
     }
 }
 
