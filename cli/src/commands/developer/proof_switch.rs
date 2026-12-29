@@ -152,7 +152,10 @@ impl ProofSwitch {
                 payload::<N>(&endpoint.endpoint, system, action, expires_in)
             }
             ProofSwitchCommand::Tally { votes, endpoint } => {
-                Ok(tally_from_node::<N>(&endpoint_uri::<N>(&endpoint.endpoint)?, &votes)?.report())
+                let (vote, entries) = read_votes::<N>(&votes)?;
+                let endpoint = endpoint_uri::<N>(&endpoint.endpoint)?;
+                let next_height = fetch_height::<N>(&endpoint)?.saturating_add(1);
+                Ok(tally_from_node::<N>(&endpoint, vote, entries, next_height)?.report())
             }
             ProofSwitchCommand::Submit { votes, options } => submit::<N>(&votes, &options),
         }
@@ -316,14 +319,24 @@ fn ensure_vote_is_current(vote: &ProofSwitchVote, nonce: u64, window: FreezeWind
     }
 }
 
-/// Parses the payload, checks it against the node's height and the nonce and switch of the payload's
-/// proof system, reads the signatures file, and tallies it against the latest committee.
-fn tally_from_node<N: Network>(endpoint: &Uri, votes: &VoteArgs) -> Result<Tally<N>> {
+/// Parses the payload of the collected votes, then reads their signatures file.
+#[allow(clippy::type_complexity)]
+fn read_votes<N: Network>(votes: &VoteArgs) -> Result<(ProofSwitchVote, Vec<(Address<N>, Signature<N>)>)> {
     let vote = parse_vote::<N>(&votes.payload)?;
     let text =
         std::fs::read_to_string(&votes.signatures).with_context(|| format!("Failed to read {}", votes.signatures))?;
-    let entries = parse_signature_lines::<N>(&text)?;
-    let next_height = fetch_height::<N>(endpoint)?.saturating_add(1);
+    Ok((vote, parse_signature_lines::<N>(&text)?))
+}
+
+/// Checks the vote against the node's nonce and switch of the vote's proof system for the block at
+/// `next_height`, and tallies the signatures against the latest committee. The node is not asked for its
+/// height: the caller reads it once, so that every check of one command rests on the same block.
+fn tally_from_node<N: Network>(
+    endpoint: &Uri,
+    vote: ProofSwitchVote,
+    entries: Vec<(Address<N>, Signature<N>)>,
+    next_height: u32,
+) -> Result<Tally<N>> {
     let (nonce, window) =
         (fetch_nonce::<N>(endpoint, &mapping_key::<N>(vote.system))?, fetch_switch::<N>(endpoint, vote.system)?);
     ensure_vote_is_current(&vote, nonce, window, next_height)?;
@@ -346,7 +359,8 @@ fn payload<N: Network>(endpoint: &str, system: ProofSystem, action: Action, expi
 }
 
 /// Tallies the signatures, refuses to send them short of the quorum threshold or before the switch
-/// version, and sends them in one `protocol_vote` built-in transaction.
+/// version, and sends them in one `protocol_vote` built-in transaction. The height of the node is read
+/// once: the version check, the tally and the expiry of the transaction are for the block after it.
 fn submit<N: Network>(votes: &VoteArgs, options: &SignedOptions) -> Result<String> {
     ensure!(
         options.expires_in >= MIN_TRANSACTION_EXPIRES_IN,
@@ -355,20 +369,33 @@ fn submit<N: Network>(votes: &VoteArgs, options: &SignedOptions) -> Result<Strin
     let endpoint = endpoint_uri::<N>(&options.endpoint)?;
     let height = fetch_height::<N>(&endpoint)?;
     ensure_votes_accepted::<N>(height)?;
-    let tally = tally_from_node::<N>(&endpoint, votes)?;
+    let (vote, entries) = read_votes::<N>(votes)?;
+    let tally = tally_from_node::<N>(&endpoint, vote, entries, height.saturating_add(1))?;
     tally.ensure_quorum()?;
     let report = tally.report();
 
     let private_key = options.private_key::<N>()?;
-    // The submission expires with the payload at the latest: the node rejects the vote from that block.
-    let expires_at = height
-        .checked_add(options.expires_in)
-        .ok_or_else(|| anyhow!("--transaction-expires-in is too large"))?
-        .min(tally.vote.expires);
+    let expires_at = submission_expiry(height, options.expires_in, tally.vote.expires)?;
     // With `--wait`, this fails if the vote was rejected and only its fee was paid (for example, when
     // another vote changed the nonce first).
     let result = options.sign_and_send(&endpoint, &private_key, tally.action()?, expires_at, OPERATION.to_string())?;
     Ok(format!("{report}\n{result}"))
+}
+
+/// Returns the height before which a block must include a submission: `expires_in` blocks after the latest
+/// block, at `height`, and the expiry of the payload at the latest, since the node rejects the vote from that
+/// block. Fails unless the block after the latest one can include the submission.
+fn submission_expiry(height: u32, expires_in: u32, payload_expires: u32) -> Result<u32> {
+    let expires_at = height
+        .checked_add(expires_in)
+        .ok_or_else(|| anyhow!("--transaction-expires-in is too large"))?
+        .min(payload_expires);
+    let next_height = height.saturating_add(1);
+    ensure!(
+        next_height < expires_at,
+        "The submission would be valid before block {expires_at}, and the next block is {next_height}; nothing was submitted"
+    );
+    Ok(expires_at)
 }
 
 /// Returns `k`, the key of the proof system in the mappings of `aleo_protocol_controls.aleo`: its control key.
@@ -483,6 +510,9 @@ mod tests {
     /// The vote message of ARC-53: a disable of `varuna` on mainnet, at nonce 0.
     const ARC_LITERAL: &str = "{ aleo_proof_switch: true, network_id: 0u16, system: 'varuna', action: 1u8, nonce: 0u64, expires: 25000000u32 }";
 
+    /// The route of the latest height of a node.
+    const HEIGHT_ROUTE: &str = "block/height/latest";
+
     /// Returns the first height of the version of the proof switch.
     fn first_switch_height() -> u32 {
         CurrentNetwork::CONSENSUS_HEIGHT(PROOF_SWITCH_CONSENSUS_VERSION).unwrap()
@@ -502,6 +532,17 @@ mod tests {
     /// ends with a route gets the JSON body of that route; another path gets 404. Returns the base URL
     /// of the stub, and the paths that it is asked for.
     fn stub_node(routes: Vec<(String, String)>) -> (String, Receiver<String>) {
+        stub_node_with(move |path| body_of(&routes, path))
+    }
+
+    /// Returns the JSON body of the route that the path of a request ends with, if there is one.
+    fn body_of(routes: &[(String, String)], path: &str) -> Option<String> {
+        routes.iter().find(|(route, _)| path.ends_with(route.as_str())).map(|(_, body)| body.clone())
+    }
+
+    /// Starts a node stub that answers a GET request with the JSON body that `respond` gives for its path,
+    /// or with 404 if it gives none. Returns the base URL of the stub, and the paths that it is asked for.
+    fn stub_node_with(respond: impl Fn(&str) -> Option<String> + Send + 'static) -> (String, Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (sender, requested) = channel();
@@ -514,8 +555,8 @@ mod tests {
                 // Read the headers, up to the empty line that ends them.
                 lines.by_ref().take_while(|line| !line.is_empty()).for_each(drop);
                 let path = request_line.split_whitespace().nth(1).unwrap_or_default().to_string();
-                let response = match routes.iter().find(|(route, _)| path.ends_with(route.as_str())) {
-                    Some((_, body)) => format!(
+                let response = match respond(&path) {
+                    Some(body) => format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     ),
@@ -541,7 +582,7 @@ mod tests {
         let window = window.map(|window| window.to_value::<CurrentNetwork>().unwrap());
         let nonce = nonce.map(|nonce| Value::<CurrentNetwork>::from_str(&format!("{nonce}u64")).unwrap());
         vec![
-            ("block/height/latest".to_string(), height.to_string()),
+            (HEIGHT_ROUTE.to_string(), height.to_string()),
             (format!("mapping/{FREEZE_MAPPING}/{key}u8"), serde_json::to_string(&window).unwrap()),
             (format!("mapping/{NONCE_MAPPING}/{key}u8"), serde_json::to_string(&nonce).unwrap()),
             ("committee/latest".to_string(), serde_json::to_string(committee).unwrap()),
@@ -759,8 +800,9 @@ mod tests {
         }
         let votes = VoteArgs { signatures: file.path().to_str().unwrap().to_string(), payload: literal.clone() };
         let (url, requested) = stub_node(node_routes(700, vote.system, None, Some(vote.nonce), &committee));
-        let from_node =
-            tally_from_node::<CurrentNetwork>(&endpoint_uri::<CurrentNetwork>(&url).unwrap(), &votes).unwrap();
+        let endpoint = endpoint_uri::<CurrentNetwork>(&url).unwrap();
+        let (read_vote, read_entries) = read_votes::<CurrentNetwork>(&votes).unwrap();
+        let from_node = tally_from_node::<CurrentNetwork>(&endpoint, read_vote, read_entries, 701).unwrap();
         assert_eq!((from_node.vote, from_node.signed_stake()), (vote, result.signed_stake()));
         assert_eq!(from_node.report(), result.report());
         assert!(from_node.report().contains("Vote: disable the proof system `varuna`"), "{}", from_node.report());
@@ -768,6 +810,8 @@ mod tests {
         for mapping in ["nonce", "freeze"] {
             assert!(requested.iter().any(|path| path.ends_with(&format!("/mapping/{mapping}/1u8"))), "{requested:?}");
         }
+        // The tally is for the height that it is given: it does not ask the node for another.
+        assert!(!requested.iter().any(|path| path.ends_with(HEIGHT_ROUTE)), "{requested:?}");
         // The same command refuses the payload once another vote on `varuna` has passed.
         let (url, _) = stub_node(node_routes(700, vote.system, None, Some(vote.nonce + 1), &committee));
         let error =
@@ -916,7 +960,62 @@ mod tests {
         let error = run(&[&args[..], &["--endpoint", &url]].concat()).unwrap_err();
         assert!(format!("{error:#}").contains("accepts votes on the proof switch from V25"), "{error:#}");
         let requested: Vec<_> = requested.try_iter().collect();
-        assert!(requested.len() == 1 && requested[0].ends_with("block/height/latest"), "{requested:?}");
+        assert!(requested.len() == 1 && requested[0].ends_with(HEIGHT_ROUTE), "{requested:?}");
+    }
+
+    /// A submission is valid for `--transaction-expires-in` blocks after the latest block, and no longer than
+    /// its payload. It is refused if the next block cannot include it.
+    #[test]
+    fn test_submission_expiry() {
+        let expiry = |height, expires_in, payload_expires| {
+            submission_expiry(height, expires_in, payload_expires).map_err(|error| error.to_string())
+        };
+        assert_eq!(expiry(100, MIN_TRANSACTION_EXPIRES_IN, 1_000_000), Ok(102));
+        assert_eq!(expiry(100, 500, 1_000_000), Ok(600));
+        // The payload expires first.
+        assert_eq!(expiry(100, 500, 150), Ok(150));
+        assert_eq!(expiry(100, 500, 102), Ok(102));
+        // The next block, 101, is the first one that does not include the submission.
+        assert!(expiry(100, 500, 101).unwrap_err().contains("the next block is 101"));
+        assert!(expiry(100, 1, 1_000_000).unwrap_err().contains("valid before block 101"));
+        assert!(expiry(u32::MAX - 1, 2, u32::MAX).unwrap_err().contains("--transaction-expires-in is too large"));
+    }
+
+    /// `submit` reads the height of the node once, so that the tally and the expiry of the transaction are for
+    /// the block after the same height. The node here is one block higher each time that it is asked for its
+    /// height, and the payload is valid in the block after the first height only. `submit` passes every check of
+    /// the votes, and stops when it asks for the genesis block, which the node here does not have.
+    ///
+    /// The test needs a block that accepts the vote. No network schedules `V25`, so only the heights of
+    /// `dev-network` have one.
+    #[cfg(feature = "dev-network")]
+    #[test]
+    fn test_submit_reads_the_height_once() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        // The heights of `dev-network` can be set to leave the switch version out.
+        let Some(height) = first_switch_height().checked_add(100) else { return };
+        let rng = &mut TestRng::default();
+        let (keys, addresses, committee) = sample_committee(3, rng);
+        let vote = ProofSwitchVote { nonce: 0, expires: height + 2, ..sample_vote() };
+        let fields = vote.to_fields::<CurrentNetwork>().unwrap();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for (key, address) in keys.iter().zip(&addresses) {
+            writeln!(file, "{address} {}", key.sign(&fields, rng).unwrap()).unwrap();
+        }
+        let routes = node_routes(height, vote.system, None, Some(vote.nonce), &committee);
+        let latest = AtomicU32::new(height);
+        let (url, requested) = stub_node_with(move |path| match path.ends_with(HEIGHT_ROUTE) {
+            true => Some(latest.fetch_add(1, Ordering::SeqCst).to_string()),
+            false => body_of(&routes, path),
+        });
+
+        let literal = vote.literal();
+        let signatures = file.path().to_str().unwrap();
+        let args = ["submit", "--payload", &literal, "--signatures", signatures, "--dev-key", "0", "--dry-run"];
+        let error = run(&[&args[..], &["--transaction-expires-in", "2", "--endpoint", &url]].concat()).unwrap_err();
+        assert!(format!("{error:#}").contains("The node did not return the genesis block"), "{error:#}");
+        let reads = requested.try_iter().filter(|path| path.ends_with(HEIGHT_ROUTE)).count();
+        assert_eq!(reads, 1);
     }
 
     #[test]
