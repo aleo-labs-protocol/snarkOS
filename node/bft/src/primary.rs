@@ -342,7 +342,8 @@ impl<N: Network> Primary<N> {
         }
     }
 
-    /// Run the primary instance.
+    /// Run the primary instance. If the gateway does not run, the primary is shut down and the
+    /// error of the gateway is returned.
     pub async fn run(
         &self,
         ping: Option<Arc<Ping<N>>>,
@@ -394,8 +395,12 @@ impl<N: Network> Primary<N> {
         self.load_proposal_cache().await?;
         // Next, run the sync module.
         self.sync.run(ping, sync_receiver).await?;
-        // Next, initialize the gateway.
-        self.gateway.run(primary_sender, worker_senders, Some(sync_sender)).await?;
+        // Next, initialize the gateway. If it does not run, the workers and the sync module are
+        // stopped before the error is returned.
+        if let Err(error) = self.gateway.run(primary_sender, worker_senders, Some(sync_sender)).await {
+            self.shut_down().await;
+            return Err(error);
+        }
         // Lastly, start the primary handlers.
         self.start_handlers(primary_receiver);
 
@@ -5091,6 +5096,56 @@ mod tests {
         primary.shut_down().await;
 
         assert!(!ProposalCache::<CurrentNetwork>::exists(&node_data_dir));
+    }
+
+    /// A primary whose gateway does not run is shut down before `run` returns the error. Here the
+    /// links of the gateway do not start: its budget is too small for links that serve the blocks
+    /// route. No task of the primary is left then: with its last handle, the ledger is released.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_a_primary_whose_gateway_does_not_run_is_shut_down() {
+        type CurrentLedger = Ledger<CurrentNetwork, ConsensusMemory<CurrentNetwork>>;
+
+        let rng = &mut TestRng::default();
+        let dir = tempfile::tempdir().unwrap();
+        let genesis = sample_genesis_block(rng);
+        let ledger = Arc::new(CoreLedgerService::new(
+            spawn_blocking!(CurrentLedger::load(genesis, StorageMode::new_test(None))).unwrap(),
+            SimpleStoppable::new(),
+        ));
+        let max_gc_rounds = BatchHeader::<CurrentNetwork>::MAX_GC_ROUNDS as u64;
+        let storage = Storage::new(ledger.clone(), Arc::new(BFTMemoryService::new()), max_gc_rounds).unwrap();
+        let block_sync = Arc::new(BlockSync::new(ledger.clone(), ConnectionMode::Gateway));
+        let primary = Primary::new(
+            Account::new(rng).unwrap(),
+            storage,
+            ledger.clone(),
+            block_sync,
+            Some("127.0.0.1:0".parse().unwrap()),
+            &[],
+            false,
+            NodeDataDir::new(dir.path().to_path_buf()),
+            None,
+            1,
+        )
+        .unwrap();
+        primary.gateway().enable_links(LinkOptions::new(true, false), Budget::default());
+
+        let (primary_sender, primary_receiver) = init_primary_channels();
+        let error = primary.run(None, None, None, primary_sender, primary_receiver).await.unwrap_err();
+        assert!(format!("{error:#}").starts_with("Failed to start the links of the gateway: "), "{error:#}");
+
+        let ledger = {
+            let weak = Arc::downgrade(&ledger);
+            drop((ledger, primary));
+            weak
+        };
+        let released = async {
+            while ledger.strong_count() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let released = tokio::time::timeout(std::time::Duration::from_secs(5), released).await;
+        assert!(released.is_ok(), "the ledger is still referenced after `run` returned the error");
     }
 
     /// After `BFT::run`, the primary and the sync module must reach the BFT through their callbacks,
