@@ -6272,6 +6272,7 @@ dependencies = [
  "hyper",
  "rustls",
  "shuttle-tokio-impl",
+ "snarkos-utilities",
  "thiserror 2.0.20",
  "tokio",
  "tokio-rustls",
