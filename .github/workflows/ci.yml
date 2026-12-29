@@ -357,15 +357,17 @@ jobs:
         include:
           - name: services
             runs: nextest run -p snarkos-node-consensus -p snarkos-cli
-          # Both lines name the same packages, so they share one build, and the
-          # filters split the run in two. A package named in `-p` but in neither
+          # The first two lines name the same packages, so they share one build, and
+          # the filters split the run in two. A package named in `-p` but in neither
           # filter is built and never tested. `--no-tests=fail` makes a filter
           # that stops matching fail. Builds RocksDB, whose bindings need
-          # libclang, which hosted runners lack.
+          # libclang, which hosted runners lack. The third line runs the test whose
+          # ledger reaches V25, which needs the heights of `dev-network`.
           - name: node-rest-distribution
             runs: |
               nextest run -p snarkos-node -p snarkos-node-bft-storage-service -p snarkos-node-rest -p snarkos-ledger-distribution -E package(=snarkos-node)|package(=snarkos-node-bft-storage-service) --no-tests=fail
               nextest run -p snarkos-node -p snarkos-node-bft-storage-service -p snarkos-node-rest -p snarkos-ledger-distribution -E package(=snarkos-node-rest)|package(=snarkos-ledger-distribution) --no-tests=fail
+              nextest run -p snarkos-node-rest --features dev-network -E test(transaction_broadcast_admits_one) --no-tests=fail
           # Both lines use `metrics`, which the `snarkos` binary enables by
           # default. `helpers::telemetry` compiles only under it, and a line
           # without it rebuilds the snarkvm and bft crates. nextest skips the

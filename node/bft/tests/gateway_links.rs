@@ -27,7 +27,7 @@ use crate::common::{
 use snarkos_account::Account;
 use snarkos_node_bft::{Gateway, helpers::init_primary_channels};
 use snarkos_node_bft_ledger_service::LedgerService;
-use snarkos_node_network::{ConnectionMode, PeerPoolHandling};
+use snarkos_node_network::{ConnectionMode, PeerPoolHandling, bootstrap_peers};
 use snarkos_node_sync::{
     BlockSync,
     communication_service::CommunicationService,
@@ -164,6 +164,14 @@ fn are_connected(first: &Gateway<CurrentNetwork>, second: &Gateway<CurrentNetwor
     first.is_connected(second.local_ip()) && second.is_connected(first.local_ip())
 }
 
+/// The connections of `gateway` and those that are being set up with it, without its own dial of
+/// a bootstrap peer: the heartbeat of a gateway dials one, the first time a second after `run`.
+fn connections_without_bootstrap(gateway: &Gateway<CurrentNetwork>) -> usize {
+    let bootstrap = bootstrap_peers::<CurrentNetwork>(false);
+    let connecting = gateway.tcp().connecting_addrs().into_iter().filter(|addr| !bootstrap.contains(addr)).count();
+    gateway.tcp().num_connected() + connecting
+}
+
 /// Whether `gateway` dialed its connection with `peer`, by the rule that the links go by: the
 /// connection is with the peer's listener address.
 fn dialed_connection(gateway: &Gateway<CurrentNetwork>, peer: &Gateway<CurrentNetwork>) -> bool {
@@ -213,8 +221,8 @@ async fn a_gateway_whose_links_are_not_enabled_makes_none() {
 }
 
 /// A gateway whose links do not start does not run: `run` returns the error. Here the budget is too
-/// small for links that serve the blocks route. The gateway is shut down by then: it has given its
-/// links up, and it is freed with its last handle.
+/// small for links that serve the blocks route. The gateway is shut down by then: its links are
+/// given up, and it is freed with its last handle.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gateway_whose_links_do_not_start_returns_the_error() {
     let (gateway, _data_dir) = gateway_not_run(Budget::default()).await;
@@ -247,7 +255,7 @@ async fn a_gateway_dials_no_link_to_a_validator_without_the_key() {
     assert_eq!(links(dialer).gauges().dialed, 0);
     assert_eq!(counts(dialer), LinkCounts::default());
     assert_eq!(dialer.links().unwrap().up_of_eligible(), (0, 0));
-    assert_eq!(acceptor.tcp().num_connected() + acceptor.tcp().num_connecting(), 1);
+    assert_eq!(connections_without_bootstrap(acceptor), 1);
 }
 
 /// The whole life of a link between two gateways, through their own callbacks: the dialer of the
@@ -515,8 +523,9 @@ async fn a_link_dialed_from_the_ip_of_a_connected_validator_goes_to_the_links() 
     }
 }
 
-/// The gateway and its links hold each other while it runs. It gives the links up at its
-/// shutdown, and its listener's sink lets go of them, so the gateway is freed with its last handle.
+/// The links hold the gateway while it runs, and a task of the gateway holds the links. The task
+/// ends at the shutdown, and the listener's sink lets go of the links, so the gateway is freed with
+/// its last handle.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gateway_is_freed_after_its_shutdown() {
     let (accounts, gateways, _data_dir) = new_test_gateways(2, DIALS, &mut TestRng::default()).await;

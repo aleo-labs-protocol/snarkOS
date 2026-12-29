@@ -13,7 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The node's budget for the bytes of the reply items that its connections hold in assembly.
+//! The node's budget for the bytes of the reply items that its connections hold: the items in
+//! assembly, and the item that each reply returned last.
 
 use std::sync::{
     Arc,
@@ -25,9 +26,10 @@ const KIB: u64 = 1024;
 /// The largest budget, in KiB: what a semaphore holds on every platform.
 const MAX_KIB: u64 = (1 << 29) - 1;
 
-/// How many bytes of bulk items a node may hold while they are still being received. Cheap to
-/// clone; clones share the budget. Items wait for it first come, first served: a small item waits
-/// behind a large one that the budget does not cover yet.
+/// How many bytes of bulk items a node may hold while they are still being received, and while
+/// the reader of a reply works on the item that the reply returned last (see `Response::next`).
+/// Cheap to clone; clones share the budget. Items wait for it first come, first served: a small
+/// item waits behind a large one that the budget does not cover yet.
 ///
 /// A connection has a share of it, `share_bytes`: its items wait for the share first, and none
 /// is above the share (`Route::max_item_bytes`). So the items of one connection hold at most a
@@ -133,8 +135,8 @@ impl Share {
     }
 }
 
-/// What an item is charged while it is received. Dropping it gives that back to the budget and to
-/// the share of the connection.
+/// What an item is charged from when its length has arrived. Dropping it gives that back to the
+/// budget and to the share of the connection.
 pub(crate) struct Charge {
     _budget: OwnedSemaphorePermit,
     _share: OwnedSemaphorePermit,

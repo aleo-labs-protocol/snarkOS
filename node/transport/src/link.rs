@@ -42,6 +42,8 @@ use crate::{
     start_requester,
 };
 
+use snarkos_utilities::locks::parking_lot::{Mutex, MutexGuard};
+
 use bytes::Bytes;
 use std::{
     collections::{HashMap, VecDeque},
@@ -55,10 +57,7 @@ use std::{
     pin::{Pin, pin},
     sync::{
         Arc,
-        Mutex,
-        MutexGuard,
         OnceLock,
-        PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -494,7 +493,7 @@ struct Counts {
 impl Tally {
     /// Nothing else is locked or called with this held.
     fn counts(&self) -> MutexGuard<'_, Counts> {
-        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
+        self.counts.lock()
     }
 
     /// Counts an inbound connection of `ip`, if the rate of its IP and both caps allow one more:
@@ -1471,7 +1470,7 @@ impl<I: Identity, C: Connector> Inner<I, C> {
     /// (`Serving`) is taken with this held, where a link comes up and where it is marked as ended:
     /// nothing is taken with that one held.
     fn state(&self) -> MutexGuard<'_, State<I, C>> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock()
     }
 
     fn tell(&self, event: LinkEvent<I>) {

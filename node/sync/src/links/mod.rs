@@ -33,7 +33,16 @@ pub use fetch::{FetchHooks, NO_BLOCK_WAIT};
 pub use identity::AccountIdentity;
 pub use moved::{NEW_PEER_GRACE, SYNCING_WINDOW, is_within_new_peer_grace};
 pub use options::{LinkOptions, advertises_links};
-pub use peering::{BlockRead, BlockReadHook, LinkCounts, ListenerLinks, NoRoutes, ServingHook, ServingReport};
+pub use peering::{
+    BlockRead,
+    BlockReadHook,
+    LinkCounts,
+    ListenerLinks,
+    NoRoutes,
+    ServingHook,
+    ServingReport,
+    WeakListenerLinks,
+};
 
 use std::time::Duration;
 
