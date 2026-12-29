@@ -1400,9 +1400,20 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
 
     /// GET /<network>/commitmentsRoot/latest
     pub(crate) async fn get_commitments_root_latest(State(rest): State<Self>) -> Result<ErasedJson, RestError> {
-        // This read fails only while the record commitments tree is still being built.
-        let root = rest.ledger.vm().block_store().current_commitments_root().map_err(RestError::service_unavailable)?;
-        Ok(ErasedJson::new(root))
+        // The read takes the lock of the store's trees, which a block commit holds while it writes.
+        let get_json_root = move || -> Result<ErasedJson, RestError> {
+            // This read fails only while the record commitments tree is still being built.
+            let root = rest.ledger.vm().block_store().current_commitments_root();
+            Ok(ErasedJson::new(root.map_err(RestError::service_unavailable)?))
+        };
+
+        match tokio::task::spawn_blocking(get_json_root).await {
+            Ok(json) => json,
+            Err(err) => {
+                let err: anyhow::Error = err.into();
+                Err(RestError::internal_server_error(err.context("Failed to get the commitments root")))
+            }
+        }
     }
 
     /// GET /<network>/commitmentsUpgradeLeafIndex
