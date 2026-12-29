@@ -378,7 +378,8 @@ impl<N: Network> Gateway<N> {
         self.links.lock().clone()
     }
 
-    /// Run the gateway. Fails if its links are enabled and do not start.
+    /// Run the gateway. Fails if its links are enabled and do not start: the gateway is shut down
+    /// before the error is returned.
     pub async fn run(
         &self,
         primary_sender: PrimarySender<N>,
@@ -436,9 +437,12 @@ impl<N: Network> Gateway<N> {
         // Start the links, whose listener has its port now.
         if let (Some(links), Some((_, budget))) = (links, enabled) {
             let max_peers = Committee::<N>::max_committee_size().into();
-            links
-                .start_serving(self.account.clone(), self.ledger.clone(), budget.clone(), max_peers)
-                .map_err(|error| error.context("Failed to start the links of the gateway"))?;
+            let started = links.start_serving(self.account.clone(), self.ledger.clone(), budget.clone(), max_peers);
+            if let Err(error) = started {
+                // The listener and the tasks of the gateway run by now.
+                self.shut_down().await;
+                return Err(error.context("Failed to start the links of the gateway"));
+            }
             #[cfg(feature = "metrics")]
             links.on_report(Box::new(|report| {
                 metrics::record_link_serving(metrics::LinkServing {
@@ -465,9 +469,11 @@ impl<N: Network> Gateway<N> {
                         self_.disconnect_for_protocol_violation(peer_ip, &error);
                     }
                 };
-                links
-                    .fetch_blocks(&block_sync, refused, link_fetch_hooks())
-                    .map_err(|error| error.context("Failed to make the links of the gateway fetch blocks"))?;
+                if let Err(error) = links.fetch_blocks(&block_sync, refused, link_fetch_hooks()) {
+                    // The listener, the tasks and the links of the gateway run by now.
+                    self.shut_down().await;
+                    return Err(error.context("Failed to make the links of the gateway fetch blocks"));
+                }
             }
         }
 
