@@ -27,7 +27,7 @@ use crate::common::{
 use snarkos_account::Account;
 use snarkos_node_bft::{Gateway, helpers::init_primary_channels};
 use snarkos_node_bft_ledger_service::LedgerService;
-use snarkos_node_network::{ConnectionMode, PeerPoolHandling};
+use snarkos_node_network::{ConnectionMode, PeerPoolHandling, bootstrap_peers};
 use snarkos_node_sync::{
     BlockSync,
     communication_service::CommunicationService,
@@ -164,6 +164,14 @@ fn are_connected(first: &Gateway<CurrentNetwork>, second: &Gateway<CurrentNetwor
     first.is_connected(second.local_ip()) && second.is_connected(first.local_ip())
 }
 
+/// The connections of `gateway` and those that are being set up with it, without its own dial of
+/// a bootstrap peer: the heartbeat of a gateway dials one, the first time a second after `run`.
+fn connections_without_bootstrap(gateway: &Gateway<CurrentNetwork>) -> usize {
+    let bootstrap = bootstrap_peers::<CurrentNetwork>(false);
+    let connecting = gateway.tcp().connecting_addrs().into_iter().filter(|addr| !bootstrap.contains(addr)).count();
+    gateway.tcp().num_connected() + connecting
+}
+
 /// Whether `gateway` dialed its connection with `peer`, by the rule that the links go by: the
 /// connection is with the peer's listener address.
 fn dialed_connection(gateway: &Gateway<CurrentNetwork>, peer: &Gateway<CurrentNetwork>) -> bool {
@@ -247,7 +255,7 @@ async fn a_gateway_dials_no_link_to_a_validator_without_the_key() {
     assert_eq!(links(dialer).gauges().dialed, 0);
     assert_eq!(counts(dialer), LinkCounts::default());
     assert_eq!(dialer.links().unwrap().up_of_eligible(), (0, 0));
-    assert_eq!(acceptor.tcp().num_connected() + acceptor.tcp().num_connecting(), 1);
+    assert_eq!(connections_without_bootstrap(acceptor), 1);
 }
 
 /// The whole life of a link between two gateways, through their own callbacks: the dialer of the
