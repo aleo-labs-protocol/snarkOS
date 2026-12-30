@@ -24,10 +24,11 @@ use snarkvm::{
         Ledger,
         PendingBlock,
         Transaction,
+        TransactionRootsStatus,
         committee::Committee,
         narwhal::{Data, Transmission, TransmissionID},
         puzzle::{Solution, SolutionID},
-        store::ConsensusStorage,
+        store::{CommitmentsTreeError, ConsensusStorage},
     },
     prelude::{Address, ConsensusVersion, Field, Network, Result, narwhal::BatchCertificate},
     synthesizer::process::aleo_protocol_controls::ProtocolVote,
@@ -167,10 +168,12 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for TranslucentLedgerS
         self.inner.contains_transmission(transmission_id)
     }
 
-    /// Returns `true` if the ledger holds each root of `transaction` as a root that a transaction for the next
-    /// block can carry.
-    fn contains_transaction_roots(&self, transaction: &Transaction<N>) -> Result<bool> {
-        self.inner.contains_transaction_roots(transaction)
+    /// Returns the status of the roots that the transaction refers to, for a transaction of the next block.
+    fn transaction_roots_status(
+        &self,
+        transaction: &Transaction<N>,
+    ) -> Result<TransactionRootsStatus, CommitmentsTreeError<N>> {
+        self.inner.transaction_roots_status(transaction)
     }
 
     /// Always succeeds.

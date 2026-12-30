@@ -64,6 +64,7 @@ use snarkos_utilities::{
 use snarkvm::{
     ledger::{
         CheckBlockError,
+        TransactionRootsStatus,
         block::Transaction,
         narwhal::{BatchHeader, Data, Subdag, Transmission, TransmissionID},
         puzzle::{Solution, SolutionID},
@@ -1532,11 +1533,13 @@ impl<N: Network> Consensus<N> {
     }
 
     /// Returns `true` if the ledger contains each root that the transaction refers to (see
-    /// `LedgerService::contains_transaction_roots`).
+    /// `LedgerService::transaction_roots_status`). A root of a kind that the next block does not accept counts as
+    /// unknown.
     /// A failed lookup counts as unknown, so that the transaction waits. The ledger fails the lookup while it
     /// builds its record commitments tree, and a fee check at that time would refuse a valid transaction.
     fn knows_state_roots(&self, transaction: &Transaction<N>) -> bool {
-        self.ledger.contains_transaction_roots(transaction).unwrap_or_else(|err| {
+        let status = self.ledger.transaction_roots_status(transaction).map_err(CommitmentsTreeError::into_anyhow);
+        status.map(|status| status == TransactionRootsStatus::Known).unwrap_or_else(|err| {
             let is_behind = is_commitments_tree_behind::<N>(&err);
             let err = err.context(format!("Unable to look up the roots of transaction '{}'", fmt_id(transaction.id())));
             // A lookup that fails while the ledger builds its record commitments tree is expected, and repeats at

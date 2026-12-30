@@ -21,9 +21,11 @@ use snarkvm::{
         CheckBlockError,
         PendingBlock,
         Transaction,
+        TransactionRootsStatus,
         committee::Committee,
         narwhal::{BatchCertificate, Data, Subdag, Transmission, TransmissionID},
         puzzle::{Solution, SolutionID},
+        store::CommitmentsTreeError,
     },
     prelude::{Address, ConsensusVersion, Field, Network, Result},
     synthesizer::process::aleo_protocol_controls::ProtocolVote,
@@ -186,10 +188,12 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     /// Returns `true` if the ledger contains the given transmission ID.
     fn contains_transmission(&self, transmission_id: &TransmissionID<N>) -> Result<bool>;
 
-    /// Returns `true` if the ledger contains each root that the transaction refers to, as a root that a transaction
-    /// for the next block can carry (see `Ledger::transaction_roots_status`). A root of a kind that the next block
-    /// does not accept counts as a root that the ledger does not contain.
-    fn contains_transaction_roots(&self, transaction: &Transaction<N>) -> Result<bool>;
+    /// Returns the status of the roots that the transaction refers to, for a transaction of the next block (see
+    /// `Ledger::transaction_roots_status`).
+    fn transaction_roots_status(
+        &self,
+        transaction: &Transaction<N>,
+    ) -> Result<TransactionRootsStatus, CommitmentsTreeError<N>>;
 
     /// Ensures that the given transmission is not a fee and matches the given transmission ID.
     fn ensure_transmission_is_well_formed(
