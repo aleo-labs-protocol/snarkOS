@@ -220,7 +220,7 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
                     cdn_sync.clone(),
                     sync,
                     rest_verification_limits,
-                    ledger_service.deployment_freeze().clone(),
+                    ledger_service.admission_policy_cache().clone(),
                 )
                 .await?,
             );

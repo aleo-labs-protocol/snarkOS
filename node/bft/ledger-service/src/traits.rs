@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::{AdmissionClass, AdmissionPolicy};
+
 use snarkvm::{
     ledger::{
         Block,
@@ -24,7 +26,7 @@ use snarkvm::{
         puzzle::{Solution, SolutionID},
     },
     prelude::{Address, ConsensusVersion, Field, Network, Result},
-    synthesizer::process::aleo_protocol_controls::FreezeWindow,
+    synthesizer::process::aleo_protocol_controls::ProtocolVote,
 };
 
 use indexmap::IndexMap;
@@ -101,6 +103,9 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
 
     /// Returns the latest block height in the ledger.
     fn latest_block_height(&self) -> u32;
+
+    /// Returns the hash of the latest block in the ledger.
+    fn latest_block_hash(&self) -> N::BlockHash;
 
     /// Returns `true` if the prover puzzle is retired for the next block, which is from `ConsensusVersion::V25`.
     fn is_puzzle_retired(&self) -> bool {
@@ -181,8 +186,11 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     /// Returns `true` if the ledger contains the given transmission ID.
     fn contains_transmission(&self, transmission_id: &TransmissionID<N>) -> Result<bool>;
 
-    /// Returns `true` if the ledger contains the given global state root.
-    fn contains_state_root(&self, state_root: &N::StateRoot) -> Result<bool>;
+    /// Returns `true` if the ledger holds each root that the execution and the fee of `transaction` carry, as a
+    /// root that a transaction for the next block can carry: a record commitments root if that block verifies
+    /// inclusion V2, and a global state root otherwise. If that block verifies inclusion V2, an execution or a
+    /// fee that spends no record can also carry a global state root.
+    fn contains_transaction_roots(&self, transaction: &Transaction<N>) -> Result<bool>;
 
     /// Ensures that the given transmission is not a fee and matches the given transmission ID.
     fn ensure_transmission_is_well_formed(
@@ -194,10 +202,17 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     /// Checks the given solution is well-formed.
     async fn check_solution_basic(&self, solution_id: SolutionID<N>, solution: Data<Solution<N>>) -> Result<()>;
 
-    /// Returns the deployment freeze window if deployments are frozen for the next block.
-    /// This is node policy: such a node turns deployments away instead of admitting, forwarding or proposing them.
-    fn deployment_freeze_policy(&self) -> Option<FreezeWindow> {
-        None
+    /// Returns the admission policy for the next block: the deployment freeze and the proof switch of
+    /// the `varuna` proof system. This is node policy: a node turns away the transactions the policy refuses, instead of admitting,
+    /// forwarding or proposing them.
+    fn admission_policy(&self) -> AdmissionPolicy {
+        AdmissionPolicy::default()
+    }
+
+    /// Returns `true` if the protocol vote would pass in the next block, given the committed state.
+    /// This checks the vote only, not the built-in transaction that carries it.
+    fn check_protocol_vote(&self, _vote: &ProtocolVote<N>) -> Result<bool> {
+        Ok(false)
     }
 
     /// Checks the given transaction is well-formed and unique.
@@ -224,8 +239,8 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     fn contains_serial_number(&self, serial_number: &Field<N>) -> Result<bool>;
 
     /// Checks a transaction that this node admits from its own memory pool, as
-    /// [`Self::check_transaction_basic`] does, but turns a deployment away if deployments are frozen
-    /// when the check is about to start.
+    /// [`Self::check_transaction_basic`] does, but turns the transaction away if the admission policy
+    /// refuses it when the check is about to start.
     ///
     /// Only local admission uses this. A transaction in a peer's batch proposal or certificate is
     /// checked with [`Self::check_transaction_basic`], so a node still signs over and stores it.
@@ -234,9 +249,7 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
         transaction_id: N::TransactionID,
         transaction: Transaction<N>,
     ) -> Result<()> {
-        if transaction.is_deploy() {
-            crate::check_deployment_not_frozen(self.deployment_freeze_policy())?;
-        }
+        AdmissionClass::of(&transaction).check(|| self.admission_policy())?;
         self.check_transaction_basic(transaction_id, transaction).await
     }
 
