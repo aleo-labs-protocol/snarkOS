@@ -66,6 +66,10 @@ pub(crate) enum FirstBytes {
 ///
 /// `Tcp` applies no connection limit to a connection it hands off, sets no socket option on it,
 /// and keeps no record of it.
+///
+/// `Tcp` counts no connection attempt for a connection that ends before its handshake: one that
+/// it hands to the sink, one that is closed before its first byte, one that cannot be read. An
+/// IP has at most [`Config::max_waiting_per_ip`] such connections at once.
 pub trait TlsSink: Send + Sync + 'static {
     /// Takes the connection. Its bytes are unread.
     ///
