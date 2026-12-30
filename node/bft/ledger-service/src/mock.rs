@@ -126,6 +126,9 @@ pub struct MockLedgerService<N: Network> {
     /// A global state root whose next lookup, once answered, waits twice on the barrier: once to signal the
     /// caller, and once to resume.
     paused_state_root: Mutex<Option<(N::StateRoot, Arc<Barrier>)>>,
+    /// A barrier on which the next read of the latest block height waits twice before it is answered:
+    /// once to signal the caller, and once to resume.
+    paused_height: Mutex<Option<Arc<Barrier>>>,
     /// Whether the lookup of the roots of a transaction fails.
     root_lookup_fails: AtomicBool,
     /// The number of fee checks run.
@@ -178,6 +181,7 @@ impl<N: Network> MockLedgerService<N> {
             spent_serial_numbers: Default::default(),
             unknown_state_roots: Default::default(),
             paused_state_root: Default::default(),
+            paused_height: Default::default(),
             root_lookup_fails: Default::default(),
             num_fee_checks: Default::default(),
             admission_policy: Default::default(),
@@ -326,6 +330,11 @@ impl<N: Network> MockLedgerService<N> {
         *self.paused_state_root.lock() = Some((state_root, barrier));
     }
 
+    /// Pauses the next read of the latest block height before it is answered (see `paused_height`).
+    pub fn pause_next_read_of_height(&self, barrier: Arc<Barrier>) {
+        *self.paused_height.lock() = Some(barrier);
+    }
+
     /// Advances the latest block height by one.
     pub fn advance_height(&self) {
         let mut heights = self.height_to_round_and_hash.lock();
@@ -432,6 +441,11 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
 
     /// Returns the latest block height in the canonical ledger.
     fn latest_block_height(&self) -> u32 {
+        let barrier = self.paused_height.lock().take();
+        if let Some(barrier) = barrier {
+            barrier.wait();
+            barrier.wait();
+        }
         self.height_to_round_and_hash.lock().last_key_value().map(|(height, _)| *height).unwrap_or(0)
     }
 
