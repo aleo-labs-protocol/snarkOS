@@ -410,7 +410,8 @@ pub struct ServingCounts {
     /// `LinkStats::refused_serving_limit`).
     pub refused_for_place: u64,
     /// Refused with `NoPlace` by the transport for want of a place among those of all peers
-    /// (`LinkConfig::max_bulk_in_service`). These are not in `refused_for_place`.
+    /// (`LinkConfig::max_bulk_in_service`), or among those of them that a request takes whose
+    /// peer has another in service. These are not in `refused_for_place`.
     pub refused_for_listener: u64,
     /// Refused with `RateLimited` by the transport.
     pub rate_limited: u64,
@@ -436,6 +437,10 @@ pub(crate) struct Serving {
     /// A permit for each request to a bulk route in service, of all peers:
     /// `max_bulk_in_service` of them.
     of_all: Arc<Semaphore>,
+    /// A permit for each request in service beyond the first of its peer: `max_bulk_in_service`
+    /// less `kept_for_first` of them. A request takes one with its permit of `of_all`. How many
+    /// each peer has is counted in the places (`PeerPlaces::later`), and they go back from there.
+    of_later: Arc<Semaphore>,
 }
 
 /// The limits of the serving ends of one listener.
@@ -445,6 +450,9 @@ pub(crate) struct ServingLimits {
     pub bulk_in_flight: u32,
     /// `LinkConfig::max_bulk_in_service`: the places of all peers together.
     pub max_bulk_in_service: u32,
+    /// How many of the places of all peers are kept for the first request in service of a peer:
+    /// the other requests in service of a peer have the rest of the places together.
+    pub kept_for_first: u32,
     /// `LinkConfig::max_unread`.
     pub max_unread: u32,
     /// `LinkConfig::unread_window`.
@@ -454,7 +462,9 @@ pub(crate) struct ServingLimits {
 /// The places of the requests to bulk routes of the peers of one listener. A peer has
 /// `bulk_in_flight` places, whatever the number of its connections and links, an IP has in
 /// service at most as many as its links that are up have together, and all peers have
-/// `max_bulk_in_service` together. A place counts from its grant until every copy of its
+/// `max_bulk_in_service` together. Of those, `kept_for_first` are for a request whose peer has no
+/// place among them: the requests in service of a peer beyond its first have the others together,
+/// whichever of its requests ends first. A place counts from its grant until every copy of its
 /// [`Place`] is dropped, also when its link has ended by then; the place among those of all
 /// peers counts until then, or until its reply is cut for want of progress or below its pace.
 ///
@@ -482,6 +492,12 @@ struct PeerPlaces {
     connections: u32,
     /// The places of the peer that are out.
     out: u32,
+    /// The requests of the peer that hold a place among those of all peers, or wait for one with
+    /// the place of the peer.
+    of_listener: u32,
+    /// The permits of `Serving::of_later` that the requests of the peer have taken: at most one
+    /// for each of `of_listener` but the first.
+    later: u32,
     /// The requests of the peer that were counted as not read: at most `max_unread`.
     unread: Window,
 }
@@ -489,7 +505,15 @@ struct PeerPlaces {
 impl PeerPlaces {
     fn new(limits: &ServingLimits) -> Self {
         let permits = Arc::new(Semaphore::new(limits.bulk_in_flight as usize));
-        Self { permits, connections: 0, out: 0, unread: Window::default() }
+        Self { permits, connections: 0, out: 0, of_listener: 0, later: 0, unread: Window::default() }
+    }
+
+    /// Gives up the later places that the peer has beyond one for each of `of_listener` but the
+    /// first. Returns how many: the caller gives as many permits back.
+    fn settle(&mut self) -> u32 {
+        let spare = self.later.saturating_sub(self.of_listener.saturating_sub(1));
+        self.later -= spare;
+        spare
     }
 
     /// Whether nothing of the peer is kept.
@@ -615,6 +639,14 @@ impl Places {
         Ok(())
     }
 
+    /// A request of the peer `key` no longer holds a place among those of all peers, or waits for
+    /// one. Returns how many later places of the peer go back (see `PeerPlaces::settle`).
+    fn unclaim(&mut self, key: SocketAddr) -> u32 {
+        let Some(peer) = self.peers.get_mut(&key) else { return 0 };
+        peer.of_listener = peer.of_listener.saturating_sub(1);
+        peer.settle()
+    }
+
     /// Whether the window of the peer `key` or that of its IP is full at `now`.
     fn is_over(&mut self, key: SocketAddr, now: Instant, limits: &ServingLimits) -> bool {
         let max_of_peer = limits.max_unread as usize;
@@ -684,8 +716,11 @@ impl Unplaced {
 impl Bulk {
     /// The place of one more request, after a wait of at most `PLACE_WAIT` in all: for a place
     /// of the peer and then, with that one, for a place among those of all peers of the listener.
-    /// A request that waits for a place of its peer takes none of the listener's. `OfPeer` or
-    /// `OfListener` if that place did not come free in time. `RateLimited` if a window of requests
+    /// A request that waits for a place of its peer takes none of the listener's. A request whose
+    /// peer has another that holds a place of the listener, or waits for one, first waits for one
+    /// of the places that are not kept for first requests, and takes none of the others
+    /// meanwhile. `OfPeer` or `OfListener` if a place of that kind did not come free in time.
+    /// `RateLimited` if a window of requests
     /// not read is full (see `Serving::is_over`): the request then waits for no place. After each
     /// wait the request is refused if it may not have a place now (see `Serving::room`): nothing
     /// waits for a place of the IP.
@@ -700,8 +735,12 @@ impl Bulk {
                 }
                 let of_peer = permit(&peer.permits, until).await.ok_or(Unplaced::OfPeer)?;
                 peer.serving.room(peer.key, Instant::now())?;
+                let claim = peer.serving.claim(peer.key);
+                if !claim.is_first {
+                    claim.later(until).await.ok_or(Unplaced::OfListener)?;
+                }
                 let of_listener = permit(&peer.serving.of_all, until).await.ok_or(Unplaced::OfListener)?;
-                peer.serving.grant(peer.key, of_peer, of_listener)
+                peer.serving.grant(claim, of_peer, of_listener)
             }
         }
     }
@@ -720,7 +759,27 @@ impl Serving {
             limits,
             places: Mutex::default(),
             of_all: Arc::new(Semaphore::new(limits.max_bulk_in_service as usize)),
+            of_later: Arc::new(Semaphore::new(
+                limits.max_bulk_in_service.saturating_sub(limits.kept_for_first) as usize
+            )),
         }
+    }
+
+    /// Counts one more request of the peer `key` that waits for a place among those of all peers,
+    /// with the place of its peer. It is the first of its peer if no other request of the peer
+    /// holds such a place or waits for one.
+    fn claim(self: &Arc<Self>, key: SocketAddr) -> Claim {
+        let is_first = self.edit(key, |places| {
+            let peer = places.peers.entry(key).or_insert_with(|| PeerPlaces::new(&self.limits));
+            peer.of_listener += 1;
+            peer.of_listener == 1
+        });
+        Claim { serving: self.clone(), key, is_first }
+    }
+
+    /// Gives `later` permits of `of_later` back. Not called with the lock of the places held.
+    fn give_later_back(&self, later: u32) {
+        self.of_later.add_permits(later as usize);
     }
 
     /// Changes the places, then sweeps the peer `key`, in one step. A leaf lock: no other lock is
@@ -787,32 +846,37 @@ impl Serving {
         PeerBulk { serving: self.clone(), key, permits }
     }
 
-    /// The place that the two permits are: `of_peer`, of the peer `key`, and `of_listener`, of
-    /// all peers. The request is refused if it may not have a place now (see `Self::room`).
+    /// The place that the two permits are: `of_peer`, of the peer of `claim`, and `of_listener`,
+    /// of all peers. The request is refused if it may not have a place now (see `Self::room`).
     fn grant(
         self: &Arc<Self>,
-        key: SocketAddr,
+        claim: Claim,
         of_peer: OwnedSemaphorePermit,
         of_listener: OwnedSemaphorePermit,
     ) -> Result<Place, Unplaced> {
-        let now = Instant::now();
+        let (key, now) = (claim.key, Instant::now());
         let granted = self.edit_at(key, now, |places| {
             places.room(key, now, &self.limits)?;
             places.ips.entry(key.ip()).or_default().out += 1;
+            let mut spare = 0;
             if let Some(peer) = places.peers.get_mut(&key) {
                 peer.out += 1;
                 places.most_out_of_a_peer = places.most_out_of_a_peer.max(peer.out);
+                // A request that took a later place while another of its peer ended.
+                spare = peer.settle();
             }
             // Counted with the lock held, as in `OfPeer::give_back`: the most at once misses none.
             let in_service = self.in_service.fetch_add(1, Ordering::Relaxed) + 1;
             places.most_out = places.most_out.max(in_service);
-            Ok(())
+            Ok(spare)
         });
-        // The permits of a refused request go back here, without the lock.
-        granted.map(|()| {
-            let of_listener = Mutex::new(Some(of_listener));
-            Place::of(of_peer, Some(OfPeer { serving: self.clone(), key, of_listener }))
-        })
+        // The permits of a refused request go back here, without the lock, and its claim ends.
+        let spare = granted?;
+        self.give_later_back(spare);
+        // The place has the claim from here: `OfPeer::give_back` ends it.
+        std::mem::forget(claim);
+        let of_listener = Mutex::new(Some(of_listener));
+        Ok(Place::of(of_peer, Some(OfPeer { serving: self.clone(), key, of_listener })))
     }
 
     /// How many peers and how many IPs have what `Sizes` names.
@@ -851,6 +915,41 @@ impl Serving {
     }
 }
 
+/// A request to a bulk route that has the place of its peer and waits for one among those of all
+/// peers of the listener (see `Serving::claim`). Dropped without a grant, it is counted out again:
+/// the request was refused, or its future was dropped.
+struct Claim {
+    serving: Arc<Serving>,
+    /// The key of the peer.
+    key: SocketAddr,
+    /// Whether no other request of the peer held a place of the listener, or waited for one,
+    /// when this one came.
+    is_first: bool,
+}
+
+impl Claim {
+    /// Takes one of the places that are not kept for first requests, after a wait that ends at
+    /// `until`. `None` if none came free.
+    async fn later(&self, until: Instant) -> Option<()> {
+        let later = permit(&self.serving.of_later, until).await?;
+        // Counted for the peer in the same step, with no wait between: it goes back from there.
+        later.forget();
+        self.serving.edit(self.key, |places| {
+            if let Some(peer) = places.peers.get_mut(&self.key) {
+                peer.later += 1;
+            }
+        });
+        Some(())
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let spare = self.serving.edit(self.key, |places| places.unclaim(self.key));
+        self.serving.give_later_back(spare);
+    }
+}
+
 /// The place of a request among those of its peer that are in service: one of the
 /// `Config::bulk_in_flight` places of the bulk routes, which the connections and the links of the
 /// peer share, and with it one of the places of all peers of its listener, or nothing for a
@@ -866,7 +965,8 @@ impl Serving {
 /// A reply that is cut by a clock of its route, for want of progress or below its pace, gives back
 /// its place among those of all peers of the listener at the cut, when the task has dropped its
 /// items. Its place among those of the peer stays until every copy is dropped, as that of any
-/// other reply.
+/// other reply. Its peer then holds one place of the listener fewer: a reply that was cut is not
+/// the first request in service of its peer, nor one beyond the first.
 #[derive(Clone)]
 pub struct Place {
     held: Option<Arc<Held>>,
@@ -901,12 +1001,14 @@ impl OfPeer {
         }
         let (serving, key) = (&self.serving, &self.key);
         // Before the permits go back: a request that waits for one finds room for its IP.
-        serving.edit(*key, |places| {
+        let spare = serving.edit(*key, |places| {
+            let mut spare = 0;
             if of_listener.is_some() {
                 serving.in_service.fetch_sub(1, Ordering::Relaxed);
+                spare = places.unclaim(*key);
             }
             if !of_peer_too {
-                return;
+                return spare;
             }
             if let Some(ip) = places.ips.get_mut(&key.ip()) {
                 ip.out = ip.out.saturating_sub(1);
@@ -914,8 +1016,10 @@ impl OfPeer {
             if let Some(peer) = places.peers.get_mut(key) {
                 peer.out = peer.out.saturating_sub(1);
             }
+            spare
         });
-        // The permit of the listener goes back here, without the lock.
+        // The permits of the listener go back here, without the lock.
+        serving.give_later_back(spare);
     }
 }
 
@@ -1564,6 +1668,10 @@ impl<I: Identity, H> Served<I, H> {
 /// peers of one IP have in service at most `Config::bulk_in_flight` for each of their links that
 /// are up: a request beyond that is refused with `NoPlace` without the wait.
 ///
+/// Of the places of all peers of the listener, `LinkConfig::bulk_kept_for_first` are kept for a
+/// request whose peer holds no place among them. A request of a peer that holds one takes one of
+/// the other places, and is refused with `NoPlace` after the same wait if none of those is free.
+///
 /// A request to a bulk route that is not read to its end (see `LinkStats::not_read`) counts for
 /// its peer and for the IP of its peer for `LinkConfig::unread_window`. While a peer has
 /// `LinkConfig::max_unread` of them, or its IP as many for each of its links that are up, the
@@ -2032,7 +2140,13 @@ mod tests {
     /// The limits of a listener whose peers have four places each and `max_bulk_in_service`
     /// together.
     fn limits_with(max_bulk_in_service: u32) -> ServingLimits {
-        ServingLimits { bulk_in_flight: 4, max_bulk_in_service, max_unread: 128, unread_window: WAIT }
+        ServingLimits {
+            bulk_in_flight: 4,
+            max_bulk_in_service,
+            kept_for_first: 0,
+            max_unread: 128,
+            unread_window: WAIT,
+        }
     }
 
     /// What the window of the peer `key` holds, and that of its IP.
@@ -2056,7 +2170,8 @@ mod tests {
             let bulk = serving.connect(key);
             counts.link_up();
             let of_listener = serving.of_all.clone().try_acquire_owned().unwrap();
-            let place = serving.grant(key, bulk.permits.clone().try_acquire_owned().unwrap(), of_listener).unwrap();
+            let of_peer = bulk.permits.clone().try_acquire_owned().unwrap();
+            let place = serving.grant(serving.claim(key), of_peer, of_listener).unwrap();
             assert_eq!((kept(&serving), serving.sizes(), serving.counts().in_service), ((1, 1), with_places, 1));
             match n % 3 {
                 0 => {
@@ -2380,6 +2495,170 @@ mod tests {
         assert_eq!(serving.take_most_in_service().of_all, 8);
         drop(places);
         assert_eq!((serving.counts().in_service, free(ninth, &serving)), (0, (4, 8)));
+    }
+
+    /// The limits of a listener with eight places for all peers, of which `kept_for_first` are
+    /// kept for the first request in service of a peer.
+    fn limits_keeping(kept_for_first: u32) -> ServingLimits {
+        ServingLimits { kept_for_first, ..limits_with(8) }
+    }
+
+    /// A request of `served` to a bulk route, which is refused for want of a place among those of
+    /// all peers, after the wait.
+    async fn refused_for_listener(served: &Served<FakeIdentity, ()>) {
+        let asked_at = Instant::now();
+        let mut refused = Unanswered::of(&served.counts, &LINK_BULK_WORK);
+        let outcome = served.admit(&LINK_BULK_WORK, &mut refused).await;
+        assert!(matches!(outcome, Err(NotServed::Refused(Refusal::NoPlace))));
+        assert!(asked_at.elapsed() >= PLACE_WAIT);
+    }
+
+    /// The place of one more request of `served`, which is admitted without a wait for a place.
+    async fn admitted_at_once(served: &Served<FakeIdentity, ()>) -> Place {
+        timeout(PLACE_WAIT / 4, admitted(served)).await.expect("the place was not free")
+    }
+
+    /// The requests of the peer `n` that hold a place of the listener or wait for one, and the
+    /// later places that they have.
+    fn of_listener(serving: &Serving, n: u8) -> (u32, u32) {
+        let places = serving.places.lock();
+        places.peers.get(&key_of(n)).map_or((0, 0), |peer| (peer.of_listener, peer.later))
+    }
+
+    /// Of the eight places of a listener four are kept for first requests. Two peers that ask
+    /// for four each have six in service, a third and a fourth peer are served, and four peers
+    /// fill the listener. The refusals are counted for the listener, and never more than eight
+    /// are in service.
+    #[tokio::test]
+    async fn the_requests_of_a_peer_beyond_its_first_have_the_places_that_are_not_kept() {
+        let serving = Arc::new(Serving::new(limits_keeping(4)));
+        let peers: Vec<_> = (1..=5).map(|n| served_by_hand(&serving, key_of(n))).collect();
+        let served = |n: usize| &peers[n - 1].0;
+        let mut places = Vec::new();
+
+        // The first peer has four in service: its first, and three of the four later places.
+        for _ in 0..4 {
+            places.push(admitted_at_once(served(1)).await);
+        }
+        // The second has its first and the fourth later place: its other two are refused.
+        for _ in 0..2 {
+            places.push(admitted_at_once(served(2)).await);
+        }
+        tokio::join!(refused_for_listener(served(2)), refused_for_listener(served(2)));
+        let counts = serving.counts();
+        assert_eq!((counts.in_service, counts.refused_for_listener, counts.refused_for_place), (6, 2, 0));
+        assert_eq!((free(served(2), &serving), serving.of_later.available_permits()), ((2, 2), 0));
+        assert_eq!((of_listener(&serving, 1), of_listener(&serving, 2)), ((4, 3), (2, 1)));
+
+        // A third and a fourth peer are served, and the listener is full with four peers.
+        for n in 3..=4 {
+            places.push(admitted_at_once(served(n)).await);
+            refused_for_listener(served(n)).await;
+        }
+        refused_for_listener(served(5)).await;
+        let counts = serving.counts();
+        assert_eq!((counts.in_service, counts.refused_for_listener, counts.refused_for_place), (8, 5, 0));
+        assert_eq!((counts.served, counts.not_read), (8, 0));
+        assert_eq!(serving.take_most_in_service(), MostInService { of_all: 8, of_a_peer: 4 });
+
+        drop(places);
+        assert_eq!((serving.counts().in_service, serving.of_all.available_permits()), (0, 8));
+        assert_eq!(serving.of_later.available_permits(), 4);
+        assert!((1..=5).all(|n| of_listener(&serving, n) == (0, 0)));
+    }
+
+    /// A peer alone has `bulk_in_flight` requests in service with three later places, whichever
+    /// of its requests ends first: the next one is served at once.
+    #[tokio::test]
+    async fn a_peer_alone_has_its_places_whichever_of_its_requests_ends() {
+        let serving = Arc::new(Serving::new(limits_keeping(5)));
+        let (served, _link) = served_by_hand(&serving, key_of(1));
+        let mut places = Vec::new();
+        for _ in 0..4 {
+            places.push(admitted_at_once(&served).await);
+        }
+        assert_eq!((of_listener(&serving, 1), serving.of_later.available_permits()), ((4, 3), 0));
+
+        // The first of the four ends, then the last, then one between, and so on.
+        for ended in [0, 3, 1, 0, 2, 3, 0, 0] {
+            drop(places.remove(ended));
+            assert_eq!((of_listener(&serving, 1), serving.of_later.available_permits()), ((3, 2), 1));
+            places.push(admitted_at_once(&served).await);
+            assert_eq!((of_listener(&serving, 1), serving.of_later.available_permits()), ((4, 3), 0));
+        }
+        assert_eq!(serving.take_most_in_service(), MostInService { of_all: 4, of_a_peer: 4 });
+        drop(places);
+        assert_eq!((of_listener(&serving, 1), serving.of_later.available_permits()), ((0, 0), 3));
+    }
+
+    /// A reply that gave its place of the listener back, as one that is cut does, holds no later
+    /// place: another peer has it for its second request, while the place of the peer stays out.
+    #[tokio::test]
+    async fn a_place_of_the_listener_that_went_back_frees_a_later_place() {
+        let serving = Arc::new(Serving::new(limits_keeping(5)));
+        let (first, _first_link) = served_by_hand(&serving, key_of(1));
+        let (second, _second_link) = served_by_hand(&serving, key_of(2));
+        let mut cut = Vec::new();
+        for _ in 0..4 {
+            cut.push(admitted_at_once(&first).await);
+        }
+        // The first peer has the three later places: the second request of another is refused.
+        let mut places = vec![admitted_at_once(&second).await];
+        refused_for_listener(&second).await;
+
+        cut[0].give_back_of_listener();
+        cut[0].give_back_of_listener();
+        assert_eq!((of_listener(&serving, 1), free(&first, &serving)), ((3, 2), (0, 4)));
+        places.push(admitted_at_once(&second).await);
+        // With all four cut, the first peer holds no place of the listener and its four own.
+        for place in &cut {
+            place.give_back_of_listener();
+        }
+        assert_eq!((of_listener(&serving, 1), free(&first, &serving)), ((0, 0), (0, 6)));
+        assert_eq!((serving.counts().in_service, serving.of_later.available_permits()), (2, 2));
+        assert_eq!(serving.take_most_in_service(), MostInService { of_all: 5, of_a_peer: 4 });
+        drop(cut);
+        assert_eq!((free(&first, &serving), serving.counts().in_service), ((4, 6), 2));
+    }
+
+    /// A request that took a later place and gets no place among those of all peers gives the
+    /// later place back: when it is refused, and when it is dropped while it waits.
+    #[tokio::test]
+    async fn a_request_without_a_place_of_the_listener_keeps_no_later_place() {
+        let serving = Arc::new(Serving::new(ServingLimits { kept_for_first: 1, ..limits_with(2) }));
+        let (first, _first_link) = served_by_hand(&serving, key_of(1));
+        let (second, _second_link) = served_by_hand(&serving, key_of(2));
+        let _in_service = admitted_at_once(&first).await;
+        let of_other = admitted_at_once(&second).await;
+        assert_eq!((serving.of_all.available_permits(), serving.of_later.available_permits()), (0, 1));
+
+        // A second request of the first peer takes the later place and waits for the other.
+        refused_for_listener(&first).await;
+        assert_eq!((of_listener(&serving, 1), serving.of_later.available_permits()), ((1, 0), 1));
+        {
+            let mut unanswered = Unanswered::of(&first.counts, &LINK_BULK_WORK);
+            let mut dropped = pin!(first.admit(&LINK_BULK_WORK, &mut unanswered));
+            assert!(timeout(Duration::from_millis(50), &mut dropped).await.is_err());
+            assert_eq!((of_listener(&serving, 1), serving.of_later.available_permits()), ((2, 1), 0));
+        }
+        assert_eq!((of_listener(&serving, 1), serving.of_later.available_permits()), ((1, 0), 1));
+        assert_eq!(free(&first, &serving), (3, 0));
+
+        // The other place is free: the next request of the first peer has both.
+        drop(of_other);
+        let _later = admitted_at_once(&first).await;
+        assert_eq!((of_listener(&serving, 1), serving.of_later.available_permits()), ((2, 1), 0));
+    }
+
+    /// Of two requests of a peer that come at once, one is its first: with every place kept for
+    /// first requests, the other is refused.
+    #[tokio::test]
+    async fn two_requests_of_a_peer_at_once_are_not_both_its_first() {
+        let serving = Arc::new(Serving::new(limits_keeping(8)));
+        let (served, _link) = served_by_hand(&serving, key_of(1));
+        let (_place, ()) = tokio::join!(admitted(&served), refused_for_listener(&served));
+        let counts = serving.counts();
+        assert_eq!((counts.in_service, counts.refused_for_listener, of_listener(&serving, 1)), (1, 1, (1, 0)));
     }
 
     /// A request that waits for a place of its peer takes none of the listener's meanwhile.
