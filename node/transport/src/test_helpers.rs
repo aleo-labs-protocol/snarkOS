@@ -1026,6 +1026,7 @@ pub(crate) const fn link_route(path: &'static str, class: Class) -> Route {
         max_wait: Duration::from_secs(60),
         deadline: None,
         progress: WAIT,
+        pace: None,
         max_request_bytes: 1000,
         max_response_bytes: 64 * 1024 * 1024,
         max_item_bytes: 64 * 1024 * 1024,
