@@ -464,15 +464,24 @@ mod tests {
             assert!(!self.is_ready(), "the build went on after the shutdown");
         }
 
-        /// Adds the next block on a thread, which waits for the tree, and returns the receiver of the result.
+        /// Adds the next block on a thread, which waits for the tree, and returns a future of the result.
         ///
         /// It is not a blocking task of the runtime, as the runtime of a failed test would wait for it.
+        ///
+        /// Hazard: the test must await the future to its end, which joins the thread. The thread holds a clone of
+        /// the ledger. The drop of the last clone closes the database, and RocksDB aborts the process if that
+        /// happens while the process exits.
         #[cfg(feature = "dev-network")]
-        fn advance(&self) -> tokio::sync::oneshot::Receiver<Result<()>> {
+        fn advance(&self) -> impl Future<Output = Result<()>> {
             let (sender, receiver) = tokio::sync::oneshot::channel();
             let (ledger, block) = (self.ledger.clone(), self.next_block.clone());
-            std::thread::spawn(move || sender.send(ledger.advance_to_next_block(&block)));
-            receiver
+            let thread = std::thread::spawn(move || sender.send(ledger.advance_to_next_block(&block)));
+            async move {
+                let result = receiver.await.expect("the thread panicked");
+                // The thread has sent its result, so this does not wait for the tree.
+                thread.join().expect("the thread panicked").expect("the receiver is still there");
+                result
+            }
         }
 
         /// Checks that `result`, of [`Self::advance`], is the error of a stopped build, and that the ledger
@@ -496,11 +505,11 @@ mod tests {
         /// Runs `shut_down` while a block waits for the tree, and checks that the wait ends.
         #[cfg(feature = "dev-network")]
         pub(crate) async fn check_shut_down_ends_wait(&self, shut_down: impl Future<Output = ()>) {
-            let mut advance = self.advance();
+            let mut advance = std::pin::pin!(self.advance());
             assert!(tokio::time::timeout(Duration::from_secs(1), &mut advance).await.is_err());
             tokio::time::timeout(SHUTDOWN_TIMEOUT, shut_down).await.expect("the shutdown did not return");
             let result = tokio::time::timeout(SHUTDOWN_TIMEOUT, advance).await.expect("the block still waits");
-            self.check_stopped(result.unwrap());
+            self.check_stopped(result);
         }
     }
 
@@ -509,7 +518,7 @@ mod tests {
     #[tokio::test]
     async fn a_shutdown_can_wait_for_a_block_that_waits_for_the_commitments_tree() {
         let building = BuildingLedger::below_v25().await;
-        let shut_down = async { building.check_stopped(building.advance().await.unwrap()) };
+        let shut_down = async { building.check_stopped(building.advance().await) };
         tokio::time::timeout(SHUTDOWN_TIMEOUT, stop_commitments_build_during(&building.ledger, shut_down))
             .await
             .expect("the shutdown still waits for the block");
@@ -527,7 +536,7 @@ mod tests {
 
         stoppable.stop();
         let result = tokio::time::timeout(SHUTDOWN_TIMEOUT, advances).await.expect("the block still waits");
-        building.check_stopped(result.unwrap());
+        building.check_stopped(result);
     }
 
     #[test]
