@@ -4928,6 +4928,23 @@ async fn a_bulk_reply_cut_for_no_progress_is_counted() {
     let cut = LinkStats { served: 1, replies_cut_no_progress: 1, not_read: 1, ..LinkStats::default() };
     counting.counted(cut).await;
     assert_eq!((counting.b.links.serving().not_read, counting.b.links.gauges().unread_peers), (1, 1));
+    // The reply gave its place among those of all peers back at the cut: the peer has not reset
+    // the stream.
+    until(|| counting.b.links.serving().in_service == 0).await;
+}
+
+/// The last chunk of a reply is under `progress` as the others. Of a reply of three chunks to a
+/// peer that lets 64 KiB through, HTTP/2 holds the second chunk and does not take the third. The
+/// reply is cut: it counts as not read, and its place among those of all peers is free.
+#[tokio::test]
+async fn a_bulk_reply_whose_last_chunk_is_not_taken_is_cut() {
+    let mut counting = counting().await;
+    let id = counting.client.post("/bulk-tail", raw::END_STREAM).await;
+    counting.client.answer_ok(id).await;
+    assert_eq!(counting.b.links.serving().in_service, 1);
+    let cut = LinkStats { served: 1, replies_cut_no_progress: 1, not_read: 1, ..LinkStats::default() };
+    counting.counted(cut).await;
+    until(|| counting.b.links.serving().in_service == 0).await;
 }
 
 #[tokio::test]
