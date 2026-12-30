@@ -85,7 +85,7 @@ jobs run on every event.
 | `test (cdn)` | hosted | all | 90 | `snarkos-node-cdn` |
 | `test (messages)` | hosted | all | 90 | `snarkos-node-bft-events`, `-node-router-messages`, `-node-bft-ledger-service` |
 | `test (services)` | `cpu` | all | 90 | `snarkos-node-consensus`, `-cli` |
-| `test (node-rest-distribution)` | `cpu` | all | 90 | `snarkos-node`, `-node-bft-storage-service`; then `-node-rest`, `snarkos-ledger-distribution`; one build; then the tests of `snarkos-node` and `-node-rest` that need V25, with `dev-network` |
+| `test (node-rest-distribution)` | `cpu` | all | 90 | `snarkos-node`, `-node-bft-storage-service`; then `-node-rest`, `snarkos-ledger-distribution`; one build; then a filter for the tests of `snarkos-node` and `-node-rest` that need the heights of `dev-network`, with that feature |
 | `test (bft)` | `cpu` | all | 90 | `snarkos-node-bft` with `metrics` |
 | `test (router-sync)` | `cpu` | all | 90 | `snarkos-node-router`; then `-node-sync` |
 | `build-snarkos` | `cpu` | all | 60 | release `snarkos` with `dev-network`, as an artifact |

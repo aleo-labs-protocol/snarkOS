@@ -587,17 +587,17 @@ impl<N: Network, C: ConsensusStorage<N>> NodeInterface<N> for Validator<N, C> {
         trace!("Shutting down the validator...");
         self.handles.lock().iter().for_each(|handle| handle.abort());
 
-        // Hazard: `Consensus::shut_down` waits for the block sync, and a block of that sync can wait for the
-        // build of the record commitments tree. So the build must be told to stop before consensus shuts
-        // down. Its last step can take minutes, so the other steps do not wait for it.
-        tokio::join!(crate::stop_commitments_build(&self.ledger), async {
+        // `Consensus::shut_down` waits for the block sync, and a block of that sync can wait for the build of
+        // the record commitments tree.
+        crate::stop_commitments_build_during(&self.ledger, async {
             // Shut down the router.
             self.router.shut_down().await;
 
             // Shut down consensus.
             trace!("Shutting down consensus...");
             self.consensus.shut_down().await;
-        });
+        })
+        .await;
 
         info!("Node has shut down.");
     }

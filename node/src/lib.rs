@@ -115,6 +115,18 @@ async fn stop_commitments_build<N: Network, C: ConsensusStorage<N>>(ledger: &Led
     }
 }
 
+/// Runs `shut_down`, which shuts down the parts of a node that add blocks to `ledger`, and meanwhile stops
+/// the build of the record commitments tree. Returns once both have ended.
+///
+/// Hazard: `shut_down` can wait for a block, and a block can wait until the build has ended. So the stop must
+/// not come after `shut_down`.
+async fn stop_commitments_build_during<N: Network, C: ConsensusStorage<N>>(
+    ledger: &Ledger<N, C>,
+    shut_down: impl Future<Output = ()>,
+) {
+    tokio::join!(stop_commitments_build(ledger), shut_down);
+}
+
 /// Waits for `advances`, which adds blocks to `ledger` before the node can be shut down.
 ///
 /// A block from `ConsensusVersion::V25` on waits for the build of the record commitments tree, and does
@@ -489,6 +501,17 @@ mod tests {
             let result = tokio::time::timeout(SHUTDOWN_TIMEOUT, advance).await.expect("the block still waits");
             self.check_stopped(result.unwrap());
         }
+    }
+
+    /// Tests that a shutdown that waits for a block, which waits for the record commitments tree, ends.
+    #[cfg(feature = "dev-network")]
+    #[tokio::test]
+    async fn a_shutdown_can_wait_for_a_block_that_waits_for_the_commitments_tree() {
+        let building = BuildingLedger::below_v25().await;
+        let shut_down = async { building.check_stopped(building.advance().await.unwrap()) };
+        tokio::time::timeout(SHUTDOWN_TIMEOUT, stop_commitments_build_during(&building.ledger, shut_down))
+            .await
+            .expect("the shutdown still waits for the block");
     }
 
     /// Tests that a block of the CDN sync that waits for the record commitments tree waits until the node is
