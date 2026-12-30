@@ -33,7 +33,7 @@ use tokio::{
     io::split,
     net::{TcpListener, TcpSocket, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore, oneshot},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
     time::timeout,
 };
 use tracing::*;
@@ -153,10 +153,8 @@ pub struct InnerTcp {
     /// The tasks of inbound connections waiting for their first bytes. `None` once `shut_down`
     /// has taken them: no connection waits after that.
     waiting_tasks: Mutex<Option<Vec<JoinHandle<()>>>>,
-    /// Held by `shut_down` for the whole call: calls made at the same time run one after another.
-    /// It keeps the tasks that a call waits for until each has ended: a call that is dropped in
-    /// its wait leaves them to the next call.
-    shutting_down: TMutex<Ending>,
+    /// Held by a shutdown until it has ended: shutdowns run one after another.
+    shutting_down: TMutex<()>,
     /// Contains objects related to the node's active connections.
     pub(crate) connections: Connections,
     /// Contains the set of currently banned peers.
@@ -167,22 +165,13 @@ pub struct InnerTcp {
     pub(crate) tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
-/// The tasks that `shut_down` waits for, each kept until it has ended.
-#[derive(Default)]
-struct Ending {
-    /// The tasks of the connections that waited for their first bytes.
-    waiting: Vec<JoinHandle<()>>,
-    /// The disconnects of the connected peers.
-    disconnects: Vec<JoinHandle<()>>,
-    /// The tasks of the stack itself: the listener's and those of its protocols.
-    tasks: Vec<JoinHandle<()>>,
-}
-
-/// Waits until each of the tasks has ended, and takes it out of the list then.
-async fn join_each(tasks: &mut Vec<JoinHandle<()>>) {
-    while let Some(task) = tasks.last_mut() {
+/// Aborts the tasks, and waits until each has ended.
+async fn end_all(tasks: Vec<JoinHandle<()>>) {
+    for task in &tasks {
+        task.abort();
+    }
+    for task in tasks {
         let _ = task.await;
-        tasks.pop();
     }
 }
 
@@ -326,44 +315,48 @@ impl Tcp {
     /// after the tasks of the stack itself have ended: also a call made while another one runs,
     /// or after one that was dropped before its end.
     pub async fn shut_down(&self) {
-        // A call waits here for the one that runs. It finds the tasks that a call before it was
-        // still waiting for, and waits for them.
-        let mut ending = self.shutting_down.lock().await;
+        // The shutdown is a task of its own: it runs to its end if this call is dropped.
+        let tcp = self.clone();
+        let shutdown = tokio::spawn(async move {
+            // A shutdown waits here for the one that runs.
+            let _turn = tcp.shutting_down.lock().await;
+            tcp.shut_down_in_turn().await;
+        });
+        if let Err(e) = shutdown.await
+            && e.is_panic()
+        {
+            std::panic::resume_unwind(e.into_panic());
+        }
+    }
 
+    /// Shuts down the stack. `shut_down` runs one of these at a time.
+    async fn shut_down_in_turn(&self) {
         debug!(parent: self.span(), "Shutting down the TCP stack");
 
-        // Retrieve all tasks. They are kept until each has ended.
+        // Retrieve all tasks.
         let tasks = std::mem::take(&mut *self.tasks.lock());
-        ending.tasks.extend(tasks);
 
         // Abort the listening task first.
-        if let Some(listening_task) = ending.tasks.first() {
+        if let Some(listening_task) = tasks.first() {
             listening_task.abort(); // abort the listening task first
         }
 
         // End the connections waiting for their first bytes, and wait until their tasks have ended.
         let waiting_tasks = self.waiting_tasks.lock().take().unwrap_or_default();
-        ending.waiting.extend(waiting_tasks);
-        for task in &ending.waiting {
-            task.abort();
-        }
-        join_each(&mut ending.waiting).await;
+        end_all(waiting_tasks).await;
 
-        // Disconnect from all connected peers. The disconnects are tasks of their own: they go on
-        // if this call is dropped.
+        // Disconnect from all connected peers.
+        let mut disconnect_tasks = JoinSet::new();
         for addr in self.connected_addrs() {
             let node = self.clone();
-            ending.disconnects.push(tokio::spawn(async move {
+            disconnect_tasks.spawn(async move {
                 node.disconnect_w_origin(addr, DisconnectOrigin::Shutdown).await;
-            }));
+            });
         }
-        join_each(&mut ending.disconnects).await;
+        while disconnect_tasks.join_next().await.is_some() {}
 
         // Abort all remaining tasks, and wait until each has ended.
-        for handle in &ending.tasks {
-            handle.abort();
-        }
-        join_each(&mut ending.tasks).await;
+        end_all(tasks).await;
     }
 }
 
@@ -607,9 +600,10 @@ impl Tcp {
         }
 
         let ip = canonical_ip(addr);
-        let ip_limit = self.config.max_waiting_per_ip as usize;
-        let ip_limit =
-            self.config.max_waiting_per_loopback_ip.filter(|_| ip.is_loopback()).map_or(ip_limit, usize::from);
+        let ip_limit = match self.config.max_waiting_per_loopback_ip {
+            Some(limit) if ip.is_loopback() => limit,
+            _ => self.config.max_waiting_per_ip,
+        } as usize;
         let total_limit = (self.config.max_connections as usize).div_ceil(2);
 
         // The two checks and the increment are one step under this lock.
@@ -714,7 +708,10 @@ impl Tcp {
             // The permit is released when the connection is accepted or fails.
             let _permit = permit;
 
-            tcp.accept_inbound(stream, addr).await;
+            if let Err(e) = tcp.adapt_stream(stream, addr, ConnectionSide::Responder).await {
+                tcp.connecting.lock().remove(&addr);
+                error!(parent: tcp.span(), "Failed to connect with {addr}: {e}");
+            }
         });
     }
 
@@ -730,14 +727,6 @@ impl Tcp {
 
         self.connecting.lock().insert(addr);
         true
-    }
-
-    /// Sets up an admitted inbound connection.
-    async fn accept_inbound(&self, stream: TcpStream, addr: SocketAddr) {
-        if let Err(e) = self.adapt_stream(stream, addr, ConnectionSide::Responder).await {
-            self.connecting.lock().remove(&addr);
-            error!(parent: self.span(), "Failed to connect with {addr}: {e}");
-        }
     }
 
     /// Checks if the given IP address is the same as the listening address of this `Tcp`.

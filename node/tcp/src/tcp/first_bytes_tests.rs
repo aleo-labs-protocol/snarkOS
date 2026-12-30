@@ -656,7 +656,7 @@ async fn sink_shut_down_ends_waiting_tasks() {
     assert_eq!(tcp.num_waiting_tasks(), Some(2));
     assert_eq!(inbound.num_busy(), 2);
 
-    // With no connection to disconnect, `shut_down` yields only to wait for the tasks.
+    // With no connection to disconnect, `shut_down` waits only for the tasks.
     tcp.connections.remove(established);
 
     timeout(WAIT, tcp.shut_down()).await.expect("shut_down did not end the waiting tasks");
