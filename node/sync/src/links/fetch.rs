@@ -128,17 +128,19 @@ const RATE_MARGIN: u64 = 2;
 /// holds whatever the link of the peer does meanwhile.
 pub const SLOW_KEEP: Duration = Duration::from_secs(10 * 60);
 
-/// How long the block at a height is not asked for again over a link after a peer said that it
-/// is too large for the route. Block sync cannot go on without the block. So the request for the
-/// height is held, by the task that has it, until this time has passed, and then goes out over a
-/// link again: one request for the height over a link in this time, whichever peer it is for. A
-/// request for a peer that has no link and is not expected to get one is not held: block sync
-/// sends it as a message.
+/// How long a peer is not asked again over its link for the block at a height, after it said
+/// that the block is too large for the route. Block sync cannot go on without the block. So a
+/// request for the height that is for that peer is held, by the task that has it, until this
+/// time has passed, and then goes out over the link again: one request for the height to that
+/// peer in this time. A request for another peer is not held: that peer is asked as for any
+/// other block, and has a time of its own once it says the same. A request for a peer that has
+/// no link and is not expected to get one is not held either: block sync sends it as a message.
 pub const TOO_LARGE_WAIT: Duration = Duration::from_secs(10);
 
 /// The most heights that the fetcher remembers as those of blocks too large for the route: more
 /// than block sync has requests at a time. It forgets the lowest first. It forgets a height
 /// otherwise only when a link brings its block, not when the ledger gets the block another way.
+/// Of a height it remembers the peers that said so and whose time has not passed since.
 const MAX_TOO_LARGE_HEIGHTS: usize = 1_024;
 
 /// How long a task waits for the end of a reply whose items have all come. A reply whose end
@@ -367,10 +369,10 @@ struct Shared<N: Network, I: Identity, S: BlockSink<N>> {
     /// The peers that a task fetches from, and those that are not asked, or one request at a
     /// time, since a fetch that brought no block (see [`Fetching`]).
     peers: Mutex<HashMap<SocketAddr, PeerFetches>>,
-    /// The heights of the blocks that a peer said are too large for the route, and when each may
-    /// be asked for next over a link (see [`TOO_LARGE_WAIT`]). A height leaves when its block
-    /// comes.
-    too_large: Mutex<BTreeMap<u32, Instant>>,
+    /// The heights of the blocks that a peer said are too large for the route, and for each the
+    /// peers that said so, with when each may be asked for the block next over its link (see
+    /// [`TOO_LARGE_WAIT`]). A height leaves when its block comes.
+    too_large: Mutex<BTreeMap<u32, HashMap<SocketAddr, Instant>>>,
     _network: PhantomData<N>,
 }
 
@@ -608,7 +610,7 @@ impl<N: Network, I: Identity, S: BlockSink<N>> BlockFetch for LinkBlockFetch<N, 
     /// [`BlockSink::has_room`]). Of any other request the peer is asked for the blocks before the
     /// first that has no room, and the rest is released when that reply ends.
     ///
-    /// Takes every request for a block that a peer said is too large for the route, if its peer
+    /// Takes every request for a block that its peer said is too large for the route, if the peer
     /// has a link or is expected to get one, whatever the last fetch of that peer. Its task
     /// releases the other heights at once, and asks for the block when [`TOO_LARGE_WAIT`] has
     /// passed since it was last asked for. Such a task is not the one at a time above. Block
@@ -629,8 +631,9 @@ impl<N: Network, I: Identity, S: BlockSink<N>> BlockFetch for LinkBlockFetch<N, 
         if !has_link && !self.shared.is_waited_for(peer_ip, &self.waits) {
             return false;
         }
-        // A block too large is held for a peer with a link, or with one that is expected.
-        let holds_too_large = has_link && self.shared.too_large_in(request).is_some();
+        // A block that the peer said is too large is held for it, if it has a link or one is
+        // expected.
+        let holds_too_large = has_link && self.shared.too_large_in(peer_ip, request).is_some();
         let Some((fetching, places)) = Fetching::new(&self.shared, peer_ip, issue, self.waits, holds_too_large) else {
             // The peer is not asked now. Block sync plans the request again, for a peer that is.
             let shared = self.shared.clone();
@@ -755,15 +758,16 @@ impl<N: Network, I: Identity, S: BlockSink<N>> Shared<N, I, S> {
         }
     }
 
-    /// The lowest height in `request` of a block that a peer said is too large for the route,
-    /// and when it may be asked for next over a link.
-    fn too_large_in(&self, request: BlockRequest) -> Option<(u32, Instant)> {
+    /// The lowest height in `request` of a block that `peer_ip` said is too large for the route,
+    /// and when that peer may be asked for it next over its link.
+    fn too_large_in(&self, peer_ip: SocketAddr, request: BlockRequest) -> Option<(u32, Instant)> {
         let too_large = self.too_large.lock();
-        too_large.range(request.start_height..request.end_height).next().map(|(height, next)| (*height, *next))
+        let mut heights = too_large.range(request.start_height..request.end_height);
+        heights.find_map(|(height, peers)| peers.get(&peer_ip).map(|next_try| (*height, *next_try)))
     }
 
-    /// Returns the request that the task of `request` goes on with: `request` itself, unless a
-    /// peer said that one of its blocks is too large for the route.
+    /// Returns the request that the task of `request` goes on with: `request` itself, unless
+    /// `peer_ip` said that one of its blocks is too large for the route.
     ///
     /// Then the other heights are released at once, and the task holds the request for that one
     /// height until the block may be asked for again. It holds no place among the requests in
@@ -777,7 +781,7 @@ impl<N: Network, I: Identity, S: BlockSink<N>> Shared<N, I, S> {
         wait: Duration,
     ) -> Option<BlockRequest> {
         let BlockRequest { start_height, end_height } = request;
-        let Some((height, next_try)) = self.too_large_in(request) else { return Some(request) };
+        let Some((height, next_try)) = self.too_large_in(peer_ip, request) else { return Some(request) };
         for heights in [start_height..height, height + 1..end_height] {
             if !heights.is_empty() {
                 self.sink.release(peer_ip, issue, heights).await;
@@ -791,14 +795,14 @@ impl<N: Network, I: Identity, S: BlockSink<N>> Shared<N, I, S> {
         let is_taken = {
             let mut too_large = self.too_large.lock();
             let now = Instant::now();
-            match too_large.get_mut(&height) {
+            match too_large.get_mut(&height).and_then(|peers| peers.get_mut(&peer_ip)) {
                 Some(next_try) if *next_try > now => false,
                 // The time counts from here, whatever comes of the request.
                 Some(next_try) => {
                     *next_try = now + wait;
                     true
                 }
-                // The block came meanwhile, or the height is forgotten.
+                // The block came meanwhile, or the height or what the peer said is forgotten.
                 None => true,
             }
         };
@@ -809,15 +813,20 @@ impl<N: Network, I: Identity, S: BlockSink<N>> Shared<N, I, S> {
         Some(BlockRequest { start_height: height, end_height: height + 1 })
     }
 
-    /// Notes that `peer_ip` said the block at `height` is too large for the route: it is not
-    /// asked for again over a link before `wait` has passed. Logged once, until the block comes.
+    /// Notes that `peer_ip` said the block at `height` is too large for the route: that peer is
+    /// not asked for it again over its link before `wait` has passed. A peer whose time has
+    /// passed is forgotten here. Logged once for a height, until its block comes.
     fn block_is_too_large(&self, peer_ip: SocketAddr, height: u32, wait: Duration) {
         let mut too_large = self.too_large.lock();
-        if too_large.insert(height, Instant::now() + wait).is_none() {
+        let (now, is_new) = (Instant::now(), !too_large.contains_key(&height));
+        let peers = too_large.entry(height).or_default();
+        peers.retain(|_, next_try| *next_try > now);
+        peers.insert(peer_ip, now + wait);
+        if is_new {
             warn!(
                 "Peer '{peer_ip}' cannot send block {height}: it is too large for the blocks route. \
-                 Asking for it again over a link every {wait:?}, and not by message of a peer \
-                 that has a link or is expected to get one"
+                 Asking a peer that says so again over its link every {wait:?}, and not by message \
+                 while it has a link or is expected to get one"
             );
             if too_large.len() > MAX_TOO_LARGE_HEIGHTS {
                 too_large.pop_first();
@@ -3411,8 +3420,34 @@ mod tests {
         }
     }
 
-    fn too_large_heights(fetch: &Fetch) -> Vec<u32> {
+    fn too_large_heights<S: BlockSink<CurrentNetwork>>(
+        fetch: &LinkBlockFetch<CurrentNetwork, TestIdentity, S>,
+    ) -> Vec<u32> {
         fetch.shared.too_large.lock().keys().copied().collect()
+    }
+
+    /// The peers that the fetcher remembers to have said that the block at `height` is too large.
+    fn too_large_peers(fetch: &SyncFetch, height: u32) -> Vec<SocketAddr> {
+        let too_large = fetch.shared.too_large.lock();
+        let mut peers: Vec<_> = too_large.get(&height).into_iter().flat_map(|peers| peers.keys().copied()).collect();
+        peers.sort();
+        peers
+    }
+
+    /// A handler that says of the first block of every request that it is too large for the route.
+    fn says_too_large() -> Arc<Recorded> {
+        let answer = |start, _| Canned::Items(vec![encode_too_large(start)]);
+        Arc::new(Recorded { delay: Duration::ZERO, answer, requests: Default::default() })
+    }
+
+    /// When `peer_ip`, which said that the block at `height` is too large, may be asked for it
+    /// next over its link.
+    fn next_try_of<S: BlockSink<CurrentNetwork>>(
+        fetch: &LinkBlockFetch<CurrentNetwork, TestIdentity, S>,
+        height: u32,
+        peer_ip: SocketAddr,
+    ) -> Instant {
+        fetch.shared.too_large.lock()[&height][&peer_ip]
     }
 
     /// Tests the requests for a block that the peer said is too large for the route. Each is
@@ -3435,7 +3470,7 @@ mod tests {
         fetch.waits.too_large = wait;
         let requests = move || requests.lock().unwrap().clone();
         // When the block may be asked for next.
-        let next_try = || fetch.shared.too_large.lock()[&3];
+        let next_try = || next_try_of(&fetch, 3, serving.addr);
 
         // The peer says so. That is no fetch without a block.
         fetch_to_the_end(&fetch, &serving, 3, 8).await;
@@ -3477,7 +3512,7 @@ mod tests {
         // The link is up again. The heights around the block are released at once: here an hour
         // before the block may be asked for, by a task that holds the request for as long.
         link(&requesting, &serving, 1).await;
-        fetch.shared.too_large.lock().insert(3, Instant::now() + Duration::from_secs(3_600));
+        fetch.shared.block_is_too_large(serving.addr, 3, Duration::from_secs(3_600));
         let released = sink.released().len();
         assert!(fetch.fetch(serving.addr, 1, 6, ISSUE));
         eventually(|| sink.released().len() == released + 2).await;
@@ -3538,7 +3573,7 @@ mod tests {
         fetch.waits.too_large = wait;
 
         fetch_to_the_end(&fetch, &serving, 3, 4).await;
-        let next_try = || fetch.shared.too_large.lock()[&3];
+        let next_try = || next_try_of(&fetch, 3, serving.addr);
         let first_try = next_try();
         sink.gone.store(true, Ordering::Relaxed);
         fetch_to_the_end(&fetch, &serving, 3, 4).await;
@@ -3608,6 +3643,77 @@ mod tests {
     #[test]
     fn the_fetcher_remembers_more_heights_than_block_sync_requests() {
         assert!(MAX_TOO_LARGE_HEIGHTS > max_total_block_requests() as usize);
+    }
+
+    /// Tests that what a peer said of a block too large holds for that peer alone. Another peer
+    /// with a link is asked for the block at once, and has a time of its own once it says the
+    /// same: the height is remembered once, with both peers. Neither is asked again in its time,
+    /// which is an hour here. A peer whose time has passed is forgotten when another says so.
+    #[tokio::test]
+    async fn a_block_too_large_is_held_for_the_peer_that_said_so_alone() {
+        let (handlers, hour) = ((says_too_large(), says_too_large()), Duration::from_secs(3_600));
+        let waits = Waits { too_large: hour, ..Waits::default() };
+        let (synced, second) = block_sync_over_two((handlers.0.clone(), handlers.1.clone()), waits, hour).await;
+        let Synced { serving: first, requesting, fetch, sync, .. } = synced;
+        let asked = |handler: &Recorded| handler.requests.lock().unwrap().len();
+        // Offers the fetcher a request for block 1,001 that is for the peer.
+        let offer = |peer_ip| {
+            let issue = insert_requests_to(&sync, peer_ip, 1_001..1_002);
+            assert!(fetch.fetch(peer_ip, 1_001, 1_002, issue));
+        };
+
+        // The first peer says so, and its request is released.
+        offer(first.addr);
+        eventually(|| too_large_peers(&fetch, 1_001) == [first.addr] && outstanding_heights(&sync).is_empty()).await;
+
+        // The second peer is asked at once, and says the same.
+        offer(second.addr);
+        eventually(|| asked(&handlers.1) == 1 && outstanding_heights(&sync).is_empty()).await;
+        let mut both = vec![first.addr, second.addr];
+        both.sort();
+        assert_eq!((too_large_peers(&fetch, 1_001), too_large_heights(&fetch)), (both, vec![1_001]));
+
+        // The task of a request for either peer holds it, and asks nothing.
+        offer(first.addr);
+        eventually(|| fetch.num_fetching() == 1).await;
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!((asked(&handlers.0), asked(&handlers.1), fetch.num_fetching()), (1, 1, 1));
+
+        let third = SocketAddr::from(([127, 0, 0, 1], 9));
+        fetch.shared.block_is_too_large(third, 7, Duration::ZERO);
+        fetch.shared.block_is_too_large(first.addr, 7, hour);
+        assert_eq!(too_large_peers(&fetch, 7), [first.addr]);
+        shut_down([&first, &second, &requesting]).await;
+    }
+
+    /// Tests block sync with links to two peers, of which the first says that block 1,001 is too
+    /// large for the route and the second sends it. The passes of the request loop bring the
+    /// block from the second peer, whichever of the two block sync gives the height, and the
+    /// first peer is not asked for it again in its time, which is an hour here.
+    #[tokio::test]
+    async fn a_block_too_large_for_one_peer_comes_from_another() {
+        let (says_so, serves) = (says_too_large(), Recorded::of_blocks());
+        let waits = Waits { too_large: Duration::from_secs(3_600), ..Waits::default() };
+        let second_ask_after = Duration::from_millis(100);
+        let (synced, second) = block_sync_over_two((says_so.clone(), serves.clone()), waits, second_ask_after).await;
+        let Synced { serving: first, requesting, fetch, sync, .. } = synced;
+        cap_tip(&sync, &first, 1_001);
+        cap_tip(&sync, &second, 1_001);
+        let issue = insert_requests_to(&sync, first.addr, 1_001..1_002);
+        assert!(fetch.fetch(first.addr, 1_001, 1_002, issue));
+        eventually(|| too_large_peers(&fetch, 1_001) == [first.addr] && outstanding_heights(&sync).is_empty()).await;
+
+        let (service, started) = (RecordingService::unlimited(), Instant::now());
+        while response_heights(&sync) != [1_001] {
+            assert!(started.elapsed() < Duration::from_secs(20), "block 1,001 did not come");
+            sync.try_issuing_block_requests(&service).await;
+            sync.ask_another_peer_for_the_next_height();
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(sender_at(&sync, 1_001), Some(second.addr));
+        assert_eq!(says_so.requests.lock().unwrap().len(), 1);
+        assert!(too_large_heights(&fetch).is_empty() && service.sent.lock().unwrap().is_empty());
+        shut_down([&first, &second, &requesting]).await;
     }
 
     /// Tests that a task whose sink panics while it holds the request for a block too large
@@ -4071,8 +4177,8 @@ mod tests {
         let offered = Instant::now();
         assert!(fetch.fetch(serving.addr, 3, 4, ISSUE));
         // The task takes the try: the wait for the next one counts from then.
-        eventually(|| fetch.shared.too_large.lock()[&3] >= offered + wait).await;
-        let due = fetch.shared.too_large.lock()[&3];
+        eventually(|| next_try_of(&fetch, 3, serving.addr) >= offered + wait).await;
+        let due = next_try_of(&fetch, 3, serving.addr);
         *seen.connected_since.lock().unwrap() = None;
         eventually(|| fetch.num_fetching() == 0).await;
         // The task has ended before the next try is due, and it asked nothing.
@@ -4483,7 +4589,7 @@ mod tests {
         cap_tip(&sync, &serving, 1_005);
         // The task releases the other heights at once, and asks at the next try of block 1,003.
         fetch.shared.block_is_too_large(serving.addr, 1_003, Duration::from_millis(300));
-        let next_try = fetch.shared.too_large.lock()[&1_003];
+        let next_try = next_try_of(&fetch, 1_003, serving.addr);
         sync.try_issuing_block_requests(&RecordingService::unlimited()).await;
         eventually(|| outstanding_heights(&sync) == [1_003]).await;
 

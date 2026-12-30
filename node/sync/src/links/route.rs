@@ -199,6 +199,45 @@ pub fn encode_block_item<N: Network>(version: ConsensusVersion, block: &Block<N>
     Ok(item.into())
 }
 
+/// Encodes a block item as [`encode_block_item`] does, if the item holds at most `max_item_bytes`.
+/// `Err` otherwise, with the bytes that the item would hold: of such an item at most
+/// `max_item_bytes` are held at any time, and none once it is known to hold more.
+pub fn encode_block_item_within<N: Network>(
+    version: ConsensusVersion,
+    block: &Block<N>,
+    max_item_bytes: u64,
+) -> io::Result<Result<Bytes, u64>> {
+    let mut item = Capped { held: Vec::new(), bytes: 0, max_bytes: max_item_bytes };
+    version.write_le(&mut item)?;
+    block.write_le(&mut item)?;
+    Ok(if item.bytes > max_item_bytes { Err(item.bytes) } else { Ok(item.held.into()) })
+}
+
+/// A writer that counts the bytes written to it, and holds them while they are at most
+/// `max_bytes`: with the first byte above that it frees what it holds, and only counts.
+struct Capped {
+    held: Vec<u8>,
+    bytes: u64,
+    max_bytes: u64,
+}
+
+impl io::Write for Capped {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let was_within = self.bytes <= self.max_bytes;
+        self.bytes = self.bytes.saturating_add(bytes.len() as u64);
+        if self.bytes <= self.max_bytes {
+            self.held.extend_from_slice(bytes);
+        } else if was_within {
+            self.held = Vec::new();
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Decodes a block item. Fails for a version this node does not know, and for bytes after the
 /// block. `cache` may be the one of the reply's earlier blocks.
 pub fn decode_block_item<N: Network>(
@@ -536,6 +575,33 @@ mod tests {
             assert_eq!(item[2..], block.to_bytes_le().unwrap());
             assert_eq!(decode_block(&item).unwrap(), (version, block.clone()));
         }
+    }
+
+    /// Tests that an item above the limit is counted to its end, and that its bytes are not held
+    /// from the first byte above the limit.
+    #[test]
+    fn a_block_item_above_the_limit_is_counted_and_not_held() {
+        use std::io::Write;
+
+        let (version, block) = (ConsensusVersion::V12, genesis());
+        let item = encode_block_item(version, &block).unwrap();
+        let bytes = item.len() as u64;
+        assert_eq!(encode_block_item_within(version, &block, bytes).unwrap(), Ok(item.clone()));
+        assert_eq!(encode_block_item_within(version, &block, u64::MAX).unwrap(), Ok(item));
+        for max_item_bytes in [bytes - 1, 1, 0] {
+            assert_eq!(encode_block_item_within(version, &block, max_item_bytes).unwrap(), Err(bytes));
+        }
+
+        // What the writer holds, whether it has memory for it, and what it counted.
+        let state = |writer: &Capped| (writer.held.len(), writer.held.capacity() > 0, writer.bytes);
+        let mut writer = Capped { held: Vec::new(), bytes: 0, max_bytes: 10 };
+        writer.write_all(&[1; 6]).unwrap();
+        writer.write_all(&[2; 4]).unwrap();
+        assert_eq!(state(&writer), (10, true, 10));
+        writer.write_all(&[3; 1]).unwrap();
+        assert_eq!(state(&writer), (0, false, 11));
+        writer.write_all(&[4; 100]).unwrap();
+        assert_eq!(state(&writer), (0, false, 111));
     }
 
     #[test]
