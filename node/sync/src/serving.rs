@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{helpers::Paced, links::route::encode_block_item};
+use crate::{helpers::Paced, links::route::encode_block_item_within};
 use snarkos_node_router::messages::{BlockRequest, BlockResponse, BlockResponseStatus, DataBlocks};
 
 use snarkvm::{console::network::Network, ledger::Block, utilities::flatten_error};
@@ -225,20 +225,16 @@ impl<N: Network, G: FnMut(u32) -> Result<Block<N>>> BlockItems<N, G> {
     pub fn next_item(&mut self) -> Option<Bytes> {
         self.last_read = None;
         let (height, started) = (self.heights.next()?, Instant::now());
+        let max_item_bytes = self.limits.max_item_bytes;
+        // An item above the limit is counted while it is encoded, and its bytes are not kept.
         let item = (self.get_block)(height)
-            .and_then(|block| Ok(encode_block_item(N::CONSENSUS_VERSION(height)?, &block)?))
+            .and_then(|block| Ok(encode_block_item_within(N::CONSENSUS_VERSION(height)?, &block, max_item_bytes)?))
             .inspect_err(|error| {
                 let line = || format!("Ending a reply before block {height}: {}", flatten_error(error));
                 self.warnings.read.warn(line)
             })
             .ok()
-            .filter(|item| {
-                let bytes = item.len() as u64;
-                if bytes > self.limits.max_item_bytes {
-                    self.too_large = Some((height, bytes));
-                }
-                self.too_large.is_none()
-            });
+            .and_then(|item| item.map_err(|bytes| self.too_large = Some((height, bytes))).ok());
         let took = started.elapsed();
         self.last_read = Some(took);
         if took > SLOW_READ {
@@ -272,7 +268,7 @@ impl<N: Network, G: FnMut(u32) -> Result<Block<N>>> BlockItems<N, G> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::helpers::paced::tests::lines_with;
+    use crate::{helpers::paced::tests::lines_with, links::route::encode_block_item};
 
     use anyhow::anyhow;
     use snarkvm::prelude::FromBytes;
