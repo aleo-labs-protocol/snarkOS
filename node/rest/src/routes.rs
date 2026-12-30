@@ -1751,6 +1751,9 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// | 429    | `verification_busy`, `payer_pending` (with `Retry-After`) |
     /// | 503    | `node_syncing`, `pool_full` (with `Retry-After`), `no_peers` |
     ///
+    /// A transaction whose root this node must look up in its record commitments tree gets a 503 without a `code`
+    /// while the tree is still being built.
+    ///
     /// If this node does not know the transaction's global state root yet, the route waits up to
     /// `STATE_ROOT_WAIT` for it before verifying, since the node may be a block behind the transaction's
     /// author.
@@ -1831,7 +1834,9 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         // Check if the node is within sync leniency.
         let is_within_sync_leniency = self.routing.is_within_sync_leniency();
 
-        let checked = match knows_state_roots()? {
+        // While the record commitments tree is still being built, the lookup fails with
+        // `CommitmentsTreeError::Behind`, a 503. It fails with no other cause of that type.
+        let checked = match knows_state_roots().map_err(commitments_tree_error::<N>)? {
             false => Err(anyhow!("Transaction '{tx_id}' refers to a global state root that this node does not know")),
             true => {
                 let verification_slot = queued.start().await?;
