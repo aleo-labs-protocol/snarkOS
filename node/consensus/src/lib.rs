@@ -67,7 +67,7 @@ use snarkvm::{
         block::Transaction,
         narwhal::{BatchHeader, Data, Subdag, Transmission, TransmissionID},
         puzzle::{Solution, SolutionID},
-        store::StorageMode,
+        store::{CommitmentsTreeError, StorageMode},
     },
     prelude::*,
     synthesizer::process::aleo_protocol_controls::{ProtocolVote, ProtocolVoteMessage},
@@ -237,6 +237,12 @@ fn verify_vote_signatures<N: Network>(vote: &ProtocolVote<N>) -> bool {
         return false;
     };
     vote.entries.iter().all(|(address, signature)| signature.verify(address, &fields))
+}
+
+/// Returns `true` if `error` is the failure of a read of the record commitments tree while the ledger still
+/// builds the tree.
+fn is_commitments_tree_behind<N: Network>(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref(), Some(CommitmentsTreeError::<N>::Behind))
 }
 
 type BftRunArgs<N> = Arc<Mutex<Option<(ConsensusSender<N>, PrimaryReceiver<N>)>>>;
@@ -1525,13 +1531,22 @@ impl<N: Network> Consensus<N> {
         debug!("Dropped {} queued {reason}", dropped.len());
     }
 
-    /// Returns `false` if the ledger does not contain a root that the execution or the fee of the transaction
-    /// refers to. The root is a record commitments root if the next block verifies inclusion V2, and a global
-    /// state root otherwise.
+    /// Returns `true` if the ledger contains each root that the transaction refers to (see
+    /// `LedgerService::contains_transaction_roots`).
     /// A failed lookup counts as unknown, so that the transaction waits. The ledger fails the lookup while it
     /// builds its record commitments tree, and a fee check at that time would refuse a valid transaction.
     fn knows_state_roots(&self, transaction: &Transaction<N>) -> bool {
-        self.ledger.contains_transaction_roots(transaction).unwrap_or(false)
+        self.ledger.contains_transaction_roots(transaction).unwrap_or_else(|err| {
+            let is_behind = is_commitments_tree_behind::<N>(&err);
+            let err = err.context(format!("Unable to look up the roots of transaction '{}'", fmt_id(transaction.id())));
+            // A lookup that fails while the ledger builds its record commitments tree is expected, and repeats at
+            // each block for each transaction that is held back.
+            match is_behind {
+                true => debug!("{}", flatten_error(err)),
+                false => warn!("{}", flatten_error(err)),
+            }
+            false
+        })
     }
 
     /// Forgets a transaction that the admission policy refused: the seen cache forgets its ID, with every copy seen
@@ -2664,6 +2679,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[tracing_test::traced_test]
     async fn a_transaction_waits_while_the_root_lookup_fails() {
         let mut rng = TestRng::default();
         let waiting = sample_execution_transaction(&mut rng);
@@ -2671,11 +2687,18 @@ mod tests {
         ledger.set_root_lookup_fails(true);
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
 
-        // The transaction is held back, without a fee check.
+        // The transaction is held back, without a fee check, and the failure is a warning.
         consensus.admit_unconfirmed_transaction(waiting.clone(), noop()).await.unwrap();
         assert!(!consensus.contains_transaction(&waiting.id()));
         assert_eq!(ledger.num_fee_checks(), 0);
         assert_eq!(consensus.awaiting_state_root.lock().entries.len(), 1);
+        logs_assert(|lines| {
+            let message = format!("Unable to look up the roots of transaction '{}'", fmt_id(waiting.id()));
+            match lines.iter().any(|line| line.contains(" WARN ") && line.contains(&message)) {
+                true => Ok(()),
+                false => Err(format!("no warning with '{message}'")),
+            }
+        });
 
         // It is released once, after the lookup succeeds.
         ledger.advance_height();
@@ -2688,6 +2711,20 @@ mod tests {
         assert!(consensus.awaiting_state_root.lock().entries.is_empty());
         ledger.advance_height();
         assert!(consensus.take_awaited_transactions(10).is_empty());
+    }
+
+    #[test]
+    fn a_lookup_fails_as_behind_only_while_the_commitments_tree_is_behind() {
+        type Cause = CommitmentsTreeError<CurrentNetwork>;
+
+        let behind = || anyhow::Error::new(Cause::Behind);
+        assert!(is_commitments_tree_behind::<CurrentNetwork>(&behind()));
+        assert!(is_commitments_tree_behind::<CurrentNetwork>(&behind().context("Failed to look up a root")));
+
+        let not_anchor =
+            Cause::RootNotAnchor { root: Field::<CurrentNetwork>::from_u64(1).into(), anchor_height: None };
+        assert!(!is_commitments_tree_behind::<CurrentNetwork>(&anyhow::Error::new(not_anchor)));
+        assert!(!is_commitments_tree_behind::<CurrentNetwork>(&anyhow::anyhow!("Failed to read the storage")));
     }
 
     #[tokio::test]
