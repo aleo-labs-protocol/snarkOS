@@ -405,7 +405,8 @@ pub struct ServingCounts {
     pub rate_limited: u64,
     /// Requests to bulk routes that were not read to their end (see `LinkStats::not_read`).
     pub not_read: u64,
-    /// Requests to bulk routes that hold a place now.
+    /// Requests to bulk routes that hold a place among those of all peers now. A reply that was
+    /// cut for want of progress holds none (see [`Place`]).
     pub in_service: u64,
 }
 
@@ -443,7 +444,8 @@ pub(crate) struct ServingLimits {
 /// `bulk_in_flight` places, whatever the number of its connections and links, an IP has in
 /// service at most as many as its links that are up have together, and all peers have
 /// `max_bulk_in_service` together. A place counts from its grant until every copy of its
-/// [`Place`] is dropped, also when its link has ended by then.
+/// [`Place`] is dropped, also when its link has ended by then; the place among those of all
+/// peers counts until then, or until its reply is cut for want of progress.
 ///
 /// A peer also has a window of its requests that were not read (see `LinkStats::not_read`), on
 /// whichever of its connections and links they came, and so has an IP, of the requests of all its
@@ -456,8 +458,8 @@ struct Places {
     ips: HashMap<IpAddr, IpPlaces>,
     /// When all windows were last swept: once a window.
     swept_at: Option<Instant>,
-    /// The most places that were out at once since `Serving::take_most_in_service`: of all peers,
-    /// and of one peer.
+    /// The most places that were out at once since `Serving::take_most_in_service`: of those of
+    /// all peers, and of those of one peer.
     most_out: u64,
     most_out_of_a_peer: u32,
 }
@@ -790,13 +792,16 @@ impl Serving {
                 peer.out += 1;
                 places.most_out_of_a_peer = places.most_out_of_a_peer.max(peer.out);
             }
-            // Counted with the lock held, as in `Held::drop`: the most at once misses none.
+            // Counted with the lock held, as in `OfPeer::give_back`: the most at once misses none.
             let in_service = self.in_service.fetch_add(1, Ordering::Relaxed) + 1;
             places.most_out = places.most_out.max(in_service);
             Ok(())
         });
         // The permits of a refused request go back here, without the lock.
-        granted.map(|()| Place::of(of_peer, Some((self.clone(), key, of_listener))))
+        granted.map(|()| {
+            let of_listener = Mutex::new(Some(of_listener));
+            Place::of(of_peer, Some(OfPeer { serving: self.clone(), key, of_listener }))
+        })
     }
 
     /// How many peers and how many IPs have what `Sizes` names.
@@ -846,26 +851,51 @@ impl Serving {
 /// is dropped. The task that feeds the body has the other until it has ended and has dropped the
 /// items that it held: a place is not free while that task holds an item of its reply. The sender
 /// of a streamed reply has one more (see [`Reply::stream`]).
+///
+/// A reply that is cut for want of progress gives back its place among those of all peers of the
+/// listener at the cut, when the task has dropped its items. Its place among those of the peer
+/// stays until every copy is dropped, as that of any other reply.
 #[derive(Clone)]
 pub struct Place {
-    _held: Option<Arc<Held>>,
+    held: Option<Arc<Held>>,
 }
 
 /// A place that is taken, until this is dropped.
 struct Held {
     /// Goes back after `drop` has run.
     _permit: OwnedSemaphorePermit,
-    /// For a place of a peer of a listener: where it counts, the key of the peer, and the permit
-    /// of the listener, which goes back with the other.
-    of_peer: Option<(Arc<Serving>, SocketAddr, OwnedSemaphorePermit)>,
+    /// For a place of a peer of a listener.
+    of_peer: Option<OfPeer>,
 }
 
-impl Drop for Held {
-    fn drop(&mut self) {
-        let Some((serving, key, _)) = &self.of_peer else { return };
+/// Where a place of a peer of a listener counts, and its place among those of all peers.
+struct OfPeer {
+    serving: Arc<Serving>,
+    /// The key of the peer.
+    key: SocketAddr,
+    /// The permit of the listener, until it goes back: with the place of the peer, or before it
+    /// (see `Place`).
+    of_listener: Mutex<Option<OwnedSemaphorePermit>>,
+}
+
+impl OfPeer {
+    /// Gives the place among those of all peers back, if it is out; with `of_peer_too`, the place
+    /// of the peer is counted as back in the same step, and its permit goes back when the caller
+    /// drops it.
+    fn give_back(&self, of_peer_too: bool) {
+        let of_listener = self.of_listener.lock().take();
+        if of_listener.is_none() && !of_peer_too {
+            return;
+        }
+        let (serving, key) = (&self.serving, &self.key);
         // Before the permits go back: a request that waits for one finds room for its IP.
         serving.edit(*key, |places| {
-            serving.in_service.fetch_sub(1, Ordering::Relaxed);
+            if of_listener.is_some() {
+                serving.in_service.fetch_sub(1, Ordering::Relaxed);
+            }
+            if !of_peer_too {
+                return;
+            }
             if let Some(ip) = places.ips.get_mut(&key.ip()) {
                 ip.out = ip.out.saturating_sub(1);
             }
@@ -873,18 +903,35 @@ impl Drop for Held {
                 peer.out = peer.out.saturating_sub(1);
             }
         });
+        // The permit of the listener goes back here, without the lock.
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(of_peer) = &self.of_peer {
+            of_peer.give_back(true);
+        }
     }
 }
 
 impl Place {
     /// The place that `permit` is. `of_peer` has counted it as out and in service.
-    fn of(permit: OwnedSemaphorePermit, of_peer: Option<(Arc<Serving>, SocketAddr, OwnedSemaphorePermit)>) -> Self {
-        Self { _held: Some(Arc::new(Held { _permit: permit, of_peer })) }
+    fn of(permit: OwnedSemaphorePermit, of_peer: Option<OfPeer>) -> Self {
+        Self { held: Some(Arc::new(Held { _permit: permit, of_peer })) }
     }
 
     /// That of a request to a control route.
     fn none() -> Self {
-        Self { _held: None }
+        Self { held: None }
+    }
+
+    /// Gives the place among those of all peers of the listener back, if this is a place of a
+    /// peer of a listener and that place is out. The place of the peer stays.
+    fn give_back_of_listener(&self) {
+        if let Some(of_peer) = self.held.as_ref().and_then(|held| held.of_peer.as_ref()) {
+            of_peer.give_back(false);
+        }
     }
 }
 
@@ -1065,8 +1112,8 @@ struct Pumped {
     on_taken: Option<OnTaken>,
     pump: JoinHandle<()>,
     /// The body's copy of the place of the request, dropped when the last chunk has been taken, or
-    /// with the body: a reply with chunks that the peer does not let through keeps its place. The
-    /// pump has a copy of its own (see `Pump`).
+    /// with the body: a reply with chunks that the peer does not let through keeps the place of
+    /// its peer, also when the pump has cut it. The pump has a copy of its own (see `Pump`).
     _place: Place,
 }
 
@@ -1114,7 +1161,7 @@ impl ReplyBody {
         let (body, chunks) = mpsc::channel(1);
         let pumping = Arc::new(Pumping { is_bulk, counts, ..Pumping::default() });
         let chunks_out = Chunks { chunk: Vec::new(), body, progress, max_item_bytes };
-        let pump = Pump { source, chunks: chunks_out, pumping: pumping.clone(), _place: place.clone() };
+        let pump = Pump { source, chunks: chunks_out, pumping: pumping.clone(), place: place.clone() };
         let pump = tokio::spawn(pump.run());
         Self(Some(Pumped { chunks, pumping, whole: false, on_taken: None, pump, _place: place }))
     }
@@ -1185,7 +1232,7 @@ struct Pump {
     source: Source,
     chunks: Chunks,
     pumping: Arc<Pumping>,
-    _place: Place,
+    place: Place,
 }
 
 impl Pump {
@@ -1194,16 +1241,35 @@ impl Pump {
     /// above `max_item_bytes`, or when the body is gone. The wait is for the body to take a chunk,
     /// not for HTTP/2 to send it: the body holds one chunk and hyper another, so the clock runs
     /// about two chunks ahead of what has been sent.
+    ///
+    /// A reply that is cut for want of progress gives its place among those of all peers of the
+    /// listener back here, when it is counted and its items are dropped (see [`Place`]).
     async fn run(mut self) {
         // `self` stays whole across the wait: its fields are dropped in their order.
         let fed = feed(&mut self.source, &mut self.chunks).await;
-        match fed {
-            Ok(()) => self.pumping.done.store(true, Ordering::Release),
-            Err(Cut::NoProgress) => self.pumping.cut(|counts| &counts.cut_no_progress, Some(NotRead::ReplyStalled)),
+        // The end of the reply is told, or its cut counted, before the chunks are dropped: the
+        // body finds either when it finds that the pump has ended.
+        let by_a_clock = match fed {
+            Ok(()) => {
+                self.pumping.done.store(true, Ordering::Release);
+                false
+            }
+            Err(Cut::NoProgress) => {
+                self.pumping.cut(|counts| &counts.cut_no_progress, Some(NotRead::ReplyStalled));
+                true
+            }
             // The handler made the item: the requester did nothing.
-            Err(Cut::ItemTooLarge) => self.pumping.cut(|counts| &counts.cut_item_too_large, None),
+            Err(Cut::ItemTooLarge) => {
+                self.pumping.cut(|counts| &counts.cut_item_too_large, None);
+                false
+            }
             // The body counts its own end.
-            Err(Cut::BodyGone) => {}
+            Err(Cut::BodyGone) => false,
+        };
+        let Self { source, chunks, pumping: _, place } = self;
+        drop((source, chunks));
+        if by_a_clock {
+            place.give_back_of_listener();
         }
     }
 }
@@ -1376,13 +1442,15 @@ impl<I: Identity, H> Served<I, H> {
 /// At most `Config::bulk_in_flight` requests of a peer to routes of `Class::Bulk` are in service at
 /// once, over all its connections and links, each from the call of the handler until every copy of
 /// its [`Place`] is dropped. The body of the reply has one until its last chunk has been handed to
-/// HTTP/2 or the stream has been reset, the task that feeds the body has one until it has ended and
-/// dropped the items it held, and the sender of a streamed reply has one: a reply that
-/// the peer does not read stays in service, also once `progress` has cut it or its link has ended,
-/// and so does one that nobody reads while its producer works. A further request waits for up to a
-/// second and is then refused with `NoPlace`, without reaching the handler. The peers of one IP
-/// have in service at most `Config::bulk_in_flight` for each of their links that are up: a request
-/// beyond that is refused with `NoPlace` without the wait.
+/// HTTP/2 or the stream has been reset, the task that feeds the body has one until it has ended
+/// and dropped the items it held, and the sender of a streamed reply has one: a reply that the peer
+/// does not read stays in service, also once `progress` has cut it or its link has ended, and so
+/// does one that nobody reads while its producer works. A reply that `progress` has cut keeps the
+/// place of its peer so, and gives back its place among the `LinkConfig::max_bulk_in_service` of
+/// all peers of the listener at the cut. A further request waits for up to a second and is then
+/// refused with `NoPlace`, without reaching the handler. The peers of one IP have in service at
+/// most `Config::bulk_in_flight` for each of their links that are up: a request beyond that is
+/// refused with `NoPlace` without the wait.
 ///
 /// A request to a bulk route that is not read to its end (see `LinkStats::not_read`) counts for
 /// its peer and for the IP of its peer for `LinkConfig::unread_window`. While a peer has
@@ -2425,7 +2493,8 @@ mod tests {
         drop(body);
         assert_eq!(places.available_permits(), 1);
 
-        // A reply that is cut keeps its place for as long as its body is kept, or its sender.
+        // A reply that is cut keeps the place of its peer for as long as its body is kept, or its
+        // sender.
         let (sender, unpolled) = streamed(Duration::from_millis(300));
         let item = Bytes::from(vec![7; 3 * BODY_CHUNK_BYTES]);
         while soon(sender.send(item.clone())).await.is_ok() {}
@@ -2452,6 +2521,46 @@ mod tests {
 
         drop(held);
         until(|| places.available_permits() == 2).await;
+    }
+
+    /// A reply that is cut for want of progress gives its place among those of all peers of the
+    /// listener back at the cut. The place of its peer stays while its body is kept, or its
+    /// sender. The cut is counted before the place is free.
+    #[tokio::test]
+    async fn a_reply_that_is_cut_for_no_progress_gives_back_the_place_of_the_listener() {
+        // No other test logs a line of this peer.
+        let key = SocketAddr::from(([10, 9, 9, 7], 4007));
+        let serving = Arc::new(Serving::new(limits_with(8)));
+        let (served, _link) = served_by_hand(&serving, key);
+        // As each line of the peer is written: the places that are free, of the peer and of the
+        // listener.
+        let at_the_line = Arc::<Mutex<Vec<(usize, usize)>>>::default();
+        at_each_line_of(key, {
+            let at_the_line = at_the_line.clone();
+            let (of_peer, of_all) = (permits_of(&served).clone(), serving.of_all.clone());
+            move || at_the_line.lock().push((of_peer.available_permits(), of_all.available_permits()))
+        });
+
+        let place = admitted(&served).await;
+        let (sender, reply) = Reply::stream(place.clone());
+        let (progress, counts) = (Duration::from_millis(300), served.counts.clone());
+        let unpolled = ReplyBody::pumped(reply.0.unwrap(), progress, u64::MAX, place, counts, true);
+        assert_eq!((free(&served, &serving), serving.counts().in_service), ((3, 7), 1));
+
+        // The pump takes the first item and the channel the second; the third waits for the cut.
+        let item = Bytes::from(vec![7; 3 * BODY_CHUNK_BYTES]);
+        while soon(sender.send(item.clone())).await.is_ok() {}
+        until(|| unpolled.0.as_ref().unwrap().pump.is_finished()).await;
+        let stats = served.counts.stats();
+        assert_eq!((stats.replies_cut_no_progress, stats.not_read), (1, 1));
+        assert_eq!(*at_the_line.lock(), [(3, 7)]);
+        // The place of the listener is back. The sender and the body have that of the peer.
+        assert_eq!((free(&served, &serving), serving.counts().in_service), ((3, 8), 0));
+        drop(sender);
+        assert_eq!((free(&served, &serving), serving.counts().in_service), ((3, 8), 0));
+        drop(unpolled);
+        assert_eq!((free(&served, &serving), serving.counts().in_service), ((4, 8), 0));
+        assert_eq!(serving.take_most_in_service(), MostInService { of_all: 1, of_a_peer: 1 });
     }
 
     /// An item that notes, as it is dropped, how many of `places` are free.
