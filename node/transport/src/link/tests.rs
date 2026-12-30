@@ -1101,8 +1101,9 @@ async fn caps_count_the_canonical_ip() {
 async fn hand_overs_at_once_keep_to_the_cap() {
     const HAND_OVERS: usize = 64;
     const ROUNDS: usize = 20;
-    // The connections are held for longer than the rounds take beside other tests.
-    let b = Arc::new(node_with(2, link_config(2, Duration::from_secs(60))));
+    // A connection that passes no hello is held for its setup deadline. Here that is an hour, the most that the
+    // settings take: the connections of all rounds are counted together.
+    let b = Arc::new(node_with(2, link_config(2, Config::MAX_DURATION)));
     let mut taken = Vec::new();
     // Each round is another IP.
     for round in 1..=ROUNDS {
