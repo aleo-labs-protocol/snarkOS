@@ -30,6 +30,23 @@ pub enum Class {
     Bulk,
 }
 
+/// The least pace at which HTTP/2 takes a reply on the serving end. A reply is cut, and its items
+/// are dropped, when in `wait` of waiting for HTTP/2 neither the end of an item nor another
+/// `step_bytes` of the reply was taken.
+///
+/// Only the time in which the reply waits for HTTP/2 to take a chunk counts: the time in which it
+/// waits for the next item of the handler does not. What is measured is the bytes that HTTP/2
+/// took, which are at most the flow-control windows of the peer and two chunks (64 KiB each) ahead
+/// of what the peer has read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pace {
+    /// The longest time that a reply waits for HTTP/2, in all, between two of: the end of an item
+    /// is taken, and `step_bytes` more of the reply are taken.
+    pub wait: Duration,
+    /// The bytes of a reply that count as a step when they are taken within one item.
+    pub step_bytes: u64,
+}
+
 /// A kind of request. The node declares routes as constants.
 #[derive(Debug)]
 pub struct Route {
@@ -57,6 +74,10 @@ pub struct Route {
     /// and the budget, and is the time in which an item that is being received must bring 64 KiB or
     /// its end (`Response::next`).
     pub progress: Duration,
+    /// On the serving end: the least pace at which HTTP/2 takes a reply, beside `progress`. A
+    /// reply below it is cut as one that waits longer than `progress`, and is counted apart
+    /// (`LinkStats::replies_cut_below_pace`). `None`: `progress` alone times a reply.
+    pub pace: Option<Pace>,
     /// The largest request body.
     pub max_request_bytes: u64,
     /// The largest reply body. Every byte counts, the length prefixes of the items included. A
@@ -253,6 +274,7 @@ mod tests {
                 max_wait: Duration::ZERO,
                 deadline: None,
                 progress: Duration::ZERO,
+                pace: None,
                 max_request_bytes: 0,
                 max_response_bytes: 0,
                 max_item_bytes: 0,

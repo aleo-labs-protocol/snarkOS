@@ -20,6 +20,7 @@ use crate::{
     Config,
     Established,
     Identity,
+    Pace,
     Refusal,
     Route,
     Server,
@@ -143,6 +144,10 @@ pub struct LinkStats {
     /// Replies cut because a chunk waited for the route's `progress` to be handed to HTTP/2.
     /// Names nobody: a slow link does this to any reader.
     pub replies_cut_no_progress: u64,
+    /// Replies cut below the `pace` of their route: in its `wait` of waiting for HTTP/2, neither
+    /// the end of an item nor another `step_bytes` of the reply was taken. Names nobody: a slow
+    /// link does this to any reader.
+    pub replies_cut_below_pace: u64,
     /// Replies whose stream ended before their last chunk was handed to HTTP/2: the requester
     /// reset it, or the connection ended. The two look the same here. Names nobody: a requester
     /// cancels, and gives up at its own deadline.
@@ -152,7 +157,8 @@ pub struct LinkStats {
     pub replies_cut_item_too_large: u64,
     /// Requests to bulk routes that were not read to their end: the request ended before its
     /// response was decided (its body stalled, its stream was reset or its connection ended), or
-    /// its reply was cut for want of progress, by a reset or by the end of its connection. A
+    /// its reply was cut for want of progress, below its pace, by a reset or by the end of its
+    /// connection. A
     /// refused request is not among them, nor a reply cut at an item too large. Names nobody: a
     /// requester gives replies up, and a link ends.
     pub not_read: u64,
@@ -217,6 +223,7 @@ pub(crate) struct LinkCounts {
     refused_rate_limit: AtomicU64,
     given_up_unread: AtomicU64,
     cut_no_progress: AtomicU64,
+    cut_below_pace: AtomicU64,
     cut_by_reset: AtomicU64,
     cut_item_too_large: AtomicU64,
     not_read: AtomicU64,
@@ -312,6 +319,7 @@ impl LinkCounts {
             refused_rate_limit: load(&self.refused_rate_limit),
             given_up_unread: load(&self.given_up_unread),
             replies_cut_no_progress: load(&self.cut_no_progress),
+            replies_cut_below_pace: load(&self.cut_below_pace),
             replies_cut_by_reset: load(&self.cut_by_reset),
             replies_cut_item_too_large: load(&self.cut_item_too_large),
             not_read: load(&self.not_read),
@@ -363,6 +371,8 @@ enum NotRead {
     ReplyDropped,
     /// Nothing of its reply was taken for the `progress` of the route.
     ReplyStalled,
+    /// Its reply was taken below the `pace` of the route.
+    ReplySlow,
 }
 
 impl fmt::Display for NotRead {
@@ -373,6 +383,7 @@ impl fmt::Display for NotRead {
             Self::LinkEnded => "its link had ended",
             Self::ReplyDropped => "its reply was dropped",
             Self::ReplyStalled => "its reply was not taken",
+            Self::ReplySlow => "its reply was taken below the pace of its route",
         })
     }
 }
@@ -406,7 +417,7 @@ pub struct ServingCounts {
     /// Requests to bulk routes that were not read to their end (see `LinkStats::not_read`).
     pub not_read: u64,
     /// Requests to bulk routes that hold a place among those of all peers now. A reply that was
-    /// cut for want of progress holds none (see [`Place`]).
+    /// cut for want of progress, or below its pace, holds none (see [`Place`]).
     pub in_service: u64,
 }
 
@@ -445,7 +456,7 @@ pub(crate) struct ServingLimits {
 /// service at most as many as its links that are up have together, and all peers have
 /// `max_bulk_in_service` together. A place counts from its grant until every copy of its
 /// [`Place`] is dropped, also when its link has ended by then; the place among those of all
-/// peers counts until then, or until its reply is cut for want of progress.
+/// peers counts until then, or until its reply is cut for want of progress or below its pace.
 ///
 /// A peer also has a window of its requests that were not read (see `LinkStats::not_read`), on
 /// whichever of its connections and links they came, and so has an IP, of the requests of all its
@@ -852,9 +863,10 @@ impl Serving {
 /// items that it held: a place is not free while that task holds an item of its reply. The sender
 /// of a streamed reply has one more (see [`Reply::stream`]).
 ///
-/// A reply that is cut for want of progress gives back its place among those of all peers of the
-/// listener at the cut, when the task has dropped its items. Its place among those of the peer
-/// stays until every copy is dropped, as that of any other reply.
+/// A reply that is cut by a clock of its route, for want of progress or below its pace, gives back
+/// its place among those of all peers of the listener at the cut, when the task has dropped its
+/// items. Its place among those of the peer stays until every copy is dropped, as that of any
+/// other reply.
 #[derive(Clone)]
 pub struct Place {
     held: Option<Arc<Held>>,
@@ -1051,6 +1063,8 @@ pub(crate) struct ReplyCut;
 enum Cut {
     /// A chunk waited for `progress` to be taken.
     NoProgress,
+    /// The reply waited for the `wait` of the route's `pace` without a step of it.
+    BelowPace,
     /// An item is above `max_item_bytes`.
     ItemTooLarge,
     /// The body is gone.
@@ -1142,7 +1156,8 @@ impl ReplyBody {
         on_taken: Option<OnTaken>,
     ) -> Self {
         let is_bulk = route.class == Class::Bulk;
-        let mut body = Self::pumped(source, route.progress, route.max_item_bytes, place, counts, is_bulk);
+        let (progress, max_item_bytes) = (route.progress, route.max_item_bytes);
+        let mut body = Self::paced(source, progress, route.pace, max_item_bytes, place, counts, is_bulk);
         if let Some(pumped) = &mut body.0 {
             pumped.on_taken = on_taken;
         }
@@ -1151,6 +1166,7 @@ impl ReplyBody {
 
     /// The body of the items of `source`, each of at most `max_item_bytes`, with at most
     /// `progress` between two chunks that are taken.
+    #[cfg(test)]
     fn pumped(
         source: Source,
         progress: Duration,
@@ -1159,9 +1175,23 @@ impl ReplyBody {
         counts: Arc<LinkCounts>,
         is_bulk: bool,
     ) -> Self {
+        Self::paced(source, progress, None, max_item_bytes, place, counts, is_bulk)
+    }
+
+    /// As `pumped`, for a reply that is taken at `pace` or faster.
+    fn paced(
+        source: Source,
+        progress: Duration,
+        pace: Option<Pace>,
+        max_item_bytes: u64,
+        place: Place,
+        counts: Arc<LinkCounts>,
+        is_bulk: bool,
+    ) -> Self {
         let (body, chunks) = mpsc::channel(1);
         let pumping = Arc::new(Pumping { is_bulk, counts, ..Pumping::default() });
-        let chunks_out = Chunks { chunk: Vec::new(), body, progress, max_item_bytes };
+        let pace = pace.map(Paced::new);
+        let chunks_out = Chunks { chunk: Vec::new(), body, progress, max_item_bytes, pace };
         let pump = Pump { source, chunks: chunks_out, pumping: pumping.clone(), place: place.clone() };
         let pump = tokio::spawn(pump.run());
         Self(Some(Pumped { chunks, pumping, whole: false, on_taken: None, pump, _place: place }))
@@ -1178,27 +1208,86 @@ struct Chunks {
     progress: Duration,
     /// The largest item the reply may have.
     max_item_bytes: u64,
+    /// The clock of the route's `pace`, if it has one.
+    pace: Option<Paced>,
+}
+
+/// The clock of a route's [`Pace`] for one reply. It runs while the pump waits for the body to
+/// take a chunk, and starts again at each step: when a chunk with the end of an item has been
+/// taken, and when `step_bytes` have been taken since the last step.
+struct Paced {
+    pace: Pace,
+    /// Whether the chunk being filled holds the end of an item.
+    ends_item: bool,
+    /// The chunk that was handed over last, until the body is known to have taken it: its bytes,
+    /// and whether it holds the end of an item.
+    handed_over: Option<(usize, bool)>,
+    /// The bytes that were taken since the last step.
+    taken: u64,
+    /// The time that the pump waited for the body since the last step.
+    waited: Duration,
+}
+
+impl Paced {
+    fn new(pace: Pace) -> Self {
+        Self { pace, ends_item: false, handed_over: None, taken: 0, waited: Duration::ZERO }
+    }
+
+    /// The body has taken the chunk that was handed over last, after a wait that began at `since`.
+    fn taken(&mut self, since: Instant) {
+        self.waited += since.elapsed();
+        let Some((bytes, ends_item)) = self.handed_over.take() else { return };
+        self.taken += bytes as u64;
+        if ends_item || self.taken >= self.pace.step_bytes {
+            (self.taken, self.waited) = (0, Duration::ZERO);
+        }
+    }
 }
 
 impl Chunks {
-    /// Hands the chunk to the body. The wait is for hyper, never for the producer.
-    async fn hand_over(&mut self, last: bool) -> Result<(), Cut> {
-        let chunk = Bytes::from(std::mem::take(&mut self.chunk));
-        match timeout(self.progress, self.body.send((chunk, last))).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err(Cut::BodyGone),
-            Err(_) => Err(Cut::NoProgress),
+    /// The longest that the next wait for the body may be, and what a longer one is cut for:
+    /// `progress`, or what the pace of the route leaves if that is less.
+    fn wait(&self) -> (Duration, Cut) {
+        let left = self.pace.as_ref().map(|paced| paced.pace.wait.saturating_sub(paced.waited));
+        match left {
+            Some(left) if left <= self.progress => (left, Cut::BelowPace),
+            _ => (self.progress, Cut::NoProgress),
         }
     }
 
-    /// Waits until the body has taken the chunk that was handed over last, for at most `progress`.
-    async fn taken(&self) -> Result<(), Cut> {
+    /// Hands the chunk to the body, which has then taken the chunk before it. The wait is for
+    /// hyper, never for the producer.
+    async fn hand_over(&mut self, last: bool) -> Result<(), Cut> {
+        let chunk = Bytes::from(std::mem::take(&mut self.chunk));
+        let bytes = chunk.len();
+        let ((wait, cut), since) = (self.wait(), Instant::now());
+        match timeout(wait, self.body.send((chunk, last))).await {
+            Ok(Ok(())) => {
+                if let Some(paced) = &mut self.pace {
+                    paced.taken(since);
+                    paced.handed_over = Some((bytes, std::mem::take(&mut paced.ends_item)));
+                }
+                Ok(())
+            }
+            Ok(Err(_)) => Err(Cut::BodyGone),
+            Err(_) => Err(cut),
+        }
+    }
+
+    /// Waits until the body has taken the chunk that was handed over last, under the same clocks.
+    async fn taken(&mut self) -> Result<(), Cut> {
+        let ((wait, cut), since) = (self.wait(), Instant::now());
         // The channel holds one chunk: it has room when the body has taken that chunk.
-        match timeout(self.progress, self.body.reserve()).await {
-            Ok(Ok(_)) => Ok(()),
+        match timeout(wait, self.body.reserve()).await {
+            Ok(Ok(_)) => {
+                if let Some(paced) = &mut self.pace {
+                    paced.taken(since);
+                }
+                Ok(())
+            }
             // The body has taken the chunk that ends the stream, or it counts its own end.
             Ok(Err(_)) => Err(Cut::BodyGone),
-            Err(_) => Err(Cut::NoProgress),
+            Err(_) => Err(cut),
         }
     }
 
@@ -1219,6 +1308,9 @@ impl Chunks {
                 self.chunk.extend_from_slice(&bytes[..take]);
                 bytes = &bytes[take..];
                 left -= take;
+                if let Some(paced) = self.pace.as_mut().filter(|_| left == 0) {
+                    paced.ends_item = true;
+                }
                 if take == room {
                     self.hand_over(false).await?;
                 }
@@ -1255,7 +1347,9 @@ impl Pump {
     /// about two chunks ahead of what has been sent. The last chunk is under the same clock: the
     /// pump ends when the body has taken it, so a reply is taken whole or it is cut.
     ///
-    /// A reply that is cut for want of progress gives its place among those of all peers of the
+    /// A reply whose route has a `pace` is also cut when it is taken below that (see [`Pace`]).
+    ///
+    /// A reply that is cut by either clock gives its place among those of all peers of the
     /// listener back here, when it is counted and its items are dropped (see [`Place`]).
     async fn run(mut self) {
         // `self` stays whole across the wait: its fields are dropped in their order.
@@ -1269,6 +1363,10 @@ impl Pump {
             }
             Err(Cut::NoProgress) => {
                 self.pumping.cut(|counts| &counts.cut_no_progress, Some(NotRead::ReplyStalled));
+                true
+            }
+            Err(Cut::BelowPace) => {
+                self.pumping.cut(|counts| &counts.cut_below_pace, Some(NotRead::ReplySlow));
                 true
             }
             // The handler made the item: the requester did nothing.
@@ -1459,12 +1557,12 @@ impl<I: Identity, H> Served<I, H> {
 /// HTTP/2 or the stream has been reset, the task that feeds the body has one until it has ended
 /// and dropped the items it held, and the sender of a streamed reply has one: a reply that the peer
 /// does not read stays in service, also once `progress` has cut it or its link has ended, and so
-/// does one that nobody reads while its producer works. A reply that `progress` has cut keeps the
-/// place of its peer so, and gives back its place among the `LinkConfig::max_bulk_in_service` of
-/// all peers of the listener at the cut. A further request waits for up to a second and is then
-/// refused with `NoPlace`, without reaching the handler. The peers of one IP have in service at
-/// most `Config::bulk_in_flight` for each of their links that are up: a request beyond that is
-/// refused with `NoPlace` without the wait.
+/// does one that nobody reads while its producer works. A reply that `progress` has cut, or the
+/// `pace` of its route, keeps the place of its peer so, and gives back its place among the
+/// `LinkConfig::max_bulk_in_service` of all peers of the listener at the cut. A further request
+/// waits for up to a second and is then refused with `NoPlace`, without reaching the handler. The
+/// peers of one IP have in service at most `Config::bulk_in_flight` for each of their links that
+/// are up: a request beyond that is refused with `NoPlace` without the wait.
 ///
 /// A request to a bulk route that is not read to its end (see `LinkStats::not_read`) counts for
 /// its peer and for the IP of its peer for `LinkConfig::unread_window`. While a peer has
@@ -2625,6 +2723,132 @@ mod tests {
             let stats = served.counts.stats();
             assert_eq!((stats.replies_cut_no_progress, stats.replies_cut_by_reset), (cuts as u64 + 1, 0));
         }
+    }
+
+    /// The `progress` of the replies that have a pace: no reader of them waits that long.
+    const PACED_PROGRESS: Duration = Duration::from_millis(600);
+
+    /// The body of a reply of `source` to a request of `served` to a bulk route with `pace`, which
+    /// has its place.
+    async fn paced(served: &Served<FakeIdentity, ()>, source: Source, pace: Pace) -> ReplyBody {
+        let (place, counts) = (admitted(served).await, served.counts.clone());
+        ReplyBody::paced(source, PACED_PROGRESS, Some(pace), u64::MAX, place, counts, true)
+    }
+
+    /// Takes the chunks of `body`, one each `every`, to the end of the reply or to its cut. Returns
+    /// the bytes taken, and whether the reply was whole.
+    async fn taken_each(body: &mut ReplyBody, every: Duration) -> (usize, bool) {
+        let mut bytes = 0;
+        loop {
+            match soon(body.frame()).await {
+                Some(Ok(frame)) => bytes += frame.into_data().unwrap().len(),
+                Some(Err(ReplyCut)) => return (bytes, false),
+                None => return (bytes, true),
+            }
+            tokio::time::sleep(every).await;
+        }
+    }
+
+    /// The cuts that `served` has counted: for want of progress, below the pace, and by a reset;
+    /// and its requests not read.
+    fn cuts(served: &Served<FakeIdentity, ()>) -> (u64, u64, u64, u64) {
+        let stats = served.counts.stats();
+        (stats.replies_cut_no_progress, stats.replies_cut_below_pace, stats.replies_cut_by_reset, stats.not_read)
+    }
+
+    /// A reply whose reader takes a chunk well within each `progress`, and neither the end of an
+    /// item nor `step_bytes` within the `wait` of the pace, is cut after that wait. The cut is
+    /// counted once, as below the pace, and the place of the listener is free.
+    #[tokio::test]
+    async fn a_reply_that_is_taken_below_the_pace_of_its_route_is_cut() {
+        let serving = Arc::new(Serving::new(limits_with(8)));
+        let (served, _link) = served_by_hand(&serving, key_of(1));
+        let pace = Pace { wait: Duration::from_millis(1200), step_bytes: 16 * BODY_CHUNK_BYTES as u64 };
+
+        // One item of 4 MiB, of which the reader takes 64 KiB each 150 ms: 8 chunks in a wait.
+        let item = Source::Items(vec![Bytes::from(vec![7; 64 * BODY_CHUNK_BYTES])].into_iter());
+        let mut body = paced(&served, item, pace).await;
+        let started = Instant::now();
+        let (bytes, whole) = taken_each(&mut body, Duration::from_millis(150)).await;
+        let waited = started.elapsed();
+        assert!(!whole && bytes < 16 * BODY_CHUNK_BYTES, "{bytes}");
+        assert!((pace.wait * 4 / 5..pace.wait * 5 / 2).contains(&waited), "{waited:?}");
+        assert_eq!(cuts(&served), (0, 1, 0, 1));
+        assert_eq!((free(&served, &serving), serving.counts().in_service), ((3, 8), 0));
+        drop(body);
+        assert_eq!((cuts(&served), free(&served, &serving)), ((0, 1, 0, 1), (4, 8)));
+    }
+
+    /// A reply of which `step_bytes` are taken within each `wait` is not cut, over several waits.
+    /// The same reader is cut on a route with a larger step.
+    #[tokio::test]
+    async fn a_reply_that_is_taken_at_the_pace_of_its_route_is_not_cut() {
+        let serving = Arc::new(Serving::new(limits_with(8)));
+        let (served, _link) = served_by_hand(&serving, key_of(1));
+        let wait = Duration::from_millis(900);
+
+        // One item of 2 MiB, of which the reader takes 64 KiB each 100 ms: 4 chunks in 400 ms.
+        let size = 32 * BODY_CHUNK_BYTES - ITEM_LENGTH_BYTES;
+        for (step_chunks, is_whole) in [(4, true), (16, false)] {
+            let pace = Pace { wait, step_bytes: step_chunks * BODY_CHUNK_BYTES as u64 };
+            let item = Source::Items(vec![Bytes::from(vec![7; size])].into_iter());
+            let mut body = paced(&served, item, pace).await;
+            let started = Instant::now();
+            let (bytes, whole) = taken_each(&mut body, Duration::from_millis(100)).await;
+            assert_eq!(whole, is_whole, "{step_chunks}");
+            if whole {
+                assert!(started.elapsed() >= 3 * wait);
+                assert_eq!((bytes, cuts(&served)), (32 * BODY_CHUNK_BYTES, (0, 0, 0, 0)));
+            }
+        }
+        assert_eq!(cuts(&served), (0, 1, 0, 1));
+    }
+
+    /// The end of an item that is taken is a step of the pace: a reply of items that end within
+    /// each `wait` is not cut, at fewer bytes than `step_bytes` in a `wait`. The same bytes as one
+    /// item are cut.
+    #[tokio::test]
+    async fn a_reply_whose_items_end_within_the_wait_of_its_pace_is_not_cut() {
+        let serving = Arc::new(Serving::new(limits_with(8)));
+        let (served, _link) = served_by_hand(&serving, key_of(1));
+        let pace = Pace { wait: Duration::from_millis(900), step_bytes: 16 * BODY_CHUNK_BYTES as u64 };
+
+        // 16 chunks, of which the reader takes one each 200 ms: as 8 items of two chunks, an item
+        // ends each 400 ms.
+        for (items, is_whole) in [(8, true), (1, false)] {
+            let size = 16 * BODY_CHUNK_BYTES / items - ITEM_LENGTH_BYTES;
+            let items = Source::Items(vec![Bytes::from(vec![7; size]); items].into_iter());
+            let mut body = paced(&served, items, pace).await;
+            let started = Instant::now();
+            let (bytes, whole) = taken_each(&mut body, Duration::from_millis(200)).await;
+            assert_eq!(whole, is_whole, "{bytes}");
+            if whole {
+                assert!(started.elapsed() >= 3 * pace.wait);
+                assert_eq!((bytes, cuts(&served)), (16 * BODY_CHUNK_BYTES, (0, 0, 0, 0)));
+            }
+        }
+        assert_eq!(cuts(&served), (0, 1, 0, 1));
+    }
+
+    /// The time in which a reply waits for the next item of its producer is not in the `wait` of
+    /// the pace: a producer that takes longer than that for each item does not cut the reply.
+    #[tokio::test]
+    async fn the_wait_for_the_next_item_is_not_in_the_pace_of_a_reply() {
+        let serving = Arc::new(Serving::new(limits_with(8)));
+        let (served, _link) = served_by_hand(&serving, key_of(1));
+        let pace = Pace { wait: Duration::from_millis(600), step_bytes: 64 * BODY_CHUNK_BYTES as u64 };
+
+        // Two items of 6 chunks, each after 800 ms. The reader takes a chunk each 40 ms.
+        let (sender, reply) = Reply::stream(Place::none());
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                sender.send(Bytes::from(vec![7; 6 * BODY_CHUNK_BYTES - ITEM_LENGTH_BYTES])).await.unwrap();
+            }
+        });
+        let mut body = paced(&served, reply.0.unwrap(), pace).await;
+        let (bytes, whole) = taken_each(&mut body, Duration::from_millis(40)).await;
+        assert_eq!((bytes, whole, cuts(&served)), (12 * BODY_CHUNK_BYTES, true, (0, 0, 0, 0)));
     }
 
     /// An item that notes, as it is dropped, how many of `places` are free.

@@ -517,6 +517,7 @@ mod tests {
             max_wait: WAIT,
             deadline: None,
             progress: WAIT,
+            pace: None,
             max_request_bytes: 1000,
             max_response_bytes: 64 * MIB as u64,
             max_item_bytes: 64 * MIB as u64,
