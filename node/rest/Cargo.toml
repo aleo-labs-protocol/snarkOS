@@ -140,7 +140,7 @@ features = [ "test-helpers" ]
 
 [dev-dependencies.snarkvm]
 workspace = true
-features = [ "test-helpers" ]
+features = [ "rocks", "test-helpers" ]
 
 [[bench]]
 name = "handlers"
