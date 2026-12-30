@@ -179,8 +179,9 @@ pub mod consensus {
     /// `builtin` or `fee`) and `outcome`: `accepted`, `recently_seen` (returns `Ok` without queuing), `in_ledger`,
     /// `already_queued`, `rejected_pool_full`, `rejected_fee_checks_busy`, `rejected_fee_transaction`,
     /// `rejected_invalid_fee`, `rejected_payer_pending` (a signature authorizes the fee, and its payer has
-    /// another such transaction pending), or `awaiting_state_root` (held back until the node knows the
-    /// transaction's global state root).
+    /// another such transaction pending), `rejected_root_kind` (a root of the transaction is of a kind that the
+    /// next block does not accept), or `awaiting_state_root` (held back until the node knows the transaction's
+    /// global state root).
     pub const MEMPOOL_TRANSACTIONS: &str = "snarkos_consensus_mempool_transactions_total";
     /// The memory-pool entries evicted to make room for a transaction with a higher priority fee,
     /// labeled by `kind` (`execute` or `deploy`).
