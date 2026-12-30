@@ -841,6 +841,11 @@ impl Serving {
 /// request to a control route. The place is free once every copy is dropped: a copy kept by a
 /// task that does not end keeps the place, also after the connection and the link of the request
 /// have ended.
+///
+/// A reply has two copies. Its body has one until its last chunk has been taken, or until the body
+/// is dropped. The task that feeds the body has the other until it has ended and has dropped the
+/// items that it held: a place is not free while that task holds an item of its reply. The sender
+/// of a streamed reply has one more (see [`Reply::stream`]).
 #[derive(Clone)]
 pub struct Place {
     _held: Option<Arc<Held>>,
@@ -1060,14 +1065,15 @@ struct Pumped {
     on_taken: Option<OnTaken>,
     pump: JoinHandle<()>,
     /// The body's copy of the place of the request, dropped when the last chunk has been taken, or
-    /// with the body. The end of the pump drops nothing: a reply with chunks that the peer does
-    /// not let through keeps its place.
+    /// with the body: a reply with chunks that the peer does not let through keeps its place. The
+    /// pump has a copy of its own (see `Pump`).
     _place: Place,
 }
 
 impl Drop for Pumped {
     fn drop(&mut self) {
-        // The pump may be waiting for an item. Ending it fails the producer's next `send`.
+        // The pump may be waiting for an item. Ending it fails the producer's next `send`. Its
+        // items are dropped, and then its copy of the place, when its task has ended.
         self.pump.abort();
         // hyper drops a body early when the stream is reset or the connection ends.
         if !self.whole {
@@ -1108,7 +1114,8 @@ impl ReplyBody {
         let (body, chunks) = mpsc::channel(1);
         let pumping = Arc::new(Pumping { is_bulk, counts, ..Pumping::default() });
         let chunks_out = Chunks { chunk: Vec::new(), body, progress, max_item_bytes };
-        let pump = tokio::spawn(pump(source, chunks_out, pumping.clone()));
+        let pump = Pump { source, chunks: chunks_out, pumping: pumping.clone(), _place: place.clone() };
+        let pump = tokio::spawn(pump.run());
         Self(Some(Pumped { chunks, pumping, whole: false, on_taken: None, pump, _place: place }))
     }
 }
@@ -1171,26 +1178,40 @@ impl Chunks {
     }
 }
 
-/// Sends each item as its length prefix and then its bytes. Returns early, dropping the items, when
-/// a chunk waits longer than `progress` for the one before it to be taken, at an item above
-/// `max_item_bytes`, or when the body is gone. The wait is for the body to take a chunk, not for
-/// HTTP/2 to send it: the body holds one chunk and hyper another, so the clock runs about two
-/// chunks ahead of what has been sent.
-async fn pump(source: Source, mut chunks: Chunks, pumping: Arc<Pumping>) {
-    match feed(source, &mut chunks).await {
-        Ok(()) => pumping.done.store(true, Ordering::Release),
-        Err(Cut::NoProgress) => pumping.cut(|counts| &counts.cut_no_progress, Some(NotRead::ReplyStalled)),
-        // The handler made the item: the requester did nothing.
-        Err(Cut::ItemTooLarge) => pumping.cut(|counts| &counts.cut_item_too_large, None),
-        // The body counts its own end.
-        Err(Cut::BodyGone) => {}
+/// What the pump of a reply holds: the items, and a copy of the place of the request. The fields
+/// are dropped in this order, whether the pump ends or its task is aborted, so the items are
+/// dropped before the copy of the place is.
+struct Pump {
+    source: Source,
+    chunks: Chunks,
+    pumping: Arc<Pumping>,
+    _place: Place,
+}
+
+impl Pump {
+    /// Sends each item as its length prefix and then its bytes. Returns early, dropping the items,
+    /// when a chunk waits longer than `progress` for the one before it to be taken, at an item
+    /// above `max_item_bytes`, or when the body is gone. The wait is for the body to take a chunk,
+    /// not for HTTP/2 to send it: the body holds one chunk and hyper another, so the clock runs
+    /// about two chunks ahead of what has been sent.
+    async fn run(mut self) {
+        // `self` stays whole across the wait: its fields are dropped in their order.
+        let fed = feed(&mut self.source, &mut self.chunks).await;
+        match fed {
+            Ok(()) => self.pumping.done.store(true, Ordering::Release),
+            Err(Cut::NoProgress) => self.pumping.cut(|counts| &counts.cut_no_progress, Some(NotRead::ReplyStalled)),
+            // The handler made the item: the requester did nothing.
+            Err(Cut::ItemTooLarge) => self.pumping.cut(|counts| &counts.cut_item_too_large, None),
+            // The body counts its own end.
+            Err(Cut::BodyGone) => {}
+        }
     }
 }
 
 /// Writes the items of `source` into chunks. Only the last chunk is shorter than `MIN_CHUNK_BYTES`:
 /// fewer bytes are held back until the next item or the end of the source. The requester never gets
 /// them if the producer then stalls for longer than `progress`: it gives up with `Deadline`.
-async fn feed(mut source: Source, chunks: &mut Chunks) -> Result<(), Cut> {
+async fn feed(source: &mut Source, chunks: &mut Chunks) -> Result<(), Cut> {
     loop {
         let item = match source.ready() {
             Some(item) => item,
@@ -1355,7 +1376,8 @@ impl<I: Identity, H> Served<I, H> {
 /// At most `Config::bulk_in_flight` requests of a peer to routes of `Class::Bulk` are in service at
 /// once, over all its connections and links, each from the call of the handler until every copy of
 /// its [`Place`] is dropped. The body of the reply has one until its last chunk has been handed to
-/// HTTP/2 or the stream has been reset, and the sender of a streamed reply has one: a reply that
+/// HTTP/2 or the stream has been reset, the task that feeds the body has one until it has ended and
+/// dropped the items it held, and the sender of a streamed reply has one: a reply that
 /// the peer does not read stays in service, also once `progress` has cut it or its link has ended,
 /// and so does one that nobody reads while its producer works. A further request waits for up to a
 /// second and is then refused with `NoPlace`, without reaching the handler. The peers of one IP
@@ -2420,15 +2442,68 @@ mod tests {
         drop(sender);
         assert_eq!(places.available_permits(), 1);
 
-        // The place of a reply whose items are in memory is the body's alone.
+        // The place of a reply whose items are in memory is the body's and its pump's: it is free
+        // when the body is dropped and the pump has ended.
         let items = Source::Items(vec![Bytes::from_static(b"ab")].into_iter());
         let body = ReplyBody::pumped(items, WAIT, u64::MAX, place(), Arc::default(), false);
         assert_eq!(places.available_permits(), 0);
         drop(body);
-        assert_eq!(places.available_permits(), 1);
+        until(|| places.available_permits() == 1).await;
 
         drop(held);
-        assert_eq!(places.available_permits(), 2);
+        until(|| places.available_permits() == 2).await;
+    }
+
+    /// An item that notes, as it is dropped, how many of `places` are free.
+    struct Noting {
+        bytes: Vec<u8>,
+        places: Arc<Semaphore>,
+        free_at_drop: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl AsRef<[u8]> for Noting {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+
+    impl Drop for Noting {
+        fn drop(&mut self) {
+            self.free_at_drop.lock().push(self.places.available_permits());
+        }
+    }
+
+    /// The place of a reply whose body is dropped early is free when the pump has ended and has
+    /// dropped its items, and not before: no item is dropped with the place free.
+    #[tokio::test]
+    async fn a_place_is_not_free_before_the_items_of_its_reply_are_dropped() {
+        let places = Arc::new(Semaphore::new(1));
+        let free_at_drop = Arc::<Mutex<Vec<usize>>>::default();
+        let item = || {
+            let (places, free_at_drop) = (places.clone(), free_at_drop.clone());
+            Bytes::from_owner(Noting { bytes: vec![7; 3 * BODY_CHUNK_BYTES], places, free_at_drop })
+        };
+
+        // Items that are in memory, and items of a sender, which is dropped. The pump holds the
+        // first item: its first chunk is not taken.
+        for streamed in [false, true] {
+            let place = Place::of(places.clone().try_acquire_owned().unwrap(), None);
+            let body = if streamed {
+                let (sender, body) = streamed_with(WAIT, place);
+                sender.send(item()).await.unwrap();
+                sender.send(item()).await.unwrap();
+                body
+            } else {
+                let items = Source::Items(vec![item(), item()].into_iter());
+                ReplyBody::pumped(items, WAIT, u64::MAX, place, Arc::default(), false)
+            };
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!((places.available_permits(), free_at_drop.lock().len()), (0, 0), "{streamed}");
+
+            drop(body);
+            until(|| places.available_permits() == 1).await;
+            assert_eq!(std::mem::take(&mut *free_at_drop.lock()), [0, 0], "{streamed}");
+        }
     }
 
     #[tokio::test]
