@@ -1730,8 +1730,8 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// The route checks each transaction's fee, as gossip does; a validator's BFT worker checks the transaction
     /// in full before it enters a batch. A transaction without a fee transition (a signed execution, or an
     /// execution without a fee) is checked in full. A transaction whose global state root this node still does not know
-    /// after the wait below is rejected. The `check_transaction` query
-    /// parameter only selects the 203 below.
+    /// after the wait below is rejected. A transaction with a root of a kind that the next block does not accept
+    /// is rejected without the wait. The `check_transaction` query parameter only selects the 203 below.
     ///
     /// A 2xx means the transaction passed that check against this node's state and this node took custody of
     /// it. The `x-snarkos-admission` header says how:
@@ -1827,12 +1827,13 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         queued: QueuedVerification,
     ) -> Result<BroadcastResponse<N>, RestError> {
         // Wait a little for a global state root this node does not know yet; the check fails without it.
-        // A failed lookup ends the wait.
+        // A failed lookup ends the wait, and so does a root of a kind that the next block does not accept.
         let deadline = tokio::time::Instant::now() + STATE_ROOT_WAIT;
-        let knows_state_roots = loop {
-            // A root of a kind that the next block does not accept counts as unknown.
-            match self.ledger.transaction_roots_status(&tx).map(|status| status == TransactionRootsStatus::Known) {
-                Ok(false) if tokio::time::Instant::now() < deadline => tokio::time::sleep(STATE_ROOT_POLL).await,
+        let roots_status = loop {
+            match self.ledger.transaction_roots_status(&tx) {
+                Ok(TransactionRootsStatus::Unknown) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(STATE_ROOT_POLL).await
+                }
                 result => break result,
             }
         };
@@ -1842,9 +1843,14 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
 
         // While the record commitments tree is still being built, the lookup fails with
         // `CommitmentsTreeError::Behind`, a 503 with a code. It fails with no other cause of that type.
-        let checked = match knows_state_roots.map_err(commitments_tree_error::<N>)? {
-            false => Err(anyhow!("Transaction '{tx_id}' refers to a global state root that this node does not know")),
-            true => {
+        let checked = match roots_status.map_err(commitments_tree_error::<N>)? {
+            TransactionRootsStatus::Unknown => {
+                Err(anyhow!("Transaction '{tx_id}' refers to a global state root that this node does not know"))
+            }
+            TransactionRootsStatus::WrongKind => {
+                Err(anyhow!("Transaction '{tx_id}' has a root of a kind that the next block does not accept"))
+            }
+            TransactionRootsStatus::Known => {
                 let verification_slot = queued.start().await?;
                 // Perform the check in a blocking task, handing the transaction back on success.
                 let ledger = self.ledger.clone();

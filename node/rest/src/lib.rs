@@ -2352,6 +2352,62 @@ mod route_tests {
         assert!(start.elapsed() >= routes::STATE_ROOT_WAIT);
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
+        assert!(body.contains("refers to a global state root that this node does not know"), "{body}");
+    }
+
+    /// Before `ConsensusVersion::V25`, a transaction with a record commitments root is rejected without a wait: the
+    /// next block does not accept the kind of its root.
+    #[tokio::test]
+    async fn broadcasting_a_root_of_the_wrong_kind_is_rejected_without_a_wait() {
+        let rest = sample_rest().await;
+        let root = InclusionRoot::Commitments(Field::<CurrentNetwork>::from_u64(2).into());
+        let transaction = transaction_with_root(&sample_genesis_block::<CurrentNetwork>(), root);
+
+        for query in ["", "?check_transaction=true"] {
+            let start = std::time::Instant::now();
+            let (status, headers, body) = broadcast(&rest, query, serde_json::to_string(&transaction).unwrap()).await;
+            assert!(start.elapsed() < routes::STATE_ROOT_WAIT, "{query}: the broadcast waited for a root");
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {body}");
+            assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{query}: {body}");
+            assert!(body.contains("has a root of a kind that the next block does not accept"), "{query}: {body}");
+            assert!(!body.contains("does not know"), "{query}: {body}");
+            assert!(headers.get(routes::ADMISSION).is_none(), "{query}");
+            assert!(headers.get(RETRY_AFTER).is_none(), "{query}");
+        }
+    }
+
+    /// The kind of a root is judged for the next block. A record commitments root is rejected without a wait while
+    /// the next block is below `ConsensusVersion::V25`. Once the next block is the first of that version, the route
+    /// waits for the root as for any root that this node does not know.
+    #[cfg(feature = "dev-network")]
+    #[tokio::test]
+    async fn a_commitments_root_is_of_the_wrong_kind_until_the_next_block_is_of_v25() {
+        use snarkvm::prelude::ConsensusVersion;
+
+        let (ledger, private_key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        let root = InclusionRoot::Commitments(Field::<CurrentNetwork>::from_u64(2).into());
+        let body = serde_json::to_string(&transaction_with_root(&sample_genesis_committee().1, root)).unwrap();
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
+
+        // The next block is the last one below `ConsensusVersion::V25`.
+        while ledger.latest_height() + 2 < v25_height {
+            advance(&ledger, &private_key, vec![]).await;
+        }
+        let start = std::time::Instant::now();
+        let (status, _, text) = broadcast(&rest, "", body.clone()).await;
+        assert!(start.elapsed() < routes::STATE_ROOT_WAIT, "the broadcast waited for a root");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+        assert!(text.contains("has a root of a kind that the next block does not accept"), "{text}");
+
+        // The next block is the first one of `ConsensusVersion::V25`.
+        advance(&ledger, &private_key, vec![]).await;
+        assert_eq!(ledger.latest_height() + 1, v25_height);
+        let start = std::time::Instant::now();
+        let (status, _, text) = broadcast(&rest, "", body).await;
+        assert!(start.elapsed() >= routes::STATE_ROOT_WAIT, "the broadcast did not wait for the root");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+        assert!(text.contains("refers to a global state root that this node does not know"), "{text}");
     }
 
     /// Returns a RocksDB ledger whose next block is the first of `ConsensusVersion::V25`, and whose record
