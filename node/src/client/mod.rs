@@ -791,16 +791,18 @@ impl<N: Network, C: ConsensusStorage<N>> NodeInterface<N> for Client<N, C> {
 
 #[cfg(test)]
 mod tests {
-    use super::{router::tests::sample_client_with, *};
+    use super::{
+        router::tests::{sample_client, sample_client_with},
+        *,
+    };
     use crate::tests::BuildingLedger;
 
     use snarkvm::{
         ledger::{
             block::{Execution, Fee, InclusionRoot},
-            store::helpers::memory::ConsensusMemory,
             test_helpers::{sample_deployment_transaction, sample_execution_transaction_with_fee},
         },
-        prelude::{Field, FromBytes, MainnetV0, TestRng, Uniform},
+        prelude::{Field, MainnetV0, TestRng, Uniform},
     };
 
     type CurrentNetwork = MainnetV0;
@@ -857,8 +859,7 @@ mod tests {
     /// not accept without a re-check. In the last two cases it releases the verification slot.
     #[tokio::test]
     async fn a_client_drops_a_root_of_the_wrong_kind_without_a_recheck() {
-        let genesis = Block::from_bytes_le(CurrentNetwork::genesis_bytes()).unwrap();
-        let client = sample_client_with::<ConsensusMemory<CurrentNetwork>>(genesis).await;
+        let client = sample_client().await;
         let rng = &mut TestRng::default();
         let known = InclusionRoot::State(client.ledger.latest_state_root());
         let unknown = InclusionRoot::State(Field::<CurrentNetwork>::rand(rng).into());

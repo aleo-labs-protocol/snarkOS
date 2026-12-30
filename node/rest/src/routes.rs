@@ -1842,7 +1842,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         let is_within_sync_leniency = self.routing.is_within_sync_leniency();
 
         // While the record commitments tree is still being built, the lookup fails with
-        // `CommitmentsTreeError::Behind`, a 503 with a code. It fails with no other cause of that type.
+        // `CommitmentsTreeError::Behind`, a 503 with a code. Every other failure is a `CommitmentsTreeError::Other`.
         let checked = match roots_status.map_err(commitments_tree_error::<N>)? {
             TransactionRootsStatus::Unknown => {
                 Err(anyhow!("Transaction '{tx_id}' refers to a global state root that this node does not know"))
