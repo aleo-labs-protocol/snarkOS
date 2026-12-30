@@ -18,4 +18,7 @@ The TLS key exchange is X25519MLKEM768 and no other group, and the cipher suites
 256-bit keys. The accepting end signs the handshake with a throwaway ML-DSA-65 key, which the dialing
 end accepts whatever the key is. A peer is identified by the account signature in its hello alone.
 
+The key exchange is a hybrid of X25519 and ML-KEM-768. A peer is identified by its Aleo account signature,
+which is not a post-quantum signature.
+
 Tests share their files with the code. `test_helpers.rs` holds what they share.
