@@ -161,12 +161,18 @@ pub struct BlockRequestsSummary {
 /// Why [`BlockSync::try_advancing_block_synchronization`] stopped at a block.
 #[derive(thiserror::Error, Debug)]
 pub enum AdvanceBlockSyncError {
-    /// The block that `peer_ip` sent is invalid whatever the state of this node: it is a Beacon
-    /// block after genesis.
+    /// The block that `peer_ip` sent is invalid on the chain of this node: the ledger check failed
+    /// with an error for which `CheckBlockError::is_block_fault` is `true`, e.g. the block is a
+    /// Beacon block after genesis, or a certificate of its subdag does not meet quorum. The ledger
+    /// read its state without error, and the verdict does not depend on the clock of this node.
+    ///
+    /// The verdict is relative to the chain of this node. An honest peer on another fork, or with
+    /// another `dev-committee-override`, can send such a block.
     #[error("Peer '{peer_ip}' sent an invalid block at height {height} - {error}")]
     InvalidBlock { height: u32, peer_ip: SocketAddr, error: anyhow::Error },
-    /// The check of the block that `peer_ip` sent failed or stopped. The cause can be the block or
-    /// this node, e.g. a failed ledger read or a slow clock.
+    /// The check of the block that `peer_ip` sent failed or stopped, and the failure does not show
+    /// that the block is invalid. The cause can be the block or this node, e.g. a failed ledger
+    /// read or a slow clock.
     #[error("The block at height {height} from peer '{peer_ip}' failed the ledger check - {error}")]
     FailedCheck { height: u32, peer_ip: SocketAddr, error: anyhow::Error },
     /// The ledger update did not start, or the ledger did not store a block that passed the check.
@@ -990,15 +996,14 @@ impl<N: Network> BlockSync<N> {
                     return Ok((false, false));
                 }
 
-                // `check_next_block` rejects every Beacon block after genesis.
-                if block.authority().is_beacon() {
-                    let error = anyhow!("The block is a Beacon block");
-                    return Err(AdvanceBlockSyncError::InvalidBlock { height: next_height, peer_ip, error });
-                }
-
                 // Try to check the next block and advance to it.
                 let block = ledger_update.check_next_block(block).map_err(|err| {
-                    AdvanceBlockSyncError::FailedCheck { height: next_height, peer_ip, error: err.into_anyhow() }
+                    let is_block_fault = err.is_block_fault();
+                    let error = err.into_anyhow();
+                    match is_block_fault {
+                        true => AdvanceBlockSyncError::InvalidBlock { height: next_height, peer_ip, error },
+                        false => AdvanceBlockSyncError::FailedCheck { height: next_height, peer_ip, error },
+                    }
                 })?;
 
                 ledger_update.advance_to_next_block(&block).with_context(|| {
@@ -2218,7 +2223,7 @@ mod tests {
 
     use snarkos_node_bft_ledger_service::MockLedgerService;
     use snarkvm::{
-        ledger::committee::Committee,
+        ledger::{CheckBlockError, committee::Committee},
         prelude::{Field, TestRng},
     };
 
@@ -4203,19 +4208,169 @@ mod tests {
         assert_eq!(sent_by_request_passes(&sync).await.first(), Some(&(sample_peer_ip(2), 1_001, 1_006)));
     }
 
-    /// Tests that a Beacon block is invalid, even if the ledger accepts it.
+    /// Tests that a Beacon block, which the ledger rejects as not a Quorum block, is invalid, and
+    /// that it is removed with the sender.
     #[tokio::test]
     async fn test_beacon_block_is_invalid() {
         let rng = &mut TestRng::default();
         let block = sample_block(1_001, 2_002, None, rng);
-        let ledger = sample_ledger_service(1_000).with_valid_block_hashes([block.hash()]);
-        let sync = sample_sync_with_responses(ledger, vec![block]);
+        let sync = sample_sync_with_responses(sample_ledger_service(1_000), vec![block]);
 
         let error = sync.try_advancing_block_synchronization().await.unwrap_err();
         assert!(matches!(error, AdvanceBlockSyncError::InvalidBlock { height: 1_001, .. }), "{error}");
         assert_eq!(sync.ledger.latest_block_height(), 1_000);
         assert!(sync.requests.read().is_empty());
         assert!(!sync.locators.read().contains_key(&sample_peer_ip(1)));
+    }
+
+    /// Returns the error of a Quorum block with a certificate that does not meet quorum.
+    fn quorum_not_met() -> CheckBlockError<CurrentNetwork> {
+        CheckBlockError::SubdagQuorumNotMet { certificate_id: Field::from_u32(1), round: 2 }
+    }
+
+    /// Tests that a Quorum block with a certificate that does not meet quorum is invalid, that it
+    /// is removed with the sender and its other blocks, and that the height is requested again
+    /// from another peer.
+    #[tokio::test]
+    async fn test_forged_quorum_block_is_invalid() {
+        let rng = &mut TestRng::default();
+        let (sender, other) = (sample_peer_ip(1), sample_peer_ip(2));
+        let blocks = vec![sample_quorum_block(1_001, 2_002, rng), sample_quorum_block(1_002, 2_004, rng)];
+        // The mock ledger accepts both blocks after the error, so only the error stops the pass.
+        let ledger = sample_ledger_service(1_000)
+            .with_valid_block_hashes(blocks.iter().map(|block| block.hash()))
+            .with_check_errors(blocks[0].hash(), [quorum_not_met()]);
+        let sync = sample_sync_with_responses(ledger, blocks);
+
+        let error = sync.try_advancing_block_synchronization().await.unwrap_err();
+        assert!(
+            matches!(error, AdvanceBlockSyncError::InvalidBlock { height: 1_001, peer_ip, .. } if peer_ip == sender),
+            "{error}"
+        );
+        assert_eq!(sync.ledger.latest_block_height(), 1_000);
+        assert!(sync.requests.read().is_empty());
+        assert!(!sync.locators.read().contains_key(&sender));
+        assert_eq!(sent_by_request_passes(&sync).await.first(), Some(&(other, 1_001, 1_006)));
+    }
+
+    /// Tests that an invalid block stops a pass after the blocks before it advanced: the ledger
+    /// and the sync height keep those blocks, and the sender is removed with its other blocks.
+    #[tokio::test]
+    async fn test_invalid_block_after_advance() {
+        let rng = &mut TestRng::default();
+        let (sender, other) = (sample_peer_ip(1), sample_peer_ip(2));
+        let blocks: Vec<_> = (1_001..1_004).map(|height| sample_quorum_block(height, 2 * height as u64, rng)).collect();
+        let ledger = sample_ledger_service(1_000)
+            .with_valid_block_hashes(blocks.iter().map(|block| block.hash()))
+            .with_check_errors(blocks[1].hash(), [quorum_not_met()]);
+        let sync = sample_sync_with_responses(ledger, blocks);
+
+        let error = sync.try_advancing_block_synchronization().await.unwrap_err();
+        assert!(
+            matches!(error, AdvanceBlockSyncError::InvalidBlock { height: 1_002, peer_ip, .. } if peer_ip == sender),
+            "{error}"
+        );
+        assert_eq!(sync.ledger.latest_block_height(), 1_001);
+        assert_eq!(sync.get_sync_height(), 1_001);
+        assert!(sync.requests.read().is_empty());
+        assert!(!sync.locators.read().contains_key(&sender));
+        assert!(sent_by_request_passes(&sync).await.iter().any(|(peer, start, _)| (*peer, *start) == (other, 1_002)));
+    }
+
+    /// What a block sync pass does with a block that fails the ledger check.
+    #[derive(Debug, PartialEq, Eq)]
+    enum CheckOutcome {
+        /// The pass fails with `InvalidBlock`.
+        Invalid,
+        /// The pass fails with `FailedCheck`.
+        Failed,
+    }
+
+    /// Returns what a pass does with a block that fails the ledger check with `error`.
+    ///
+    /// Hazard: the match names every variant, so that a new variant of snarkVM does not compile
+    /// until it has an outcome here. Add a sample of it to [`sample_check_errors`] as well.
+    fn expected_check_outcome(error: &CheckBlockError<CurrentNetwork>) -> CheckOutcome {
+        match error {
+            CheckBlockError::SubdagQuorumNotMet { .. } | CheckBlockError::NotQuorumBlock => CheckOutcome::Invalid,
+            CheckBlockError::BlockAlreadyExists { .. }
+            | CheckBlockError::InvalidHeight { .. }
+            | CheckBlockError::InvalidRound { .. }
+            | CheckBlockError::InvalidHash
+            | CheckBlockError::InvalidPrefix { .. }
+            | CheckBlockError::SolutionAlreadyExists { .. }
+            | CheckBlockError::SolutionsAfterPuzzleRetirement { .. }
+            | CheckBlockError::SpeculationFailed { .. }
+            | CheckBlockError::VerificationFailed { .. }
+            | CheckBlockError::SolutionLimitReached { .. }
+            | CheckBlockError::PreviousSolutionNotFound { .. }
+            | CheckBlockError::PreviousTransactionNotFound { .. }
+            | CheckBlockError::TimestampInFuture { .. }
+            | CheckBlockError::CommitmentsTreeUnavailable { .. }
+            | CheckBlockError::Other(_) => CheckOutcome::Failed,
+        }
+    }
+
+    /// Returns one error for each variant of `CheckBlockError`, and for `InvalidPrefix` one with an
+    /// inner error that is not a fault of the block and one with an inner error that is.
+    fn sample_check_errors(rng: &mut TestRng) -> Vec<CheckBlockError<CurrentNetwork>> {
+        use snarkvm::{
+            ledger::CommitmentsBuildError,
+            prelude::{Address, PrivateKey},
+        };
+        let hash = Field::<CurrentNetwork>::from_u32(7).into();
+        let transaction_id = Field::<CurrentNetwork>::from_u32(8).into();
+        let prover_address = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap();
+        let invalid_prefix = |error| CheckBlockError::InvalidPrefix { index: 0, error: Box::new(error) };
+        vec![
+            CheckBlockError::BlockAlreadyExists { hash },
+            CheckBlockError::InvalidHeight { expected: 1_001, actual: 1_002 },
+            CheckBlockError::InvalidRound { new: 2_000, previous: 2_000 },
+            CheckBlockError::InvalidHash,
+            invalid_prefix(CheckBlockError::BlockAlreadyExists { hash }),
+            invalid_prefix(CheckBlockError::NotQuorumBlock),
+            CheckBlockError::SolutionAlreadyExists { solution_id: 1.into() },
+            CheckBlockError::SolutionsAfterPuzzleRetirement { height: 1_001 },
+            CheckBlockError::SpeculationFailed { inner: anyhow!("failed storage read") },
+            CheckBlockError::VerificationFailed { inner: anyhow!("invalid header") },
+            CheckBlockError::SolutionLimitReached { prover_address },
+            CheckBlockError::PreviousSolutionNotFound { solution_id: 1.into() },
+            CheckBlockError::PreviousTransactionNotFound { transaction_id },
+            quorum_not_met(),
+            CheckBlockError::NotQuorumBlock,
+            CheckBlockError::TimestampInFuture { timestamp: 120, current_timestamp: 100 },
+            CheckBlockError::CommitmentsTreeUnavailable { height: 1_001, cause: CommitmentsBuildError::Stopped },
+            CheckBlockError::Other(anyhow!("failed ledger read")),
+        ]
+    }
+
+    /// Tests, for each variant of `CheckBlockError`, what a pass does with a block that fails the
+    /// ledger check with it. For each one, the pass removes the block and the sender, and the
+    /// ledger does not advance.
+    #[tokio::test]
+    async fn test_check_error_outcomes() {
+        let rng = &mut TestRng::default();
+        for check_error in sample_check_errors(rng) {
+            let expected = expected_check_outcome(&check_error);
+            let name = format!("{check_error:?}");
+            // The mock ledger accepts the block after the error, so only the error stops the pass.
+            let block = sample_quorum_block(1_001, 2_002, rng);
+            let ledger = sample_ledger_service(1_000)
+                .with_valid_block_hashes([block.hash()])
+                .with_check_errors(block.hash(), [check_error]);
+            let sync = sample_sync_with_responses(ledger, vec![block]);
+
+            let error = sync.try_advancing_block_synchronization().await.unwrap_err();
+            let outcome = match error {
+                AdvanceBlockSyncError::InvalidBlock { height: 1_001, .. } => CheckOutcome::Invalid,
+                AdvanceBlockSyncError::FailedCheck { height: 1_001, .. } => CheckOutcome::Failed,
+                error => panic!("{name}: {error}"),
+            };
+            assert_eq!(outcome, expected, "{name}");
+            assert_eq!(sync.ledger.latest_block_height(), 1_000, "{name}");
+            assert!(sync.requests.read().is_empty(), "{name}");
+            assert!(!sync.locators.read().contains_key(&sample_peer_ip(1)), "{name}");
+        }
     }
 
     /// Tests that a block the ledger fails to write is removed and requested again, that its
