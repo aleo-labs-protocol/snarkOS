@@ -125,6 +125,13 @@ pub struct LinkConfig {
     /// finds no place among them is refused with `NoPlace`. The number is a starting point: expect
     /// it to change with measurements on real networks.
     pub max_bulk_in_service: u32,
+    /// How many of `max_bulk_in_service` are kept for a request to a bulk route whose peer holds
+    /// none of them: the requests in service of a peer beyond its first have the others
+    /// together, and one that finds none of those free is refused with `NoPlace`. At most
+    /// `max_bulk_in_service`. A peer alone has in service at most one more than are not kept, and
+    /// at most its `bulk_in_flight`. With the defaults, a peer alone has four, and the requests
+    /// of at least four peers are in service when all eight places are taken.
+    pub bulk_kept_for_first: u32,
     /// The most requests to bulk routes that count for one peer as not read to their end in any
     /// `unread_window` (see `LinkStats::not_read`), and for one IP that many for each of its links
     /// that are up. While a peer or its IP has as many, the requests of the peer to bulk routes
@@ -160,6 +167,7 @@ impl LinkConfig {
             user_timeout: Duration::from_secs(20),
             notsent_lowat: 128 * 1024,
             max_bulk_in_service: 8,
+            bulk_kept_for_first: 4,
             max_unread: 128,
             unread_window: Duration::from_secs(60),
         }
@@ -216,6 +224,8 @@ impl LinkConfig {
             "`notsent_lowat` is 0"
         } else if self.max_bulk_in_service < self.connection.bulk_in_flight {
             "`max_bulk_in_service` is below `bulk_in_flight`"
+        } else if self.bulk_kept_for_first > self.max_bulk_in_service {
+            "`bulk_kept_for_first` is above `max_bulk_in_service`"
         } else if self.max_unread == 0 {
             "`max_unread` is 0"
         } else {
@@ -1102,6 +1112,7 @@ impl<I: Identity, C: Connector> Links<I, C> {
         let limits = ServingLimits {
             bulk_in_flight: config.connection.bulk_in_flight,
             max_bulk_in_service: config.max_bulk_in_service,
+            kept_for_first: config.bulk_kept_for_first,
             max_unread: config.max_unread,
             unread_window: config.unread_window,
         };

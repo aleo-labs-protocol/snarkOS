@@ -822,6 +822,7 @@ fn settings_that_cannot_be_used_fail_the_start() {
     assert_eq!((config.user_timeout, config.notsent_lowat), (Duration::from_secs(20), 128 * 1024));
     assert_eq!((config.max_unread, config.unread_window), (128, Duration::from_secs(60)));
     assert_eq!((config.connection.bulk_in_flight, config.max_bulk_in_service), (4, 8));
+    assert_eq!(config.bulk_kept_for_first, 4);
 
     let start = |config, routes| node_of(1, config, Arc::new(AdmitOnly(vec![])), Budget::default(), routes).map(drop);
     let mut no_streams = config.clone();
@@ -851,6 +852,8 @@ fn settings_that_cannot_be_used_fail_the_start() {
         (LinkConfig { notsent_lowat: 0, ..config.clone() }, "notsent_lowat"),
         // A peer has `bulk_in_flight` places: four.
         (LinkConfig { max_bulk_in_service: 3, ..config.clone() }, "max_bulk_in_service"),
+        // No more are kept for first requests than all peers have.
+        (LinkConfig { bulk_kept_for_first: 9, ..config.clone() }, "bulk_kept_for_first"),
         (LinkConfig { max_unread: 0, ..config.clone() }, "max_unread"),
         (LinkConfig { unread_window: Duration::ZERO, ..config.clone() }, "unread_window"),
         (LinkConfig { unread_window: Duration::from_secs(3601), ..config.clone() }, "unread_window"),
@@ -4335,7 +4338,8 @@ async fn the_places_of_an_ip_do_not_grow_with_the_peers_that_left_it() {
 
 #[tokio::test]
 async fn two_peers_of_one_ip_have_four_places_each() {
-    let b = node(2);
+    // No place of the listener is kept for first requests: two peers have all eight.
+    let b = node_with(2, LinkConfig { bulk_kept_for_first: 0, ..link_config(2, WAIT) });
     let from = source_of(1);
     let one = soon(link_by_hand(&b, 1, from, [1; 16])).await;
     let other = soon(link_by_hand(&b, 3, from, [3; 16])).await;
@@ -4526,7 +4530,8 @@ async fn a_line_says_each_request_that_the_window_of_its_peer_has_room_for() {
 /// peer, and it is served when a place is free.
 #[tokio::test]
 async fn the_links_give_the_peers_of_their_listener_its_places() {
-    let b = node_with(2, LinkConfig { max_bulk_in_service: 5, ..link_config(2, WAIT) });
+    let config = LinkConfig { max_bulk_in_service: 5, bulk_kept_for_first: 0, ..link_config(2, WAIT) };
+    let b = node_with(2, config);
     let one = soon(link_by_hand(&b, 1, source_of(1), [1; 16])).await;
     let other = soon(link_by_hand(&b, 3, source_of(3), [3; 16])).await;
     b.seen.wait(2, is_up).await;
@@ -4549,10 +4554,33 @@ async fn the_links_give_the_peers_of_their_listener_its_places() {
     assert_eq!(b.links.gauges(), b.links.at_rest());
 }
 
+/// Four of the eight places of a listener are kept for first requests. Of two peers that ask for
+/// four each, the first has four in service and the second two, and a third peer is served.
+#[tokio::test]
+async fn the_places_kept_for_first_requests_serve_a_third_peer() {
+    let b = node(2);
+    let one = soon(link_by_hand(&b, 1, source_of(1), [1; 16])).await;
+    let other = soon(link_by_hand(&b, 3, source_of(3), [3; 16])).await;
+    let third = soon(link_by_hand(&b, 4, source_of(4), [4; 16])).await;
+    b.seen.wait(3, is_up).await;
+    assert_eq!(four_in_service(&one).await, 4);
+    assert_eq!(four_in_service(&other).await, 2);
+    assert!(is_in_service(&third).await);
+    let of_listener = b.links.serving();
+    assert_eq!((of_listener.in_service, of_listener.refused_for_listener, of_listener.refused_for_place), (7, 2, 0));
+    assert_eq!(b.handler.calls.lock().len(), 7);
+    assert_eq!(b.links.take_most_in_service(), MostInService { of_all: 7, of_a_peer: 4 });
+
+    producers_end(&b).await;
+    drop((one, other, third));
+    soon(b.links.shutdown()).await;
+    assert_eq!(b.links.gauges(), b.links.at_rest());
+}
+
 /// The places of all peers are those of one listener: each of two listeners has its own.
 #[tokio::test]
 async fn two_listeners_have_their_places_each() {
-    let config = |n: u8| LinkConfig { max_bulk_in_service: 4, ..link_config(n, WAIT) };
+    let config = |n: u8| LinkConfig { max_bulk_in_service: 4, bulk_kept_for_first: 0, ..link_config(n, WAIT) };
     let (b, c) = (node_with(2, config(2)), node_with(3, config(3)));
     let to_b = soon(link_by_hand(&b, 1, source_of(1), [1; 16])).await;
     let other_to_b = soon(link_by_hand(&b, 4, source_of(4), [2; 16])).await;
