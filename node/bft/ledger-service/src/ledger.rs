@@ -45,11 +45,12 @@ use snarkvm::{
         Ledger,
         PendingBlock,
         Transaction,
+        TransactionRootsStatus,
         authority::Authority,
         committee::Committee,
         narwhal::{BatchCertificate, Data, Subdag, Transmission, TransmissionID},
         puzzle::{Solution, SolutionID},
-        store::ConsensusStorage,
+        store::{CommitmentsTreeError, ConsensusStorage},
     },
     prelude::{
         Address,
@@ -426,10 +427,13 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
         }
     }
 
-    /// Returns `true` if the ledger contains each root that the transaction refers to, as a root that a transaction
-    /// for the next block can carry (see `Ledger::contains_transaction_roots`).
-    fn contains_transaction_roots(&self, transaction: &Transaction<N>) -> Result<bool> {
-        self.ledger.contains_transaction_roots(transaction)
+    /// Returns the status of the roots that the transaction refers to, for a transaction of the next block (see
+    /// `Ledger::transaction_roots_status`).
+    fn transaction_roots_status(
+        &self,
+        transaction: &Transaction<N>,
+    ) -> Result<TransactionRootsStatus, CommitmentsTreeError<N>> {
+        self.ledger.transaction_roots_status(transaction)
     }
 
     /// Ensures that the given transmission is not a fee and matches the given transmission ID.

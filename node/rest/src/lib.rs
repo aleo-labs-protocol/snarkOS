@@ -866,7 +866,7 @@ mod route_tests {
     };
     use snarkvm::{
         ledger::{
-            block::{Block, Execution, Header, Transaction, Transactions},
+            block::{Block, Execution, Header, InclusionRoot, Transaction, Transactions},
             committee::test_helpers::sample_committee,
             query::{QueryTrait, RestQuery},
             store::{
@@ -1186,7 +1186,7 @@ mod route_tests {
         let (_, tvk) = fee.signature().unwrap();
         let signature = key.sign(&[*tvk], rng).unwrap();
         let authorization = FeeAuthorization::new_signature(signature, *tvk);
-        let invalid_fee = Fee::from_unchecked(fee.transition().clone(), fee.global_state_root(), authorization);
+        let invalid_fee = Fee::from_unchecked(fee.transition().clone(), fee.inclusion_root(), authorization);
         let (status, body) = post(Transaction::from_execution(*inner, Some(invalid_fee)).unwrap()).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
@@ -2164,8 +2164,8 @@ mod route_tests {
         LedgerQuery::upgrade_leaf_index_from_block_store(block_store).unwrap();
         block_store.get_commitment_paths(&[known]).unwrap();
 
-        assert_eq!(routes::commitments_tree_error::<CurrentNetwork>(no_count), StatusCode::NOT_FOUND);
-        assert_eq!(routes::commitments_tree_error::<CurrentNetwork>(not_anchor), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(routes::commitments_tree_error(no_count), StatusCode::NOT_FOUND);
+        assert_eq!(routes::commitments_tree_error(not_anchor), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
@@ -2282,17 +2282,22 @@ mod route_tests {
         let (first, second) = (executions.next().unwrap(), executions.next().unwrap());
         let transitions = first.transitions().chain(second.transitions()).cloned().collect::<Vec<_>>();
         let execution =
-            Execution::from(transitions.into_iter(), first.global_state_root(), first.proof().cloned()).unwrap();
+            Execution::from(transitions.into_iter(), first.inclusion_root(), first.proof().cloned()).unwrap();
         Transaction::from_execution(execution, None).unwrap()
     }
 
     /// Returns the transitions of a genesis execution under a global state root that the ledger does not contain.
     fn sample_transaction_with_unknown_state_root() -> Transaction<CurrentNetwork> {
-        transaction_with_unknown_state_root(&sample_genesis_block::<CurrentNetwork>())
+        // Not `1field`, which is the global state root of the genesis block under `dev-network`.
+        let state_root = InclusionRoot::State(Field::<CurrentNetwork>::from_u64(2).into());
+        transaction_with_root(&sample_genesis_block::<CurrentNetwork>(), state_root)
     }
 
-    /// Returns the transitions of an execution of `block` under a root that no ledger contains.
-    fn transaction_with_unknown_state_root(block: &Block<CurrentNetwork>) -> Transaction<CurrentNetwork> {
+    /// Returns the transitions of an execution of `block` under the given root.
+    fn transaction_with_root(
+        block: &Block<CurrentNetwork>,
+        root: InclusionRoot<CurrentNetwork>,
+    ) -> Transaction<CurrentNetwork> {
         let execution = block
             .transactions()
             .iter()
@@ -2301,10 +2306,7 @@ mod route_tests {
                 _ => None,
             })
             .unwrap();
-        // Not `1field`, which is the global state root of the genesis block under `dev-network`.
-        let state_root = Field::<CurrentNetwork>::from_u64(2).into();
-        let execution =
-            Execution::from(execution.transitions().cloned(), state_root, execution.proof().cloned()).unwrap();
+        let execution = Execution::from(execution.transitions().cloned(), root, execution.proof().cloned()).unwrap();
         Transaction::from_execution(execution, None).unwrap()
     }
 
@@ -2350,6 +2352,62 @@ mod route_tests {
         assert!(start.elapsed() >= routes::STATE_ROOT_WAIT);
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
+        assert!(body.contains("refers to a global state root that this node does not know"), "{body}");
+    }
+
+    /// Before `ConsensusVersion::V25`, a transaction with a record commitments root is rejected without a wait: the
+    /// next block does not accept the kind of its root.
+    #[tokio::test]
+    async fn broadcasting_a_root_of_the_wrong_kind_is_rejected_without_a_wait() {
+        let rest = sample_rest().await;
+        let root = InclusionRoot::Commitments(Field::<CurrentNetwork>::from_u64(2).into());
+        let transaction = transaction_with_root(&sample_genesis_block::<CurrentNetwork>(), root);
+
+        for query in ["", "?check_transaction=true"] {
+            let start = std::time::Instant::now();
+            let (status, headers, body) = broadcast(&rest, query, serde_json::to_string(&transaction).unwrap()).await;
+            assert!(start.elapsed() < routes::STATE_ROOT_WAIT, "{query}: the broadcast waited for a root");
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {body}");
+            assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{query}: {body}");
+            assert!(body.contains("has a root of a kind that the next block does not accept"), "{query}: {body}");
+            assert!(!body.contains("does not know"), "{query}: {body}");
+            assert!(headers.get(routes::ADMISSION).is_none(), "{query}");
+            assert!(headers.get(RETRY_AFTER).is_none(), "{query}");
+        }
+    }
+
+    /// The kind of a root is judged for the next block. A record commitments root is rejected without a wait while
+    /// the next block is below `ConsensusVersion::V25`. Once the next block is the first of that version, the route
+    /// waits for the root as for any root that this node does not know.
+    #[cfg(feature = "dev-network")]
+    #[tokio::test]
+    async fn a_commitments_root_is_of_the_wrong_kind_until_the_next_block_is_of_v25() {
+        use snarkvm::prelude::ConsensusVersion;
+
+        let (ledger, private_key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        let root = InclusionRoot::Commitments(Field::<CurrentNetwork>::from_u64(2).into());
+        let body = serde_json::to_string(&transaction_with_root(&sample_genesis_committee().1, root)).unwrap();
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
+
+        // The next block is the last one below `ConsensusVersion::V25`.
+        while ledger.latest_height() + 2 < v25_height {
+            advance(&ledger, &private_key, vec![]).await;
+        }
+        let start = std::time::Instant::now();
+        let (status, _, text) = broadcast(&rest, "", body.clone()).await;
+        assert!(start.elapsed() < routes::STATE_ROOT_WAIT, "the broadcast waited for a root");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+        assert!(text.contains("has a root of a kind that the next block does not accept"), "{text}");
+
+        // The next block is the first one of `ConsensusVersion::V25`.
+        advance(&ledger, &private_key, vec![]).await;
+        assert_eq!(ledger.latest_height() + 1, v25_height);
+        let start = std::time::Instant::now();
+        let (status, _, text) = broadcast(&rest, "", body).await;
+        assert!(start.elapsed() >= routes::STATE_ROOT_WAIT, "the broadcast did not wait for the root");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+        assert!(text.contains("refers to a global state root that this node does not know"), "{text}");
     }
 
     /// Returns a RocksDB ledger whose next block is the first of `ConsensusVersion::V25`, and whose record
@@ -2411,9 +2469,9 @@ mod route_tests {
         // Ledger and VM calls panic in an async context.
         let (ledger, transaction) = tokio::task::spawn_blocking(|| {
             let ledger = sample_ledger_with_commitments_tree_behind();
-            // The ledger does not contain the root as a global state root, so the lookup asks the tree for an
-            // anchor.
-            let transaction = transaction_with_unknown_state_root(&ledger.get_block(0).unwrap());
+            // The next block accepts a record commitments root, so the lookup asks the tree for an anchor.
+            let root = InclusionRoot::Commitments(Field::<CurrentNetwork>::from_u64(2).into());
+            let transaction = transaction_with_root(&ledger.get_block(0).unwrap(), root);
             (ledger, transaction)
         })
         .await
@@ -2625,7 +2683,7 @@ mod route_tests {
                 .unwrap();
             let execution = valid.execution().unwrap();
             let execution =
-                Execution::from(execution.transitions().cloned(), execution.global_state_root(), Some(proof)).unwrap();
+                Execution::from(execution.transitions().cloned(), execution.inclusion_root(), Some(proof)).unwrap();
             let transaction = Transaction::from_execution(execution, valid.fee_transition()).unwrap();
             assert!(ledger.check_transaction_basic(&transaction, None, rng).is_err());
             transaction

@@ -378,7 +378,8 @@ pub(super) mod tests {
     const FREEZE: FreezeWindow = FreezeWindow { start: 20, end: 30 };
     const DISABLED: FreezeWindow = FreezeWindow { start: 20, end: u32::MAX };
 
-    async fn sample_client() -> Client<CurrentNetwork, ConsensusMemory<CurrentNetwork>> {
+    /// Returns a client on a new ledger with the genesis block of the network.
+    pub(in crate::client) async fn sample_client() -> Client<CurrentNetwork, ConsensusMemory<CurrentNetwork>> {
         sample_client_with(Block::from_bytes_le(CurrentNetwork::genesis_bytes()).unwrap()).await
     }
 

@@ -831,8 +831,10 @@ mod tests {
             Block,
             CheckBlockError,
             PendingBlock,
+            TransactionRootsStatus,
             committee::Committee,
             narwhal::{BatchCertificate, Transmission, TransmissionID},
+            store::CommitmentsTreeError,
             test_helpers::{sample_deployment_transaction, sample_signed_execution_transaction},
         },
         prelude::{Address, ToBytes},
@@ -890,7 +892,10 @@ mod tests {
             fn get_committee_lookback_for_round(&self, round: u64) -> Result<Committee<N>>;
             fn contains_certificate(&self, certificate_id: &Field<N>) -> Result<bool>;
             fn contains_transmission(&self, transmission_id: &TransmissionID<N>) -> Result<bool>;
-            fn contains_transaction_roots(&self, transaction: &Transaction<N>) -> Result<bool>;
+            fn transaction_roots_status(
+                &self,
+                transaction: &Transaction<N>,
+            ) -> Result<TransactionRootsStatus, CommitmentsTreeError<N>>;
             fn ensure_transmission_is_well_formed(
                 &self,
                 transmission_id: TransmissionID<N>,

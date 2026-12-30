@@ -64,6 +64,7 @@ use snarkos_utilities::{
 use snarkvm::{
     ledger::{
         CheckBlockError,
+        TransactionRootsStatus,
         block::Transaction,
         narwhal::{BatchHeader, Data, Subdag, Transmission, TransmissionID},
         puzzle::{Solution, SolutionID},
@@ -112,6 +113,11 @@ const MAX_AWAITING_STATE_ROOT_BYTES: usize = 64 << 20;
 /// The number of blocks a transaction is held back for an unknown global state root before it is dropped.
 const MAX_STATE_ROOT_WAIT_BLOCKS: u32 = 3;
 
+/// Why the memory pool drops a transaction whose global state root it does not learn in time.
+const STATE_ROOT_STILL_UNKNOWN: &str = "its global state root is still unknown";
+/// Why the memory pool rejects or drops a transaction with a root of the wrong kind.
+const WRONG_ROOT_KIND: &str = "it has a root of a kind that the next block does not accept";
+
 /// What became of a transaction submitted with `Consensus::submit_unconfirmed_transaction`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransactionAdmission<N: Network> {
@@ -145,8 +151,8 @@ struct VoteCheck<N: Network> {
     exempt: Option<(ProtocolVoteMessage, N::BlockHash)>,
     /// Whether the fee of the transaction passed its check.
     is_fee_checked: bool,
-    /// Whether this node knew the global state roots of the transaction during the checks, if they looked.
-    knows_state_roots: Option<bool>,
+    /// The status of the roots of the transaction during the checks, if they looked.
+    roots_status: Option<TransactionRootsStatus>,
 }
 
 /// Transactions held back from the BFT worker until this node learns their global state root.
@@ -237,12 +243,6 @@ fn verify_vote_signatures<N: Network>(vote: &ProtocolVote<N>) -> bool {
         return false;
     };
     vote.entries.iter().all(|(address, signature)| signature.verify(address, &fields))
-}
-
-/// Returns `true` if `error` is the failure of a read of the record commitments tree while the ledger still
-/// builds the tree.
-fn is_commitments_tree_behind<N: Network>(error: &anyhow::Error) -> bool {
-    matches!(error.downcast_ref(), Some(CommitmentsTreeError::<N>::Behind))
 }
 
 type BftRunArgs<N> = Arc<Mutex<Option<(ConsensusSender<N>, PrimaryReceiver<N>)>>>;
@@ -708,14 +708,15 @@ impl<N: Network> Consensus<N> {
     /// knows its global state root. A transaction is seen only with the same bytes, unless the BFT worker
     /// accepted a transaction with its ID: then it is seen with any bytes. An arrival is recorded as seen
     /// only while the memory pool does not hold its ID. Before any proof work, a transaction the full pool
-    /// would reject, or whose payer has another pending transaction (see [`PendingPayers`]), is rejected and
-    /// forgotten by the seen cache, so it can be resubmitted; the other transactions seen with its ID stay
-    /// seen. Then the fee is checked, so a transaction cannot displace another from the queue on an invalid
-    /// fee; a transaction that fails stays seen. The BFT worker can accept a transaction with the same ID
-    /// during the fee check, so after it a transaction whose ID is verified is answered `None` as seen, and
-    /// is not queued. A valid fee attached to an invalid deployment or execution is still queued, and fails
-    /// the BFT worker's full check when it is dequeued. A transaction takes its payer as it enters the queue,
-    /// after its fee check: here on the gossip path, and by the caller for a client.
+    /// would reject, or whose payer has another pending transaction (see [`PendingPayers`]), or with a root of
+    /// a kind that the next block does not accept, is rejected and forgotten by the seen cache, so it can be
+    /// resubmitted; the other transactions seen with its ID stay seen. Then the fee is checked, so a
+    /// transaction cannot displace another from the queue on an invalid fee; a transaction that fails stays
+    /// seen. The BFT worker can accept a transaction with the same ID during the fee check, so after it a
+    /// transaction whose ID is verified is answered `None` as seen, and is not queued. A valid fee attached to
+    /// an invalid deployment or execution is still queued, and fails the BFT worker's full check when it is
+    /// dequeued. A transaction takes its payer as it enters the queue, after its fee check: here on the gossip
+    /// path, and by the caller for a client.
     async fn queue_unconfirmed_transaction(
         &self,
         transaction: Transaction<N>,
@@ -830,14 +831,25 @@ impl<N: Network> Consensus<N> {
                     }
                     return Ok(Some(TransactionAdmission::PoolFull));
                 }
-                // Hold back a transaction whose global state root this node does not know yet: its fee check
-                // would fail. The BFT worker checks it in full once this node knows the root.
-                if !vote.knows_state_roots.unwrap_or_else(|| self.knows_state_roots(&transaction)) {
-                    #[cfg(feature = "metrics")]
-                    metrics::record_mempool_transaction(kind, "awaiting_state_root");
-                    let tallied_on = vote.exempt.map(|(_, tallied_on)| tallied_on);
-                    self.await_state_root(Queued::new(transaction, checksum, on_verified), size, tallied_on);
-                    return Ok(None);
+                match vote.roots_status.unwrap_or_else(|| self.roots_status(&transaction)) {
+                    TransactionRootsStatus::Known => {}
+                    // Hold back a transaction whose global state root this node does not know yet: its fee check
+                    // would fail. The BFT worker checks it in full once this node knows the root.
+                    TransactionRootsStatus::Unknown => {
+                        #[cfg(feature = "metrics")]
+                        metrics::record_mempool_transaction(kind, "awaiting_state_root");
+                        let tallied_on = vote.exempt.map(|(_, tallied_on)| tallied_on);
+                        self.await_state_root(Queued::new(transaction, checksum, on_verified), size, tallied_on);
+                        return Ok(None);
+                    }
+                    // The seen cache forgets the transaction, so it can be resubmitted when a later block accepts
+                    // the kind of its root.
+                    TransactionRootsStatus::WrongKind => {
+                        self.seen_transactions.lock().forget_copy(&transaction_id, &checksum);
+                        #[cfg(feature = "metrics")]
+                        metrics::record_mempool_transaction(kind, "rejected_root_kind");
+                        bail!("Rejecting transaction '{}': {WRONG_ROOT_KIND}", fmt_id(transaction_id));
+                    }
                 }
                 if vote.is_fee_checked {
                     transaction
@@ -1225,15 +1237,28 @@ impl<N: Network> Consensus<N> {
         // Iterate over the transactions.
         for queued in self.take_interval(self.num_unconfirmed_transmissions()).await? {
             let Queued { transaction, checksum, on_verified, hand_off: _hand_off } = queued;
-            // Hold back a transaction whose global state root this node does not know yet: the worker's
-            // check would fail on it.
-            if !self.knows_state_roots(&transaction) {
-                // A transaction that cannot be serialized counts as too large to hold back.
-                let size = transaction.to_bytes_le().map_or(usize::MAX, |bytes| bytes.len());
-                // A held-back transaction does not hold its payer.
-                self.pending_payers.lock().release_id(&transaction.id());
-                self.await_state_root(Queued::new(transaction, checksum, on_verified), size, None);
-                continue;
+            match self.roots_status(&transaction) {
+                TransactionRootsStatus::Known => {}
+                // Hold back a transaction whose global state root this node does not know yet: the worker's
+                // check would fail on it.
+                TransactionRootsStatus::Unknown => {
+                    // A transaction that cannot be serialized counts as too large to hold back.
+                    let size = transaction.to_bytes_le().map_or(usize::MAX, |bytes| bytes.len());
+                    // A held-back transaction does not hold its payer.
+                    self.pending_payers.lock().release_id(&transaction.id());
+                    self.await_state_root(Queued::new(transaction, checksum, on_verified), size, None);
+                    continue;
+                }
+                // The worker's check would fail on the transaction. The seen cache forgets it, as at its admission.
+                TransactionRootsStatus::WrongKind => {
+                    let transaction_id = transaction.id();
+                    debug!("Dropping transaction '{}': {WRONG_ROOT_KIND}", fmt_id(transaction_id));
+                    self.forget_dropped_copies(
+                        &[(transaction_id, checksum)],
+                        "transactions - a root of the wrong kind",
+                    );
+                    continue;
+                }
             }
             let Some((transaction, payer_holder)) = self.hold_payer(transaction).await else { continue };
             // Releases the payer of a transaction that the BFT does not keep.
@@ -1316,9 +1341,9 @@ impl<N: Network> Consensus<N> {
     ///
     /// The cheap checks run first, on this thread: the vote can pass in the next block (see
     /// [`AdmissionPolicy::may_pass_vote`]), no vote with its message is held or was sent on the latest block (see
-    /// [`TransactionsQueue::first_votes_on`]), no vote with its message is held back apart while this node does
-    /// not know the global state root of this one, and the vote lists a quorum of signers (see
-    /// [`Self::has_quorum_of_signers`]). A vote that passes them takes one of
+    /// [`TransactionsQueue::first_votes_on`]), the next block accepts the kind of its root, no vote with its
+    /// message is held back apart while this node does not know the global state root of this one, and the vote
+    /// lists a quorum of signers (see [`Self::has_quorum_of_signers`]). A vote that passes them takes one of
     /// `MAX_PARALLEL_VOTE_TALLIES` tally slots, or gets no exemption if every slot is taken. With the slot, a task
     /// of its own checks the transaction's fee, if the transaction came by gossip and this node knows its global
     /// state root. Then it reads the hash of the latest block, and, on a blocking thread, it verifies the
@@ -1328,7 +1353,7 @@ impl<N: Network> Consensus<N> {
     ///
     /// Returns an error if the fee check fails. The fee check of a vote takes no fee check slot.
     async fn check_vote(&self, transaction: Transaction<N>, via: Via) -> Result<(Transaction<N>, VoteCheck<N>)> {
-        let unchecked = VoteCheck { exempt: None, is_fee_checked: false, knows_state_roots: None };
+        let unchecked = VoteCheck { exempt: None, is_fee_checked: false, roots_status: None };
         let Some(vote) = transaction.protocol_vote() else {
             return Ok((transaction, unchecked));
         };
@@ -1344,14 +1369,20 @@ impl<N: Network> Consensus<N> {
         if !has_place {
             return Ok((transaction, unchecked));
         }
-        let knows_state_roots = match via {
+        let roots_status = match via {
             Via::Client => None,
-            Via::Gossip => Some(self.knows_state_roots(&transaction)),
+            Via::Gossip => Some(self.roots_status(&transaction)),
         };
-        let unchecked = VoteCheck { knows_state_roots, ..unchecked };
+        let unchecked = VoteCheck { roots_status, ..unchecked };
+        // The admission rejects a vote with a root of a kind that the next block does not accept.
+        if roots_status == Some(TransactionRootsStatus::WrongKind) {
+            return Ok((transaction, unchecked));
+        }
         // A copy of a vote held back apart, whose own global state root this node does not know either, would be
         // held back as any other transaction.
-        if knows_state_roots == Some(false) && self.awaiting_state_root.lock().votes.contains_key(&message) {
+        if roots_status == Some(TransactionRootsStatus::Unknown)
+            && self.awaiting_state_root.lock().votes.contains_key(&message)
+        {
             return Ok((transaction, unchecked));
         }
         if !self.has_quorum_of_signers(vote) {
@@ -1361,7 +1392,7 @@ impl<N: Network> Consensus<N> {
             return Ok((transaction, unchecked));
         };
         let vote = vote.clone();
-        let is_fee_checked = knows_state_roots == Some(true);
+        let is_fee_checked = roots_status == Some(TransactionRootsStatus::Known);
         let ledger = self.ledger.clone();
         tokio::spawn(async move {
             let _tally_slot = tally_slot;
@@ -1380,7 +1411,7 @@ impl<N: Network> Consensus<N> {
             })
             .unwrap_or(false);
             let exempt = passes.then_some((message, tip));
-            Ok((transaction, VoteCheck { exempt, is_fee_checked, knows_state_roots }))
+            Ok((transaction, VoteCheck { exempt, is_fee_checked, roots_status }))
         })
         .await?
     }
@@ -1531,21 +1562,23 @@ impl<N: Network> Consensus<N> {
         debug!("Dropped {} queued {reason}", dropped.len());
     }
 
-    /// Returns `true` if the ledger contains each root that the transaction refers to (see
-    /// `LedgerService::contains_transaction_roots`).
+    /// Returns the status of the roots that the transaction refers to (see
+    /// `LedgerService::transaction_roots_status`).
     /// A failed lookup counts as unknown, so that the transaction waits. The ledger fails the lookup while it
     /// builds its record commitments tree, and a fee check at that time would refuse a valid transaction.
-    fn knows_state_roots(&self, transaction: &Transaction<N>) -> bool {
-        self.ledger.contains_transaction_roots(transaction).unwrap_or_else(|err| {
-            let is_behind = is_commitments_tree_behind::<N>(&err);
-            let err = err.context(format!("Unable to look up the roots of transaction '{}'", fmt_id(transaction.id())));
+    fn roots_status(&self, transaction: &Transaction<N>) -> TransactionRootsStatus {
+        self.ledger.transaction_roots_status(transaction).unwrap_or_else(|err| {
+            let is_behind = matches!(err, CommitmentsTreeError::Behind);
+            let err = err
+                .into_anyhow()
+                .context(format!("Unable to look up the roots of transaction '{}'", fmt_id(transaction.id())));
             // A lookup that fails while the ledger builds its record commitments tree is expected, and repeats at
             // each block for each transaction that is held back.
             match is_behind {
                 true => debug!("{}", flatten_error(err)),
                 false => warn!("{}", flatten_error(err)),
             }
-            false
+            TransactionRootsStatus::Unknown
         })
     }
 
@@ -1603,7 +1636,8 @@ impl<N: Network> Consensus<N> {
     /// are disabled, it takes transactions without a proof only. Checks the unknown roots once per block height. A
     /// transaction whose root is known but that does not fit stays held back, however long it has waited, and can
     /// be taken by any later call. Drops a transaction whose root is still unknown after
-    /// `MAX_STATE_ROOT_WAIT_BLOCKS`, and forgets that copy in the seen cache so that it can be resubmitted.
+    /// `MAX_STATE_ROOT_WAIT_BLOCKS`, or is of a kind that the next block does not accept, and forgets that copy in
+    /// the seen cache so that it can be resubmitted.
     fn take_awaited_transactions(&self, capacity: usize) -> Vec<Queued<N>> {
         let height = self.ledger.latest_block_height();
         let entries = {
@@ -1624,17 +1658,23 @@ impl<N: Network> Consensus<N> {
         let mut resolved = Vec::new();
         let (mut num_entries_released, mut num_bytes_released) = (0, 0);
         for (queued, since, size) in entries {
-            if self.knows_state_roots(&queued.transaction) {
-                resolved.push((queued, size));
-            } else if height.saturating_sub(since) < MAX_STATE_ROOT_WAIT_BLOCKS {
-                waiting.push((queued, since, size));
-            } else {
-                num_entries_released += 1;
-                num_bytes_released += size;
-                let transaction_id = queued.transaction.id();
-                self.forget_unchecked_copy(transaction_id, queued.checksum);
-                debug!("Dropping transaction '{}': its global state root is still unknown", fmt_id(transaction_id));
-            }
+            let cause = match self.roots_status(&queued.transaction) {
+                TransactionRootsStatus::Known => {
+                    resolved.push((queued, size));
+                    continue;
+                }
+                TransactionRootsStatus::Unknown if height.saturating_sub(since) < MAX_STATE_ROOT_WAIT_BLOCKS => {
+                    waiting.push((queued, since, size));
+                    continue;
+                }
+                TransactionRootsStatus::Unknown => STATE_ROOT_STILL_UNKNOWN,
+                TransactionRootsStatus::WrongKind => WRONG_ROOT_KIND,
+            };
+            num_entries_released += 1;
+            num_bytes_released += size;
+            let transaction_id = queued.transaction.id();
+            self.forget_unchecked_copy(transaction_id, queued.checksum);
+            debug!("Dropping transaction '{}': {cause}", fmt_id(transaction_id));
         }
         let mut awaiting = self.awaiting_state_root.lock();
         // A pass at a newer height may have checked the entries while this pass checked its own. The entries this
@@ -1673,28 +1713,35 @@ impl<N: Network> Consensus<N> {
 
     /// Takes the protocol votes held back apart whose global state root this node now knows, and whose fee
     /// passes its check. Drops a vote whose fee check fails, or whose root is still unknown after
-    /// `MAX_STATE_ROOT_WAIT_BLOCKS`, and forgets it in the seen cache so that it can be resubmitted. The roots are
-    /// checked at every call, under the lock: at most one vote per vote message is held back apart. A vote taken
-    /// out frees the waiting place of its message. The fee checks run after the lock is released, one at a time.
+    /// `MAX_STATE_ROOT_WAIT_BLOCKS` or is of a kind that the next block does not accept, and forgets it in the
+    /// seen cache so that it can be resubmitted. The roots are checked at every call, under the lock: at most one
+    /// vote per vote message is held back apart. A vote taken out frees the waiting place of its message. The fee
+    /// checks run after the lock is released, one at a time.
     async fn take_awaited_votes(&self) -> Vec<HeldVote<N>> {
         let height = self.ledger.latest_block_height();
-        let (resolved, expired) = {
+        let (resolved, dropped) = {
             let mut awaiting = self.awaiting_state_root.lock();
-            let (mut resolved, mut expired) = (Vec::new(), Vec::new());
+            let (mut resolved, mut dropped) = (Vec::new(), Vec::new());
             for (message, (queued, since, tallied_on)) in std::mem::take(&mut awaiting.votes) {
-                if self.knows_state_roots(&queued.transaction) {
-                    resolved.push((queued, tallied_on));
-                } else if height.saturating_sub(since) < MAX_STATE_ROOT_WAIT_BLOCKS {
-                    awaiting.votes.insert(message, (queued, since, tallied_on));
-                } else {
-                    expired.push((queued.transaction.id(), queued.checksum));
-                }
+                let cause = match self.roots_status(&queued.transaction) {
+                    TransactionRootsStatus::Known => {
+                        resolved.push((queued, tallied_on));
+                        continue;
+                    }
+                    TransactionRootsStatus::Unknown if height.saturating_sub(since) < MAX_STATE_ROOT_WAIT_BLOCKS => {
+                        awaiting.votes.insert(message, (queued, since, tallied_on));
+                        continue;
+                    }
+                    TransactionRootsStatus::Unknown => STATE_ROOT_STILL_UNKNOWN,
+                    TransactionRootsStatus::WrongKind => WRONG_ROOT_KIND,
+                };
+                dropped.push((queued.transaction.id(), queued.checksum, cause));
             }
-            (resolved, expired)
+            (resolved, dropped)
         };
-        for (transaction_id, checksum) in expired {
+        for (transaction_id, checksum, cause) in dropped {
             self.forget_unchecked_copy(transaction_id, checksum);
-            debug!("Dropping vote transaction '{}': its global state root is still unknown", fmt_id(transaction_id));
+            debug!("Dropping vote transaction '{}': {cause}", fmt_id(transaction_id));
         }
         // The admission of these votes ran no fee check: it needs the root. This is the same check, which the
         // ledger runs on a blocking thread. A built-in has no fee record. The check takes no fee check slot: at
@@ -2150,12 +2197,20 @@ mod tests {
     use snarkvm::{
         ledger::{
             Ledger,
-            block::{Block, Execution, Fee, PROOF_SWITCH_CONSENSUS_VERSION, SIGNED_EXECUTION_CONSENSUS_VERSION},
+            block::{
+                Block,
+                Execution,
+                Fee,
+                InclusionRoot,
+                PROOF_SWITCH_CONSENSUS_VERSION,
+                SIGNED_EXECUTION_CONSENSUS_VERSION,
+            },
             committee::test_helpers::sample_committee,
             narwhal::subdag::test_helpers::sample_subdag,
             puzzle::PartialSolution,
             store::helpers::memory::ConsensusMemory,
             test_helpers::{
+                execution_transaction_with_flipped_root_kind,
                 sample_execution_transaction_with_fee,
                 sample_genesis_block,
                 sample_signed_execution_transaction,
@@ -2230,13 +2285,22 @@ mod tests {
         transaction: Transaction<CurrentNetwork>,
         state_root: <CurrentNetwork as Network>::StateRoot,
     ) -> Transaction<CurrentNetwork> {
+        let root = InclusionRoot::State(state_root);
         let Transaction::Execute(_, _, execution, Some(fee)) = transaction else {
             unreachable!("the sample is an execution with a fee")
         };
-        let execution = Execution::from(execution.transitions().cloned(), state_root, execution.proof().cloned())
+        let execution = Execution::from(execution.transitions().cloned(), root, execution.proof().cloned())
             .expect("the sample's transitions form an execution");
-        let fee = Fee::from_unchecked(fee.transition().clone(), state_root, fee.authorization().clone());
+        let fee = Fee::from_unchecked(fee.transition().clone(), root, fee.authorization().clone());
         Transaction::from_execution(execution, Some(fee)).expect("the execution and fee form a transaction")
+    }
+
+    /// Returns the global state root of the fee of the transaction.
+    fn fee_state_root(transaction: &Transaction<CurrentNetwork>) -> <CurrentNetwork as Network>::StateRoot {
+        match transaction.fee_transition().expect("the sample has a fee").inclusion_root() {
+            InclusionRoot::State(state_root) => state_root,
+            InclusionRoot::Commitments(_) => unreachable!("the fee of the sample has a global state root"),
+        }
     }
 
     /// Returns a consensus instance over the given ledger, with its gateway at the given address.
@@ -2297,6 +2361,13 @@ mod tests {
         transaction_id: &<CurrentNetwork as Network>::TransactionID,
     ) -> bool {
         consensus.seen_transactions.lock().contains(transaction_id)
+    }
+
+    /// Checks that no transaction and no vote is held back for its global state root.
+    fn assert_none_held_back(consensus: &Consensus<CurrentNetwork>) {
+        let awaiting = consensus.awaiting_state_root.lock();
+        let held_back = (awaiting.entries.len(), awaiting.resolved.len(), awaiting.votes.len());
+        assert_eq!((held_back, awaiting.num_entries, awaiting.num_bytes), ((0, 0, 0), 0, 0));
     }
 
     #[tokio::test]
@@ -2654,7 +2725,7 @@ mod tests {
     async fn a_transaction_with_an_unknown_state_root_waits_for_the_ledger() {
         let mut rng = TestRng::default();
         let waiting = sample_execution_transaction(&mut rng);
-        let state_root = waiting.fee_transition().unwrap().global_state_root();
+        let state_root = fee_state_root(&waiting);
         let ledger =
             Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -2678,53 +2749,215 @@ mod tests {
         assert_eq!(consensus.awaiting_state_root.lock().num_bytes, 0);
     }
 
+    /// A failed lookup is a warning, except while the ledger builds its record commitments tree.
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn a_transaction_waits_while_the_root_lookup_fails() {
+        type SetFails = fn(&MockLedgerService<CurrentNetwork>, bool);
+
         let mut rng = TestRng::default();
-        let waiting = sample_execution_transaction(&mut rng);
-        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
-        ledger.set_root_lookup_fails(true);
-        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+        let cases: [(SetFails, _); 2] = [
+            (MockLedgerService::set_root_lookup_fails, " WARN "),
+            (MockLedgerService::set_commitments_tree_behind, " DEBUG "),
+        ];
+        for (set_fails, level) in cases {
+            let waiting = sample_execution_transaction(&mut rng);
+            let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)));
+            set_fails(&ledger, true);
+            let consensus = sample_consensus(ledger.clone(), &mut rng).await;
 
-        // The transaction is held back, without a fee check, and the failure is a warning.
-        consensus.admit_unconfirmed_transaction(waiting.clone(), noop()).await.unwrap();
-        assert!(!consensus.contains_transaction(&waiting.id()));
-        assert_eq!(ledger.num_fee_checks(), 0);
-        assert_eq!(consensus.awaiting_state_root.lock().entries.len(), 1);
-        logs_assert(|lines| {
-            let message = format!("Unable to look up the roots of transaction '{}'", fmt_id(waiting.id()));
-            match lines.iter().any(|line| line.contains(" WARN ") && line.contains(&message)) {
-                true => Ok(()),
-                false => Err(format!("no warning with '{message}'")),
-            }
-        });
+            // The transaction is held back, without a fee check, and it stays seen.
+            assert!(!consensus.admit_unconfirmed_transaction(waiting.clone(), noop()).await.unwrap());
+            assert!(!consensus.contains_transaction(&waiting.id()));
+            assert_eq!(ledger.num_fee_checks(), 0);
+            assert_eq!(consensus.awaiting_state_root.lock().entries.len(), 1);
+            assert!(is_seen(&consensus, &waiting.id()));
+            logs_assert(|lines| {
+                let message = format!("Unable to look up the roots of transaction '{}'", fmt_id(waiting.id()));
+                let logged = lines.iter().filter(|line| line.contains(&message)).collect_vec();
+                match !logged.is_empty() && logged.iter().all(|line| line.contains(level)) {
+                    true => Ok(()),
+                    false => Err(format!("'{message}' is not logged at the level{level}only: {logged:?}")),
+                }
+            });
 
-        // It is released once, after the lookup succeeds.
-        ledger.advance_height();
-        assert!(consensus.take_awaited_transactions(10).is_empty());
-        ledger.set_root_lookup_fails(false);
-        ledger.advance_height();
-        let ready = consensus.take_awaited_transactions(10);
-        assert_eq!(ready.len(), 1);
-        assert_eq!(ready[0].transaction.id(), waiting.id());
-        assert!(consensus.awaiting_state_root.lock().entries.is_empty());
-        ledger.advance_height();
-        assert!(consensus.take_awaited_transactions(10).is_empty());
+            // It is released once, after the lookup succeeds.
+            ledger.advance_height();
+            assert!(consensus.take_awaited_transactions(10).is_empty());
+            assert_eq!(consensus.awaiting_state_root.lock().entries.len(), 1);
+            set_fails(&ledger, false);
+            ledger.advance_height();
+            let ready = consensus.take_awaited_transactions(10);
+            assert_eq!(ready.len(), 1);
+            assert_eq!(ready[0].transaction.id(), waiting.id());
+            assert_none_held_back(&consensus);
+            ledger.advance_height();
+            assert!(consensus.take_awaited_transactions(10).is_empty());
+        }
     }
 
-    #[test]
-    fn a_lookup_fails_as_behind_only_while_the_commitments_tree_is_behind() {
-        type Cause = CommitmentsTreeError<CurrentNetwork>;
+    /// A transaction with a root of a kind that the next block does not accept is rejected at once: it is not held
+    /// back, its fee is not checked, and the seen cache forgets it. Once the next block accepts the kind, the same
+    /// bytes enter the queue.
+    #[tokio::test]
+    async fn a_transaction_with_a_root_of_the_wrong_kind_is_rejected_and_forgotten() {
+        let mut rng = TestRng::default();
+        let transaction = sample_execution_transaction(&mut rng);
+        let ledger = Arc::new(
+            MockLedgerService::new(sample_committee(&mut rng)).with_wrong_kind_roots(transaction.inclusion_roots()),
+        );
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
 
-        let behind = || anyhow::Error::new(Cause::Behind);
-        assert!(is_commitments_tree_behind::<CurrentNetwork>(&behind()));
-        assert!(is_commitments_tree_behind::<CurrentNetwork>(&behind().context("Failed to look up a root")));
+        for _ in 0..2 {
+            let error = consensus.admit_unconfirmed_transaction(transaction.clone(), noop()).await.unwrap_err();
+            assert!(error.to_string().contains(WRONG_ROOT_KIND), "{error}");
+            assert!(!consensus.contains_transaction(&transaction.id()));
+            assert_eq!(ledger.num_fee_checks(), 0);
+            assert_none_held_back(&consensus);
+            assert!(!is_seen(&consensus, &transaction.id()));
+        }
 
-        let not_anchor =
-            Cause::RootNotAnchor { root: Field::<CurrentNetwork>::from_u64(1).into(), anchor_height: None };
-        assert!(!is_commitments_tree_behind::<CurrentNetwork>(&anyhow::Error::new(not_anchor)));
-        assert!(!is_commitments_tree_behind::<CurrentNetwork>(&anyhow::anyhow!("Failed to read the storage")));
+        transaction.inclusion_roots().for_each(|root| ledger.accept_kind_of_root(&root));
+        assert!(consensus.admit_unconfirmed_transaction(transaction.clone(), noop()).await.unwrap());
+        assert!(consensus.contains_transaction(&transaction.id()));
+    }
+
+    /// Over the ledger, the next block after genesis accepts a global state root only. A transaction with a record
+    /// commitments root is rejected at once, and one with a global state root that the ledger does not contain is
+    /// held back.
+    #[tokio::test]
+    async fn the_ledger_rejects_a_commitments_root_at_once_and_holds_back_an_unknown_state_root() {
+        let mut rng = TestRng::default();
+        let (consensus, _receiver, _state_root) = sample_running_consensus(&mut rng).await;
+        let sample = sample_execution_transaction(&mut rng);
+        let wrong_kind = execution_transaction_with_flipped_root_kind(&sample, true, true);
+        let state_root = Field::<CurrentNetwork>::rand(&mut rng).into();
+        let unknown = with_state_root(sample_execution_transaction(&mut rng), state_root);
+
+        let error = consensus.admit_unconfirmed_transaction(wrong_kind.clone(), noop()).await.unwrap_err();
+        assert!(error.to_string().contains(WRONG_ROOT_KIND), "{error}");
+        assert_none_held_back(&consensus);
+        assert!(!is_seen(&consensus, &wrong_kind.id()));
+
+        assert!(!consensus.admit_unconfirmed_transaction(unknown.clone(), noop()).await.unwrap());
+        assert_eq!(consensus.awaiting_state_root.lock().entries.len(), 1);
+        assert!(is_seen(&consensus, &unknown.id()));
+    }
+
+    /// A queued transaction with a root of a kind that the next block does not accept is dropped when it leaves the
+    /// queue: it is neither sent to the BFT nor held back, it releases its payer, and the seen cache forgets it.
+    /// Once the next block accepts the kind, the same bytes enter the queue again.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_queued_transaction_with_a_root_of_the_wrong_kind_is_dropped_and_forgotten() {
+        let mut rng = TestRng::default();
+        let block = sample_genesis_block(&mut rng);
+        let ledger = Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_block(block));
+        let (consensus, mut receiver) = sample_consensus_with_receiver(ledger.clone(), &mut rng).await;
+        let transaction = sample_signature_fee(sample_payer(&mut rng).1, &mut rng);
+        assert_eq!(offer(&consensus, &transaction).await, Some(TransactionAdmission::Inserted));
+        assert!(holds_payer(&consensus, &transaction) && is_seen(&consensus, &transaction.id()));
+
+        ledger.reject_kind_of_roots(transaction.inclusion_roots());
+        consensus.process_unconfirmed_transactions().await.unwrap();
+        assert!(receiver.rx_unconfirmed_transaction.try_recv().is_err());
+        assert!(!consensus.contains_transaction(&transaction.id()));
+        assert_none_held_back(&consensus);
+        assert!(!holds_payer(&consensus, &transaction));
+        assert!(!is_seen(&consensus, &transaction.id()));
+        assert!(logs_contain(&format!("Dropping transaction '{}': {WRONG_ROOT_KIND}", fmt_id(transaction.id()))));
+
+        transaction.inclusion_roots().for_each(|root| ledger.accept_kind_of_root(&root));
+        assert_eq!(offer(&consensus, &transaction).await, Some(TransactionAdmission::Inserted));
+    }
+
+    /// A copy with a root of a kind that the next block does not accept is dropped while another copy of the
+    /// transaction, with another root, is queued. The queued copy keeps its payer, so it gets no second fee check.
+    #[tokio::test]
+    async fn a_dropped_copy_with_a_root_of_the_wrong_kind_leaves_the_payer_of_a_queued_copy() {
+        let mut rng = TestRng::default();
+        let block = sample_genesis_block(&mut rng);
+        let queued = sample_signature_fee(sample_payer(&mut rng).1, &mut rng);
+        let state_root = Field::<CurrentNetwork>::rand(&mut rng).into();
+        let held_back = with_state_root(queued.clone(), state_root);
+        assert_eq!(held_back.id(), queued.id());
+        let ledger = Arc::new(
+            MockLedgerService::new(sample_committee(&mut rng)).with_block(block).with_unknown_state_roots([state_root]),
+        );
+        let (consensus, mut receiver) = sample_consensus_with_receiver(ledger.clone(), &mut rng).await;
+
+        // The first copy is held back. Its root becomes known, and it waits for room in the BFT worker.
+        assert_eq!(offer(&consensus, &held_back).await, None);
+        ledger.learn_state_root(&state_root);
+        assert!(consensus.take_awaited_transactions(0).is_empty());
+        assert_eq!(consensus.awaiting_state_root.lock().resolved.len(), 1);
+        // The second copy enters the queue, and takes the payer.
+        assert_eq!(offer(&consensus, &queued).await, Some(TransactionAdmission::Inserted));
+        assert_eq!(ledger.num_fee_checks(), 1);
+
+        // The held-back copy is dropped, and only the queued copy reaches the BFT.
+        ledger.reject_kind_of_roots([InclusionRoot::State(state_root)]);
+        let answer = async {
+            let (_, transaction, callback) = receiver.rx_unconfirmed_transaction.recv().await.unwrap();
+            assert!(matches!(transaction, Data::Object(transaction) if transaction == queued));
+            assert!(holds_payer(&consensus, &queued));
+            callback.send(Ok(true)).unwrap();
+        };
+        let (result, ()) = tokio::join!(consensus.process_unconfirmed_transactions(), answer);
+        result.unwrap();
+        assert!(receiver.rx_unconfirmed_transaction.try_recv().is_err());
+        assert_none_held_back(&consensus);
+        assert_eq!(ledger.num_fee_checks(), 1);
+    }
+
+    /// A queued transaction whose global state root the ledger does not contain when it leaves the queue is held
+    /// back: it is not sent to the BFT, it releases its payer, and it stays seen.
+    #[tokio::test]
+    async fn a_queued_transaction_with_an_unknown_state_root_is_held_back() {
+        let mut rng = TestRng::default();
+        let block = sample_genesis_block(&mut rng);
+        let transaction = sample_signature_fee(sample_payer(&mut rng).1, &mut rng);
+        let ledger = Arc::new(
+            MockLedgerService::new(sample_committee(&mut rng))
+                .with_block(block)
+                .with_unknown_state_roots([fee_state_root(&transaction)]),
+        );
+        let (consensus, mut receiver) = sample_consensus_with_receiver(ledger.clone(), &mut rng).await;
+        // A client checked the fee of the transaction, and the queue takes it without a lookup of its roots.
+        let admission = consensus.queue_unconfirmed_transaction(transaction.clone(), Via::Client, noop()).await;
+        assert_eq!(admission.unwrap(), Some(TransactionAdmission::Inserted));
+        assert!(holds_payer(&consensus, &transaction) && is_seen(&consensus, &transaction.id()));
+
+        consensus.process_unconfirmed_transactions().await.unwrap();
+        assert!(receiver.rx_unconfirmed_transaction.try_recv().is_err());
+        assert!(!consensus.contains_transaction(&transaction.id()));
+        assert_eq!(consensus.awaiting_state_root.lock().entries.len(), 1);
+        assert!(!holds_payer(&consensus, &transaction));
+        assert!(is_seen(&consensus, &transaction.id()));
+    }
+
+    /// A held-back transaction with a root of a kind that the next block does not accept is dropped at the next
+    /// check of the held-back transactions, before its wait ends, and the seen cache forgets it.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_held_back_transaction_with_a_root_of_the_wrong_kind_is_dropped_and_forgotten() {
+        let mut rng = TestRng::default();
+        let waiting = sample_execution_transaction(&mut rng);
+        let ledger = Arc::new(
+            MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([fee_state_root(&waiting)]),
+        );
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+
+        assert!(!consensus.admit_unconfirmed_transaction(waiting.clone(), noop()).await.unwrap());
+        assert_eq!(consensus.awaiting_state_root.lock().entries.len(), 1);
+
+        ledger.reject_kind_of_roots(waiting.inclusion_roots());
+        ledger.advance_height();
+        assert!(consensus.take_awaited_transactions(10).is_empty());
+        assert_none_held_back(&consensus);
+        assert!(!is_seen(&consensus, &waiting.id()));
+        assert!(logs_contain(&format!("Dropping transaction '{}': {WRONG_ROOT_KIND}", fmt_id(waiting.id()))));
+        assert!(!logs_contain(STATE_ROOT_STILL_UNKNOWN));
     }
 
     #[tokio::test]
@@ -2732,7 +2965,7 @@ mod tests {
         let mut rng = TestRng::default();
         let waiting = sample_execution_transaction(&mut rng);
         let size = waiting.to_bytes_le().unwrap().len();
-        let state_root = waiting.fee_transition().unwrap().global_state_root();
+        let state_root = fee_state_root(&waiting);
         let ledger =
             Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -2760,7 +2993,7 @@ mod tests {
     async fn a_transaction_whose_state_root_stays_unknown_is_dropped_and_forgotten() {
         let mut rng = TestRng::default();
         let waiting = sample_execution_transaction(&mut rng);
-        let state_root = waiting.fee_transition().unwrap().global_state_root();
+        let state_root = fee_state_root(&waiting);
         let ledger =
             Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -2822,7 +3055,7 @@ mod tests {
     async fn a_held_back_transaction_whose_root_is_known_waits_for_room() {
         let mut rng = TestRng::default();
         let waiting = sample_execution_transaction(&mut rng);
-        let state_root = waiting.fee_transition().unwrap().global_state_root();
+        let state_root = fee_state_root(&waiting);
         let ledger =
             Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -2847,7 +3080,7 @@ mod tests {
     async fn the_count_limit_includes_transactions_being_rechecked() {
         let mut rng = TestRng::default();
         let waiting = sample_execution_transaction(&mut rng);
-        let state_root = waiting.fee_transition().unwrap().global_state_root();
+        let state_root = fee_state_root(&waiting);
         let ledger =
             Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -3026,7 +3259,7 @@ mod tests {
     async fn a_held_back_transaction_whose_root_is_known_is_taken_without_waiting_for_a_block() {
         let mut rng = TestRng::default();
         let waiting = sample_execution_transaction(&mut rng);
-        let state_root = waiting.fee_transition().unwrap().global_state_root();
+        let state_root = fee_state_root(&waiting);
         let ledger =
             Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -3123,8 +3356,8 @@ mod tests {
         let mut rng = TestRng::default();
         let waiting = sample_execution_transaction(&mut rng);
         let later = sample_execution_transaction(&mut rng);
-        let state_root = waiting.fee_transition().unwrap().global_state_root();
-        let later_state_root = later.fee_transition().unwrap().global_state_root();
+        let state_root = fee_state_root(&waiting);
+        let later_state_root = fee_state_root(&later);
         let ledger = Arc::new(
             MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root, later_state_root]),
         );
@@ -3320,7 +3553,7 @@ mod tests {
     async fn a_transaction_that_does_not_enter_the_queue_does_not_drain_it() {
         let mut rng = TestRng::default();
         let held_back = sample_execution_transaction(&mut rng);
-        let state_root = held_back.fee_transition().unwrap().global_state_root();
+        let state_root = fee_state_root(&held_back);
         let ledger =
             Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -4072,9 +4305,9 @@ mod tests {
     async fn a_freeze_drops_and_forgets_queued_and_held_back_deployments() {
         let mut rng = TestRng::default();
         let deployment = sample_deployment_transaction(&mut rng);
-        let state_root = deployment.fee_transition().unwrap().global_state_root();
+        let state_root = fee_state_root(&deployment);
         let execution = sample_execution_transaction(&mut rng);
-        let execution_state_root = execution.fee_transition().unwrap().global_state_root();
+        let execution_state_root = fee_state_root(&execution);
         let execution_size = execution.to_bytes_le().unwrap().len();
         let ledger = Arc::new(
             MockLedgerService::new(sample_committee(&mut rng))
@@ -4141,7 +4374,7 @@ mod tests {
     async fn a_held_back_deployment_is_not_taken_while_frozen() {
         let mut rng = TestRng::default();
         let deployment = sample_deployment_transaction(&mut rng);
-        let state_root = deployment.fee_transition().unwrap().global_state_root();
+        let state_root = fee_state_root(&deployment);
         let ledger =
             Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -4348,7 +4581,7 @@ mod tests {
     async fn a_held_back_execution_is_not_taken_while_proofs_are_disabled() {
         let mut rng = TestRng::default();
         let execution = sample_execution_transaction(&mut rng);
-        let execution_state_root = execution.fee_transition().unwrap().global_state_root();
+        let execution_state_root = fee_state_root(&execution);
         let signed_execution = sample_signed_execution_transaction(&mut rng);
         let transfer_state_root = signed_execution.signed_execution().unwrap().body.header.state_root;
         let ledger = Arc::new(
@@ -5086,6 +5319,57 @@ mod tests {
         assert!(!consensus.admit_unconfirmed_transaction(copy.clone(), noop()).await.unwrap());
         let awaiting = consensus.awaiting_state_root.lock();
         assert_eq!((awaiting.entries.len(), awaiting.num_entries, awaiting.num_bytes), (0, 0, 0));
+    }
+
+    /// A passing vote with a root of a kind that the next block does not accept is rejected at once: it is not
+    /// tallied, its fee is not checked, it is not held back, and the seen cache forgets it.
+    #[tokio::test]
+    async fn a_passing_vote_with_a_root_of_the_wrong_kind_is_rejected_and_forgotten() {
+        let mut rng = TestRng::default();
+        let message = sample_vote_message(0);
+        let vote = sample_vote_transaction(&mut rng, message, 0);
+        let ledger = Arc::new(
+            MockLedgerService::new(sample_vote_committee().0.clone()).with_wrong_kind_roots(vote.inclusion_roots()),
+        );
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+        ledger.set_vote_passes(message, true);
+
+        let error = consensus.admit_unconfirmed_transaction(vote.clone(), noop()).await.unwrap_err();
+        assert!(error.to_string().contains(WRONG_ROOT_KIND), "{error}");
+        assert!(ledger.vote_tally_threads().is_empty());
+        assert_eq!(ledger.num_fee_checks(), 0);
+        assert_none_held_back(&consensus);
+        assert!(!consensus.transactions_queue.read().holds_vote(&message.into()));
+        assert!(!is_seen(&consensus, &vote.id()));
+    }
+
+    /// A held-back passing vote with a root of a kind that the next block does not accept is dropped at the next
+    /// interval, before its wait ends, and forgotten in the seen cache. Another vote with its message then takes
+    /// its place.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_held_back_passing_vote_with_a_root_of_the_wrong_kind_is_dropped_and_forgotten() {
+        let mut rng = TestRng::default();
+        let message = sample_vote_message(0);
+        let [vote, copy] = std::array::from_fn(|_| sample_vote_transaction(&mut rng, message, 0));
+        let state_roots = [&vote, &copy].map(|vote| vote.builtin().unwrap().body.header.state_root);
+        let ledger =
+            Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()).with_unknown_state_roots(state_roots));
+        let consensus = sample_consensus(ledger.clone(), &mut rng).await;
+        ledger.set_vote_passes(message, true);
+        let full = Primary::<CurrentNetwork>::MAX_TRANSMISSIONS_TOLERANCE;
+
+        assert!(!consensus.admit_unconfirmed_transaction(vote.clone(), noop()).await.unwrap());
+        assert_eq!(consensus.awaiting_state_root.lock().votes.len(), 1);
+
+        ledger.reject_kind_of_roots(vote.inclusion_roots());
+        assert!(consensus.take_interval(full).await.unwrap().is_empty());
+        assert_none_held_back(&consensus);
+        assert!(!is_seen(&consensus, &vote.id()));
+        assert!(logs_contain(&format!("Dropping vote transaction '{}': {WRONG_ROOT_KIND}", fmt_id(vote.id()))));
+
+        assert!(!consensus.admit_unconfirmed_transaction(copy.clone(), noop()).await.unwrap());
+        assert_eq!(consensus.awaiting_state_root.lock().votes.len(), 1);
     }
 
     /// If the tally of the held votes after a block fails, the interval fails, and the votes are forgotten in the

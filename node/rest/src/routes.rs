@@ -19,6 +19,7 @@ use snarkos_node_network::PeerPoolHandling;
 use snarkos_node_sync::BftSyncMode;
 use snarkvm::{
     ledger::{
+        TransactionRootsStatus,
         query::Query as LedgerQuery,
         store::{
             BlockStore,
@@ -138,25 +139,25 @@ fn map_missing_resource_error(err: anyhow::Error) -> RestError {
     if is_missing_resource { RestError::not_found(err) } else { RestError::from(err) }
 }
 
-/// Maps a failed read of the record commitments tree to a response, by the `CommitmentsTreeError` in `err`:
+/// Maps a failed read of the record commitments tree to a response:
 /// - `503 Service Unavailable` with the code `commitments_tree_behind` while the tree is still being built;
 /// - `503 Service Unavailable` without a code while the root of the tree is not an anchor;
 /// - `404 Not Found` if no block holds a commitment, and if the store holds no block at the inclusion
 ///   upgrade height;
 /// - `422 Unprocessable Entity` for more commitments than the store accepts.
 ///
-/// A failure with another cause gets the status of `RestError::from`.
-pub(super) fn commitments_tree_error<N: Network>(err: anyhow::Error) -> RestError {
-    match err.downcast_ref::<CommitmentsTreeError<N>>() {
-        Some(CommitmentsTreeError::Behind) => {
-            RestError::service_unavailable(err).with_code(codes::COMMITMENTS_TREE_BEHIND)
+/// A failure with another cause gets the status of `RestError::from` for that cause.
+pub(super) fn commitments_tree_error<N: Network>(err: CommitmentsTreeError<N>) -> RestError {
+    match err {
+        CommitmentsTreeError::Behind => {
+            RestError::service_unavailable(err.into_anyhow()).with_code(codes::COMMITMENTS_TREE_BEHIND)
         }
-        Some(CommitmentsTreeError::RootNotAnchor { .. }) => RestError::service_unavailable(err),
-        Some(CommitmentsTreeError::CommitmentNotFound { .. } | CommitmentsTreeError::NoBlockAtUpgradeHeight { .. }) => {
-            RestError::not_found(err)
+        CommitmentsTreeError::RootNotAnchor { .. } => RestError::service_unavailable(err.into_anyhow()),
+        CommitmentsTreeError::CommitmentNotFound { .. } | CommitmentsTreeError::NoBlockAtUpgradeHeight { .. } => {
+            RestError::not_found(err.into_anyhow())
         }
-        Some(CommitmentsTreeError::TooManyCommitments { .. }) => RestError::unprocessable_entity(err),
-        None => RestError::from(err),
+        CommitmentsTreeError::TooManyCommitments { .. } => RestError::unprocessable_entity(err.into_anyhow()),
+        CommitmentsTreeError::Other(err) => RestError::from(err),
     }
 }
 
@@ -1729,8 +1730,8 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// The route checks each transaction's fee, as gossip does; a validator's BFT worker checks the transaction
     /// in full before it enters a batch. A transaction without a fee transition (a signed execution, or an
     /// execution without a fee) is checked in full. A transaction whose global state root this node still does not know
-    /// after the wait below is rejected. The `check_transaction` query
-    /// parameter only selects the 203 below.
+    /// after the wait below is rejected. A transaction with a root of a kind that the next block does not accept
+    /// is rejected without the wait. The `check_transaction` query parameter only selects the 203 below.
     ///
     /// A 2xx means the transaction passed that check against this node's state and this node took custody of
     /// it. The `x-snarkos-admission` header says how:
@@ -1826,11 +1827,13 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         queued: QueuedVerification,
     ) -> Result<BroadcastResponse<N>, RestError> {
         // Wait a little for a global state root this node does not know yet; the check fails without it.
-        // A failed lookup ends the wait.
+        // A failed lookup ends the wait, and so does a root of a kind that the next block does not accept.
         let deadline = tokio::time::Instant::now() + STATE_ROOT_WAIT;
-        let knows_state_roots = loop {
-            match self.ledger.contains_transaction_roots(&tx) {
-                Ok(false) if tokio::time::Instant::now() < deadline => tokio::time::sleep(STATE_ROOT_POLL).await,
+        let roots_status = loop {
+            match self.ledger.transaction_roots_status(&tx) {
+                Ok(TransactionRootsStatus::Unknown) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(STATE_ROOT_POLL).await
+                }
                 result => break result,
             }
         };
@@ -1839,10 +1842,15 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         let is_within_sync_leniency = self.routing.is_within_sync_leniency();
 
         // While the record commitments tree is still being built, the lookup fails with
-        // `CommitmentsTreeError::Behind`, a 503 with a code. It fails with no other cause of that type.
-        let checked = match knows_state_roots.map_err(commitments_tree_error::<N>)? {
-            false => Err(anyhow!("Transaction '{tx_id}' refers to a global state root that this node does not know")),
-            true => {
+        // `CommitmentsTreeError::Behind`, a 503 with a code. Every other failure is a `CommitmentsTreeError::Other`.
+        let checked = match roots_status.map_err(commitments_tree_error::<N>)? {
+            TransactionRootsStatus::Unknown => {
+                Err(anyhow!("Transaction '{tx_id}' refers to a global state root that this node does not know"))
+            }
+            TransactionRootsStatus::WrongKind => {
+                Err(anyhow!("Transaction '{tx_id}' has a root of a kind that the next block does not accept"))
+            }
+            TransactionRootsStatus::Known => {
                 let verification_slot = queued.start().await?;
                 // Perform the check in a blocking task, handing the transaction back on success.
                 let ledger = self.ledger.clone();
@@ -2477,18 +2485,16 @@ mod route_error_tests {
             (Cause::NoBlockAtUpgradeHeight { height: 11 }, StatusCode::NOT_FOUND, None),
             (Cause::TooManyCommitments { max: 512, found: 513 }, StatusCode::UNPROCESSABLE_ENTITY, None),
         ] {
-            // The cause decides the status and the code, also under added context.
-            let err = anyhow::Error::from(cause.clone());
-            let with_context = anyhow::Error::from(cause.clone()).context("Failed to read the tree");
-            for err in [err, with_context] {
-                let err = commitments_tree_error::<MainnetV0>(err);
-                assert_eq!(err, status, "{cause}");
-                assert_eq!(err.code(), code, "{cause}");
-            }
+            // The cause decides the status and the code, and the response keeps its text.
+            let text = cause.to_string();
+            let err = commitments_tree_error(cause);
+            assert_eq!(err, status, "{text}");
+            assert_eq!(err.code(), code, "{text}");
+            assert_eq!(err.to_string(), text);
         }
 
         // A failure with another cause is a server error.
-        let err = commitments_tree_error::<MainnetV0>(anyhow::anyhow!("Failed to read the storage"));
+        let err = commitments_tree_error(Cause::Other(anyhow::anyhow!("Failed to read the storage")));
         assert_eq!(err, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(err.code(), None);
     }

@@ -28,12 +28,14 @@ use snarkvm::{
         CheckBlockError,
         PendingBlock,
         Transaction,
-        block::PROOF_SWITCH_CONSENSUS_VERSION,
+        TransactionRootsStatus,
+        block::{InclusionRoot, PROOF_SWITCH_CONSENSUS_VERSION},
         committee::Committee,
         narwhal::{BatchCertificate, Data, Subdag, Transmission, TransmissionID},
         puzzle::{Solution, SolutionID},
+        store::CommitmentsTreeError,
     },
-    prelude::{Address, ConsensusVersion, Field, Network, Result, Zero, bail, consensus_config_value},
+    prelude::{Address, ConsensusVersion, Field, Network, Result, Zero, anyhow, bail, consensus_config_value},
     synthesizer::process::aleo_protocol_controls::{
         DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION,
         FreezeWindow,
@@ -121,8 +123,13 @@ pub struct MockLedgerService<N: Network> {
     /// A global state root whose next lookup, once answered, waits twice on the barrier: once to signal the
     /// caller, and once to resume.
     paused_state_root: Mutex<Option<(N::StateRoot, Arc<Barrier>)>>,
+    /// The roots of a kind that the next block does not accept.
+    wrong_kind_roots: Mutex<HashSet<InclusionRoot<N>>>,
     /// Whether the lookup of the roots of a transaction fails.
     root_lookup_fails: AtomicBool,
+    /// Whether the lookup of the roots of a transaction fails as it does while the ledger builds its record
+    /// commitments tree.
+    is_commitments_tree_behind: AtomicBool,
     /// The number of fee checks run.
     num_fee_checks: AtomicUsize,
     /// The admission policy the ledger reports for the next block, apart from its vote state.
@@ -171,7 +178,9 @@ impl<N: Network> MockLedgerService<N> {
             spent_serial_numbers: Default::default(),
             unknown_state_roots: Default::default(),
             paused_state_root: Default::default(),
+            wrong_kind_roots: Default::default(),
             root_lookup_fails: Default::default(),
+            is_commitments_tree_behind: Default::default(),
             num_fee_checks: Default::default(),
             admission_policy: Default::default(),
             passing_votes: Default::default(),
@@ -297,9 +306,30 @@ impl<N: Network> MockLedgerService<N> {
         self.unknown_state_roots.lock().remove(state_root);
     }
 
+    /// Makes the given roots of a kind that the next block does not accept, until [`Self::accept_kind_of_root`].
+    pub fn with_wrong_kind_roots(self, roots: impl IntoIterator<Item = InclusionRoot<N>>) -> Self {
+        self.reject_kind_of_roots(roots);
+        self
+    }
+
+    /// Makes the given roots of a kind that the next block does not accept, until [`Self::accept_kind_of_root`].
+    pub fn reject_kind_of_roots(&self, roots: impl IntoIterator<Item = InclusionRoot<N>>) {
+        self.wrong_kind_roots.lock().extend(roots);
+    }
+
+    /// Makes the given root of a kind that the next block accepts.
+    pub fn accept_kind_of_root(&self, root: &InclusionRoot<N>) {
+        self.wrong_kind_roots.lock().remove(root);
+    }
+
     /// Makes the lookup of the roots of a transaction fail, or succeed again.
     pub fn set_root_lookup_fails(&self, fails: bool) {
         self.root_lookup_fails.store(fails, Ordering::Relaxed);
+    }
+
+    /// Makes the lookup of the roots of a transaction fail with `CommitmentsTreeError::Behind`, or succeed again.
+    pub fn set_commitments_tree_behind(&self, is_behind: bool) {
+        self.is_commitments_tree_behind.store(is_behind, Ordering::Relaxed);
     }
 
     /// Pauses the next lookup of the given global state root after it is answered (see `paused_state_root`).
@@ -562,12 +592,30 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         Ok(contains)
     }
 
-    /// Returns `true`, unless the mock was configured not to know a root of the transaction.
-    fn contains_transaction_roots(&self, transaction: &Transaction<N>) -> Result<bool> {
-        if self.root_lookup_fails.load(Ordering::Relaxed) {
-            bail!("[MockLedgerService] Unable to read the roots of transaction {}", fmt_id(transaction.id()));
+    /// Returns `Known`, unless the mock was configured to reject the kind of a root of the transaction, to fail
+    /// the lookup, or not to know a root. As in the ledger, the kind of each root is checked before any lookup.
+    fn transaction_roots_status(
+        &self,
+        transaction: &Transaction<N>,
+    ) -> Result<TransactionRootsStatus, CommitmentsTreeError<N>> {
+        {
+            let wrong_kind_roots = self.wrong_kind_roots.lock();
+            if transaction.inclusion_roots().any(|root| wrong_kind_roots.contains(&root)) {
+                return Ok(TransactionRootsStatus::WrongKind);
+            }
         }
-        for state_root in transaction.global_state_roots() {
+        if self.is_commitments_tree_behind.load(Ordering::Relaxed) {
+            return Err(CommitmentsTreeError::Behind);
+        }
+        if self.root_lookup_fails.load(Ordering::Relaxed) {
+            return Err(CommitmentsTreeError::Other(anyhow!(
+                "[MockLedgerService] Unable to read the roots of transaction {}",
+                fmt_id(transaction.id())
+            )));
+        }
+        for root in transaction.inclusion_roots() {
+            // The mock knows every record commitments root.
+            let InclusionRoot::State(state_root) = root else { continue };
             let contains = !self.unknown_state_roots.lock().contains(&state_root);
             let barrier = {
                 let mut paused = self.paused_state_root.lock();
@@ -581,10 +629,10 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
                 barrier.wait();
             }
             if !contains {
-                return Ok(false);
+                return Ok(TransactionRootsStatus::Unknown);
             }
         }
-        Ok(true)
+        Ok(TransactionRootsStatus::Known)
     }
 
     /// Ensures that the given transmission is not a fee and matches the given transmission ID.
