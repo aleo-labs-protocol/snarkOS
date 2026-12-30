@@ -2425,7 +2425,7 @@ mod route_tests {
         assert!(start.elapsed() < routes::STATE_ROOT_WAIT, "the broadcast waited for a root");
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         assert!(body.contains("The record commitments tree is still being built"), "{body}");
-        assert_eq!(error_code(&body), None, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::COMMITMENTS_TREE_BEHIND), "{body}");
         assert!(headers.get(RETRY_AFTER).is_none());
 
         tokio::task::spawn_blocking(move || release_commitments_build(&ledger)).await.expect("the release panicked");

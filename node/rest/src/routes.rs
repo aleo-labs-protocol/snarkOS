@@ -139,7 +139,8 @@ fn map_missing_resource_error(err: anyhow::Error) -> RestError {
 }
 
 /// Maps a failed read of the record commitments tree to a response, by the `CommitmentsTreeError` in `err`:
-/// - `503 Service Unavailable` while the tree is still being built, and while its root is not an anchor;
+/// - `503 Service Unavailable` with the code `commitments_tree_behind` while the tree is still being built;
+/// - `503 Service Unavailable` without a code while the root of the tree is not an anchor;
 /// - `404 Not Found` if no block holds a commitment, and if the store holds no block at the inclusion
 ///   upgrade height;
 /// - `422 Unprocessable Entity` for more commitments than the store accepts.
@@ -147,9 +148,10 @@ fn map_missing_resource_error(err: anyhow::Error) -> RestError {
 /// A failure with another cause gets the status of `RestError::from`.
 pub(super) fn commitments_tree_error<N: Network>(err: anyhow::Error) -> RestError {
     match err.downcast_ref::<CommitmentsTreeError<N>>() {
-        Some(CommitmentsTreeError::Behind | CommitmentsTreeError::RootNotAnchor { .. }) => {
-            RestError::service_unavailable(err)
+        Some(CommitmentsTreeError::Behind) => {
+            RestError::service_unavailable(err).with_code(codes::COMMITMENTS_TREE_BEHIND)
         }
+        Some(CommitmentsTreeError::RootNotAnchor { .. }) => RestError::service_unavailable(err),
         Some(CommitmentsTreeError::CommitmentNotFound { .. } | CommitmentsTreeError::NoBlockAtUpgradeHeight { .. }) => {
             RestError::not_found(err)
         }
@@ -1749,10 +1751,10 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// | 409    | `already_rejected`, `already_aborted`   |
     /// | 422    | `invalid_transaction`, `deployments_frozen`, `proofs_disabled` |
     /// | 429    | `verification_busy`, `payer_pending` (with `Retry-After`) |
-    /// | 503    | `node_syncing`, `pool_full` (with `Retry-After`), `no_peers` |
+    /// | 503    | `node_syncing`, `pool_full` (with `Retry-After`), `no_peers`, `commitments_tree_behind` |
     ///
-    /// A transaction whose root this node must look up in its record commitments tree gets a 503 without a `code`
-    /// while the tree is still being built.
+    /// A transaction whose root this node must look up in its record commitments tree gets
+    /// `commitments_tree_behind` while the tree is still being built.
     ///
     /// If this node does not know the transaction's global state root yet, the route waits up to
     /// `STATE_ROOT_WAIT` for it before verifying, since the node may be a block behind the transaction's
@@ -1837,7 +1839,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         let is_within_sync_leniency = self.routing.is_within_sync_leniency();
 
         // While the record commitments tree is still being built, the lookup fails with
-        // `CommitmentsTreeError::Behind`, a 503. It fails with no other cause of that type.
+        // `CommitmentsTreeError::Behind`, a 503 with a code. It fails with no other cause of that type.
         let checked = match knows_state_roots.map_err(commitments_tree_error::<N>)? {
             false => Err(anyhow!("Transaction '{tx_id}' refers to a global state root that this node does not know")),
             true => {
@@ -2462,29 +2464,33 @@ mod route_error_tests {
     }
 
     #[test]
-    fn commitments_tree_errors_map_to_the_status_of_their_cause() {
+    fn commitments_tree_errors_map_to_the_status_and_code_of_their_cause() {
         type Cause = CommitmentsTreeError<MainnetV0>;
         let root = snarkvm::prelude::Field::<MainnetV0>::from_u64(1).into();
         let commitment = snarkvm::prelude::Field::<MainnetV0>::from_u64(2);
 
-        for (cause, expected) in [
-            (Cause::Behind, StatusCode::SERVICE_UNAVAILABLE),
-            (Cause::RootNotAnchor { root, anchor_height: None }, StatusCode::SERVICE_UNAVAILABLE),
-            (Cause::RootNotAnchor { root, anchor_height: Some(27) }, StatusCode::SERVICE_UNAVAILABLE),
-            (Cause::CommitmentNotFound { commitment }, StatusCode::NOT_FOUND),
-            (Cause::NoBlockAtUpgradeHeight { height: 11 }, StatusCode::NOT_FOUND),
-            (Cause::TooManyCommitments { max: 512, found: 513 }, StatusCode::UNPROCESSABLE_ENTITY),
+        for (cause, status, code) in [
+            (Cause::Behind, StatusCode::SERVICE_UNAVAILABLE, Some(codes::COMMITMENTS_TREE_BEHIND)),
+            (Cause::RootNotAnchor { root, anchor_height: None }, StatusCode::SERVICE_UNAVAILABLE, None),
+            (Cause::RootNotAnchor { root, anchor_height: Some(27) }, StatusCode::SERVICE_UNAVAILABLE, None),
+            (Cause::CommitmentNotFound { commitment }, StatusCode::NOT_FOUND, None),
+            (Cause::NoBlockAtUpgradeHeight { height: 11 }, StatusCode::NOT_FOUND, None),
+            (Cause::TooManyCommitments { max: 512, found: 513 }, StatusCode::UNPROCESSABLE_ENTITY, None),
         ] {
-            // The cause decides the status, also under added context.
+            // The cause decides the status and the code, also under added context.
             let err = anyhow::Error::from(cause.clone());
-            assert_eq!(commitments_tree_error::<MainnetV0>(err), expected, "{cause}");
-            let err = anyhow::Error::from(cause.clone()).context("Failed to read the tree");
-            assert_eq!(commitments_tree_error::<MainnetV0>(err), expected, "{cause} with context");
+            let with_context = anyhow::Error::from(cause.clone()).context("Failed to read the tree");
+            for err in [err, with_context] {
+                let err = commitments_tree_error::<MainnetV0>(err);
+                assert_eq!(err, status, "{cause}");
+                assert_eq!(err.code(), code, "{cause}");
+            }
         }
 
         // A failure with another cause is a server error.
         let err = commitments_tree_error::<MainnetV0>(anyhow::anyhow!("Failed to read the storage"));
         assert_eq!(err, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(err.code(), None);
     }
 
     #[test]

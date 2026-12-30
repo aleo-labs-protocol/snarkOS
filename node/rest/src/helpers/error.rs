@@ -56,6 +56,8 @@ pub mod codes {
     pub const PAYER_PENDING: &str = "payer_pending";
     /// 503: the node is syncing and cannot verify against the latest state.
     pub const NODE_SYNCING: &str = "node_syncing";
+    /// 503: the node is still building its record commitments tree, and cannot read it.
+    pub const COMMITMENTS_TREE_BEHIND: &str = "commitments_tree_behind";
     /// 503: the memory pool is full. Retry after `Retry-After`.
     pub const POOL_FULL: &str = "pool_full";
     /// 503: the node could not send the transaction to any peer.
