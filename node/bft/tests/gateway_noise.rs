@@ -48,6 +48,7 @@ use snarkos_node_bft_events::{
     ValidatorsRequest,
     decode_responder_info,
     encode_initiator_info,
+    encode_responder_info,
 };
 use snarkos_node_network::{
     Peer,
@@ -74,6 +75,7 @@ use deadline::deadline;
 use futures::{SinkExt, TryStreamExt};
 use rand::RngExt;
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, copy, copy_bidirectional},
     net::{TcpListener, TcpStream},
     sync::mpsc,
     task,
@@ -236,6 +238,115 @@ async fn a_relayed_noise_handshake_is_rejected() {
     assert!(!gateway_b.connected_addresses().contains(&accounts[0].address()));
 
     relay.abort();
+}
+
+/// Behind a NAT or on an unspecified listening address, a gateway does not know its public address.
+/// A forwarder in front of its listener stands in for that address.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_that_reached_itself_does_not_dial_the_address_again() {
+    let mut rng = TestRng::default();
+    let (_accounts, gateways) = new_test_gateways(1, &mut rng).await;
+    let gateway = gateways[0].clone();
+
+    let forwarder = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (public_addr, target) = (forwarder.local_addr().unwrap(), dial_addr(&gateway));
+    task::spawn(async move {
+        while let Ok((mut inbound, _)) = forwarder.accept().await {
+            let mut outbound = TcpStream::connect(target).await.unwrap();
+            let _ = copy_bidirectional(&mut inbound, &mut outbound).await;
+        }
+    });
+
+    gateway.add_trusted_peer(public_addr);
+    assert!(gateway.connect(public_addr).unwrap().await.unwrap().is_err());
+
+    assert!(matches!(gateway.connect(public_addr), Err(ConnectError::SelfConnect { .. })));
+}
+
+/// The reply of a gateway that dialed itself can be lost, as the gateway resets the connection behind
+/// it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_that_reached_itself_does_not_depend_on_its_reply() {
+    let mut rng = TestRng::default();
+    let (_accounts, gateways) = new_test_gateways(1, &mut rng).await;
+    let gateway = gateways[0].clone();
+
+    // Forward the first message to the gateway, and reset the dialing connection in place of the
+    // reply.
+    let forwarder = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (public_addr, target) = (forwarder.local_addr().unwrap(), dial_addr(&gateway));
+    task::spawn(async move {
+        let (mut inbound, _) = forwarder.accept().await.unwrap();
+        inbound.set_zero_linger().unwrap();
+        let mut outbound = TcpStream::connect(target).await.unwrap();
+        let (mut replies, mut requests) = outbound.split();
+        tokio::select! {
+            _ = copy(&mut inbound, &mut requests) => {}
+            _ = replies.read_u8() => {}
+        }
+    });
+
+    gateway.add_trusted_peer(public_addr);
+    let error = gateway.connect(public_addr).unwrap().await.unwrap().unwrap_err();
+    assert!(matches!(error, ConnectError::IoError(_)), "the reply was not lost: {error}");
+
+    assert!(matches!(gateway.connect(public_addr), Err(ConnectError::SelfConnect { .. })));
+}
+
+/// Anyone who sees a gateway's first message can send it back to the gateway. That must not keep the
+/// gateway from dialing a peer that answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_first_message_does_not_stop_dials() {
+    let mut rng = TestRng::default();
+    let (accounts, gateways) = new_test_gateways(1, &mut rng).await;
+    let gateway = gateways[0].clone();
+
+    let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+    gateway.add_trusted_peer(peer_addr);
+    let dial = gateway.connect(peer_addr).unwrap();
+
+    let (mut dialed, _) = peer.accept().await.unwrap();
+    detect_handshake_protocol(&mut dialed).await.unwrap();
+    let pending = PendingSession::accept(dialed).await.unwrap();
+
+    // Send the message back over another connection, and wait for the reply.
+    let mut replay = TcpStream::connect(dial_addr(&gateway)).await.unwrap();
+    write_noise_magic(&mut replay).await.unwrap();
+    replay.write_u32_le(pending.first_message().len() as u32).await.unwrap();
+    replay.write_all(pending.first_message()).await.unwrap();
+    replay.read_u8().await.unwrap();
+
+    // The peer answers, and closes the connection.
+    let restrictions_id = gateway.ledger().latest_restrictions_id();
+    let info = PeerInfo::<CurrentNetwork>::new(peer_addr.port(), accounts[1].address(), restrictions_id, None);
+    let schedule = ConsensusSchedule::of::<CurrentNetwork>();
+    let answer = encode_responder_info(info.version, info, schedule, genesis_hash(&gateway)).unwrap();
+    let mut noise = pending.into_session().unwrap();
+    noise.send(&answer).await.unwrap();
+    noise.recv().await.unwrap();
+    drop(noise);
+    assert!(dial.await.unwrap().is_err());
+
+    assert!(gateway.connect(peer_addr).is_ok());
+}
+
+/// The hint is a claim, so stating the gateway's own address in it must not get an answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_initiator_that_claims_the_gateways_address_gets_no_reply() {
+    let mut rng = TestRng::default();
+    let (accounts, gateways) = new_test_gateways(1, &mut rng).await;
+    let gateway = gateways[0].clone();
+
+    let mut stream = TcpStream::connect(dial_addr(&gateway)).await.unwrap();
+    write_noise_magic(&mut stream).await.unwrap();
+    let mut noise = NoiseSession::new(stream, Role::Initiator).unwrap();
+
+    let version = Event::<CurrentNetwork>::VERSION;
+    let hint = HandshakeHint { version, listener_port: 4130, address: accounts[0].address() };
+    noise.send(&hint.to_bytes_le().unwrap()).await.unwrap();
+
+    assert!(noise.recv().await.is_err());
 }
 
 /// Returns a signature producer that proves the ownership of `account` honestly.
