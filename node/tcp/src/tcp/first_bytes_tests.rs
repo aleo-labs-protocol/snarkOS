@@ -672,6 +672,9 @@ async fn sink_shut_down_ends_waiting_tasks() {
 }
 
 /// A sink whose `accept` says that it has begun, and returns when the test lets it.
+///
+/// `accept` waits inside `parking`, so the runtime of the test keeps both of its workers while it
+/// waits: a timer of the test ends only when a worker is there to drive the runtime's timers.
 struct HeldSink {
     begun: mpsc::UnboundedSender<()>,
     let_go: Mutex<std::sync::mpsc::Receiver<()>>,
@@ -680,12 +683,26 @@ struct HeldSink {
 impl TlsSink for HeldSink {
     fn accept(&self, _stream: TcpStream, _addr: SocketAddr) {
         let _ = self.begun.send(());
-        let _ = self.let_go.lock().recv();
+        parking(|| {
+            let _ = self.let_go.lock().recv();
+        });
     }
 }
 
-/// Two calls of `shut_down` at the same time, while an `accept` is in progress on one of the two
-/// workers: neither call returns in the 200 ms before `accept` does, and both return after it.
+/// Runs `wait`, which parks its thread, without taking a worker from the runtime: the worker's
+/// place moves to another thread. The runtime of the shuttle build has no `block_in_place`.
+#[cfg(not(shuttle))]
+fn parking<T>(wait: impl FnOnce() -> T) -> T {
+    tokio::task::block_in_place(wait)
+}
+
+#[cfg(shuttle)]
+fn parking<T>(wait: impl FnOnce() -> T) -> T {
+    wait()
+}
+
+/// Two calls of `shut_down` at the same time, while an `accept` is in progress: neither call
+/// returns in the 200 ms before `accept` does, and both return after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sink_shut_down_calls_at_the_same_time_both_wait_for_accept() {
     let tcp = tcp_with_limits(4, 4, NO_DEADLINE_MS);

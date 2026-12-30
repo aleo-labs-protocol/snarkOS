@@ -866,7 +866,7 @@ mod route_tests {
     };
     use snarkvm::{
         ledger::{
-            block::{Execution, Header, Transaction, Transactions},
+            block::{Block, Execution, Header, Transaction, Transactions},
             committee::test_helpers::sample_committee,
             query::{QueryTrait, RestQuery},
             store::{
@@ -900,6 +900,9 @@ mod route_tests {
         },
         utilities::TestRng,
     };
+
+    #[cfg(feature = "dev-network")]
+    use snarkvm::ledger::store::helpers::rocksdb::{BlockDB, ConsensusDB};
 
     use axum::body::to_bytes;
     use std::str::FromStr;
@@ -936,7 +939,9 @@ mod route_tests {
     }
 
     /// Builds a `Rest` over the given ledger, as `sample_rest` does.
-    async fn sample_rest_with(ledger: Ledger<CurrentNetwork, ConsensusMemory<CurrentNetwork>>) -> CurrentRest {
+    async fn sample_rest_with<C: ConsensusStorage<CurrentNetwork>>(
+        ledger: Ledger<CurrentNetwork, C>,
+    ) -> Rest<CurrentNetwork, C, TestRouter<CurrentNetwork>> {
         let rng = &mut TestRng::default();
 
         let ledger_service = Arc::new(MockLedgerService::new(sample_committee(rng)));
@@ -2242,7 +2247,11 @@ mod route_tests {
     }
 
     /// Posts `body` to `transaction/broadcast` on v2, with the given query string.
-    async fn broadcast(rest: &CurrentRest, query: &str, body: String) -> (StatusCode, http::HeaderMap, String) {
+    async fn broadcast<C: ConsensusStorage<CurrentNetwork>>(
+        rest: &Rest<CurrentNetwork, C, TestRouter<CurrentNetwork>>,
+        query: &str,
+        body: String,
+    ) -> (StatusCode, http::HeaderMap, String) {
         let mut request = Request::builder()
             .method(Method::POST)
             .uri(format!("/v2/mainnet/transaction/broadcast{query}"))
@@ -2279,8 +2288,12 @@ mod route_tests {
 
     /// Returns the transitions of a genesis execution under a global state root that the ledger does not contain.
     fn sample_transaction_with_unknown_state_root() -> Transaction<CurrentNetwork> {
-        let genesis = sample_genesis_block::<CurrentNetwork>();
-        let execution = genesis
+        transaction_with_unknown_state_root(&sample_genesis_block::<CurrentNetwork>())
+    }
+
+    /// Returns the transitions of an execution of `block` under a root that no ledger contains.
+    fn transaction_with_unknown_state_root(block: &Block<CurrentNetwork>) -> Transaction<CurrentNetwork> {
+        let execution = block
             .transactions()
             .iter()
             .find_map(|confirmed| match confirmed.transaction() {
@@ -2288,7 +2301,8 @@ mod route_tests {
                 _ => None,
             })
             .unwrap();
-        let state_root = Field::<CurrentNetwork>::from_u64(1).into();
+        // Not `1field`, which is the global state root of the genesis block under `dev-network`.
+        let state_root = Field::<CurrentNetwork>::from_u64(2).into();
         let execution =
             Execution::from(execution.transitions().cloned(), state_root, execution.proof().cloned()).unwrap();
         Transaction::from_execution(execution, None).unwrap()
@@ -2336,6 +2350,85 @@ mod route_tests {
         assert!(start.elapsed() >= routes::STATE_ROOT_WAIT);
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
+    }
+
+    /// Returns a RocksDB ledger whose next block is the first of `ConsensusVersion::V25`, and whose record
+    /// commitments tree is behind until `release_commitments_build`.
+    #[cfg(feature = "dev-network")]
+    fn sample_ledger_with_commitments_tree_behind() -> Ledger<CurrentNetwork, ConsensusDB<CurrentNetwork>> {
+        use snarkvm::{
+            ledger::store::{BlockMetadataKey, BlockStorage, helpers::Map},
+            prelude::ConsensusVersion,
+        };
+
+        let rng = &mut TestRng::default();
+        let (private_keys, genesis) = sample_genesis_committee();
+        let storage_mode = StorageMode::new_test(None);
+
+        let ledger = Ledger::<_, ConsensusDB<_>>::load(genesis.clone(), storage_mode.clone()).unwrap();
+        let mut next_block =
+            || ledger.prepare_advance_to_next_beacon_block(&private_keys[0], vec![], vec![], vec![], rng).unwrap();
+        while ledger.latest_height() + 1 < CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap() {
+            ledger.advance_to_next_block(&next_block()).unwrap();
+        }
+        let next_block = next_block();
+        drop(ledger);
+
+        // The build cannot end while a block is between its insert and its commit. It can end before the insert
+        // below, so this tries again until the insert comes first.
+        for _ in 0..100 {
+            // Without the watermark, the next load builds the tree from the first block.
+            let storage = BlockDB::<CurrentNetwork>::open(storage_mode.clone()).unwrap();
+            storage.block_metadata_map().remove(&BlockMetadataKey::CommitmentsTree).unwrap();
+            drop(storage);
+
+            let ledger = Ledger::<_, ConsensusDB<_>>::load(genesis.clone(), storage_mode.clone()).unwrap();
+            let block_store = ledger.vm().block_store();
+            block_store.pause_atomic_writes().unwrap();
+            block_store.insert_deferring_block_tree(&next_block).unwrap();
+            if !block_store.commitments_progress().unwrap().ready {
+                return ledger;
+            }
+            release_commitments_build(&ledger);
+        }
+        panic!("the build of the record commitments tree always ended before the insert");
+    }
+
+    /// Discards the block that `sample_ledger_with_commitments_tree_behind` inserted, so that the build of the
+    /// record commitments tree can end.
+    #[cfg(feature = "dev-network")]
+    fn release_commitments_build(ledger: &Ledger<CurrentNetwork, ConsensusDB<CurrentNetwork>>) {
+        let block_store = ledger.vm().block_store();
+        block_store.abort_atomic();
+        block_store.discard_prepared_block_tree();
+        block_store.unpause_atomic_writes::<true>().unwrap();
+    }
+
+    /// While the record commitments tree is behind, a transaction whose root needs the tree gets a `503` at once.
+    #[cfg(feature = "dev-network")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn transaction_broadcast_is_unavailable_while_the_commitments_tree_is_behind() {
+        // Ledger and VM calls panic in an async context.
+        let (ledger, transaction) = tokio::task::spawn_blocking(|| {
+            let ledger = sample_ledger_with_commitments_tree_behind();
+            // The ledger does not contain the root as a global state root, so the lookup asks the tree for an
+            // anchor.
+            let transaction = transaction_with_unknown_state_root(&ledger.get_block(0).unwrap());
+            (ledger, transaction)
+        })
+        .await
+        .expect("the ledger task panicked");
+        let rest = sample_rest_with(ledger.clone()).await;
+
+        let start = std::time::Instant::now();
+        let (status, headers, body) = broadcast(&rest, "", serde_json::to_string(&transaction).unwrap()).await;
+        assert!(start.elapsed() < routes::STATE_ROOT_WAIT, "the broadcast waited for a root");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(body.contains("The record commitments tree is still being built"), "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::COMMITMENTS_TREE_BEHIND), "{body}");
+        assert!(headers.get(RETRY_AFTER).is_none());
+
+        tokio::task::spawn_blocking(move || release_commitments_build(&ledger)).await.expect("the release panicked");
     }
 
     #[tokio::test]

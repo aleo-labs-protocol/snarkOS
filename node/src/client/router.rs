@@ -355,7 +355,7 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Client<N, C> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{NodeInterface, rest::RestVerificationLimits};
     use snarkos_account::Account;
@@ -379,11 +379,18 @@ mod tests {
     const DISABLED: FreezeWindow = FreezeWindow { start: 20, end: u32::MAX };
 
     async fn sample_client() -> Client<CurrentNetwork, ConsensusMemory<CurrentNetwork>> {
+        sample_client_with(Block::from_bytes_le(CurrentNetwork::genesis_bytes()).unwrap()).await
+    }
+
+    /// Returns a client on a new ledger with the given genesis block.
+    pub(in crate::client) async fn sample_client_with<C: ConsensusStorage<CurrentNetwork>>(
+        genesis: Block<CurrentNetwork>,
+    ) -> Client<CurrentNetwork, C> {
         Client::new(
             "127.0.0.1:0".parse().unwrap(),
             None,
             10,
-            RestVerificationLimits::max::<CurrentNetwork, ConsensusMemory<CurrentNetwork>>(),
+            RestVerificationLimits::max::<CurrentNetwork, C>(),
             None,   // No history compatibility mode.
             false,  // Do not write JSON history.
             vec![], // Do not record program finalize history.
@@ -392,7 +399,7 @@ mod tests {
             AuthorityRetention::default(),
             Account::<CurrentNetwork>::from_str("APrivateKey1zkp2oVPTci9kKcUprnbzMwq95Di1MQERpYBhEeqvkrDirK1").unwrap(),
             &[],
-            Block::<CurrentNetwork>::from_bytes_le(CurrentNetwork::genesis_bytes()).unwrap(),
+            genesis,
             None,
             StorageMode::new_test(None),
             NodeDataDir::new_test(None),
