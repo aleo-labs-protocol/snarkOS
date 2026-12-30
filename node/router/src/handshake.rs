@@ -21,6 +21,7 @@ use crate::{
     messages::{
         ChallengeRequest,
         ChallengeResponse,
+        Disconnect,
         DisconnectReason,
         FRAME_LENGTH_PREFIX_SIZE,
         Message,
@@ -37,6 +38,7 @@ use snarkvm::{
 };
 
 use anyhow::{Result, anyhow};
+use futures::TryStreamExt;
 
 use std::{io, net::SocketAddr};
 use tokio::{
@@ -247,6 +249,7 @@ impl<N: Network> Router<N> {
 
         // Sample a random nonce.
         let our_nonce: u64 = rand::random();
+        self.set_dial_id(peer_addr, &our_nonce.to_le_bytes());
         // Send a challenge request to the peer.
         let our_request =
             ChallengeRequest::new(self.local_ip().port(), self.node_type, self.address(), our_nonce, snarkos_sha);
@@ -254,8 +257,23 @@ impl<N: Network> Router<N> {
 
         /* Step 2: Receive the peer's challenge response followed by the challenge request. */
 
-        // Listen for the challenge response message.
-        let peer_response = expect_message!(Message::ChallengeResponse, stream, peer_addr);
+        // Listen for the challenge response message. If this node dialed itself, its responder side
+        // sends a disconnect message that says so instead.
+        let peer_response: Result<_, ConnectError> = async {
+            match stream.try_next().await? {
+                Some(Message::Disconnect(Disconnect { reason: DisconnectReason::SelfConnect })) => {
+                    Err(ConnectError::SelfConnect { address: peer_addr })
+                }
+                // The macro reads the message from a stream.
+                message => {
+                    let mut message = futures::stream::iter(message.map(Ok::<_, io::Error>));
+                    Ok(expect_message!(Message::ChallengeResponse, message, peer_addr))
+                }
+            }
+        }
+        .await;
+        self.check_first_answer(peer_addr, &peer_response);
+        let peer_response = peer_response?;
         // Listen for the challenge request message.
         let peer_request = expect_message!(Message::ChallengeRequest, stream, peer_addr);
 
@@ -328,6 +346,14 @@ impl<N: Network> Router<N> {
 
         // Obtain the peer's listening address.
         let listener_addr = SocketAddr::new(peer_addr.ip(), peer_request.listener_port);
+
+        // If this node sent the request, it may have dialed itself. The Aleo address alone does not
+        // show that, as several clients may share an account. The initiator side decides, and does not
+        // depend on this reply, which may get lost.
+        if peer_request.address == self.address() && self.take_dial_id(&peer_request.nonce.to_le_bytes()) {
+            let _ = send(&mut stream, peer_addr, DisconnectReason::SelfConnect.into()).await;
+            return Err(DisconnectReason::SelfConnect.into_connect_error(peer_addr));
+        }
 
         // Knowing the peer's listening address, ensure it is allowed to connect.
         if let Err(reason) = self.ensure_peer_is_allowed(listener_addr) {
