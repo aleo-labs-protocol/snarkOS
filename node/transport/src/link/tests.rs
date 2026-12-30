@@ -3022,13 +3022,13 @@ async fn what_one_admitted_peer_can_hold() {
     let most = Arc::new(AtomicUsize::new(0));
     let (release, parked) = std::sync::mpsc::channel::<()>();
     let (parked, parks, is_parked) = (Mutex::new(parked), AtomicBool::new(true), Arc::new(AtomicBool::new(false)));
-    let (noted, inner, parking) = (most.clone(), Arc::downgrade(&b.links.inner), is_parked.clone());
+    let (noted, inner, waits) = (most.clone(), Arc::downgrade(&b.links.inner), is_parked.clone());
     let _ = b.seen.first.set(Box::new(move |event| {
         let connections = inner.upgrade().map_or(0, |inner| inner.gauges().connections);
         noted.fetch_max(connections as usize, Ordering::Relaxed);
         if matches!(event, LinkEvent::Up { .. }) && parks.swap(false, Ordering::Relaxed) {
-            parking.store(true, Ordering::Relaxed);
-            let _ = parked.lock().recv();
+            waits.store(true, Ordering::Relaxed);
+            let _ = parking(|| parked.lock().recv());
         }
     }));
     let note = || most.fetch_max(b.links.connections() as usize, Ordering::Relaxed);
@@ -3394,7 +3394,7 @@ async fn a_link_is_out_of_the_way_whatever_the_observer_does() {
             let told = if matches!(event, LinkEvent::Up { .. }) { "Up" } else { "Down" };
             if told == parked_in && parks.swap(false, Ordering::Relaxed) {
                 noted.store(true, Ordering::Relaxed);
-                let _ = parked.lock().recv();
+                let _ = parking(|| parked.lock().recv());
             }
         }));
 
@@ -3888,7 +3888,7 @@ fn waiting_in_down(node: &Node, panics: bool) -> (Arc<AtomicBool>, std::sync::mp
     let _ = node.seen.first.set(Box::new(move |event| {
         if is_down(event) && downs.fetch_add(1, Ordering::Relaxed) == 0 {
             waiting.store(true, Ordering::Relaxed);
-            let _ = released.lock().recv();
+            let _ = parking(|| released.lock().recv());
         } else if is_up(event) && panics && downs.load(Ordering::Relaxed) == 1 {
             std::panic::resume_unwind(Box::new("the observer panics"));
         }
