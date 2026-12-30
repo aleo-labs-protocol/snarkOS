@@ -175,6 +175,9 @@ impl<N: Network> Message<N> {
         (ConsensusVersion::V23, Self::STATUS_MESSAGE_VERSION),
         (ConsensusVersion::V24, 35),
         (ConsensusVersion::V25, 36),
+        // Message version 37, sent once V26 has a height:
+        // - a node that sends it understands the short identities of validators.
+        // - a validator that sends it proves its own short identity in the handshake.
         (ConsensusVersion::V26, 37),
     ];
 
