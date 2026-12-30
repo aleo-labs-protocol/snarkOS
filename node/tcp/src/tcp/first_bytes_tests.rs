@@ -852,6 +852,42 @@ async fn shut_down_after_a_dropped_call_ends_the_tasks_of_the_stack() {
     assert_eq!(Arc::strong_count(&let_go), 1);
 }
 
+/// A task of the stack that is in the middle of a poll: `shut_down` does not return in the 200 ms
+/// before the poll ends, and the task has ended when it returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shut_down_waits_for_a_task_of_the_stack_in_its_poll() {
+    let tcp = tcp_with_limits(4, 4, NO_DEADLINE_MS);
+    tcp.enable_listener().await.unwrap();
+    let (begun, mut has_begun) = mpsc::unbounded_channel();
+    let (let_go, held) = std::sync::mpsc::channel::<()>();
+    let ended = Arc::new(());
+    // The task is kept as the tasks of the protocols are. It holds `ended` until it has ended.
+    let task = tokio::spawn({
+        let ended = ended.clone();
+        async move {
+            let _ended = ended;
+            let _ = begun.send(());
+            parking(|| {
+                let _ = held.recv();
+            });
+        }
+    });
+    tcp.tasks.lock().push(task);
+    handed_off(&mut has_begun).await;
+
+    let call = tokio::spawn({
+        let tcp = tcp.clone();
+        async move { tcp.shut_down().await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!call.is_finished());
+    assert_eq!(Arc::strong_count(&ended), 2);
+
+    let_go.send(()).unwrap();
+    timeout(WAIT, call).await.expect("shut_down did not return").unwrap();
+    assert_eq!(Arc::strong_count(&ended), 1);
+}
+
 /// A disconnect handler that reports how many connections are waiting when it runs.
 #[derive(Clone)]
 struct NumWaitingAtDisconnect {

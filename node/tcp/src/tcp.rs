@@ -314,6 +314,9 @@ impl Tcp {
     /// waiting for their first bytes have ended, after the disconnects that `shut_down` began, and
     /// after the tasks of the stack itself have ended: also a call made while another one runs,
     /// or after one that was dropped before its end.
+    ///
+    /// A disconnect handler that calls `shut_down` waits for the shutdown that runs, which waits
+    /// for the handler, until `Disconnect::TIMEOUT` ends the handler.
     pub async fn shut_down(&self) {
         // The shutdown is a task of its own: it runs to its end if this call is dropped.
         let tcp = self.clone();
