@@ -106,8 +106,9 @@ pub enum CdnFallback {
 
 /// Stops the thread that builds the record commitments tree of `ledger`, and waits until it has ended.
 ///
-/// This also ends every wait for the tree, with an error. The step in progress finishes first, which can
-/// take minutes on a large ledger. The next start of the node resumes the build.
+/// This also ends every wait for the tree, with an error unless the last step makes the tree ready. The step
+/// in progress finishes first, which can take minutes on a large ledger. The next start of the node resumes
+/// a build that is not complete.
 async fn stop_commitments_build<N: Network, C: ConsensusStorage<N>>(ledger: &Ledger<N, C>) {
     let ledger = ledger.clone();
     if let Err(error) = tokio::task::spawn_blocking(move || ledger.stop_commitments_build()).await {
