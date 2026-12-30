@@ -71,3 +71,6 @@ features = [ "macros", "rt-multi-thread" ]
 package = "shuttle-tokio-impl"
 version = "0.1.2"
 features = [ "macros", "rt-multi-thread" ]
+
+[lints]
+workspace = true
