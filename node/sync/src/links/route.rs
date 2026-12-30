@@ -27,8 +27,10 @@
 //! before it, and the reply to a request that starts at its height is one item that says so (see
 //! [`ReplyStart::TooLarge`]) in place of the status.
 
+use super::fetch::{ITEM_STEP_BYTES, ITEM_WAIT};
+
 use snarkos_node_router::messages::{BlockRequest, BlockResponseStatus, DataBlocks};
-use snarkos_node_transport::{Class, ITEM_LENGTH_BYTES, Route};
+use snarkos_node_transport::{Class, ITEM_LENGTH_BYTES, Pace, Route};
 use snarkvm::{
     console::{
         account::ComputeKeyCache,
@@ -60,6 +62,16 @@ pub(crate) const MAX_BLOCKS: u32 = DataBlocks::<MainnetV0>::MAXIMUM_NUMBER_OF_BL
 /// budget, and that share must hold one item.
 pub const BUDGET_BYTES: u64 = 4 * MAX_ITEM_BYTES;
 
+/// The least pace at which a reply of blocks is taken on the serving end: in 180 s of waiting for
+/// HTTP/2, the end of an item or another 8 MiB of the reply. The step is the fetcher's
+/// (`fetch::ITEM_STEP_BYTES`), and the wait is three of the fetcher's waits for it
+/// (`fetch::ITEM_WAIT`): a fetcher gives up a reply that arrives below its own pace before the
+/// serving end cuts that reply.
+pub const BLOCKS_PACE: Pace = Pace { wait: Duration::from_secs(180), step_bytes: 8 * MIB };
+
+const _: () = assert!(BLOCKS_PACE.wait.as_secs() == 3 * ITEM_WAIT.as_secs());
+const _: () = assert!(BLOCKS_PACE.step_bytes == ITEM_STEP_BYTES);
+
 /// Blocks by height.
 pub static BLOCKS: Route = Route {
     path: "/v1/blocks",
@@ -67,6 +79,7 @@ pub static BLOCKS: Route = Route {
     max_wait: Duration::from_secs(60),
     deadline: None,
     progress: Duration::from_secs(10),
+    pace: Some(BLOCKS_PACE),
     max_request_bytes: 16,
     max_response_bytes: max_reply_bytes(MAX_REPLY_BLOCK_BYTES, MAX_ITEM_BYTES),
     max_item_bytes: MAX_ITEM_BYTES,
