@@ -313,27 +313,33 @@ async fn the_refresh_removes_no_peer_while_blocks_move_over_its_link() {
         |router: &Router<CurrentNetwork>| router.number_of_connected_peers() > MINIMUM_NUMBER_OF_PEERS;
     assert!(above_the_minimum(serving.router()) && above_the_minimum(syncing.router()));
 
-    // Until the client is synced, the refresh has no peer to remove at either end. Each end
-    // trusts its other peers, so the peer of the sync is the one that the refresh would remove.
-    // The refresh itself runs at the serving end only: the client may turn synced between a
-    // look at it and the call, and its refresh then removes the peer.
+    // The refresh has no peer to remove at the serving end, whether the client is synced or not:
+    // bytes of a block moved to the client within `SYNCING_WINDOW`. Until the client is synced it
+    // has none at the syncing end either. Each end trusts its other peers, so the peer of the sync
+    // is the one that the refresh would remove. The refresh itself runs at the serving end only:
+    // the client may turn synced between a look at it and the call, and its refresh then removes
+    // the peer. It runs once at least, with the look in which the client is first seen synced.
     let started = Instant::now();
-    let mut refreshes = 0;
+    let (mut refreshes, mut looks_while_syncing) = (0, 0);
     loop {
         // The client is judged where it was not synced before and after the read.
         let was_synced = syncing.is_block_synced();
         let may_remove = (removable(&serving), removable(&syncing));
-        if was_synced || syncing.is_block_synced() {
-            break;
-        }
+        let is_synced = was_synced || syncing.is_block_synced();
         assert!(started.elapsed() < SYNC_LIMIT, "the client is at block {}", syncing.ledger().latest_height());
-        assert_eq!(may_remove, (vec![], vec![]), "at the serving and the syncing end");
+        assert_eq!(may_remove.0, vec![], "at the serving end");
+        if !is_synced {
+            assert_eq!(may_remove.1, vec![], "at the syncing end");
+            looks_while_syncing += 1;
+        }
         serving.remove_oldest_connected_peer();
         refreshes += 1;
+        if is_synced {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    println!("the refresh ran {refreshes} times while the client synced");
-    assert!(refreshes > 0);
+    println!("the refresh ran {refreshes} times, {looks_while_syncing} of them while the client synced");
     // The serving node still syncs with the client.
     assert_eq!(removable(&serving), vec![]);
     assert!(serving.router().is_connected(syncing_addr) && syncing.router().is_connected(serving_addr));
