@@ -45,6 +45,7 @@ use snarkvm::{
     console::network::Network,
     ledger::{
         Ledger,
+        TransactionRootsStatus,
         block::{Block, Header},
         narwhal::Data,
         puzzle::{Puzzle, Solution, SolutionID},
@@ -542,7 +543,7 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                             return;
                         }
                         // Check if the state root is in the ledger; if not, re-check later, or drop.
-                        if !_node.ledger().contains_transaction_roots(&transaction).unwrap_or(false) {
+                        if !matches!(_node.ledger().transaction_roots_status(&transaction), Ok(TransactionRootsStatus::Known)) {
                             _node.num_verifying_deploys.fetch_sub(1, Relaxed);
                             let retried = _node.retry_unknown_state_root(
                                 &_node.deploy_queue,
@@ -631,7 +632,7 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                             return;
                         }
                         // Check if the state roots are in the ledger; if not, re-check later, or drop.
-                        if !_node.ledger().contains_transaction_roots(&transaction).unwrap_or(false) {
+                        if !matches!(_node.ledger().transaction_roots_status(&transaction), Ok(TransactionRootsStatus::Known)) {
                             _node.num_verifying_executions.fetch_sub(1, Relaxed);
                             let retried = _node.retry_unknown_state_root(
                                 &_node.execute_queue,

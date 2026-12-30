@@ -19,6 +19,7 @@ use snarkos_node_network::PeerPoolHandling;
 use snarkos_node_sync::BftSyncMode;
 use snarkvm::{
     ledger::{
+        TransactionRootsStatus,
         query::Query as LedgerQuery,
         store::{
             BlockStore,
@@ -138,25 +139,25 @@ fn map_missing_resource_error(err: anyhow::Error) -> RestError {
     if is_missing_resource { RestError::not_found(err) } else { RestError::from(err) }
 }
 
-/// Maps a failed read of the record commitments tree to a response, by the `CommitmentsTreeError` in `err`:
+/// Maps a failed read of the record commitments tree to a response:
 /// - `503 Service Unavailable` with the code `commitments_tree_behind` while the tree is still being built;
 /// - `503 Service Unavailable` without a code while the root of the tree is not an anchor;
 /// - `404 Not Found` if no block holds a commitment, and if the store holds no block at the inclusion
 ///   upgrade height;
 /// - `422 Unprocessable Entity` for more commitments than the store accepts.
 ///
-/// A failure with another cause gets the status of `RestError::from`.
-pub(super) fn commitments_tree_error<N: Network>(err: anyhow::Error) -> RestError {
-    match err.downcast_ref::<CommitmentsTreeError<N>>() {
-        Some(CommitmentsTreeError::Behind) => {
-            RestError::service_unavailable(err).with_code(codes::COMMITMENTS_TREE_BEHIND)
+/// A failure with another cause gets the status of `RestError::from` for that cause.
+pub(super) fn commitments_tree_error<N: Network>(err: CommitmentsTreeError<N>) -> RestError {
+    match err {
+        CommitmentsTreeError::Behind => {
+            RestError::service_unavailable(err.into_anyhow()).with_code(codes::COMMITMENTS_TREE_BEHIND)
         }
-        Some(CommitmentsTreeError::RootNotAnchor { .. }) => RestError::service_unavailable(err),
-        Some(CommitmentsTreeError::CommitmentNotFound { .. } | CommitmentsTreeError::NoBlockAtUpgradeHeight { .. }) => {
-            RestError::not_found(err)
+        CommitmentsTreeError::RootNotAnchor { .. } => RestError::service_unavailable(err.into_anyhow()),
+        CommitmentsTreeError::CommitmentNotFound { .. } | CommitmentsTreeError::NoBlockAtUpgradeHeight { .. } => {
+            RestError::not_found(err.into_anyhow())
         }
-        Some(CommitmentsTreeError::TooManyCommitments { .. }) => RestError::unprocessable_entity(err),
-        None => RestError::from(err),
+        CommitmentsTreeError::TooManyCommitments { .. } => RestError::unprocessable_entity(err.into_anyhow()),
+        CommitmentsTreeError::Other(err) => RestError::from(err),
     }
 }
 
@@ -1829,7 +1830,8 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         // A failed lookup ends the wait.
         let deadline = tokio::time::Instant::now() + STATE_ROOT_WAIT;
         let knows_state_roots = loop {
-            match self.ledger.contains_transaction_roots(&tx) {
+            // A root of a kind that the next block does not accept counts as unknown.
+            match self.ledger.transaction_roots_status(&tx).map(|status| status == TransactionRootsStatus::Known) {
                 Ok(false) if tokio::time::Instant::now() < deadline => tokio::time::sleep(STATE_ROOT_POLL).await,
                 result => break result,
             }
@@ -2477,18 +2479,16 @@ mod route_error_tests {
             (Cause::NoBlockAtUpgradeHeight { height: 11 }, StatusCode::NOT_FOUND, None),
             (Cause::TooManyCommitments { max: 512, found: 513 }, StatusCode::UNPROCESSABLE_ENTITY, None),
         ] {
-            // The cause decides the status and the code, also under added context.
-            let err = anyhow::Error::from(cause.clone());
-            let with_context = anyhow::Error::from(cause.clone()).context("Failed to read the tree");
-            for err in [err, with_context] {
-                let err = commitments_tree_error::<MainnetV0>(err);
-                assert_eq!(err, status, "{cause}");
-                assert_eq!(err.code(), code, "{cause}");
-            }
+            // The cause decides the status and the code, and the response keeps its text.
+            let text = cause.to_string();
+            let err = commitments_tree_error(cause);
+            assert_eq!(err, status, "{text}");
+            assert_eq!(err.code(), code, "{text}");
+            assert_eq!(err.to_string(), text);
         }
 
         // A failure with another cause is a server error.
-        let err = commitments_tree_error::<MainnetV0>(anyhow::anyhow!("Failed to read the storage"));
+        let err = commitments_tree_error(Cause::Other(anyhow::anyhow!("Failed to read the storage")));
         assert_eq!(err, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(err.code(), None);
     }

@@ -187,7 +187,8 @@ pub trait LedgerService<N: Network>: std::fmt::Debug + Send + Sync {
     fn contains_transmission(&self, transmission_id: &TransmissionID<N>) -> Result<bool>;
 
     /// Returns `true` if the ledger contains each root that the transaction refers to, as a root that a transaction
-    /// for the next block can carry (see `Ledger::contains_transaction_roots`).
+    /// for the next block can carry (see `Ledger::transaction_roots_status`). A root of a kind that the next block
+    /// does not accept counts as a root that the ledger does not contain.
     fn contains_transaction_roots(&self, transaction: &Transaction<N>) -> Result<bool>;
 
     /// Ensures that the given transmission is not a fee and matches the given transmission ID.
