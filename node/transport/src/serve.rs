@@ -20,6 +20,7 @@ use crate::{
     Config,
     Established,
     Identity,
+    Pace,
     Refusal,
     Route,
     Server,
@@ -143,6 +144,10 @@ pub struct LinkStats {
     /// Replies cut because a chunk waited for the route's `progress` to be handed to HTTP/2.
     /// Names nobody: a slow link does this to any reader.
     pub replies_cut_no_progress: u64,
+    /// Replies cut below the `pace` of their route: in its `wait` of waiting for HTTP/2, neither
+    /// the end of an item nor another `step_bytes` of the reply was taken. Names nobody: a slow
+    /// link does this to any reader.
+    pub replies_cut_below_pace: u64,
     /// Replies whose stream ended before their last chunk was handed to HTTP/2: the requester
     /// reset it, or the connection ended. The two look the same here. Names nobody: a requester
     /// cancels, and gives up at its own deadline.
@@ -152,7 +157,8 @@ pub struct LinkStats {
     pub replies_cut_item_too_large: u64,
     /// Requests to bulk routes that were not read to their end: the request ended before its
     /// response was decided (its body stalled, its stream was reset or its connection ended), or
-    /// its reply was cut for want of progress, by a reset or by the end of its connection. A
+    /// its reply was cut for want of progress, below its pace, by a reset or by the end of its
+    /// connection. A
     /// refused request is not among them, nor a reply cut at an item too large. Names nobody: a
     /// requester gives replies up, and a link ends.
     pub not_read: u64,
@@ -217,6 +223,7 @@ pub(crate) struct LinkCounts {
     refused_rate_limit: AtomicU64,
     given_up_unread: AtomicU64,
     cut_no_progress: AtomicU64,
+    cut_below_pace: AtomicU64,
     cut_by_reset: AtomicU64,
     cut_item_too_large: AtomicU64,
     not_read: AtomicU64,
@@ -312,6 +319,7 @@ impl LinkCounts {
             refused_rate_limit: load(&self.refused_rate_limit),
             given_up_unread: load(&self.given_up_unread),
             replies_cut_no_progress: load(&self.cut_no_progress),
+            replies_cut_below_pace: load(&self.cut_below_pace),
             replies_cut_by_reset: load(&self.cut_by_reset),
             replies_cut_item_too_large: load(&self.cut_item_too_large),
             not_read: load(&self.not_read),
@@ -363,6 +371,8 @@ enum NotRead {
     ReplyDropped,
     /// Nothing of its reply was taken for the `progress` of the route.
     ReplyStalled,
+    /// Its reply was taken below the `pace` of the route.
+    ReplySlow,
 }
 
 impl fmt::Display for NotRead {
@@ -373,6 +383,7 @@ impl fmt::Display for NotRead {
             Self::LinkEnded => "its link had ended",
             Self::ReplyDropped => "its reply was dropped",
             Self::ReplyStalled => "its reply was not taken",
+            Self::ReplySlow => "its reply was taken below the pace of its route",
         })
     }
 }
@@ -399,13 +410,15 @@ pub struct ServingCounts {
     /// `LinkStats::refused_serving_limit`).
     pub refused_for_place: u64,
     /// Refused with `NoPlace` by the transport for want of a place among those of all peers
-    /// (`LinkConfig::max_bulk_in_service`). These are not in `refused_for_place`.
+    /// (`LinkConfig::max_bulk_in_service`), or among those of them that a request takes whose
+    /// peer has another in service. These are not in `refused_for_place`.
     pub refused_for_listener: u64,
     /// Refused with `RateLimited` by the transport.
     pub rate_limited: u64,
     /// Requests to bulk routes that were not read to their end (see `LinkStats::not_read`).
     pub not_read: u64,
-    /// Requests to bulk routes that hold a place now.
+    /// Requests to bulk routes that hold a place among those of all peers now. A reply that was
+    /// cut for want of progress, or below its pace, holds none (see [`Place`]).
     pub in_service: u64,
 }
 
@@ -424,6 +437,10 @@ pub(crate) struct Serving {
     /// A permit for each request to a bulk route in service, of all peers:
     /// `max_bulk_in_service` of them.
     of_all: Arc<Semaphore>,
+    /// A permit for each request in service beyond the first of its peer: `max_bulk_in_service`
+    /// less `kept_for_first` of them. A request takes one with its permit of `of_all`. How many
+    /// each peer has is counted in the places (`PeerPlaces::later`), and they go back from there.
+    of_later: Arc<Semaphore>,
 }
 
 /// The limits of the serving ends of one listener.
@@ -433,6 +450,9 @@ pub(crate) struct ServingLimits {
     pub bulk_in_flight: u32,
     /// `LinkConfig::max_bulk_in_service`: the places of all peers together.
     pub max_bulk_in_service: u32,
+    /// How many of the places of all peers are kept for the first request in service of a peer:
+    /// the other requests in service of a peer have the rest of the places together.
+    pub kept_for_first: u32,
     /// `LinkConfig::max_unread`.
     pub max_unread: u32,
     /// `LinkConfig::unread_window`.
@@ -442,8 +462,11 @@ pub(crate) struct ServingLimits {
 /// The places of the requests to bulk routes of the peers of one listener. A peer has
 /// `bulk_in_flight` places, whatever the number of its connections and links, an IP has in
 /// service at most as many as its links that are up have together, and all peers have
-/// `max_bulk_in_service` together. A place counts from its grant until every copy of its
-/// [`Place`] is dropped, also when its link has ended by then.
+/// `max_bulk_in_service` together. Of those, `kept_for_first` are for a request whose peer has no
+/// place among them: the requests in service of a peer beyond its first have the others together,
+/// whichever of its requests ends first. A place counts from its grant until every copy of its
+/// [`Place`] is dropped, also when its link has ended by then; the place among those of all
+/// peers counts until then, or until its reply is cut for want of progress or below its pace.
 ///
 /// A peer also has a window of its requests that were not read (see `LinkStats::not_read`), on
 /// whichever of its connections and links they came, and so has an IP, of the requests of all its
@@ -456,8 +479,8 @@ struct Places {
     ips: HashMap<IpAddr, IpPlaces>,
     /// When all windows were last swept: once a window.
     swept_at: Option<Instant>,
-    /// The most places that were out at once since `Serving::take_most_in_service`: of all peers,
-    /// and of one peer.
+    /// The most places that were out at once since `Serving::take_most_in_service`: of those of
+    /// all peers, and of those of one peer.
     most_out: u64,
     most_out_of_a_peer: u32,
 }
@@ -469,6 +492,12 @@ struct PeerPlaces {
     connections: u32,
     /// The places of the peer that are out.
     out: u32,
+    /// The requests of the peer that hold a place among those of all peers, or wait for one with
+    /// the place of the peer.
+    of_listener: u32,
+    /// The permits of `Serving::of_later` that the requests of the peer have taken: at most one
+    /// for each of `of_listener` but the first.
+    later: u32,
     /// The requests of the peer that were counted as not read: at most `max_unread`.
     unread: Window,
 }
@@ -476,7 +505,15 @@ struct PeerPlaces {
 impl PeerPlaces {
     fn new(limits: &ServingLimits) -> Self {
         let permits = Arc::new(Semaphore::new(limits.bulk_in_flight as usize));
-        Self { permits, connections: 0, out: 0, unread: Window::default() }
+        Self { permits, connections: 0, out: 0, of_listener: 0, later: 0, unread: Window::default() }
+    }
+
+    /// Gives up the later places that the peer has beyond one for each of `of_listener` but the
+    /// first. Returns how many: the caller gives as many permits back.
+    fn settle(&mut self) -> u32 {
+        let spare = self.later.saturating_sub(self.of_listener.saturating_sub(1));
+        self.later -= spare;
+        spare
     }
 
     /// Whether nothing of the peer is kept.
@@ -602,6 +639,14 @@ impl Places {
         Ok(())
     }
 
+    /// A request of the peer `key` no longer holds a place among those of all peers, or waits for
+    /// one. Returns how many later places of the peer go back (see `PeerPlaces::settle`).
+    fn unclaim(&mut self, key: SocketAddr) -> u32 {
+        let Some(peer) = self.peers.get_mut(&key) else { return 0 };
+        peer.of_listener = peer.of_listener.saturating_sub(1);
+        peer.settle()
+    }
+
     /// Whether the window of the peer `key` or that of its IP is full at `now`.
     fn is_over(&mut self, key: SocketAddr, now: Instant, limits: &ServingLimits) -> bool {
         let max_of_peer = limits.max_unread as usize;
@@ -671,8 +716,11 @@ impl Unplaced {
 impl Bulk {
     /// The place of one more request, after a wait of at most `PLACE_WAIT` in all: for a place
     /// of the peer and then, with that one, for a place among those of all peers of the listener.
-    /// A request that waits for a place of its peer takes none of the listener's. `OfPeer` or
-    /// `OfListener` if that place did not come free in time. `RateLimited` if a window of requests
+    /// A request that waits for a place of its peer takes none of the listener's. A request whose
+    /// peer has another that holds a place of the listener, or waits for one, first waits for one
+    /// of the places that are not kept for first requests, and takes none of the others
+    /// meanwhile. `OfPeer` or `OfListener` if a place of that kind did not come free in time.
+    /// `RateLimited` if a window of requests
     /// not read is full (see `Serving::is_over`): the request then waits for no place. After each
     /// wait the request is refused if it may not have a place now (see `Serving::room`): nothing
     /// waits for a place of the IP.
@@ -687,8 +735,12 @@ impl Bulk {
                 }
                 let of_peer = permit(&peer.permits, until).await.ok_or(Unplaced::OfPeer)?;
                 peer.serving.room(peer.key, Instant::now())?;
+                let claim = peer.serving.claim(peer.key);
+                if !claim.is_first {
+                    claim.later(until).await.ok_or(Unplaced::OfListener)?;
+                }
                 let of_listener = permit(&peer.serving.of_all, until).await.ok_or(Unplaced::OfListener)?;
-                peer.serving.grant(peer.key, of_peer, of_listener)
+                peer.serving.grant(claim, of_peer, of_listener)
             }
         }
     }
@@ -707,7 +759,27 @@ impl Serving {
             limits,
             places: Mutex::default(),
             of_all: Arc::new(Semaphore::new(limits.max_bulk_in_service as usize)),
+            of_later: Arc::new(Semaphore::new(
+                limits.max_bulk_in_service.saturating_sub(limits.kept_for_first) as usize
+            )),
         }
+    }
+
+    /// Counts one more request of the peer `key` that waits for a place among those of all peers,
+    /// with the place of its peer. It is the first of its peer if no other request of the peer
+    /// holds such a place or waits for one.
+    fn claim(self: &Arc<Self>, key: SocketAddr) -> Claim {
+        let is_first = self.edit(key, |places| {
+            let peer = places.peers.entry(key).or_insert_with(|| PeerPlaces::new(&self.limits));
+            peer.of_listener += 1;
+            peer.of_listener == 1
+        });
+        Claim { serving: self.clone(), key, is_first }
+    }
+
+    /// Gives `later` permits of `of_later` back. Not called with the lock of the places held.
+    fn give_later_back(&self, later: u32) {
+        self.of_later.add_permits(later as usize);
     }
 
     /// Changes the places, then sweeps the peer `key`, in one step. A leaf lock: no other lock is
@@ -774,29 +846,37 @@ impl Serving {
         PeerBulk { serving: self.clone(), key, permits }
     }
 
-    /// The place that the two permits are: `of_peer`, of the peer `key`, and `of_listener`, of
-    /// all peers. The request is refused if it may not have a place now (see `Self::room`).
+    /// The place that the two permits are: `of_peer`, of the peer of `claim`, and `of_listener`,
+    /// of all peers. The request is refused if it may not have a place now (see `Self::room`).
     fn grant(
         self: &Arc<Self>,
-        key: SocketAddr,
+        claim: Claim,
         of_peer: OwnedSemaphorePermit,
         of_listener: OwnedSemaphorePermit,
     ) -> Result<Place, Unplaced> {
-        let now = Instant::now();
+        let (key, now) = (claim.key, Instant::now());
         let granted = self.edit_at(key, now, |places| {
             places.room(key, now, &self.limits)?;
             places.ips.entry(key.ip()).or_default().out += 1;
+            let mut spare = 0;
             if let Some(peer) = places.peers.get_mut(&key) {
                 peer.out += 1;
                 places.most_out_of_a_peer = places.most_out_of_a_peer.max(peer.out);
+                // A request that took a later place while another of its peer ended.
+                spare = peer.settle();
             }
-            // Counted with the lock held, as in `Held::drop`: the most at once misses none.
+            // Counted with the lock held, as in `OfPeer::give_back`: the most at once misses none.
             let in_service = self.in_service.fetch_add(1, Ordering::Relaxed) + 1;
             places.most_out = places.most_out.max(in_service);
-            Ok(())
+            Ok(spare)
         });
-        // The permits of a refused request go back here, without the lock.
-        granted.map(|()| Place::of(of_peer, Some((self.clone(), key, of_listener))))
+        // The permits of a refused request go back here, without the lock, and its claim ends.
+        let spare = granted?;
+        self.give_later_back(spare);
+        // The place has the claim from here: `OfPeer::give_back` ends it.
+        std::mem::forget(claim);
+        let of_listener = Mutex::new(Some(of_listener));
+        Ok(Place::of(of_peer, Some(OfPeer { serving: self.clone(), key, of_listener })))
     }
 
     /// How many peers and how many IPs have what `Sizes` names.
@@ -835,51 +915,139 @@ impl Serving {
     }
 }
 
+/// A request to a bulk route that has the place of its peer and waits for one among those of all
+/// peers of the listener (see `Serving::claim`). Dropped without a grant, it is counted out again:
+/// the request was refused, or its future was dropped.
+struct Claim {
+    serving: Arc<Serving>,
+    /// The key of the peer.
+    key: SocketAddr,
+    /// Whether no other request of the peer held a place of the listener, or waited for one,
+    /// when this one came.
+    is_first: bool,
+}
+
+impl Claim {
+    /// Takes one of the places that are not kept for first requests, after a wait that ends at
+    /// `until`. `None` if none came free.
+    async fn later(&self, until: Instant) -> Option<()> {
+        let later = permit(&self.serving.of_later, until).await?;
+        // Counted for the peer in the same step, with no wait between: it goes back from there.
+        later.forget();
+        self.serving.edit(self.key, |places| {
+            if let Some(peer) = places.peers.get_mut(&self.key) {
+                peer.later += 1;
+            }
+        });
+        Some(())
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let spare = self.serving.edit(self.key, |places| places.unclaim(self.key));
+        self.serving.give_later_back(spare);
+    }
+}
+
 /// The place of a request among those of its peer that are in service: one of the
 /// `Config::bulk_in_flight` places of the bulk routes, which the connections and the links of the
 /// peer share, and with it one of the places of all peers of its listener, or nothing for a
 /// request to a control route. The place is free once every copy is dropped: a copy kept by a
 /// task that does not end keeps the place, also after the connection and the link of the request
 /// have ended.
+///
+/// A reply has two copies. Its body has one until its last chunk has been taken, or until the body
+/// is dropped. The task that feeds the body has the other until it has ended and has dropped the
+/// items that it held: a place is not free while that task holds an item of its reply. The sender
+/// of a streamed reply has one more (see [`Reply::stream`]).
+///
+/// A reply that is cut by a clock of its route, for want of progress or below its pace, gives back
+/// its place among those of all peers of the listener at the cut, when the task has dropped its
+/// items. Its place among those of the peer stays until every copy is dropped, as that of any
+/// other reply. Its peer then holds one place of the listener fewer: a reply that was cut is not
+/// the first request in service of its peer, nor one beyond the first.
 #[derive(Clone)]
 pub struct Place {
-    _held: Option<Arc<Held>>,
+    held: Option<Arc<Held>>,
 }
 
 /// A place that is taken, until this is dropped.
 struct Held {
     /// Goes back after `drop` has run.
     _permit: OwnedSemaphorePermit,
-    /// For a place of a peer of a listener: where it counts, the key of the peer, and the permit
-    /// of the listener, which goes back with the other.
-    of_peer: Option<(Arc<Serving>, SocketAddr, OwnedSemaphorePermit)>,
+    /// For a place of a peer of a listener.
+    of_peer: Option<OfPeer>,
 }
 
-impl Drop for Held {
-    fn drop(&mut self) {
-        let Some((serving, key, _)) = &self.of_peer else { return };
+/// Where a place of a peer of a listener counts, and its place among those of all peers.
+struct OfPeer {
+    serving: Arc<Serving>,
+    /// The key of the peer.
+    key: SocketAddr,
+    /// The permit of the listener, until it goes back: with the place of the peer, or before it
+    /// (see `Place`).
+    of_listener: Mutex<Option<OwnedSemaphorePermit>>,
+}
+
+impl OfPeer {
+    /// Gives the place among those of all peers back, if it is out; with `of_peer_too`, the place
+    /// of the peer is counted as back in the same step, and its permit goes back when the caller
+    /// drops it.
+    fn give_back(&self, of_peer_too: bool) {
+        let of_listener = self.of_listener.lock().take();
+        if of_listener.is_none() && !of_peer_too {
+            return;
+        }
+        let (serving, key) = (&self.serving, &self.key);
         // Before the permits go back: a request that waits for one finds room for its IP.
-        serving.edit(*key, |places| {
-            serving.in_service.fetch_sub(1, Ordering::Relaxed);
+        let spare = serving.edit(*key, |places| {
+            let mut spare = 0;
+            if of_listener.is_some() {
+                serving.in_service.fetch_sub(1, Ordering::Relaxed);
+                spare = places.unclaim(*key);
+            }
+            if !of_peer_too {
+                return spare;
+            }
             if let Some(ip) = places.ips.get_mut(&key.ip()) {
                 ip.out = ip.out.saturating_sub(1);
             }
             if let Some(peer) = places.peers.get_mut(key) {
                 peer.out = peer.out.saturating_sub(1);
             }
+            spare
         });
+        // The permits of the listener go back here, without the lock.
+        serving.give_later_back(spare);
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(of_peer) = &self.of_peer {
+            of_peer.give_back(true);
+        }
     }
 }
 
 impl Place {
     /// The place that `permit` is. `of_peer` has counted it as out and in service.
-    fn of(permit: OwnedSemaphorePermit, of_peer: Option<(Arc<Serving>, SocketAddr, OwnedSemaphorePermit)>) -> Self {
-        Self { _held: Some(Arc::new(Held { _permit: permit, of_peer })) }
+    fn of(permit: OwnedSemaphorePermit, of_peer: Option<OfPeer>) -> Self {
+        Self { held: Some(Arc::new(Held { _permit: permit, of_peer })) }
     }
 
     /// That of a request to a control route.
     fn none() -> Self {
-        Self { _held: None }
+        Self { held: None }
+    }
+
+    /// Gives the place among those of all peers of the listener back, if this is a place of a
+    /// peer of a listener and that place is out. The place of the peer stays.
+    fn give_back_of_listener(&self) {
+        if let Some(of_peer) = self.held.as_ref().and_then(|held| held.of_peer.as_ref()) {
+            of_peer.give_back(false);
+        }
     }
 }
 
@@ -999,6 +1167,8 @@ pub(crate) struct ReplyCut;
 enum Cut {
     /// A chunk waited for `progress` to be taken.
     NoProgress,
+    /// The reply waited for the `wait` of the route's `pace` without a step of it.
+    BelowPace,
     /// An item is above `max_item_bytes`.
     ItemTooLarge,
     /// The body is gone.
@@ -1008,7 +1178,7 @@ enum Cut {
 /// What the body of a reply and its pump share.
 #[derive(Default)]
 struct Pumping {
-    /// Set by the pump after the last chunk of the last item.
+    /// Set by the pump when the body has taken the last chunk of the last item.
     done: AtomicBool,
     /// Set by the first of the two that counts the reply as cut.
     cut: AtomicBool,
@@ -1050,7 +1220,8 @@ pub(crate) struct ReplyBody(Option<Pumped>);
 /// A task, the pump, owns the items and copies them into chunks; the body hands hyper one chunk at
 /// a time. hyper takes one chunk more than the peer lets through, holds it, and does not poll the
 /// body again until the peer reads. So the body cannot time the reply out; the pump can, and it
-/// drops the items when it does.
+/// drops the items when it does. The pump ends when the body has taken its last chunk, or at a
+/// cut.
 struct Pumped {
     chunks: mpsc::Receiver<(Bytes, bool)>,
     pumping: Arc<Pumping>,
@@ -1060,14 +1231,15 @@ struct Pumped {
     on_taken: Option<OnTaken>,
     pump: JoinHandle<()>,
     /// The body's copy of the place of the request, dropped when the last chunk has been taken, or
-    /// with the body. The end of the pump drops nothing: a reply with chunks that the peer does
-    /// not let through keeps its place.
+    /// with the body: a reply with chunks that the peer does not let through keeps the place of
+    /// its peer, also when the pump has cut it. The pump has a copy of its own (see `Pump`).
     _place: Place,
 }
 
 impl Drop for Pumped {
     fn drop(&mut self) {
-        // The pump may be waiting for an item. Ending it fails the producer's next `send`.
+        // The pump may be waiting for an item. Ending it fails the producer's next `send`. Its
+        // items are dropped, and then its copy of the place, when its task has ended.
         self.pump.abort();
         // hyper drops a body early when the stream is reset or the connection ends.
         if !self.whole {
@@ -1088,7 +1260,8 @@ impl ReplyBody {
         on_taken: Option<OnTaken>,
     ) -> Self {
         let is_bulk = route.class == Class::Bulk;
-        let mut body = Self::pumped(source, route.progress, route.max_item_bytes, place, counts, is_bulk);
+        let (progress, max_item_bytes) = (route.progress, route.max_item_bytes);
+        let mut body = Self::paced(source, progress, route.pace, max_item_bytes, place, counts, is_bulk);
         if let Some(pumped) = &mut body.0 {
             pumped.on_taken = on_taken;
         }
@@ -1097,6 +1270,7 @@ impl ReplyBody {
 
     /// The body of the items of `source`, each of at most `max_item_bytes`, with at most
     /// `progress` between two chunks that are taken.
+    #[cfg(test)]
     fn pumped(
         source: Source,
         progress: Duration,
@@ -1105,10 +1279,25 @@ impl ReplyBody {
         counts: Arc<LinkCounts>,
         is_bulk: bool,
     ) -> Self {
+        Self::paced(source, progress, None, max_item_bytes, place, counts, is_bulk)
+    }
+
+    /// As `pumped`, for a reply that is taken at `pace` or faster.
+    fn paced(
+        source: Source,
+        progress: Duration,
+        pace: Option<Pace>,
+        max_item_bytes: u64,
+        place: Place,
+        counts: Arc<LinkCounts>,
+        is_bulk: bool,
+    ) -> Self {
         let (body, chunks) = mpsc::channel(1);
         let pumping = Arc::new(Pumping { is_bulk, counts, ..Pumping::default() });
-        let chunks_out = Chunks { chunk: Vec::new(), body, progress, max_item_bytes };
-        let pump = tokio::spawn(pump(source, chunks_out, pumping.clone()));
+        let pace = pace.map(Paced::new);
+        let chunks_out = Chunks { chunk: Vec::new(), body, progress, max_item_bytes, pace };
+        let pump = Pump { source, chunks: chunks_out, pumping: pumping.clone(), place: place.clone() };
+        let pump = tokio::spawn(pump.run());
         Self(Some(Pumped { chunks, pumping, whole: false, on_taken: None, pump, _place: place }))
     }
 }
@@ -1123,16 +1312,86 @@ struct Chunks {
     progress: Duration,
     /// The largest item the reply may have.
     max_item_bytes: u64,
+    /// The clock of the route's `pace`, if it has one.
+    pace: Option<Paced>,
+}
+
+/// The clock of a route's [`Pace`] for one reply. It runs while the pump waits for the body to
+/// take a chunk, and starts again at each step: when a chunk with the end of an item has been
+/// taken, and when `step_bytes` have been taken since the last step.
+struct Paced {
+    pace: Pace,
+    /// Whether the chunk being filled holds the end of an item.
+    ends_item: bool,
+    /// The chunk that was handed over last, until the body is known to have taken it: its bytes,
+    /// and whether it holds the end of an item.
+    handed_over: Option<(usize, bool)>,
+    /// The bytes that were taken since the last step.
+    taken: u64,
+    /// The time that the pump waited for the body since the last step.
+    waited: Duration,
+}
+
+impl Paced {
+    fn new(pace: Pace) -> Self {
+        Self { pace, ends_item: false, handed_over: None, taken: 0, waited: Duration::ZERO }
+    }
+
+    /// The body has taken the chunk that was handed over last, after a wait that began at `since`.
+    fn taken(&mut self, since: Instant) {
+        self.waited += since.elapsed();
+        let Some((bytes, ends_item)) = self.handed_over.take() else { return };
+        self.taken += bytes as u64;
+        if ends_item || self.taken >= self.pace.step_bytes {
+            (self.taken, self.waited) = (0, Duration::ZERO);
+        }
+    }
 }
 
 impl Chunks {
-    /// Hands the chunk to the body. The wait is for hyper, never for the producer.
+    /// The longest that the next wait for the body may be, and what a longer one is cut for:
+    /// `progress`, or what the pace of the route leaves if that is less.
+    fn wait(&self) -> (Duration, Cut) {
+        let left = self.pace.as_ref().map(|paced| paced.pace.wait.saturating_sub(paced.waited));
+        match left {
+            Some(left) if left <= self.progress => (left, Cut::BelowPace),
+            _ => (self.progress, Cut::NoProgress),
+        }
+    }
+
+    /// Hands the chunk to the body, which has then taken the chunk before it. The wait is for
+    /// hyper, never for the producer.
     async fn hand_over(&mut self, last: bool) -> Result<(), Cut> {
         let chunk = Bytes::from(std::mem::take(&mut self.chunk));
-        match timeout(self.progress, self.body.send((chunk, last))).await {
-            Ok(Ok(())) => Ok(()),
+        let bytes = chunk.len();
+        let ((wait, cut), since) = (self.wait(), Instant::now());
+        match timeout(wait, self.body.send((chunk, last))).await {
+            Ok(Ok(())) => {
+                if let Some(paced) = &mut self.pace {
+                    paced.taken(since);
+                    paced.handed_over = Some((bytes, std::mem::take(&mut paced.ends_item)));
+                }
+                Ok(())
+            }
             Ok(Err(_)) => Err(Cut::BodyGone),
-            Err(_) => Err(Cut::NoProgress),
+            Err(_) => Err(cut),
+        }
+    }
+
+    /// Waits until the body has taken the chunk that was handed over last, under the same clocks.
+    async fn taken(&mut self) -> Result<(), Cut> {
+        let ((wait, cut), since) = (self.wait(), Instant::now());
+        // The channel holds one chunk: it has room when the body has taken that chunk.
+        match timeout(wait, self.body.reserve()).await {
+            Ok(Ok(_)) => {
+                if let Some(paced) = &mut self.pace {
+                    paced.taken(since);
+                }
+                Ok(())
+            }
+            // The body has taken the chunk that ends the stream, or it counts its own end.
+            Ok(Err(_)) => Err(Cut::BodyGone),
+            Err(_) => Err(cut),
         }
     }
 
@@ -1153,6 +1412,9 @@ impl Chunks {
                 self.chunk.extend_from_slice(&bytes[..take]);
                 bytes = &bytes[take..];
                 left -= take;
+                if let Some(paced) = self.pace.as_mut().filter(|_| left == 0) {
+                    paced.ends_item = true;
+                }
                 if take == room {
                     self.hand_over(false).await?;
                 }
@@ -1171,26 +1433,67 @@ impl Chunks {
     }
 }
 
-/// Sends each item as its length prefix and then its bytes. Returns early, dropping the items, when
-/// a chunk waits longer than `progress` for the one before it to be taken, at an item above
-/// `max_item_bytes`, or when the body is gone. The wait is for the body to take a chunk, not for
-/// HTTP/2 to send it: the body holds one chunk and hyper another, so the clock runs about two
-/// chunks ahead of what has been sent.
-async fn pump(source: Source, mut chunks: Chunks, pumping: Arc<Pumping>) {
-    match feed(source, &mut chunks).await {
-        Ok(()) => pumping.done.store(true, Ordering::Release),
-        Err(Cut::NoProgress) => pumping.cut(|counts| &counts.cut_no_progress, Some(NotRead::ReplyStalled)),
-        // The handler made the item: the requester did nothing.
-        Err(Cut::ItemTooLarge) => pumping.cut(|counts| &counts.cut_item_too_large, None),
-        // The body counts its own end.
-        Err(Cut::BodyGone) => {}
+/// What the pump of a reply holds: the items, and a copy of the place of the request. The fields
+/// are dropped in this order, whether the pump ends or its task is aborted, so the items are
+/// dropped before the copy of the place is.
+struct Pump {
+    source: Source,
+    chunks: Chunks,
+    pumping: Arc<Pumping>,
+    place: Place,
+}
+
+impl Pump {
+    /// Sends each item as its length prefix and then its bytes. Returns early, dropping the items,
+    /// when a chunk waits longer than `progress` for the one before it to be taken, at an item
+    /// above `max_item_bytes`, or when the body is gone. The wait is for the body to take a chunk,
+    /// not for HTTP/2 to send it: the body holds one chunk and hyper another, so the clock runs
+    /// about two chunks ahead of what has been sent. The last chunk is under the same clock: the
+    /// pump ends when the body has taken it, so a reply is taken whole or it is cut.
+    ///
+    /// A reply whose route has a `pace` is also cut when it is taken below that (see [`Pace`]).
+    ///
+    /// A reply that is cut by either clock gives its place among those of all peers of the
+    /// listener back here, when it is counted and its items are dropped (see [`Place`]).
+    async fn run(mut self) {
+        // `self` stays whole across the wait: its fields are dropped in their order.
+        let fed = feed(&mut self.source, &mut self.chunks).await;
+        // The end of the reply is told, or its cut counted, before the chunks are dropped: the
+        // body finds either when it finds that the pump has ended.
+        let by_a_clock = match fed {
+            Ok(()) => {
+                self.pumping.done.store(true, Ordering::Release);
+                false
+            }
+            Err(Cut::NoProgress) => {
+                self.pumping.cut(|counts| &counts.cut_no_progress, Some(NotRead::ReplyStalled));
+                true
+            }
+            Err(Cut::BelowPace) => {
+                self.pumping.cut(|counts| &counts.cut_below_pace, Some(NotRead::ReplySlow));
+                true
+            }
+            // The handler made the item: the requester did nothing.
+            Err(Cut::ItemTooLarge) => {
+                self.pumping.cut(|counts| &counts.cut_item_too_large, None);
+                false
+            }
+            // The body counts its own end.
+            Err(Cut::BodyGone) => false,
+        };
+        let Self { source, chunks, pumping: _, place } = self;
+        drop((source, chunks));
+        if by_a_clock {
+            place.give_back_of_listener();
+        }
     }
 }
 
-/// Writes the items of `source` into chunks. Only the last chunk is shorter than `MIN_CHUNK_BYTES`:
+/// Writes the items of `source` into chunks, and returns when the body has taken the last of them.
+/// Only the last chunk is shorter than `MIN_CHUNK_BYTES`:
 /// fewer bytes are held back until the next item or the end of the source. The requester never gets
 /// them if the producer then stalls for longer than `progress`: it gives up with `Deadline`.
-async fn feed(mut source: Source, chunks: &mut Chunks) -> Result<(), Cut> {
+async fn feed(source: &mut Source, chunks: &mut Chunks) -> Result<(), Cut> {
     loop {
         let item = match source.ready() {
             Some(item) => item,
@@ -1212,7 +1515,7 @@ async fn feed(mut source: Source, chunks: &mut Chunks) -> Result<(), Cut> {
         // The source has ended and the chunk holds its last bytes, so the chunk ends the stream.
         chunks.hand_over(true).await?;
     }
-    Ok(())
+    chunks.taken().await
 }
 
 impl Body for ReplyBody {
@@ -1355,12 +1658,19 @@ impl<I: Identity, H> Served<I, H> {
 /// At most `Config::bulk_in_flight` requests of a peer to routes of `Class::Bulk` are in service at
 /// once, over all its connections and links, each from the call of the handler until every copy of
 /// its [`Place`] is dropped. The body of the reply has one until its last chunk has been handed to
-/// HTTP/2 or the stream has been reset, and the sender of a streamed reply has one: a reply that
-/// the peer does not read stays in service, also once `progress` has cut it or its link has ended,
-/// and so does one that nobody reads while its producer works. A further request waits for up to a
-/// second and is then refused with `NoPlace`, without reaching the handler. The peers of one IP
-/// have in service at most `Config::bulk_in_flight` for each of their links that are up: a request
-/// beyond that is refused with `NoPlace` without the wait.
+/// HTTP/2 or the stream has been reset, the task that feeds the body has one until it has ended
+/// and dropped the items it held, and the sender of a streamed reply has one: a reply that the peer
+/// does not read stays in service, also once `progress` has cut it or its link has ended, and so
+/// does one that nobody reads while its producer works. A reply that `progress` has cut, or the
+/// `pace` of its route, keeps the place of its peer so, and gives back its place among the
+/// `LinkConfig::max_bulk_in_service` of all peers of the listener at the cut. A further request
+/// waits for up to a second and is then refused with `NoPlace`, without reaching the handler. The
+/// peers of one IP have in service at most `Config::bulk_in_flight` for each of their links that
+/// are up: a request beyond that is refused with `NoPlace` without the wait.
+///
+/// Of the places of all peers of the listener, `LinkConfig::bulk_kept_for_first` are kept for a
+/// request whose peer holds no place among them. A request of a peer that holds one takes one of
+/// the other places, and is refused with `NoPlace` after the same wait if none of those is free.
 ///
 /// A request to a bulk route that is not read to its end (see `LinkStats::not_read`) counts for
 /// its peer and for the IP of its peer for `LinkConfig::unread_window`. While a peer has
@@ -1830,7 +2140,13 @@ mod tests {
     /// The limits of a listener whose peers have four places each and `max_bulk_in_service`
     /// together.
     fn limits_with(max_bulk_in_service: u32) -> ServingLimits {
-        ServingLimits { bulk_in_flight: 4, max_bulk_in_service, max_unread: 128, unread_window: WAIT }
+        ServingLimits {
+            bulk_in_flight: 4,
+            max_bulk_in_service,
+            kept_for_first: 0,
+            max_unread: 128,
+            unread_window: WAIT,
+        }
     }
 
     /// What the window of the peer `key` holds, and that of its IP.
@@ -1854,7 +2170,8 @@ mod tests {
             let bulk = serving.connect(key);
             counts.link_up();
             let of_listener = serving.of_all.clone().try_acquire_owned().unwrap();
-            let place = serving.grant(key, bulk.permits.clone().try_acquire_owned().unwrap(), of_listener).unwrap();
+            let of_peer = bulk.permits.clone().try_acquire_owned().unwrap();
+            let place = serving.grant(serving.claim(key), of_peer, of_listener).unwrap();
             assert_eq!((kept(&serving), serving.sizes(), serving.counts().in_service), ((1, 1), with_places, 1));
             match n % 3 {
                 0 => {
@@ -2180,6 +2497,170 @@ mod tests {
         assert_eq!((serving.counts().in_service, free(ninth, &serving)), (0, (4, 8)));
     }
 
+    /// The limits of a listener with eight places for all peers, of which `kept_for_first` are
+    /// kept for the first request in service of a peer.
+    fn limits_keeping(kept_for_first: u32) -> ServingLimits {
+        ServingLimits { kept_for_first, ..limits_with(8) }
+    }
+
+    /// A request of `served` to a bulk route, which is refused for want of a place among those of
+    /// all peers, after the wait.
+    async fn refused_for_listener(served: &Served<FakeIdentity, ()>) {
+        let asked_at = Instant::now();
+        let mut refused = Unanswered::of(&served.counts, &LINK_BULK_WORK);
+        let outcome = served.admit(&LINK_BULK_WORK, &mut refused).await;
+        assert!(matches!(outcome, Err(NotServed::Refused(Refusal::NoPlace))));
+        assert!(asked_at.elapsed() >= PLACE_WAIT);
+    }
+
+    /// The place of one more request of `served`, which is admitted without a wait for a place.
+    async fn admitted_at_once(served: &Served<FakeIdentity, ()>) -> Place {
+        timeout(PLACE_WAIT / 4, admitted(served)).await.expect("the place was not free")
+    }
+
+    /// The requests of the peer `n` that hold a place of the listener or wait for one, and the
+    /// later places that they have.
+    fn of_listener(serving: &Serving, n: u8) -> (u32, u32) {
+        let places = serving.places.lock();
+        places.peers.get(&key_of(n)).map_or((0, 0), |peer| (peer.of_listener, peer.later))
+    }
+
+    /// Of the eight places of a listener four are kept for first requests. Two peers that ask
+    /// for four each have six in service, a third and a fourth peer are served, and four peers
+    /// fill the listener. The refusals are counted for the listener, and never more than eight
+    /// are in service.
+    #[tokio::test]
+    async fn the_requests_of_a_peer_beyond_its_first_have_the_places_that_are_not_kept() {
+        let serving = Arc::new(Serving::new(limits_keeping(4)));
+        let peers: Vec<_> = (1..=5).map(|n| served_by_hand(&serving, key_of(n))).collect();
+        let served = |n: usize| &peers[n - 1].0;
+        let mut places = Vec::new();
+
+        // The first peer has four in service: its first, and three of the four later places.
+        for _ in 0..4 {
+            places.push(admitted_at_once(served(1)).await);
+        }
+        // The second has its first and the fourth later place: its other two are refused.
+        for _ in 0..2 {
+            places.push(admitted_at_once(served(2)).await);
+        }
+        tokio::join!(refused_for_listener(served(2)), refused_for_listener(served(2)));
+        let counts = serving.counts();
+        assert_eq!((counts.in_service, counts.refused_for_listener, counts.refused_for_place), (6, 2, 0));
+        assert_eq!((free(served(2), &serving), serving.of_later.available_permits()), ((2, 2), 0));
+        assert_eq!((of_listener(&serving, 1), of_listener(&serving, 2)), ((4, 3), (2, 1)));
+
+        // A third and a fourth peer are served, and the listener is full with four peers.
+        for n in 3..=4 {
+            places.push(admitted_at_once(served(n)).await);
+            refused_for_listener(served(n)).await;
+        }
+        refused_for_listener(served(5)).await;
+        let counts = serving.counts();
+        assert_eq!((counts.in_service, counts.refused_for_listener, counts.refused_for_place), (8, 5, 0));
+        assert_eq!((counts.served, counts.not_read), (8, 0));
+        assert_eq!(serving.take_most_in_service(), MostInService { of_all: 8, of_a_peer: 4 });
+
+        drop(places);
+        assert_eq!((serving.counts().in_service, serving.of_all.available_permits()), (0, 8));
+        assert_eq!(serving.of_later.available_permits(), 4);
+        assert!((1..=5).all(|n| of_listener(&serving, n) == (0, 0)));
+    }
+
+    /// A peer alone has `bulk_in_flight` requests in service with three later places, whichever
+    /// of its requests ends first: the next one is served at once.
+    #[tokio::test]
+    async fn a_peer_alone_has_its_places_whichever_of_its_requests_ends() {
+        let serving = Arc::new(Serving::new(limits_keeping(5)));
+        let (served, _link) = served_by_hand(&serving, key_of(1));
+        let mut places = Vec::new();
+        for _ in 0..4 {
+            places.push(admitted_at_once(&served).await);
+        }
+        assert_eq!((of_listener(&serving, 1), serving.of_later.available_permits()), ((4, 3), 0));
+
+        // The first of the four ends, then the last, then one between, and so on.
+        for ended in [0, 3, 1, 0, 2, 3, 0, 0] {
+            drop(places.remove(ended));
+            assert_eq!((of_listener(&serving, 1), serving.of_later.available_permits()), ((3, 2), 1));
+            places.push(admitted_at_once(&served).await);
+            assert_eq!((of_listener(&serving, 1), serving.of_later.available_permits()), ((4, 3), 0));
+        }
+        assert_eq!(serving.take_most_in_service(), MostInService { of_all: 4, of_a_peer: 4 });
+        drop(places);
+        assert_eq!((of_listener(&serving, 1), serving.of_later.available_permits()), ((0, 0), 3));
+    }
+
+    /// A reply that gave its place of the listener back, as one that is cut does, holds no later
+    /// place: another peer has it for its second request, while the place of the peer stays out.
+    #[tokio::test]
+    async fn a_place_of_the_listener_that_went_back_frees_a_later_place() {
+        let serving = Arc::new(Serving::new(limits_keeping(5)));
+        let (first, _first_link) = served_by_hand(&serving, key_of(1));
+        let (second, _second_link) = served_by_hand(&serving, key_of(2));
+        let mut cut = Vec::new();
+        for _ in 0..4 {
+            cut.push(admitted_at_once(&first).await);
+        }
+        // The first peer has the three later places: the second request of another is refused.
+        let mut places = vec![admitted_at_once(&second).await];
+        refused_for_listener(&second).await;
+
+        cut[0].give_back_of_listener();
+        cut[0].give_back_of_listener();
+        assert_eq!((of_listener(&serving, 1), free(&first, &serving)), ((3, 2), (0, 4)));
+        places.push(admitted_at_once(&second).await);
+        // With all four cut, the first peer holds no place of the listener and its four own.
+        for place in &cut {
+            place.give_back_of_listener();
+        }
+        assert_eq!((of_listener(&serving, 1), free(&first, &serving)), ((0, 0), (0, 6)));
+        assert_eq!((serving.counts().in_service, serving.of_later.available_permits()), (2, 2));
+        assert_eq!(serving.take_most_in_service(), MostInService { of_all: 5, of_a_peer: 4 });
+        drop(cut);
+        assert_eq!((free(&first, &serving), serving.counts().in_service), ((4, 6), 2));
+    }
+
+    /// A request that took a later place and gets no place among those of all peers gives the
+    /// later place back: when it is refused, and when it is dropped while it waits.
+    #[tokio::test]
+    async fn a_request_without_a_place_of_the_listener_keeps_no_later_place() {
+        let serving = Arc::new(Serving::new(ServingLimits { kept_for_first: 1, ..limits_with(2) }));
+        let (first, _first_link) = served_by_hand(&serving, key_of(1));
+        let (second, _second_link) = served_by_hand(&serving, key_of(2));
+        let _in_service = admitted_at_once(&first).await;
+        let of_other = admitted_at_once(&second).await;
+        assert_eq!((serving.of_all.available_permits(), serving.of_later.available_permits()), (0, 1));
+
+        // A second request of the first peer takes the later place and waits for the other.
+        refused_for_listener(&first).await;
+        assert_eq!((of_listener(&serving, 1), serving.of_later.available_permits()), ((1, 0), 1));
+        {
+            let mut unanswered = Unanswered::of(&first.counts, &LINK_BULK_WORK);
+            let mut dropped = pin!(first.admit(&LINK_BULK_WORK, &mut unanswered));
+            assert!(timeout(Duration::from_millis(50), &mut dropped).await.is_err());
+            assert_eq!((of_listener(&serving, 1), serving.of_later.available_permits()), ((2, 1), 0));
+        }
+        assert_eq!((of_listener(&serving, 1), serving.of_later.available_permits()), ((1, 0), 1));
+        assert_eq!(free(&first, &serving), (3, 0));
+
+        // The other place is free: the next request of the first peer has both.
+        drop(of_other);
+        let _later = admitted_at_once(&first).await;
+        assert_eq!((of_listener(&serving, 1), serving.of_later.available_permits()), ((2, 1), 0));
+    }
+
+    /// Of two requests of a peer that come at once, one is its first: with every place kept for
+    /// first requests, the other is refused.
+    #[tokio::test]
+    async fn two_requests_of_a_peer_at_once_are_not_both_its_first() {
+        let serving = Arc::new(Serving::new(limits_keeping(8)));
+        let (served, _link) = served_by_hand(&serving, key_of(1));
+        let (_place, ()) = tokio::join!(admitted(&served), refused_for_listener(&served));
+        let counts = serving.counts();
+        assert_eq!((counts.in_service, counts.refused_for_listener, of_listener(&serving, 1)), (1, 1, (1, 0)));
+    }
+
     /// A request that waits for a place of its peer takes none of the listener's meanwhile.
     #[tokio::test]
     async fn a_request_that_waits_for_a_place_of_its_peer_takes_none_of_the_listener() {
@@ -2391,19 +2872,21 @@ mod tests {
         drop(sender);
         assert_eq!(places.available_permits(), 1);
 
-        // A sender that is dropped leaves the place to the body: a reply whose pump has ended
-        // keeps its place until its last chunk has been taken.
+        // A sender that is dropped leaves the place to the body and its pump: the pump waits
+        // for its last chunk to be taken, and the place is free when it has ended.
         let (sender, mut body) = streamed(WAIT);
         sender.send(Bytes::from_static(b"ab")).await.unwrap();
         drop(sender);
-        pump_ended(&body).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!body.0.as_ref().unwrap().pump.is_finished());
         assert_eq!(places.available_permits(), 0);
         assert_eq!(frames(&mut body).await.0.len(), ITEM_LENGTH_BYTES + 2);
-        assert_eq!(places.available_permits(), 1);
+        until(|| places.available_permits() == 1).await;
         drop(body);
         assert_eq!(places.available_permits(), 1);
 
-        // A reply that is cut keeps its place for as long as its body is kept, or its sender.
+        // A reply that is cut keeps the place of its peer for as long as its body is kept, or its
+        // sender.
         let (sender, unpolled) = streamed(Duration::from_millis(300));
         let item = Bytes::from(vec![7; 3 * BODY_CHUNK_BYTES]);
         while soon(sender.send(item.clone())).await.is_ok() {}
@@ -2420,15 +2903,283 @@ mod tests {
         drop(sender);
         assert_eq!(places.available_permits(), 1);
 
-        // The place of a reply whose items are in memory is the body's alone.
+        // The place of a reply whose items are in memory is the body's and its pump's: it is free
+        // when the body is dropped and the pump has ended.
         let items = Source::Items(vec![Bytes::from_static(b"ab")].into_iter());
         let body = ReplyBody::pumped(items, WAIT, u64::MAX, place(), Arc::default(), false);
         assert_eq!(places.available_permits(), 0);
         drop(body);
-        assert_eq!(places.available_permits(), 1);
+        until(|| places.available_permits() == 1).await;
 
         drop(held);
-        assert_eq!(places.available_permits(), 2);
+        until(|| places.available_permits() == 2).await;
+    }
+
+    /// A reply that is cut for want of progress gives its place among those of all peers of the
+    /// listener back at the cut. The place of its peer stays while its body is kept, or its
+    /// sender. The cut is counted before the place is free.
+    #[tokio::test]
+    async fn a_reply_that_is_cut_for_no_progress_gives_back_the_place_of_the_listener() {
+        // No other test logs a line of this peer.
+        let key = SocketAddr::from(([10, 9, 9, 7], 4007));
+        let serving = Arc::new(Serving::new(limits_with(8)));
+        let (served, _link) = served_by_hand(&serving, key);
+        // As each line of the peer is written: the places that are free, of the peer and of the
+        // listener.
+        let at_the_line = Arc::<Mutex<Vec<(usize, usize)>>>::default();
+        at_each_line_of(key, {
+            let at_the_line = at_the_line.clone();
+            let (of_peer, of_all) = (permits_of(&served).clone(), serving.of_all.clone());
+            move || at_the_line.lock().push((of_peer.available_permits(), of_all.available_permits()))
+        });
+
+        let place = admitted(&served).await;
+        let (sender, reply) = Reply::stream(place.clone());
+        let (progress, counts) = (Duration::from_millis(300), served.counts.clone());
+        let unpolled = ReplyBody::pumped(reply.0.unwrap(), progress, u64::MAX, place, counts, true);
+        assert_eq!((free(&served, &serving), serving.counts().in_service), ((3, 7), 1));
+
+        // The pump takes the first item and the channel the second; the third waits for the cut.
+        let item = Bytes::from(vec![7; 3 * BODY_CHUNK_BYTES]);
+        while soon(sender.send(item.clone())).await.is_ok() {}
+        until(|| unpolled.0.as_ref().unwrap().pump.is_finished()).await;
+        let stats = served.counts.stats();
+        assert_eq!((stats.replies_cut_no_progress, stats.not_read), (1, 1));
+        assert_eq!(*at_the_line.lock(), [(3, 7)]);
+        // The place of the listener is back. The sender and the body have that of the peer.
+        assert_eq!((free(&served, &serving), serving.counts().in_service), ((3, 8), 0));
+        drop(sender);
+        assert_eq!((free(&served, &serving), serving.counts().in_service), ((3, 8), 0));
+        drop(unpolled);
+        assert_eq!((free(&served, &serving), serving.counts().in_service), ((4, 8), 0));
+        assert_eq!(serving.take_most_in_service(), MostInService { of_all: 1, of_a_peer: 1 });
+    }
+
+    /// The last chunk of a reply is under `progress` as every other chunk. A reply of two chunks
+    /// whose first chunk was taken and whose second is not is cut: it is counted, its place among
+    /// those of all peers of the listener is free, and the body fails at its next poll.
+    #[tokio::test]
+    async fn a_reply_whose_last_chunk_is_not_taken_is_cut() {
+        let serving = Arc::new(Serving::new(limits_with(8)));
+        let (served, _link) = served_by_hand(&serving, key_of(1));
+        let (progress, counts) = (Duration::from_millis(300), served.counts.clone());
+
+        // The two chunks of one item, which is in memory, and those of two items of a sender, with
+        // the second chunk full and not: in each the pump has handed its last chunk over when
+        // the first has been taken.
+        let full = BODY_CHUNK_BYTES - ITEM_LENGTH_BYTES;
+        for (cuts, (streamed, sizes)) in
+            [(false, &[full + 1000][..]), (true, &[full, 1000]), (true, &[full, full])].into_iter().enumerate()
+        {
+            let place = admitted(&served).await;
+            let items: Vec<_> = sizes.iter().map(|size| Bytes::from(vec![7; *size])).collect();
+            let source = if streamed {
+                let (sender, reply) = Reply::stream(place.clone());
+                tokio::spawn(async move {
+                    for item in items {
+                        sender.send(item).await.unwrap();
+                    }
+                });
+                reply.0.unwrap()
+            } else {
+                Source::Items(items.into_iter())
+            };
+            let mut body = ReplyBody::pumped(source, progress, u64::MAX, place, counts.clone(), true);
+            let first = soon(body.frame()).await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(first.len(), BODY_CHUNK_BYTES);
+            let taken_at = Instant::now();
+            assert_eq!((free(&served, &serving), serving.counts().in_service), ((3, 7), 1));
+
+            until(|| serving.of_all.available_permits() == 8).await;
+            assert!(taken_at.elapsed() >= progress * 4 / 5);
+            let stats = served.counts.stats();
+            assert_eq!((stats.replies_cut_no_progress, stats.not_read), (cuts as u64 + 1, cuts as u64 + 1));
+            assert_eq!((free(&served, &serving), serving.counts().in_service), ((3, 8), 0));
+            assert!(matches!(soon(body.frame()).await, Some(Err(ReplyCut))));
+            drop(body);
+            assert_eq!(free(&served, &serving), (4, 8));
+            // The cut is counted once: the drop of the body adds nothing.
+            let stats = served.counts.stats();
+            assert_eq!((stats.replies_cut_no_progress, stats.replies_cut_by_reset), (cuts as u64 + 1, 0));
+        }
+    }
+
+    /// The `progress` of the replies that have a pace: no reader of them waits that long.
+    const PACED_PROGRESS: Duration = Duration::from_millis(600);
+
+    /// The body of a reply of `source` to a request of `served` to a bulk route with `pace`, which
+    /// has its place.
+    async fn paced(served: &Served<FakeIdentity, ()>, source: Source, pace: Pace) -> ReplyBody {
+        let (place, counts) = (admitted(served).await, served.counts.clone());
+        ReplyBody::paced(source, PACED_PROGRESS, Some(pace), u64::MAX, place, counts, true)
+    }
+
+    /// Takes the chunks of `body`, one each `every`, to the end of the reply or to its cut. Returns
+    /// the bytes taken, and whether the reply was whole.
+    async fn taken_each(body: &mut ReplyBody, every: Duration) -> (usize, bool) {
+        let mut bytes = 0;
+        loop {
+            match soon(body.frame()).await {
+                Some(Ok(frame)) => bytes += frame.into_data().unwrap().len(),
+                Some(Err(ReplyCut)) => return (bytes, false),
+                None => return (bytes, true),
+            }
+            tokio::time::sleep(every).await;
+        }
+    }
+
+    /// The cuts that `served` has counted: for want of progress, below the pace, and by a reset;
+    /// and its requests not read.
+    fn cuts(served: &Served<FakeIdentity, ()>) -> (u64, u64, u64, u64) {
+        let stats = served.counts.stats();
+        (stats.replies_cut_no_progress, stats.replies_cut_below_pace, stats.replies_cut_by_reset, stats.not_read)
+    }
+
+    /// A reply whose reader takes a chunk well within each `progress`, and neither the end of an
+    /// item nor `step_bytes` within the `wait` of the pace, is cut after that wait. The cut is
+    /// counted once, as below the pace, and the place of the listener is free.
+    #[tokio::test]
+    async fn a_reply_that_is_taken_below_the_pace_of_its_route_is_cut() {
+        let serving = Arc::new(Serving::new(limits_with(8)));
+        let (served, _link) = served_by_hand(&serving, key_of(1));
+        let pace = Pace { wait: Duration::from_millis(1200), step_bytes: 16 * BODY_CHUNK_BYTES as u64 };
+
+        // One item of 4 MiB, of which the reader takes 64 KiB each 150 ms: 8 chunks in a wait.
+        let item = Source::Items(vec![Bytes::from(vec![7; 64 * BODY_CHUNK_BYTES])].into_iter());
+        let mut body = paced(&served, item, pace).await;
+        let started = Instant::now();
+        let (bytes, whole) = taken_each(&mut body, Duration::from_millis(150)).await;
+        let waited = started.elapsed();
+        assert!(!whole && bytes < 16 * BODY_CHUNK_BYTES, "{bytes}");
+        assert!((pace.wait * 4 / 5..pace.wait * 5 / 2).contains(&waited), "{waited:?}");
+        assert_eq!(cuts(&served), (0, 1, 0, 1));
+        assert_eq!((free(&served, &serving), serving.counts().in_service), ((3, 8), 0));
+        drop(body);
+        assert_eq!((cuts(&served), free(&served, &serving)), ((0, 1, 0, 1), (4, 8)));
+    }
+
+    /// A reply of which `step_bytes` are taken within each `wait` is not cut, over several waits.
+    /// The same reader is cut on a route with a larger step.
+    #[tokio::test]
+    async fn a_reply_that_is_taken_at_the_pace_of_its_route_is_not_cut() {
+        let serving = Arc::new(Serving::new(limits_with(8)));
+        let (served, _link) = served_by_hand(&serving, key_of(1));
+        let wait = Duration::from_millis(900);
+
+        // One item of 2 MiB, of which the reader takes 64 KiB each 100 ms: 4 chunks in 400 ms.
+        let size = 32 * BODY_CHUNK_BYTES - ITEM_LENGTH_BYTES;
+        for (step_chunks, is_whole) in [(4, true), (16, false)] {
+            let pace = Pace { wait, step_bytes: step_chunks * BODY_CHUNK_BYTES as u64 };
+            let item = Source::Items(vec![Bytes::from(vec![7; size])].into_iter());
+            let mut body = paced(&served, item, pace).await;
+            let started = Instant::now();
+            let (bytes, whole) = taken_each(&mut body, Duration::from_millis(100)).await;
+            assert_eq!(whole, is_whole, "{step_chunks}");
+            if whole {
+                assert!(started.elapsed() >= 3 * wait);
+                assert_eq!((bytes, cuts(&served)), (32 * BODY_CHUNK_BYTES, (0, 0, 0, 0)));
+            }
+        }
+        assert_eq!(cuts(&served), (0, 1, 0, 1));
+    }
+
+    /// The end of an item that is taken is a step of the pace: a reply of items that end within
+    /// each `wait` is not cut, at fewer bytes than `step_bytes` in a `wait`. The same bytes as one
+    /// item are cut.
+    #[tokio::test]
+    async fn a_reply_whose_items_end_within_the_wait_of_its_pace_is_not_cut() {
+        let serving = Arc::new(Serving::new(limits_with(8)));
+        let (served, _link) = served_by_hand(&serving, key_of(1));
+        let pace = Pace { wait: Duration::from_millis(900), step_bytes: 16 * BODY_CHUNK_BYTES as u64 };
+
+        // 16 chunks, of which the reader takes one each 200 ms: as 8 items of two chunks, an item
+        // ends each 400 ms.
+        for (items, is_whole) in [(8, true), (1, false)] {
+            let size = 16 * BODY_CHUNK_BYTES / items - ITEM_LENGTH_BYTES;
+            let items = Source::Items(vec![Bytes::from(vec![7; size]); items].into_iter());
+            let mut body = paced(&served, items, pace).await;
+            let started = Instant::now();
+            let (bytes, whole) = taken_each(&mut body, Duration::from_millis(200)).await;
+            assert_eq!(whole, is_whole, "{bytes}");
+            if whole {
+                assert!(started.elapsed() >= 3 * pace.wait);
+                assert_eq!((bytes, cuts(&served)), (16 * BODY_CHUNK_BYTES, (0, 0, 0, 0)));
+            }
+        }
+        assert_eq!(cuts(&served), (0, 1, 0, 1));
+    }
+
+    /// The time in which a reply waits for the next item of its producer is not in the `wait` of
+    /// the pace: a producer that takes longer than that for each item does not cut the reply.
+    #[tokio::test]
+    async fn the_wait_for_the_next_item_is_not_in_the_pace_of_a_reply() {
+        let serving = Arc::new(Serving::new(limits_with(8)));
+        let (served, _link) = served_by_hand(&serving, key_of(1));
+        let pace = Pace { wait: Duration::from_millis(600), step_bytes: 64 * BODY_CHUNK_BYTES as u64 };
+
+        // Two items of 6 chunks, each after 800 ms. The reader takes a chunk each 40 ms.
+        let (sender, reply) = Reply::stream(Place::none());
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                sender.send(Bytes::from(vec![7; 6 * BODY_CHUNK_BYTES - ITEM_LENGTH_BYTES])).await.unwrap();
+            }
+        });
+        let mut body = paced(&served, reply.0.unwrap(), pace).await;
+        let (bytes, whole) = taken_each(&mut body, Duration::from_millis(40)).await;
+        assert_eq!((bytes, whole, cuts(&served)), (12 * BODY_CHUNK_BYTES, true, (0, 0, 0, 0)));
+    }
+
+    /// An item that notes, as it is dropped, how many of `places` are free.
+    struct Noting {
+        bytes: Vec<u8>,
+        places: Arc<Semaphore>,
+        free_at_drop: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl AsRef<[u8]> for Noting {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+
+    impl Drop for Noting {
+        fn drop(&mut self) {
+            self.free_at_drop.lock().push(self.places.available_permits());
+        }
+    }
+
+    /// The place of a reply whose body is dropped early is free when the pump has ended and has
+    /// dropped its items, and not before: no item is dropped with the place free.
+    #[tokio::test]
+    async fn a_place_is_not_free_before_the_items_of_its_reply_are_dropped() {
+        let places = Arc::new(Semaphore::new(1));
+        let free_at_drop = Arc::<Mutex<Vec<usize>>>::default();
+        let item = || {
+            let (places, free_at_drop) = (places.clone(), free_at_drop.clone());
+            Bytes::from_owner(Noting { bytes: vec![7; 3 * BODY_CHUNK_BYTES], places, free_at_drop })
+        };
+
+        // Items that are in memory, and items of a sender, which is dropped. The pump holds the
+        // first item: its first chunk is not taken.
+        for streamed in [false, true] {
+            let place = Place::of(places.clone().try_acquire_owned().unwrap(), None);
+            let body = if streamed {
+                let (sender, body) = streamed_with(WAIT, place);
+                sender.send(item()).await.unwrap();
+                sender.send(item()).await.unwrap();
+                body
+            } else {
+                let items = Source::Items(vec![item(), item()].into_iter());
+                ReplyBody::pumped(items, WAIT, u64::MAX, place, Arc::default(), false)
+            };
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!((places.available_permits(), free_at_drop.lock().len()), (0, 0), "{streamed}");
+
+            drop(body);
+            until(|| places.available_permits() == 1).await;
+            assert_eq!(std::mem::take(&mut *free_at_drop.lock()), [0, 0], "{streamed}");
+        }
     }
 
     #[tokio::test]
