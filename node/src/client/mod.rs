@@ -526,13 +526,13 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                 }
 
                 // Try to verify deployments.
-                while let Some((_, (peer_ip, serialized, transaction, attempts))) = node.deploy_queue.lock().pop_lru()
-                {
+                while let Some((_, contents)) = node.deploy_queue.lock().pop_lru() {
                     // Increment the verification counter.
                     let previous_counter = node.num_verifying_deploys.fetch_add(1, Relaxed);
                     let _node = node.clone();
                     // For each deployment, spawn a task to verify it.
                     tokio::task::spawn_blocking(move || {
+                        let peer_ip = contents.0;
                         // Drop a deployment queued before a freeze or a proof disable passed: it is neither
                         // verified nor propagated. Peers turn away a deployment relayed as the vote passes.
                         if let Err(error) =
@@ -543,19 +543,14 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                             return;
                         }
                         // Check if the state root is in the ledger; if not, re-check later, or drop.
-                        if !matches!(_node.ledger().transaction_roots_status(&transaction), Ok(TransactionRootsStatus::Known)) {
-                            _node.num_verifying_deploys.fetch_sub(1, Relaxed);
-                            let retried = _node.retry_unknown_state_root(
-                                &_node.deploy_queue,
-                                (peer_ip, serialized, transaction, attempts),
-                            );
-                            if !retried {
-                                debug!(
-                                    "Dropping deployment from peer_ip {peer_ip}: global state root unknown after {attempts} re-checks, or too many waiting"
-                                );
-                            }
+                        let Some((_, serialized, transaction, _)) = _node.take_with_known_roots(
+                            &_node.deploy_queue,
+                            &_node.num_verifying_deploys,
+                            "deployment",
+                            contents,
+                        ) else {
                             return;
-                        }
+                        };
                         // Check the deployment.
                         #[cfg(feature = "metrics")]
                         let timer = snarkos_node_metrics::TransactionCheckTimer::start("client_relay", &transaction);
@@ -614,37 +609,31 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                 }
 
                 // Try to verify executions.
-                while let Some((_, (peer_ip, serialized, transaction, attempts))) =
-                    node.execute_queue.lock().pop_lru()
-                {
+                while let Some((_, contents)) = node.execute_queue.lock().pop_lru() {
                     // Increment the verification counter.
                     let previous_counter = node.num_verifying_executions.fetch_add(1, Relaxed);
                     let _node = node.clone();
                     // For each execution, spawn a task to verify it.
                     tokio::task::spawn_blocking(move || {
+                        let peer_ip = contents.0;
                         // Drop an execution queued before a proof disable passed: it is neither verified nor
                         // propagated. A transaction without a proof in this queue is verified and propagated.
                         if let Err(error) =
-                            AdmissionClass::of(&transaction).check(|| _node.admission_policy.policy(&_node.ledger))
+                            AdmissionClass::of(&contents.2).check(|| _node.admission_policy.policy(&_node.ledger))
                         {
                             debug!("Dropping an execution from peer_ip {peer_ip} - {error}");
                             _node.num_verifying_executions.fetch_sub(1, Relaxed);
                             return;
                         }
                         // Check if the state roots are in the ledger; if not, re-check later, or drop.
-                        if !matches!(_node.ledger().transaction_roots_status(&transaction), Ok(TransactionRootsStatus::Known)) {
-                            _node.num_verifying_executions.fetch_sub(1, Relaxed);
-                            let retried = _node.retry_unknown_state_root(
-                                &_node.execute_queue,
-                                (peer_ip, serialized, transaction, attempts),
-                            );
-                            if !retried {
-                                debug!(
-                                    "Dropping execution from peer_ip {peer_ip}: global state root unknown after {attempts} re-checks, or too many waiting"
-                                );
-                            }
+                        let Some((_, serialized, transaction, _)) = _node.take_with_known_roots(
+                            &_node.execute_queue,
+                            &_node.num_verifying_executions,
+                            "execution",
+                            contents,
+                        ) else {
                             return;
-                        }
+                        };
                         // Check the execution.
                         #[cfg(feature = "metrics")]
                         let timer = snarkos_node_metrics::TransactionCheckTimer::start("client_relay", &transaction);
@@ -676,6 +665,36 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                 }
             }
         });
+    }
+
+    /// Looks up the roots of a transaction that a verification loop took from `queue`, and returns the transaction
+    /// if the ledger knows them. Otherwise it releases the verification slot in `num_verifying` and returns
+    /// `None`. A transaction with a root of a kind that the next block does not accept is dropped without a
+    /// re-check. A transaction with a root that is not yet known, or whose lookup fails, is checked again later,
+    /// or dropped (see [`Self::retry_unknown_state_root`]).
+    fn take_with_known_roots(
+        &self,
+        queue: &Arc<Mutex<LruCache<N::TransactionID, TransactionContents<N>>>>,
+        num_verifying: &AtomicUsize,
+        kind: &str,
+        contents: TransactionContents<N>,
+    ) -> Option<TransactionContents<N>> {
+        let status = self.ledger.transaction_roots_status(&contents.2);
+        if matches!(status, Ok(TransactionRootsStatus::Known)) {
+            return Some(contents);
+        }
+        num_verifying.fetch_sub(1, Relaxed);
+        let (peer_ip, attempts) = (contents.0, contents.3);
+        if matches!(status, Ok(TransactionRootsStatus::WrongKind)) {
+            debug!(
+                "Dropping {kind} from peer_ip {peer_ip}: it has a root of a kind that the next block does not accept"
+            );
+        } else if !self.retry_unknown_state_root(queue, contents) {
+            debug!(
+                "Dropping {kind} from peer_ip {peer_ip}: global state root unknown after {attempts} re-checks, or too many waiting"
+            );
+        }
+        None
     }
 
     /// Puts a transaction whose global state root is not yet known back into its queue after
@@ -774,6 +793,113 @@ impl<N: Network, C: ConsensusStorage<N>> NodeInterface<N> for Client<N, C> {
 mod tests {
     use super::{router::tests::sample_client_with, *};
     use crate::tests::BuildingLedger;
+
+    use snarkvm::{
+        ledger::{
+            block::{Execution, Fee, InclusionRoot},
+            store::helpers::memory::ConsensusMemory,
+            test_helpers::{sample_deployment_transaction, sample_execution_transaction_with_fee},
+        },
+        prelude::{Field, FromBytes, MainnetV0, TestRng, Uniform},
+    };
+
+    type CurrentNetwork = MainnetV0;
+
+    /// Returns the deployment or the execution with the given root for its execution and its fee.
+    fn with_root(
+        transaction: Transaction<CurrentNetwork>,
+        root: InclusionRoot<CurrentNetwork>,
+    ) -> Transaction<CurrentNetwork> {
+        let with_root =
+            |fee: Fee<CurrentNetwork>| Fee::from_unchecked(fee.transition().clone(), root, fee.authorization().clone());
+        match transaction {
+            Transaction::Deploy(_, _, owner, deployment, fee) => {
+                Transaction::from_deployment(owner, *deployment, with_root(fee)).unwrap()
+            }
+            Transaction::Execute(_, _, execution, fee) => {
+                let execution =
+                    Execution::from(execution.transitions().cloned(), root, execution.proof().cloned()).unwrap();
+                Transaction::from_execution(execution, fee.map(with_root)).unwrap()
+            }
+            _ => unreachable!("the samples are a deployment and an execution"),
+        }
+    }
+
+    /// Looks up the roots of the transaction as its verification loop does after it took the transaction from
+    /// its queue. Returns whether the loop goes on to verify the transaction, the change in the number of
+    /// verification slots taken, and the change in the number of transactions that wait for a re-check.
+    fn take_from_queue<C: ConsensusStorage<CurrentNetwork>>(
+        client: &Client<CurrentNetwork, C>,
+        transaction: &Transaction<CurrentNetwork>,
+    ) -> (bool, isize, isize) {
+        let (queue, num_verifying, kind) = match transaction.is_deploy() {
+            true => (&client.deploy_queue, &client.num_verifying_deploys, "deployment"),
+            false => (&client.execute_queue, &client.num_verifying_executions, "execution"),
+        };
+        let counts =
+            || (num_verifying.load(Relaxed) as isize, client.num_state_root_retries_waiting.load(Relaxed) as isize);
+        let before = counts();
+        // The loop takes a verification slot before it looks the roots up.
+        num_verifying.fetch_add(1, Relaxed);
+        let peer_ip = SocketAddr::from(([127, 0, 0, 1], 4130));
+        let contents = (peer_ip, UnconfirmedTransaction::from(transaction.clone()), transaction.clone(), 0);
+        let is_taken = client.take_with_known_roots(queue, num_verifying, kind, contents).is_some();
+        let after = counts();
+        // The loop releases the slot of a transaction that it verified.
+        if is_taken {
+            num_verifying.fetch_sub(1, Relaxed);
+        }
+        (is_taken, after.0 - before.0, after.1 - before.1)
+    }
+
+    /// Tests that a client verifies a deployment and an execution whose roots its ledger knows, checks one with
+    /// an unknown global state root again later, and drops one with a root of a kind that the next block does
+    /// not accept without a re-check. In the last two cases it releases the verification slot.
+    #[tokio::test]
+    async fn a_client_drops_a_root_of_the_wrong_kind_without_a_recheck() {
+        let genesis = Block::from_bytes_le(CurrentNetwork::genesis_bytes()).unwrap();
+        let client = sample_client_with::<ConsensusMemory<CurrentNetwork>>(genesis).await;
+        let rng = &mut TestRng::default();
+        let known = InclusionRoot::State(client.ledger.latest_state_root());
+        let unknown = InclusionRoot::State(Field::<CurrentNetwork>::rand(rng).into());
+        // The next block is below `ConsensusVersion::V25`, and accepts a global state root only.
+        let wrong_kind = InclusionRoot::Commitments(Field::<CurrentNetwork>::rand(rng).into());
+
+        let deployment = sample_deployment_transaction(2, 0, false, true, rng);
+        let execution = sample_execution_transaction_with_fee(true, rng, 0);
+        for sample in [deployment, execution] {
+            let take = |root| take_from_queue(&client, &with_root(sample.clone(), root));
+            assert_eq!(take(known), (true, 1, 0));
+            assert_eq!(take(wrong_kind), (false, 0, 0));
+            assert_eq!(take(unknown), (false, 0, 1));
+        }
+        // Nothing went back into a queue at once.
+        assert!(client.deploy_queue.lock().is_empty() && client.execute_queue.lock().is_empty());
+
+        client.shut_down().await;
+    }
+
+    /// Tests that a client checks a transaction again later while the lookup of its record commitments root
+    /// fails, because the ledger still builds its record commitments tree.
+    #[cfg(feature = "dev-network")]
+    #[tokio::test]
+    async fn a_client_checks_a_commitments_root_again_while_the_tree_is_behind() {
+        use snarkvm::ledger::store::CommitmentsTreeError;
+
+        let building = BuildingLedger::below_v25().await;
+        let mut client = sample_client_with(building.genesis.clone()).await;
+        client.ledger = building.ledger.clone();
+        let rng = &mut TestRng::default();
+        // The next block is the first of `ConsensusVersion::V25`, and accepts a record commitments root.
+        let root = InclusionRoot::Commitments(Field::<CurrentNetwork>::rand(rng).into());
+        let transaction = with_root(sample_execution_transaction_with_fee(true, rng, 0), root);
+        let status = client.ledger.transaction_roots_status(&transaction);
+        assert!(matches!(status, Err(CommitmentsTreeError::Behind)), "{status:?}");
+
+        assert_eq!(take_from_queue(&client, &transaction), (false, 0, 1));
+
+        building.check_shut_down_stops_build(client.shut_down()).await;
+    }
 
     /// Tests that the shutdown of a client stops the build of the record commitments tree.
     #[tokio::test]
