@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     P2P,
-    protocols::{Disconnect, Handshake},
+    protocols::{Disconnect, Handshake, OnConnect},
 };
 
 use std::{
@@ -797,6 +797,42 @@ async fn shut_down_after_a_dropped_call_waits_for_the_disconnect() {
     timeout(WAIT, second).await.expect("shut_down did not return").unwrap();
     assert_eq!(tcp.num_connected(), 0);
     assert!(has_begun.try_recv().is_err());
+}
+
+#[async_trait::async_trait]
+impl OnConnect for HeldDisconnect {
+    async fn on_connect(&self, _addr: SocketAddr) {}
+}
+
+/// A call of `shut_down` that is dropped while the disconnect handler runs for a peer, on a `Tcp`
+/// whose protocols started before its listener, and a call after it: when the second returns,
+/// the listener accepts no connection and the tasks of the protocols have ended.
+#[tokio::test]
+async fn shut_down_after_a_dropped_call_ends_the_tasks_of_the_stack() {
+    let tcp = tcp_with_limits(4, 4, NO_DEADLINE_MS);
+    let (begun, mut has_begun) = mpsc::unbounded_channel();
+    let let_go = Arc::new(Semaphore::new(0));
+    // The protocols start before the listener: the first task the `Tcp` keeps is not the
+    // listener's.
+    let node = HeldDisconnect { tcp: tcp.clone(), begun, let_go: let_go.clone() };
+    node.enable_on_connect().await;
+    node.enable_disconnect().await;
+    drop(node);
+    let listening_addr = tcp.enable_listener().await.unwrap();
+    establish(&tcp, IP_A).await;
+
+    // The first call is dropped while the handler runs.
+    assert!(timeout(Duration::from_millis(200), tcp.shut_down()).await.is_err());
+    handed_off(&mut has_begun).await;
+    assert_eq!(tcp.num_connected(), 1);
+
+    let_go.add_permits(1);
+    timeout(WAIT, tcp.shut_down()).await.expect("shut_down did not return");
+    assert_eq!(tcp.num_connected(), 0);
+    // The listener is closed.
+    assert!(TcpStream::connect(listening_addr).await.is_err());
+    // The tasks of the two protocols have ended: each held the node.
+    assert_eq!(Arc::strong_count(&let_go), 1);
 }
 
 /// A disconnect handler that reports how many connections are waiting when it runs.

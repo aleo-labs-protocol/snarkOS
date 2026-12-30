@@ -174,6 +174,8 @@ struct Ending {
     waiting: Vec<JoinHandle<()>>,
     /// The disconnects of the connected peers.
     disconnects: Vec<JoinHandle<()>>,
+    /// The tasks of the stack itself: the listener's and those of its protocols.
+    tasks: Vec<JoinHandle<()>>,
 }
 
 /// Waits until each of the tasks has ended, and takes it out of the list then.
@@ -320,8 +322,9 @@ impl Tcp {
     }
 
     /// Gracefully shuts down the stack. Every call returns after the tasks of the connections
-    /// waiting for their first bytes have ended, and after the disconnects that `shut_down` began:
-    /// also a call made while another one runs, or after one that was dropped before its end.
+    /// waiting for their first bytes have ended, after the disconnects that `shut_down` began, and
+    /// after the tasks of the stack itself have ended: also a call made while another one runs,
+    /// or after one that was dropped before its end.
     pub async fn shut_down(&self) {
         // A call waits here for the one that runs. It finds the tasks that a call before it was
         // still waiting for, and waits for them.
@@ -329,11 +332,12 @@ impl Tcp {
 
         debug!(parent: self.span(), "Shutting down the TCP stack");
 
-        // Retrieve all tasks.
-        let mut tasks = std::mem::take(&mut *self.tasks.lock()).into_iter();
+        // Retrieve all tasks. They are kept until each has ended.
+        let tasks = std::mem::take(&mut *self.tasks.lock());
+        ending.tasks.extend(tasks);
 
         // Abort the listening task first.
-        if let Some(listening_task) = tasks.next() {
+        if let Some(listening_task) = ending.tasks.first() {
             listening_task.abort(); // abort the listening task first
         }
 
@@ -355,10 +359,11 @@ impl Tcp {
         }
         join_each(&mut ending.disconnects).await;
 
-        // Abort all remaining tasks.
-        for handle in tasks {
+        // Abort all remaining tasks, and wait until each has ended.
+        for handle in &ending.tasks {
             handle.abort();
         }
+        join_each(&mut ending.tasks).await;
     }
 }
 

@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{BeginLedgerUpdateError, CoreLedgerService, LedgerService, LedgerUpdateService};
+use crate::{AdmissionPolicy, BeginLedgerUpdateError, CoreLedgerService, LedgerService, LedgerUpdateService};
 
 use snarkos_utilities::Stoppable;
 
@@ -30,7 +30,7 @@ use snarkvm::{
         store::ConsensusStorage,
     },
     prelude::{Address, ConsensusVersion, Field, Network, Result, ensure, narwhal::BatchCertificate},
-    synthesizer::process::aleo_protocol_controls::FreezeWindow,
+    synthesizer::process::aleo_protocol_controls::ProtocolVote,
 };
 
 use async_trait::async_trait;
@@ -71,6 +71,11 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for TranslucentLedgerS
     /// Returns the latest block height in the ledger.
     fn latest_block_height(&self) -> u32 {
         self.inner.latest_block_height()
+    }
+
+    /// Returns the hash of the latest block in the ledger.
+    fn latest_block_hash(&self) -> N::BlockHash {
+        self.inner.latest_block_hash()
     }
 
     /// Returns the authority-pruning watermark of the block store.
@@ -170,9 +175,10 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for TranslucentLedgerS
         self.inner.contains_transmission(transmission_id)
     }
 
-    /// Returns `true` if the ledger contains the given global state root.
-    fn contains_state_root(&self, state_root: &N::StateRoot) -> Result<bool> {
-        self.inner.contains_state_root(state_root)
+    /// Returns `true` if the ledger holds each root of `transaction` as a root that a transaction for the next
+    /// block can carry.
+    fn contains_transaction_roots(&self, transaction: &Transaction<N>) -> Result<bool> {
+        self.inner.contains_transaction_roots(transaction)
     }
 
     /// Always succeeds.
@@ -189,9 +195,14 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for TranslucentLedgerS
         Ok(())
     }
 
-    /// Returns the deployment freeze policy of the inner ledger.
-    fn deployment_freeze_policy(&self) -> Option<FreezeWindow> {
-        self.inner.deployment_freeze_policy()
+    /// Returns the admission policy of the inner ledger.
+    fn admission_policy(&self) -> AdmissionPolicy {
+        self.inner.admission_policy()
+    }
+
+    /// Returns the answer of the inner ledger.
+    fn check_protocol_vote(&self, vote: &ProtocolVote<N>) -> Result<bool> {
+        self.inner.check_protocol_vote(vote)
     }
 
     /// Always succeeds.
