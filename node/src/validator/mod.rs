@@ -201,8 +201,8 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
         node.initialize_upgrade_check(signal_handler.clone());
 
         // Perform sync with CDN (if enabled).
-        let stuck_signal_handler = signal_handler.clone();
-        let cdn_sync = cdn.map(|base_url| Arc::new(CdnBlockSync::new(base_url, ledger.clone(), signal_handler)));
+        let cdn_sync =
+            cdn.map(|base_url| Arc::new(CdnBlockSync::new(base_url, ledger.clone(), signal_handler.clone())));
 
         // Initialize the transaction pool.
         node.initialize_transaction_pool(dev, dev_txs)?;
@@ -227,21 +227,22 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
         }
 
         // Set up everything else after CDN sync is done.
-        let cdn_fallback = match crate::finish_cdn_sync(cdn_sync, &ledger, &node.sync, &node.ping).await {
-            Ok(cdn_fallback) => cdn_fallback,
-            Err(error) => {
-                crate::log_clean_error(&storage_mode);
-                node.shut_down().await;
-                return Err(error);
-            }
-        };
+        let cdn_fallback =
+            match crate::finish_cdn_sync(cdn_sync, &ledger, &node.sync, &node.ping, &signal_handler).await {
+                Ok(cdn_fallback) => cdn_fallback,
+                Err(error) => {
+                    crate::log_clean_error(&storage_mode);
+                    node.shut_down().await;
+                    return Err(error);
+                }
+            };
 
         // Start the BFT and consensus handlers now that CDN sync is complete. This ensures that
         // committed subdags are only processed after the initial sync from the CDN has finished.
         node.start_consensus_handlers().await?;
         // Initialize the routing.
         node.initialize_routing().await;
-        node.spawn(crate::monitor_stuck_sync(node.sync.clone(), stuck_signal_handler, cdn_fallback));
+        node.spawn(crate::monitor_stuck_sync(node.sync.clone(), signal_handler, cdn_fallback));
         // Initialize the notification message loop.
         node.handles.lock().push(crate::start_notification_message_loop());
 
@@ -586,12 +587,17 @@ impl<N: Network, C: ConsensusStorage<N>> NodeInterface<N> for Validator<N, C> {
         trace!("Shutting down the validator...");
         self.handles.lock().iter().for_each(|handle| handle.abort());
 
-        // Shut down the router.
-        self.router.shut_down().await;
+        // `Consensus::shut_down` waits for the block sync, and a block of that sync can wait for the build of
+        // the record commitments tree.
+        crate::stop_commitments_build_during(&self.ledger, async {
+            // Shut down the router.
+            self.router.shut_down().await;
 
-        // Shut down consensus.
-        trace!("Shutting down consensus...");
-        self.consensus.shut_down().await;
+            // Shut down consensus.
+            trace!("Shutting down consensus...");
+            self.consensus.shut_down().await;
+        })
+        .await;
 
         info!("Node has shut down.");
     }
@@ -600,6 +606,7 @@ impl<N: Network, C: ConsensusStorage<N>> NodeInterface<N> for Validator<N, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::BuildingLedger;
     use snarkvm::prelude::{
         FromBytes,
         MainnetV0,
@@ -617,6 +624,60 @@ mod tests {
 
     type CurrentNetwork = MainnetV0;
 
+    /// Returns a validator on the ledger at `storage_mode`.
+    async fn sample_validator(
+        genesis: Block<CurrentNetwork>,
+        storage_mode: StorageMode,
+        allow_history_change: bool,
+    ) -> Result<Validator<CurrentNetwork, ConsensusDB<CurrentNetwork>>> {
+        Validator::new(
+            SocketAddr::from_str("127.0.0.1:0")?,
+            Some(SocketAddr::from_str("127.0.0.1:0")?),
+            None,
+            10,
+            RestVerificationLimits::max::<CurrentNetwork, ConsensusDB<CurrentNetwork>>(),
+            None,
+            false,
+            allow_history_change,
+            Default::default(),
+            Account::from_str("APrivateKey1zkp2oVPTci9kKcUprnbzMwq95Di1MQERpYBhEeqvkrDirK1")?,
+            &[],
+            &[],
+            genesis,
+            None,
+            storage_mode,
+            NodeDataDir::new_test(None),
+            false,
+            false,
+            None,
+            None,
+            1,
+            SignalHandler::new(None),
+        )
+        .await
+    }
+
+    /// Tests that the shutdown of a validator stops the build of the record commitments tree.
+    #[tokio::test]
+    async fn shut_down_stops_the_commitments_build() -> Result<()> {
+        let building = BuildingLedger::new(0).await;
+        let mut validator = sample_validator(building.genesis.clone(), StorageMode::new_test(None), false).await?;
+        validator.ledger = building.ledger.clone();
+        building.check_shut_down_stops_build(validator.shut_down()).await;
+        Ok(())
+    }
+
+    /// Tests that the shutdown of a validator ends the wait of a block for the record commitments tree.
+    #[cfg(feature = "dev-network")]
+    #[tokio::test]
+    async fn shut_down_ends_a_wait_for_the_commitments_tree() -> Result<()> {
+        let building = BuildingLedger::below_v25().await;
+        let mut validator = sample_validator(building.genesis.clone(), StorageMode::new_test(None), false).await?;
+        validator.ledger = building.ledger.clone();
+        building.check_shut_down_ends_wait(validator.shut_down()).await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_validator_history_change_requires_one_time_consent() -> Result<()> {
         let genesis = Block::<CurrentNetwork>::from_bytes_le(CurrentNetwork::genesis_bytes())?;
@@ -633,34 +694,8 @@ mod tests {
         })
         .await??;
 
-        let account =
-            Account::<CurrentNetwork>::from_str("APrivateKey1zkp2oVPTci9kKcUprnbzMwq95Di1MQERpYBhEeqvkrDirK1")?;
         for (allow_history_change, accepted) in [(false, false), (true, true), (false, true)] {
-            let result = Validator::<CurrentNetwork, ConsensusDB<CurrentNetwork>>::new(
-                SocketAddr::from_str("127.0.0.1:0")?,
-                Some(SocketAddr::from_str("127.0.0.1:0")?),
-                None,
-                10,
-                RestVerificationLimits::max::<CurrentNetwork, ConsensusDB<CurrentNetwork>>(),
-                None,
-                false,
-                allow_history_change,
-                Default::default(),
-                account.clone(),
-                &[],
-                &[],
-                genesis.clone(),
-                None,
-                storage_mode.clone(),
-                NodeDataDir::new_test(None),
-                false,
-                false,
-                None,
-                None,
-                1,
-                SignalHandler::new(None),
-            )
-            .await;
+            let result = sample_validator(genesis.clone(), storage_mode.clone(), allow_history_change).await;
             if accepted {
                 let validator = result?;
                 validator.shut_down().await;
