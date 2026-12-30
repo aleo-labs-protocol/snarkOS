@@ -468,8 +468,9 @@ mod tests {
         ///
         /// It is not a blocking task of the runtime, as the runtime of a failed test would wait for it.
         ///
-        /// Hazard: the thread holds a clone of the ledger, so it must end before the test does. The drop of the
-        /// last clone closes the database, and RocksDB aborts the process if that happens while it exits.
+        /// Hazard: the test must await the future to its end, which joins the thread. The thread holds a clone of
+        /// the ledger. The drop of the last clone closes the database, and RocksDB aborts the process if that
+        /// happens while the process exits.
         #[cfg(feature = "dev-network")]
         fn advance(&self) -> impl Future<Output = Result<()>> {
             let (sender, receiver) = tokio::sync::oneshot::channel();
