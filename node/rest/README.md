@@ -41,6 +41,7 @@ An error carries a `code` in its JSON body:
 | 503 | `pool_full` | The memory pool is full, and the priority fee is too low to evict another transaction. | Retry after `Retry-After`, or resubmit with a higher priority fee. |
 | 503 | `no_peers` | This client could not send the transaction to any peer. | Retry later, or use another node. |
 | 503 | `node_syncing` | The node is behind, and the check failed. | Retry later, or use another node. |
+| 503 | `commitments_tree_behind` | The node is still building its record commitments tree, and cannot look up a root of the transaction. | Retry later, or use another node. |
 
 The `check_transaction=true` query parameter changes one thing only: a node outside sync leniency answers 203 instead of 200. The route checks every transaction, with or without the parameter.
 
