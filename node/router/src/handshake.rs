@@ -211,6 +211,7 @@ impl<N: Network> Router<N> {
                 peer_request.version,
                 peer_request.snarkos_sha,
                 ConnectionMode::Router,
+                peer_request.version >= Message::<N>::LINK_MESSAGE_VERSION,
             );
         }
         // The connecting peer takes the peer pool's lock when dropped.
@@ -220,6 +221,18 @@ impl<N: Network> Router<N> {
         self.update_metrics();
 
         Ok(peer_request)
+    }
+
+    /// The challenge request of this node, at the message version it was given.
+    fn challenge_request(&self, nonce: u64, snarkos_sha: Option<[u8; 40]>) -> ChallengeRequest<N> {
+        ChallengeRequest {
+            version: self.message_version,
+            listener_port: self.local_ip().port(),
+            node_type: self.node_type,
+            address: self.address(),
+            nonce,
+            snarkos_sha,
+        }
     }
 
     /// The connection initiator side of the handshake.
@@ -251,8 +264,7 @@ impl<N: Network> Router<N> {
         let our_nonce: u64 = rand::random();
         self.set_dial_id(peer_addr, &our_nonce.to_le_bytes());
         // Send a challenge request to the peer.
-        let our_request =
-            ChallengeRequest::new(self.local_ip().port(), self.node_type, self.address(), our_nonce, snarkos_sha);
+        let our_request = self.challenge_request(our_nonce, snarkos_sha);
         send(&mut stream, peer_addr, Message::ChallengeRequest(our_request)).await?;
 
         /* Step 2: Receive the peer's challenge response followed by the challenge request. */
@@ -392,8 +404,7 @@ impl<N: Network> Router<N> {
         // Sample a random nonce.
         let our_nonce: u64 = rand::random();
         // Send the challenge request.
-        let our_request =
-            ChallengeRequest::new(self.local_ip().port(), self.node_type, self.address(), our_nonce, snarkos_sha);
+        let our_request = self.challenge_request(our_nonce, snarkos_sha);
         send(&mut stream, peer_addr, Message::ChallengeRequest(our_request)).await?;
 
         /* Step 3: Receive the challenge response. */

@@ -29,7 +29,7 @@ use snarkvm::{
         puzzle::{Solution, SolutionID},
         store::ConsensusStorage,
     },
-    prelude::{Address, ConsensusVersion, Field, Network, Result, narwhal::BatchCertificate},
+    prelude::{Address, ConsensusVersion, Field, Network, Result, ensure, narwhal::BatchCertificate},
     synthesizer::process::aleo_protocol_controls::ProtocolVote,
 };
 
@@ -38,6 +38,8 @@ use std::{fmt, ops::Range, sync::Arc};
 
 pub struct TranslucentLedgerService<N: Network, C: ConsensusStorage<N>> {
     inner: CoreLedgerService<N, C>,
+    /// Whether `get_block` fails, as a failed read of the storage would.
+    fails_block_reads: bool,
 }
 
 impl<N: Network, C: ConsensusStorage<N>> fmt::Debug for TranslucentLedgerService<N, C> {
@@ -50,7 +52,12 @@ impl<N: Network, C: ConsensusStorage<N>> fmt::Debug for TranslucentLedgerService
 impl<N: Network, C: ConsensusStorage<N>> TranslucentLedgerService<N, C> {
     /// Initializes a new ledger service wrapper.
     pub fn new(ledger: Ledger<N, C>, stoppable: Arc<dyn Stoppable>) -> Self {
-        Self { inner: CoreLedgerService::new(ledger, stoppable) }
+        Self { inner: CoreLedgerService::new(ledger, stoppable), fails_block_reads: false }
+    }
+
+    /// Makes `get_block` fail, as a failed read of the storage would.
+    pub fn with_failing_block_reads(self) -> Self {
+        Self { fails_block_reads: true, ..self }
     }
 }
 
@@ -118,6 +125,7 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for TranslucentLedgerS
 
     /// Returns the block for the given block height.
     fn get_block(&self, height: u32) -> Result<Block<N>> {
+        ensure!(!self.fails_block_reads, "The read of block {height} failed");
         self.inner.get_block(height)
     }
 

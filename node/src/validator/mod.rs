@@ -20,7 +20,7 @@ use crate::{AuthorityRetention, traits::NodeInterface};
 use snarkos_account::Account;
 #[cfg(feature = "dev-committee-override")]
 use snarkos_node_bft::ledger_service::{persist_dev_committee_start_round_if_unwritten, prepare_dev_committee_options};
-use snarkos_node_bft::{helpers::UpgradeMonitor, ledger_service::CoreLedgerService, spawn_blocking};
+use snarkos_node_bft::{Gateway, helpers::UpgradeMonitor, ledger_service::CoreLedgerService, spawn_blocking};
 use snarkos_node_cdn::CdnBlockSync;
 use snarkos_node_consensus::Consensus;
 use snarkos_node_network::{ConnectionMode, NodeType, PeerPoolHandling};
@@ -33,11 +33,16 @@ use snarkos_node_router::{
     Routing,
     messages::{PuzzleResponse, UnconfirmedSolution, UnconfirmedTransaction},
 };
-use snarkos_node_sync::{BlockSync, Ping};
+use snarkos_node_sync::{
+    BlockSync,
+    Ping,
+    links::{LinkOptions, ListenerLinks, advertises_links, is_within_new_peer_grace, route::BUDGET_BYTES},
+};
 use snarkos_node_tcp::{
     P2P,
     protocols::{Disconnect, Handshake, OnConnect, Reading},
 };
+use snarkos_node_transport::Budget;
 use snarkos_utilities::{DevHotswapConfig, NodeDataDir, SignalHandler, locks::parking_lot::Mutex};
 
 use snarkvm::prelude::{
@@ -50,7 +55,11 @@ use snarkvm::prelude::{
 
 use anyhow::{Context, Result, ensure};
 use core::future::Future;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::task::JoinHandle;
 
 /// A validator is a full node, capable of validating blocks.
@@ -70,6 +79,8 @@ pub struct Validator<N: Network, C: ConsensusStorage<N>> {
     pub(crate) handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
     /// Keeps track of sending pings.
     ping: Arc<Ping<N>>,
+    /// The links of the router, if the build advertises links.
+    links: Option<ListenerLinks<N, Router<N>>>,
 }
 
 impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
@@ -94,6 +105,8 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
         trusted_peers_only: bool,
         dev_txs: bool,
         dev: Option<u16>,
+        message_version: u32,
+        link_options: LinkOptions,
         #[cfg(feature = "dev-committee-override")] dev_hotswap_config: Option<DevHotswapConfig>,
         #[cfg(not(feature = "dev-committee-override"))] _dev_hotswap_config: Option<DevHotswapConfig>,
         proposal_spent_limit_multiplier: u64,
@@ -160,6 +173,7 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
             trusted_peers_only,
             node_data_dir.clone(),
             dev.is_some(),
+            message_version,
         )
         .await?;
 
@@ -186,10 +200,19 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
         )
         .await?;
 
+        // The links of the router and those of the gateway share the node's one budget.
+        let budget = advertises_links::<N>(router.message_version()).then(|| Budget::new(BUDGET_BYTES));
+        if let Some(budget) = &budget {
+            let gateway = consensus.bft().primary().gateway();
+            gateway.enable_links(link_options, budget.clone());
+            gateway.fetch_blocks_for(&sync);
+        }
+
         // Initialize the node.
         let mut node = Self {
             ledger: ledger.clone(),
             consensus: consensus.clone(),
+            links: budget.is_some().then(|| ListenerLinks::new(link_options, router.clone())),
             router,
             rest: None,
             sync: sync.clone(),
@@ -242,6 +265,19 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
         node.start_consensus_handlers().await?;
         // Initialize the routing.
         node.initialize_routing().await;
+        // Start the links of the router, whose listener has its port now.
+        if let (Some(links), Some(budget)) = (&node.links, budget) {
+            let max_peers = node.router.tcp().config().max_connections.into();
+            if let Err(error) = links.start_serving(account, ledger_service, budget, max_peers) {
+                node.shut_down().await;
+                return Err(error);
+            }
+            #[cfg(feature = "metrics")]
+            {
+                links.on_report(Box::new(crate::record_link_serving));
+                links.on_block_read(Box::new(crate::record_link_block_read));
+            }
+        }
         node.spawn(crate::monitor_stuck_sync(node.sync.clone(), signal_handler, cdn_fallback));
         // Initialize the notification message loop.
         node.handles.lock().push(crate::start_notification_message_loop());
@@ -263,6 +299,16 @@ impl<N: Network, C: ConsensusStorage<N>> Validator<N, C> {
     /// Returns the router.
     pub fn router(&self) -> &Router<N> {
         &self.router
+    }
+
+    /// Returns the links of the router, if the build advertises links.
+    pub fn links(&self) -> Option<&ListenerLinks<N, Router<N>>> {
+        self.links.as_ref()
+    }
+
+    /// Returns the links of the BFT gateway, if the build advertises links and the gateway runs.
+    pub fn gateway_links(&self) -> Option<ListenerLinks<N, Gateway<N>>> {
+        self.consensus.bft().primary().gateway().links()
     }
 
     /// Starts the BFT and consensus handlers.
@@ -587,6 +633,10 @@ impl<N: Network, C: ConsensusStorage<N>> NodeInterface<N> for Validator<N, C> {
         trace!("Shutting down the validator...");
         self.handles.lock().iter().for_each(|handle| handle.abort());
 
+        if let Some(links) = &self.links {
+            links.shutdown().await;
+        }
+
         // `Consensus::shut_down` waits for the block sync, and a block of that sync can wait for the build of
         // the record commitments tree.
         crate::stop_commitments_build_during(&self.ledger, async {
@@ -607,6 +657,7 @@ impl<N: Network, C: ConsensusStorage<N>> NodeInterface<N> for Validator<N, C> {
 mod tests {
     use super::*;
     use crate::tests::BuildingLedger;
+    use snarkos_node_router::messages::Message;
     use snarkvm::prelude::{
         FromBytes,
         MainnetV0,
@@ -650,6 +701,8 @@ mod tests {
             false,
             false,
             None,
+            Message::<CurrentNetwork>::latest_message_version(),
+            LinkOptions::default(),
             None,
             1,
             SignalHandler::new(None),
@@ -707,6 +760,46 @@ mod tests {
         Ok(())
     }
 
+    /// A validator that syncs over links gives its block sync to its gateway, whose links fetch
+    /// for it: block sync takes one fetcher, so a second is refused.
+    #[tokio::test]
+    async fn a_validator_that_syncs_over_links_fetches_over_the_links_of_its_gateway() -> Result<()> {
+        let (options, data_dir) = (LinkOptions::new(false, true), tempfile::tempdir()?);
+        let validator = Validator::<CurrentNetwork, ConsensusMemory<CurrentNetwork>>::new(
+            SocketAddr::from_str("127.0.0.1:0")?,
+            Some(SocketAddr::from_str("127.0.0.1:0")?),
+            None,
+            10,
+            RestVerificationLimits::max::<CurrentNetwork, ConsensusMemory<CurrentNetwork>>(),
+            None,
+            false,
+            false,
+            Default::default(),
+            Account::from_str("APrivateKey1zkp2oVPTci9kKcUprnbzMwq95Di1MQERpYBhEeqvkrDirK1")?,
+            &[],
+            &[],
+            Block::from_bytes_le(CurrentNetwork::genesis_bytes())?,
+            None,
+            StorageMode::new_test(None),
+            NodeDataDir::new(data_dir.path().into()),
+            false,
+            false,
+            None,
+            Message::<CurrentNetwork>::LINK_MESSAGE_VERSION,
+            options,
+            None,
+            1,
+            SignalHandler::new(None),
+        )
+        .await?;
+        let gateway_links = validator.gateway_links().unwrap();
+        assert_eq!(gateway_links.options(), options);
+        let second = gateway_links.fetch_blocks(&validator.sync, |_, _| {}, Default::default()).unwrap_err();
+        assert!(second.to_string().ends_with("Block sync already has a fetcher"), "{second}");
+        validator.shut_down().await;
+        Ok(())
+    }
+
     /// Use `RUST_MIN_STACK=67108864 cargo test --release profiler` to run this test.
     #[ignore]
     #[tokio::test]
@@ -751,6 +844,8 @@ mod tests {
             false,
             dev_txs,
             None,
+            Message::<CurrentNetwork>::latest_message_version(),
+            LinkOptions::default(),
             None,
             1,
             SignalHandler::new(None),

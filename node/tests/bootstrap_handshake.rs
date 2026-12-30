@@ -102,7 +102,7 @@ async fn handshake_with(
     our_info.version = version;
     let schedule = ConsensusSchedule::of::<CurrentNetwork>();
     noise
-        .send(&encode_initiator_info(peer_info.version, our_info, schedule, *GENESIS_HASH, signature).unwrap())
+        .send(&encode_initiator_info(peer_info.version, our_info, schedule, *GENESIS_HASH, false, signature).unwrap())
         .await?;
 
     // Message 4: the verdict.
@@ -179,7 +179,8 @@ async fn a_bootstrap_client_rejects_an_unprovable_identity() {
     let signature = Data::Object(impostor.sign_bytes(&binding, &mut rand::rng()).unwrap());
     let our_info = PeerInfo::new(5001, validator.address(), peer_info.restrictions_id, None);
     let schedule = ConsensusSchedule::of::<CurrentNetwork>();
-    let our_message = encode_initiator_info(peer_info.version, our_info, schedule, *GENESIS_HASH, signature).unwrap();
+    let our_message =
+        encode_initiator_info(peer_info.version, our_info, schedule, *GENESIS_HASH, false, signature).unwrap();
     noise.send(&our_message).await.unwrap();
 
     let mut noise = noise.into_transport_mode().unwrap();

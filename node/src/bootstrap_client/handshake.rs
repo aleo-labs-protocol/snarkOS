@@ -160,6 +160,7 @@ impl<N: Network> Handshake for BootstrapClient<N> {
                 peer_version,
                 peer_snarkos_sha,
                 connection_mode,
+                false, // A bootstrap client has no links.
             );
         }
         // The connecting peer takes the peer pool's lock when dropped.
@@ -213,7 +214,7 @@ impl<N: Network> BootstrapClient<N> {
         // The bootstrap client does not track the block height, so it discloses no commit hash.
         let our_info = PeerInfo::new(self.local_ip().port(), self.account.address(), self.restrictions_id, None);
         let schedule = ConsensusSchedule::of::<N>();
-        noise.send(&encode_responder_info(hint.version, our_info, schedule, self.genesis_hash)?).await?;
+        noise.send(&encode_responder_info(hint.version, our_info, schedule, self.genesis_hash, false)?).await?;
 
         let peer_binding = binding_message(HANDSHAKE_DOMAIN, Role::Initiator, &noise.handshake_hash()?);
 

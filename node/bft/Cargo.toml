@@ -105,6 +105,9 @@ workspace = true
 [dependencies.snarkos-node-tcp]
 workspace = true
 
+[dependencies.snarkos-node-transport]
+workspace = true
+
 [dependencies.snarkos-utilities]
 workspace = true
 
