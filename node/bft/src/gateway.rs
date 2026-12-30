@@ -2129,9 +2129,10 @@ impl<N: Network> Gateway<N> {
         if hint.address == self.account.address() && self.take_dial_id(pending.first_message()) {
             let our_info =
                 PeerInfo::new(self.local_ip().port(), self.account.address(), restrictions_id, self.snarkos_sha());
-            let schedule = ConsensusSchedule::of::<N>();
+            let (schedule, accepts_links) = (ConsensusSchedule::of::<N>(), self.accepts_links());
             let mut noise = pending.into_session()?;
-            let _ = noise.send(&encode_responder_info(hint.version, our_info, schedule, genesis_hash)?).await;
+            let our_message = encode_responder_info(hint.version, our_info, schedule, genesis_hash, accepts_links)?;
+            let _ = noise.send(&our_message).await;
             return Err(DisconnectReason::SelfConnect.into_connect_error(peer_addr));
         }
 

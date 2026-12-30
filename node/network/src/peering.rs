@@ -1117,6 +1117,7 @@ mod tests {
             0,
             None,
             ConnectionMode::Router,
+            false,
         );
         drop(connecting);
         assert!(pool.downgrade_peer_to_candidate(listener_addr));

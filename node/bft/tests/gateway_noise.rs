@@ -312,6 +312,32 @@ async fn a_gateway_that_reached_itself_does_not_dial_the_address_again() {
     assert!(matches!(gateway.connect(public_addr), Err(ConnectError::SelfConnect { .. })));
 }
 
+/// A gateway that accepts links says so in its reply to a first message of its own, and reads that
+/// reply as it reads one without the answer: it does not dial the address again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_that_accepts_links_and_reached_itself_does_not_dial_the_address_again() {
+    let mut rng = TestRng::default();
+    let (accounts, committee) = shared_test_committee(COMMITTEE_SIZE, &mut rng);
+    let accounts_ = accounts.clone();
+    let mut rng_ = TestRng::fixed(rng.random());
+    let ledger = task::spawn_blocking(move || sample_ledger(&accounts_, &committee, &mut rng_)).await.unwrap();
+    let gateway = run_test_gateway_with(accounts[0].clone(), ledger, true).await;
+
+    let forwarder = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (public_addr, target) = (forwarder.local_addr().unwrap(), dial_addr(&gateway));
+    task::spawn(async move {
+        while let Ok((mut inbound, _)) = forwarder.accept().await {
+            let mut outbound = TcpStream::connect(target).await.unwrap();
+            let _ = copy_bidirectional(&mut inbound, &mut outbound).await;
+        }
+    });
+
+    gateway.add_trusted_peer(public_addr);
+    assert!(gateway.connect(public_addr).unwrap().await.unwrap().is_err());
+
+    assert!(matches!(gateway.connect(public_addr), Err(ConnectError::SelfConnect { .. })));
+}
+
 /// The reply of a gateway that dialed itself can be lost, as the gateway resets the connection behind
 /// it.
 #[tokio::test(flavor = "multi_thread")]
@@ -370,7 +396,7 @@ async fn a_replayed_first_message_does_not_stop_dials() {
     let restrictions_id = gateway.ledger().latest_restrictions_id();
     let info = PeerInfo::<CurrentNetwork>::new(peer_addr.port(), accounts[1].address(), restrictions_id, None);
     let schedule = ConsensusSchedule::of::<CurrentNetwork>();
-    let answer = encode_responder_info(info.version, info, schedule, genesis_hash(&gateway)).unwrap();
+    let answer = encode_responder_info(info.version, info, schedule, genesis_hash(&gateway), false).unwrap();
     let mut noise = pending.into_session().unwrap();
     noise.send(&answer).await.unwrap();
     noise.recv().await.unwrap();
