@@ -69,7 +69,7 @@ const TLS: &[u8] = &[0x16, 0x03, 0x01];
 const OTHER: &[u8] = &[0x40, 0x00, 0x00, 0x00];
 
 /// Passes connections to `handle_connection` under made-up peer addresses: loopback has one
-/// IP, and a real listener has only `max_connections` inbound permits.
+/// IP, and a real listener has only the inbound permits that its `max_connections` gives it.
 struct Inbound {
     tcp: Tcp,
     source: TcpListener,
@@ -411,6 +411,29 @@ async fn sink_wait_is_over_at_the_hand_off() {
     let _client = inbound.connect(IP_A, TLS).await;
     assert_eq!(tcp.num_waiting(), 1);
     assert_eq!(handed_off(&mut rx).await, 0);
+}
+
+/// On a listener with a sink and a peer connected, as many connections wait as may wait and two
+/// more are in their handshake: the listener has a permit for the next connection, which is set
+/// up, and for the one after it, which is turned away at the limit.
+#[tokio::test]
+async fn sink_listener_has_a_permit_while_connections_wait() {
+    // Of the four connections one is the peer's. Two may wait.
+    let (tcp, addr, _rx) = listen_with_sink(tcp_with_limits(4, 4, NO_DEADLINE_MS)).await;
+    ReadingHandshake(tcp.clone()).enable_handshake().await;
+    establish(&tcp, Ipv4Addr::LOCALHOST).await;
+
+    let mut silent = Vec::new();
+    for _ in 0..4 {
+        silent.push(connect_client(addr, &[]).await);
+    }
+    assert!(eventually(|| (tcp.num_waiting(), tcp.num_connecting()) == (2, 2)).await);
+
+    silent.push(connect_client(addr, &[]).await);
+    assert!(eventually(|| tcp.num_connecting() == 3).await, "the listener did not accept the next connection");
+    let mut turned_away = connect_client(addr, &[]).await;
+    assert!(closed_by_server(&mut turned_away).await);
+    assert_eq!((tcp.num_waiting(), tcp.num_connecting(), tcp.num_connected()), (2, 3, 1));
 }
 
 /// A sink that reports how many of the permits are held when it is given a connection.

@@ -155,6 +155,10 @@ pub struct InnerTcp {
     waiting_tasks: Mutex<Option<Vec<JoinHandle<()>>>>,
     /// Held by a shutdown until it has ended: shutdowns run one after another.
     shutting_down: TMutex<()>,
+    /// The permits of the listener: an inbound connection holds one from before it is accepted
+    /// until it is set up, handed to the sink or dropped. There are `max_connections` of them,
+    /// and with a sink as many more as connections may wait for their first bytes.
+    inbound_permits: Arc<Semaphore>,
     /// Contains objects related to the node's active connections.
     pub(crate) connections: Connections,
     /// Contains the set of currently banned peers.
@@ -197,6 +201,8 @@ impl Tcp {
         // arrived by the time it was accepted.
         assert!(config.first_bytes_timeout_ms != 0, "Config::first_bytes_timeout_ms must not be 0");
 
+        let inbound_permits = Arc::new(Semaphore::new(config.max_connections as usize));
+
         // Initialize the Tcp stack.
         let tcp = Tcp(Arc::new(InnerTcp {
             span,
@@ -209,6 +215,7 @@ impl Tcp {
             waiting: Default::default(),
             waiting_tasks: Mutex::new(Some(Vec::new())),
             shutting_down: Default::default(),
+            inbound_permits,
             connections: Default::default(),
             banned_peers: Default::default(),
             stats: Stats::new(Instant::now()),
@@ -306,8 +313,18 @@ impl Tcp {
     ///
     /// With a sink, some inbound connections wait for their first bytes before the connection
     /// limits apply; [`TlsSink`] states which, and what happens to each.
+    ///
+    /// The listener gets as many more permits as connections may wait: a connection holds one of
+    /// the listener's permits while it waits, as it does while it is set up.
     pub fn set_tls_sink(&self, sink: Arc<dyn TlsSink>) {
         assert!(self.tls_sink.set(sink).is_ok(), "The TLS sink was set more than once");
+        self.inbound_permits.add_permits(self.max_waiting());
+    }
+
+    /// Returns how many inbound connections may wait for their first bytes at once: half of
+    /// `max_connections`, rounded up.
+    fn max_waiting(&self) -> usize {
+        (self.config.max_connections as usize).div_ceil(2)
     }
 
     /// Gracefully shuts down the stack. Every call returns after the tasks of the connections
@@ -501,7 +518,7 @@ impl Tcp {
         // connection limits are still enforced inside `can_add_connection`;
         // this bound exists separately to prevent per-SYN task-creation overhead
         // from being unbounded under flood.
-        let inbound_permits = Arc::new(Semaphore::new(self.config.max_connections as usize));
+        let inbound_permits = self.inbound_permits.clone();
 
         let tcp = self.clone();
         let listening_task = tokio::spawn(async move {
@@ -607,7 +624,7 @@ impl Tcp {
             Some(limit) if ip.is_loopback() => limit,
             _ => self.config.max_waiting_per_ip,
         } as usize;
-        let total_limit = (self.config.max_connections as usize).div_ceil(2);
+        let total_limit = self.max_waiting();
 
         // The two checks and the increment are one step under this lock.
         let mut counts = self.waiting.lock();
