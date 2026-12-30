@@ -1824,19 +1824,21 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         queued: QueuedVerification,
     ) -> Result<BroadcastResponse<N>, RestError> {
         // Wait a little for a global state root this node does not know yet; the check fails without it.
-        let knows_state_roots = || self.ledger.contains_transaction_roots(&tx);
-        // A failed lookup ends the wait; the lookup after the wait returns its error.
+        // A failed lookup ends the wait.
         let deadline = tokio::time::Instant::now() + STATE_ROOT_WAIT;
-        while !knows_state_roots().unwrap_or(true) && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(STATE_ROOT_POLL).await;
-        }
+        let knows_state_roots = loop {
+            match self.ledger.contains_transaction_roots(&tx) {
+                Ok(false) if tokio::time::Instant::now() < deadline => tokio::time::sleep(STATE_ROOT_POLL).await,
+                result => break result,
+            }
+        };
 
         // Check if the node is within sync leniency.
         let is_within_sync_leniency = self.routing.is_within_sync_leniency();
 
         // While the record commitments tree is still being built, the lookup fails with
         // `CommitmentsTreeError::Behind`, a 503. It fails with no other cause of that type.
-        let checked = match knows_state_roots().map_err(commitments_tree_error::<N>)? {
+        let checked = match knows_state_roots.map_err(commitments_tree_error::<N>)? {
             false => Err(anyhow!("Transaction '{tx_id}' refers to a global state root that this node does not know")),
             true => {
                 let verification_slot = queued.start().await?;
