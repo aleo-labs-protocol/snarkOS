@@ -458,6 +458,7 @@ static LARGE_ITEM: Route = Route {
     max_wait: Duration::from_secs(10),
     deadline: None,
     progress: Duration::from_secs(10),
+    pace: None,
     max_request_bytes: 0,
     max_response_bytes: LARGE_ITEM_BYTES + 64,
     max_item_bytes: LARGE_ITEM_BYTES,
