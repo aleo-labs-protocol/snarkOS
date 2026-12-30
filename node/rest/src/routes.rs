@@ -18,7 +18,16 @@ use snarkos_node_consensus::TransactionAdmission;
 use snarkos_node_network::PeerPoolHandling;
 use snarkos_node_sync::BftSyncMode;
 use snarkvm::{
-    ledger::store::{aleo_ledger_dir, min_authority_retention_blocks, oldest_retained_authority_height},
+    ledger::{
+        query::Query as LedgerQuery,
+        store::{
+            BlockStore,
+            CommitmentsTreeError,
+            aleo_ledger_dir,
+            min_authority_retention_blocks,
+            oldest_retained_authority_height,
+        },
+    },
     prelude::{
         Address,
         ConsensusVersion,
@@ -127,6 +136,26 @@ fn map_missing_resource_error(err: anyhow::Error) -> RestError {
     });
 
     if is_missing_resource { RestError::not_found(err) } else { RestError::from(err) }
+}
+
+/// Maps a failed read of the record commitments tree to a response, by the `CommitmentsTreeError` in `err`:
+/// - `503 Service Unavailable` while the tree is still being built, and while its root is not an anchor;
+/// - `404 Not Found` if no block holds a commitment, and if the store holds no block at the inclusion
+///   upgrade height;
+/// - `422 Unprocessable Entity` for more commitments than the store accepts.
+///
+/// A failure with another cause gets the status of `RestError::from`.
+pub(super) fn commitments_tree_error<N: Network>(err: anyhow::Error) -> RestError {
+    match err.downcast_ref::<CommitmentsTreeError<N>>() {
+        Some(CommitmentsTreeError::Behind | CommitmentsTreeError::RootNotAnchor { .. }) => {
+            RestError::service_unavailable(err)
+        }
+        Some(CommitmentsTreeError::CommitmentNotFound { .. } | CommitmentsTreeError::NoBlockAtUpgradeHeight { .. }) => {
+            RestError::not_found(err)
+        }
+        Some(CommitmentsTreeError::TooManyCommitments { .. }) => RestError::unprocessable_entity(err),
+        None => RestError::from(err),
+    }
 }
 
 /// Whether the store has pruned a range of blocks, by its authority-pruning watermark.
@@ -363,11 +392,34 @@ pub(crate) struct CheckTransaction {
     check_transaction: Option<bool>,
 }
 
-/// The query object for `get_state_paths_for_commitments`.
+/// The query object for `get_state_paths_for_commitments` and `get_commitment_paths`.
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Commitments {
     #[serde(deserialize_with = "de_csv")]
     commitments: Vec<String>,
+}
+
+impl Commitments {
+    /// Parses the commitments. Rejects an empty list, a list of more than `max` commitments, and a
+    /// commitment that is not a field element, with `422 Unprocessable Entity`.
+    fn parse<N: Network>(&self, max: usize) -> Result<Vec<Field<N>>, RestError> {
+        let num_commitments = self.commitments.len();
+        if num_commitments == 0 {
+            return Err(RestError::unprocessable_entity(anyhow!("No commitments provided")));
+        }
+        if num_commitments > max {
+            return Err(RestError::unprocessable_entity(anyhow!(
+                "Too many commitments provided (max: {max}, got: {num_commitments})"
+            )));
+        }
+        self.commitments
+            .iter()
+            .map(|s| {
+                s.parse::<Field<N>>()
+                    .map_err(|err| RestError::unprocessable_entity(err.context(format!("Invalid commitment: {s}"))))
+            })
+            .collect()
+    }
 }
 
 /// Resolves a `/history/` route's program and mapping to the upstream snapshot that serves it in
@@ -1290,31 +1342,9 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         State(rest): State<Self>,
         Query(commitments): Query<Commitments>,
     ) -> Result<ErasedJson, RestError> {
-        // Retrieve the number of commitments.
-        let num_commitments = commitments.commitments.len();
-        // Return an error if no commitments are provided.
-        if num_commitments == 0 {
-            return Err(RestError::unprocessable_entity(anyhow!("No commitments provided")));
-        }
-        // Return an error if the number of commitments exceeds the maximum allowed.
-        if num_commitments > N::MAX_INPUTS {
-            return Err(RestError::unprocessable_entity(anyhow!(format!(
-                "Too many commitments provided (max: {}, got: {num_commitments})",
-                N::MAX_INPUTS
-            ))));
-        }
-
         // Parse the commitments and retrieve their state paths in a blocking task.
         let get_json_state_paths = move || -> Result<ErasedJson, RestError> {
-            let commitments = commitments
-                .commitments
-                .iter()
-                .map(|s| {
-                    s.parse::<Field<N>>()
-                        .map_err(|err| RestError::unprocessable_entity(err.context(format!("Invalid commitment: {s}"))))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-
+            let commitments = commitments.parse::<N>(N::MAX_INPUTS)?;
             Ok(ErasedJson::new(rest.ledger.get_state_paths_for_commitments(&commitments)?))
         };
 
@@ -1323,6 +1353,64 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             Err(err) => {
                 let err: anyhow::Error = err.into();
                 Err(RestError::internal_server_error(err.context("Failed to get state paths for commitments")))
+            }
+        }
+    }
+
+    /// GET /<network>/commitmentPaths?commitments=cm1,cm2,...
+    ///
+    /// Answers with the pair of the current record commitments root and the path of each commitment to it.
+    pub(crate) async fn get_commitment_paths(
+        State(rest): State<Self>,
+        Query(commitments): Query<Commitments>,
+    ) -> Result<ErasedJson, RestError> {
+        // Parse the commitments and retrieve their paths in a blocking task.
+        let get_json_commitment_paths = move || -> Result<ErasedJson, RestError> {
+            let commitments = commitments.parse::<N>(BlockStore::<N, C::BlockStorage>::MAX_COMMITMENT_PATHS)?;
+            let root_and_paths = rest.ledger.vm().block_store().get_commitment_paths(&commitments);
+            Ok(ErasedJson::new(root_and_paths.map_err(commitments_tree_error::<N>)?))
+        };
+
+        match tokio::task::spawn_blocking(get_json_commitment_paths).await {
+            Ok(json) => json,
+            Err(err) => {
+                let err: anyhow::Error = err.into();
+                Err(RestError::internal_server_error(err.context("Failed to get commitment paths")))
+            }
+        }
+    }
+
+    /// GET /<network>/commitmentsRoot/latest
+    pub(crate) async fn get_commitments_root_latest(State(rest): State<Self>) -> Result<ErasedJson, RestError> {
+        // The read takes the lock of the store's trees, which a block commit holds while it writes.
+        let get_json_root = move || -> Result<ErasedJson, RestError> {
+            let root = rest.ledger.vm().block_store().current_commitments_root();
+            Ok(ErasedJson::new(root.map_err(commitments_tree_error::<N>)?))
+        };
+
+        match tokio::task::spawn_blocking(get_json_root).await {
+            Ok(json) => json,
+            Err(err) => {
+                let err: anyhow::Error = err.into();
+                Err(RestError::internal_server_error(err.context("Failed to get the commitments root")))
+            }
+        }
+    }
+
+    /// GET /<network>/commitmentsUpgradeLeafIndex
+    ///
+    /// Answers with the number of record commitments in the blocks up to the inclusion upgrade height.
+    pub(crate) async fn get_commitments_upgrade_leaf_index(State(rest): State<Self>) -> Result<ErasedJson, RestError> {
+        let get_json_leaf_index = move || -> Result<ErasedJson, RestError> {
+            let leaf_index = LedgerQuery::upgrade_leaf_index_from_block_store(rest.ledger.vm().block_store());
+            Ok(ErasedJson::new(leaf_index.map_err(commitments_tree_error::<N>)?))
+        };
+
+        match tokio::task::spawn_blocking(get_json_leaf_index).await {
+            Ok(json) => json,
+            Err(err) => {
+                let err: anyhow::Error = err.into();
+                Err(RestError::internal_server_error(err.context("Failed to get the upgrade leaf index")))
             }
         }
     }
@@ -1659,7 +1747,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// |--------|-----------------------------------------|
     /// | 400    | `malformed_body`, `too_large`           |
     /// | 409    | `already_rejected`, `already_aborted`   |
-    /// | 422    | `invalid_transaction`, `deployments_frozen` |
+    /// | 422    | `invalid_transaction`, `deployments_frozen`, `proofs_disabled` |
     /// | 429    | `verification_busy`, `payer_pending` (with `Retry-After`) |
     /// | 503    | `node_syncing`, `pool_full` (with `Retry-After`), `no_peers` |
     ///
@@ -1681,11 +1769,11 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             Err(other_rejection) => return Err(other_rejection.into()),
         };
 
-        // Turn deployments away while they are frozen, before any other check. The refusal is a 422 with the
-        // code `deployments_frozen` (see `From<anyhow::Error> for RestError`).
-        if tx.is_deploy() {
-            check_deployment_not_frozen(rest.deployment_freeze.policy(&rest.ledger))?;
-        }
+        // Turn away a transaction that the admission policy refuses, before any other check: a deployment
+        // while deployments are frozen, and every transaction that carries a proof while proofs are disabled.
+        // The refusal is a 422 with the code `deployments_frozen` or `proofs_disabled` (see
+        // `From<anyhow::Error> for RestError`).
+        AdmissionClass::of(&tx).check(|| rest.admission_policy.policy(&rest.ledger))?;
 
         // If the transaction exceeds the transaction size limit, return an error.
         // The buffer is initially roughly sized to hold a `transfer_public`,
@@ -1702,13 +1790,14 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
 
         // A transaction in the ledger cannot be verified again, since its inputs are spent, so
         // answer from the ledger first.
+        let is_signed_transaction = tx.is_signed_execution() || tx.is_builtin();
         if let Some(admission) = rest.transaction_in_ledger(&tx_id)? {
             return Ok(admission);
         }
 
         // Take a place in the verification queue before anything waits, so the broadcasts waiting for a global
         // state root or a verifier are bounded.
-        let queued = match tx.is_execute() || tx.is_signed_execution() {
+        let queued = match tx.is_execute() || is_signed_transaction {
             true => rest.verification_slots.executions.reserve()?,
             false => rest.verification_slots.deploys.reserve()?,
         };
@@ -1732,14 +1821,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         queued: QueuedVerification,
     ) -> Result<BroadcastResponse<N>, RestError> {
         // Wait a little for a global state root this node does not know yet; the check fails without it.
-        let knows_state_roots = || -> anyhow::Result<bool> {
-            for root in tx.global_state_roots() {
-                if !self.ledger.contains_state_root(&root)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        };
+        let knows_state_roots = || self.ledger.contains_transaction_roots(&tx);
         // A failed lookup ends the wait; the lookup after the wait returns its error.
         let deadline = tokio::time::Instant::now() + STATE_ROOT_WAIT;
         while !knows_state_roots().unwrap_or(true) && tokio::time::Instant::now() < deadline {
@@ -1755,15 +1837,15 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                 let verification_slot = queued.start().await?;
                 // Perform the check in a blocking task, handing the transaction back on success.
                 let ledger = self.ledger.clone();
-                let deployment_freeze = self.deployment_freeze.clone();
+                let admission_policy = self.admission_policy.clone();
                 tokio::task::spawn_blocking(move || {
                     // Hold the slot until the check finishes, even if the client disconnects.
                     let _verification_slot = verification_slot;
-                    // A freeze can pass while the broadcast waits for a global state root, a verification slot or
-                    // a thread, so read it again just before the check.
-                    check_unless_frozen(
-                        tx.is_deploy(),
-                        || deployment_freeze.policy(&ledger),
+                    // A vote can pass while the broadcast waits for a global state root, a verification slot or
+                    // a thread, so read the policy again just before the check.
+                    check_if_admissible(
+                        AdmissionClass::of(&tx),
+                        || admission_policy.policy(&ledger),
                         || {
                             #[cfg(feature = "metrics")]
                             let timer = metrics::TransactionCheckTimer::start("rest", &tx);
@@ -1796,8 +1878,8 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         };
         let tx = match checked {
             Ok(tx) => tx,
-            // A deployment refused because a freeze passed is a 422 whatever the sync status.
-            Err(err) if DeploymentsFrozen::is_in(&err) => return Err(err.into()),
+            // A transaction refused because a vote passed is a 422 whatever the sync status.
+            Err(err) if is_policy_refusal(&err) => return Err(err.into()),
             Err(err) => {
                 // A block may have taken the transaction while it waited; its inputs are then spent, and the check
                 // fails for that reason alone.
@@ -1816,11 +1898,9 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                 };
             }
         };
-        // A freeze can also pass during the check. Read it again before a validator admits the deployment, which
-        // then answers a refusal with a 422 too, or a client relays it.
-        if tx.is_deploy() {
-            check_deployment_not_frozen(self.deployment_freeze.policy(&self.ledger))?;
-        }
+        // A vote can also pass during the check. Read the policy again before a validator admits the
+        // transaction, which then answers a refusal with a 422 too, or a client relays it.
+        AdmissionClass::of(&tx).check(|| self.admission_policy.policy(&self.ledger))?;
 
         // Prepare the unconfirmed transaction message, reusing the serialized bytes.
         let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
@@ -2245,9 +2325,9 @@ enum InLedgerOutcome {
 
 /// Returns what the ledger did with a transaction whose ID it holds. `is_rejected_or_aborted_id` is the answer of the
 /// block store: `true` for each aborted ID, for the ID of each rejected deployment or execution, and for a rejected
-/// signed execution, which keeps its ID. A later block can abort the ID of a transaction that an earlier block
-/// confirmed, so that answer alone does not tell: `read_confirmed` reads the confirmed transaction of this ID, if
-/// there is one, and that transaction decides. The confirmed transaction of any other ID is not read.
+/// signed execution or built-in, which keeps its ID. A later block can abort the ID of a transaction that an
+/// earlier block confirmed, so that answer alone does not tell: `read_confirmed` reads the confirmed transaction of
+/// this ID, if there is one, and that transaction decides. The confirmed transaction of any other ID is not read.
 fn in_ledger_outcome<N: Network>(
     is_rejected_or_aborted_id: bool,
     read_confirmed: impl FnOnce() -> anyhow::Result<Option<ConfirmedTransaction<N>>>,
@@ -2276,19 +2356,26 @@ mod tests {
         let rng = &mut snarkvm::prelude::TestRng::default();
         let execution = snarkvm::ledger::test_helpers::sample_execution_transaction_with_fee(false, rng, 0);
         let signed_execution = snarkvm::ledger::test_helpers::sample_signed_execution_transaction(rng);
+        let builtin = snarkvm::ledger::test_helpers::sample_builtin_transaction(rng);
         let accepted = [
             Confirmed::AcceptedExecute(0, execution, vec![]),
             Confirmed::AcceptedSignedExecution(0, signed_execution.clone(), vec![]),
+            Confirmed::AcceptedBuiltin(0, builtin.clone(), vec![]),
         ];
-        let rejected = Confirmed::RejectedSignedExecution(0, signed_execution, vec![]);
+        let rejected = [
+            Confirmed::RejectedSignedExecution(0, signed_execution, vec![]),
+            Confirmed::RejectedBuiltin(0, builtin, vec![]),
+        ];
         let unread = || -> anyhow::Result<Option<Confirmed>> { panic!("the confirmed transaction is read") };
 
         // The ID of an accepted transaction that a later block aborted.
         for accepted in accepted {
             assert_eq!(in_ledger_outcome(true, || Ok(Some(accepted))).unwrap(), InLedgerOutcome::Accepted);
         }
-        // A rejected signed execution, with or without a later abort of its ID.
-        assert_eq!(in_ledger_outcome(true, || Ok(Some(rejected))).unwrap(), InLedgerOutcome::Rejected);
+        // A rejected signed execution or built-in, with or without a later abort of its ID.
+        for rejected in rejected {
+            assert_eq!(in_ledger_outcome(true, || Ok(Some(rejected))).unwrap(), InLedgerOutcome::Rejected);
+        }
         // An aborted transaction, or the ID of a rejected deployment or execution.
         assert_eq!(in_ledger_outcome::<MainnetV0>(true, || Ok(None)).unwrap(), InLedgerOutcome::RejectedOrAborted);
         // An accepted transaction whose ID no block rejected or aborted.
@@ -2356,6 +2443,8 @@ mod tests {
 #[cfg(test)]
 mod route_error_tests {
     use super::*;
+    use snarkvm::prelude::MainnetV0;
+
     use axum::{http::StatusCode, response::IntoResponse};
 
     #[test]
@@ -2363,6 +2452,32 @@ mod route_error_tests {
         let err = RestError::gone(anyhow::anyhow!("retired"));
         assert_eq!(err, StatusCode::GONE);
         assert_eq!(err.into_response().status(), StatusCode::GONE);
+    }
+
+    #[test]
+    fn commitments_tree_errors_map_to_the_status_of_their_cause() {
+        type Cause = CommitmentsTreeError<MainnetV0>;
+        let root = snarkvm::prelude::Field::<MainnetV0>::from_u64(1).into();
+        let commitment = snarkvm::prelude::Field::<MainnetV0>::from_u64(2);
+
+        for (cause, expected) in [
+            (Cause::Behind, StatusCode::SERVICE_UNAVAILABLE),
+            (Cause::RootNotAnchor { root, anchor_height: None }, StatusCode::SERVICE_UNAVAILABLE),
+            (Cause::RootNotAnchor { root, anchor_height: Some(27) }, StatusCode::SERVICE_UNAVAILABLE),
+            (Cause::CommitmentNotFound { commitment }, StatusCode::NOT_FOUND),
+            (Cause::NoBlockAtUpgradeHeight { height: 11 }, StatusCode::NOT_FOUND),
+            (Cause::TooManyCommitments { max: 512, found: 513 }, StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            // The cause decides the status, also under added context.
+            let err = anyhow::Error::from(cause.clone());
+            assert_eq!(commitments_tree_error::<MainnetV0>(err), expected, "{cause}");
+            let err = anyhow::Error::from(cause.clone()).context("Failed to read the tree");
+            assert_eq!(commitments_tree_error::<MainnetV0>(err), expected, "{cause} with context");
+        }
+
+        // A failure with another cause is a server error.
+        let err = commitments_tree_error::<MainnetV0>(anyhow::anyhow!("Failed to read the storage"));
+        assert_eq!(err, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]
@@ -2402,11 +2517,29 @@ mod route_error_tests {
 
     /// A deployment refused because deployments are frozen is answered with 422 when the error is
     /// converted, from verification or from the memory pool's admission, wherever it sits in the error
-    /// chain. Other failures stay 500.
+    /// chain. So is a transaction refused because proofs are disabled, with a code of its own. Other
+    /// failures stay 500.
     #[test]
-    fn frozen_deployment_refusals_map_to_unprocessable_entity() {
+    fn policy_refusals_map_to_unprocessable_entity() {
+        use snarkos_node_bft_ledger_service::AdmissionPolicy;
         use snarkvm::synthesizer::process::aleo_protocol_controls::FreezeWindow;
-        let frozen = || check_deployment_not_frozen(Some(FreezeWindow { start: 20, end: 30 })).unwrap_err();
+        let frozen = || {
+            AdmissionPolicy::deployments_frozen(FreezeWindow { start: 20, end: 30 })
+                .check(AdmissionClass::Deployment)
+                .unwrap_err()
+        };
+        let disabled = |class| {
+            AdmissionPolicy::proofs_disabled(FreezeWindow { start: 20, end: u32::MAX }).check(class).unwrap_err()
+        };
+
+        for class in [AdmissionClass::Deployment, AdmissionClass::Proof] {
+            let err = RestError::from(disabled(class));
+            assert_eq!(err, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(err.code(), Some(codes::PROOFS_DISABLED));
+            let err = RestError::from(disabled(class).context("Unable to admit the transaction"));
+            assert_eq!(err, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(err.code(), Some(codes::PROOFS_DISABLED));
+        }
 
         let err = RestError::from(frozen());
         assert_eq!(err, StatusCode::UNPROCESSABLE_ENTITY);

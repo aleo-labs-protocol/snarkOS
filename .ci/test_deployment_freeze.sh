@@ -2,10 +2,11 @@
 
 ####################################################
 # Runs a devnet of four validators through a deployment freeze and a thaw (ARC-0048). The dev
-# consensus heights put the freeze version, V24, at block 27.
+# consensus heights put the freeze version, V24, at block 27, and V25, from which a `protocol_vote`
+# built-in transaction carries the votes, at block 28.
 #
 # 1. Validators 0, 1 and 2 sign a freeze vote with `snarkos account sign`, `tally` checks the
-#    signatures, and `submit` sends them, paid by validator 3.
+#    signatures, and `submit` sends them in a built-in transaction, paid by validator 3.
 # 2. A deployment is turned away (HTTP 422) while the freeze waits out FREEZE_DELAY, and again once
 #    it is in force.
 # 3. A thaw passes the same way, and the same deployment is then accepted.
