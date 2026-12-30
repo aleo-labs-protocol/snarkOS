@@ -564,17 +564,15 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
 
     /// Returns `true`, unless the mock was configured not to know a root of the transaction.
     fn contains_transaction_roots(&self, transaction: &Transaction<N>) -> Result<bool> {
-        anyhow::ensure!(
-            !self.root_lookup_fails.load(Ordering::Relaxed),
-            "The lookup of the roots of a transaction failed"
-        );
+        if self.root_lookup_fails.load(Ordering::Relaxed) {
+            bail!("[MockLedgerService] Unable to read the roots of transaction {}", fmt_id(transaction.id()));
+        }
         for state_root in transaction.global_state_roots() {
-            let state_root = &state_root;
-            let contains = !self.unknown_state_roots.lock().contains(state_root);
+            let contains = !self.unknown_state_roots.lock().contains(&state_root);
             let barrier = {
                 let mut paused = self.paused_state_root.lock();
                 match paused.as_ref() {
-                    Some((paused_root, _)) if paused_root == state_root => paused.take().map(|(_, barrier)| barrier),
+                    Some((paused_root, _)) if *paused_root == state_root => paused.take().map(|(_, barrier)| barrier),
                     _ => None,
                 }
             };
