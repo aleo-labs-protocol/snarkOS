@@ -45,7 +45,7 @@ use snarkvm::{
 use indexmap::IndexMap;
 use snarkos_utilities::locks::parking_lot::Mutex;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::Range,
     sync::{
         Arc,
@@ -105,9 +105,14 @@ pub struct MockLedgerService<N: Network> {
     unreadable_transmission_ids: HashSet<TransmissionID<N>>,
     /// The hashes of the blocks that `check_next_block` accepts.
     valid_block_hashes: HashSet<N::BlockHash>,
+    /// The errors with which `check_next_block` fails a block before its usual answer, by block hash: one
+    /// for each call, in order.
+    check_errors: Mutex<HashMap<N::BlockHash, VecDeque<CheckBlockError<N>>>>,
     /// The hashes of the blocks for which `advance_to_next_block` returns an error, as a failed ledger write
     /// would.
     unwritable_block_hashes: HashSet<N::BlockHash>,
+    /// Whether `begin_ledger_update` fails, as on a node that is shutting down.
+    is_shutting_down: AtomicBool,
     /// The IDs of the transactions whose fee check fails.
     invalid_fee_transaction_ids: HashSet<N::TransactionID>,
     /// The transactions whose fee check fails, compared in full.
@@ -164,7 +169,9 @@ impl<N: Network> MockLedgerService<N> {
             known_transmission_ids: Default::default(),
             unreadable_transmission_ids: Default::default(),
             valid_block_hashes: Default::default(),
+            check_errors: Default::default(),
             unwritable_block_hashes: Default::default(),
+            is_shutting_down: Default::default(),
             invalid_fee_transaction_ids: Default::default(),
             invalid_fee_transactions: Default::default(),
             block: None,
@@ -234,10 +241,22 @@ impl<N: Network> MockLedgerService<N> {
         self
     }
 
+    /// Makes `check_next_block` fail the block with the given hash with each of `errors`, one for each call
+    /// and in order, before its usual answer.
+    pub fn with_check_errors(self, hash: N::BlockHash, errors: impl IntoIterator<Item = CheckBlockError<N>>) -> Self {
+        self.check_errors.lock().entry(hash).or_default().extend(errors);
+        self
+    }
+
     /// Makes `advance_to_next_block` fail for the blocks with the given hashes, as a failed ledger write would.
     pub fn with_unwritable_block_hashes(mut self, hashes: impl IntoIterator<Item = N::BlockHash>) -> Self {
         self.unwritable_block_hashes.extend(hashes);
         self
+    }
+
+    /// Makes `begin_ledger_update` fail from now on, as on a node that is shutting down.
+    pub fn shut_down(&self) {
+        self.is_shutting_down.store(true, Ordering::SeqCst);
     }
 
     /// Makes the containment check fail for the given certificate IDs.
@@ -662,6 +681,9 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
 
     /// Begins a ledger update.
     fn begin_ledger_update<'a>(&'a self) -> Result<Box<dyn LedgerUpdateService<N> + 'a>, BeginLedgerUpdateError> {
+        if self.is_shutting_down.load(Ordering::SeqCst) {
+            return Err(BeginLedgerUpdateError::ShuttingDown);
+        }
         Ok(Box::new(MockLedgerUpdate { ledger: self }))
     }
 
@@ -711,9 +733,10 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
     }
 }
 
-/// A ledger update on a [`MockLedgerService`]. `check_next_block` accepts only the blocks marked
-/// valid. It fails the others with `InvalidRound` if the round is not above the latest round, and
-/// with `VerificationFailed` otherwise.
+/// A ledger update on a [`MockLedgerService`]. `check_next_block` first fails a block with the
+/// errors set for it, one for each call. After them, it accepts only the blocks marked valid. It
+/// fails the others with `NotQuorumBlock` if the block is a Beacon block, with `InvalidRound` if the
+/// round is not above the latest round, and with `VerificationFailed` otherwise.
 struct MockLedgerUpdate<'a, N: Network> {
     ledger: &'a MockLedgerService<N>,
 }
@@ -732,8 +755,14 @@ impl<N: Network> LedgerUpdateService<N> for MockLedgerUpdate<'_, N> {
     }
 
     fn check_next_block(&self, block: Block<N>) -> Result<Block<N>, CheckBlockError<N>> {
+        if let Some(error) = self.ledger.check_errors.lock().get_mut(&block.hash()).and_then(VecDeque::pop_front) {
+            return Err(error);
+        }
         if self.ledger.valid_block_hashes.contains(&block.hash()) {
             return Ok(block);
+        }
+        if block.authority().is_beacon() {
+            return Err(CheckBlockError::NotQuorumBlock);
         }
         let latest_round = self.ledger.get_block_round(self.ledger.latest_block_height())?;
         if block.round() <= latest_round {
