@@ -1531,9 +1531,8 @@ impl<N: Network> Consensus<N> {
         debug!("Dropped {} queued {reason}", dropped.len());
     }
 
-    /// Returns `false` if the ledger does not contain a root that the execution or the fee of the transaction
-    /// refers to. The root is a record commitments root if the next block verifies inclusion V2, and a global
-    /// state root otherwise.
+    /// Returns `true` if the ledger contains each root that the transaction refers to (see
+    /// `LedgerService::contains_transaction_roots`).
     /// A failed lookup counts as unknown, so that the transaction waits. The ledger fails the lookup while it
     /// builds its record commitments tree, and a fee check at that time would refuse a valid transaction.
     fn knows_state_roots(&self, transaction: &Transaction<N>) -> bool {
