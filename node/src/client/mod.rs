@@ -541,12 +541,6 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                             _node.num_verifying_deploys.fetch_sub(1, Relaxed);
                             return;
                         }
-                        // A deployment without a fee has no state root.
-                        if transaction.fee_transition().is_none() {
-                            debug!("Failed to access global state root for deployment from peer_ip {peer_ip}");
-                            _node.num_verifying_deploys.fetch_sub(1, Relaxed);
-                            return;
-                        }
                         // Check if the state root is in the ledger; if not, re-check later, or drop.
                         if !_node.ledger().contains_transaction_roots(&transaction).unwrap_or(false) {
                             _node.num_verifying_deploys.fetch_sub(1, Relaxed);
