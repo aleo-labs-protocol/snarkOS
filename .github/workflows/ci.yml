@@ -185,7 +185,7 @@ jobs:
   lint:
     needs: schedule-due
     runs-on: [self-hosted, linux, x64, cpu]
-    timeout-minutes: 90
+    timeout-minutes: 30
     # `*hosted-if` plus the repository check, which keeps every event's fleet
     # jobs out of snarkOS-internal. lint-locktick, test-shuttle, test and
     # build-snarkos reuse it as `*fleet-if`.
@@ -211,7 +211,7 @@ jobs:
   lint-locktick:
     needs: schedule-due
     runs-on: [self-hosted, linux, x64, cpu]
-    timeout-minutes: 90
+    timeout-minutes: 30
     if: *fleet-if
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -347,7 +347,7 @@ jobs:
     needs: schedule-due
     permissions: { contents: read, actions: write }
     runs-on: [self-hosted, linux, x64, cpu]
-    timeout-minutes: 90
+    timeout-minutes: 45
     if: *fleet-if
     env:
       NEXTEST_TEST_THREADS: 16
@@ -398,7 +398,7 @@ jobs:
   build-snarkos:
     needs: schedule-due
     runs-on: [self-hosted, linux, x64, cpu]
-    timeout-minutes: 60
+    timeout-minutes: 30
     if: *fleet-if
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -489,7 +489,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' ||
        (github.event_name == 'schedule' && needs.schedule-due.outputs.due == 'true'))
     runs-on: [self-hosted, linux, x64, cpu]
-    timeout-minutes: 180
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -656,7 +656,7 @@ jobs:
   each-feature:
     needs: schedule-due
     runs-on: [self-hosted, linux, x64, cpu]
-    timeout-minutes: 120
+    timeout-minutes: 45
     if: >-
       !cancelled() && github.repository == 'aleo-labs-protocol/snarkOS' &&
       (github.event_name != 'schedule' || needs.schedule-due.outputs.due == 'true') &&
