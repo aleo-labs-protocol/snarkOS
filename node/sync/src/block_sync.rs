@@ -32,7 +32,7 @@ use snarkos_utilities::locks::{
 
 use snarkvm::{
     console::network::{ConsensusVersion, Network},
-    ledger::Block,
+    ledger::{Block, CheckBlockError, CommitmentsBuildError},
     utilities::flatten_error,
 };
 
@@ -45,7 +45,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     ops::Range,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Notify;
 use tracing::info;
@@ -98,6 +98,10 @@ const STUCK_SYNC_WARNING_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// How long block sync may be stuck (see [`BlockSync::stuck_for`]) before a node that can recover
 /// from the CDN shuts down.
 pub const STUCK_SYNC_SHUTDOWN_THRESHOLD: Duration = Duration::from_secs(5 * 60);
+
+/// How often to warn while block sync keeps the block at the next height buffered without a
+/// verdict (see [`KeptBlock`]).
+const KEPT_BLOCK_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
 /// This is a dummy IP address that is used to represent the local node.
 /// Note: This here does not need to be a real IP address, but it must be unique/distinct from all other connections.
@@ -161,17 +165,52 @@ pub struct BlockRequestsSummary {
 /// Why [`BlockSync::try_advancing_block_synchronization`] stopped at a block.
 #[derive(thiserror::Error, Debug)]
 pub enum AdvanceBlockSyncError {
-    /// The block that `peer_ip` sent is invalid whatever the state of this node: it is a Beacon
-    /// block after genesis.
+    /// The block that `peer_ip` sent is invalid on the chain of this node: the ledger check failed
+    /// with an error for which `CheckBlockError::is_block_fault` is `true`, e.g. the block is a
+    /// Beacon block after genesis, or a certificate of its subdag does not meet quorum. The ledger
+    /// read its state without error, and the verdict does not depend on the clock of this node.
+    ///
+    /// The verdict is relative to the chain of this node. An honest peer on another fork, or with
+    /// another `dev-committee-override`, can send such a block.
     #[error("Peer '{peer_ip}' sent an invalid block at height {height} - {error}")]
     InvalidBlock { height: u32, peer_ip: SocketAddr, error: anyhow::Error },
-    /// The check of the block that `peer_ip` sent failed or stopped. The cause can be the block or
-    /// this node, e.g. a failed ledger read or a slow clock.
+    /// The check of the block that `peer_ip` sent failed or stopped, and the failure does not show
+    /// that the block is invalid. The cause can be the block or this node, e.g. a failed ledger
+    /// read.
     #[error("The block at height {height} from peer '{peer_ip}' failed the ledger check - {error}")]
     FailedCheck { height: u32, peer_ip: SocketAddr, error: anyhow::Error },
     /// The ledger update did not start, or the ledger did not store a block that passed the check.
     #[error(transparent)]
     Other(#[from] anyhow::Error),
+}
+
+/// What the blocking task of [`BlockSync::try_advancing_block_synchronization`] did with the block
+/// at the next height.
+enum AdvanceStep {
+    /// It added the block to the ledger.
+    Advanced,
+    /// The ledger was already at the height of the block.
+    AlreadyAdvanced,
+    /// The node is shutting down, and its ledger takes no update.
+    ShuttingDown,
+    /// The check found `timestamp`, the timestamp of the block, after `current_timestamp`, the
+    /// clock of this node. It gave no verdict on the block, and it can pass once the clock reaches
+    /// the timestamp.
+    FromFuture { timestamp: i64, current_timestamp: i64 },
+    /// The check needs the record commitments tree, which is not ready, and no build of it runs
+    /// for this cause. It gave no verdict on the block, and the ledger starts no build before the
+    /// node starts again.
+    BuildEnded(CommitmentsBuildError),
+}
+
+/// A block at the next height that a pass of [`BlockSync::try_advancing_block_synchronization`]
+/// kept buffered, because its check gave no verdict on it for a reason of this node (see
+/// [`AdvanceStep::FromFuture`] and [`AdvanceStep::BuildEnded`]).
+struct KeptBlock<N: Network> {
+    hash: N::BlockHash,
+    /// The timestamp of the block if the pass holds the block for it, and `None` if the block
+    /// needs the record commitments tree. The hash of the block covers the timestamp.
+    timestamp: Option<i64>,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -328,6 +367,16 @@ pub struct BlockSync<N: Network> {
     /// When this node sent each peer its recent block requests, within the interval of the
     /// peers' block request limit.
     sent_block_requests: Mutex<HashMap<SocketAddr, VecDeque<Instant>>>,
+
+    /// The block that the last check in [`Self::try_advancing_block_synchronization`] kept
+    /// buffered, if it kept one.
+    ///
+    /// Lock ordering: no code takes another lock while it holds this one.
+    kept_block: Mutex<Option<KeptBlock<N>>>,
+
+    /// When this node last warned that it keeps a block buffered (see
+    /// [`Self::is_kept_block_warning_due`]).
+    kept_block_warned_at: Mutex<Option<Instant>>,
 }
 
 impl<N: Network> BlockSync<N> {
@@ -359,6 +408,8 @@ impl<N: Network> BlockSync<N> {
             trusted_peers_only: false,
             stuck_since: Default::default(),
             sent_block_requests: Default::default(),
+            kept_block: Default::default(),
+            kept_block_warned_at: Default::default(),
         }
     }
 
@@ -936,12 +987,34 @@ impl<N: Network> BlockSync<N> {
     /// or fails the ledger check, the peer that sent it is removed with its other blocks, and the
     /// error names it.
     ///
+    /// Two check errors give no verdict on the block, for a reason of this node. The pass ends at
+    /// such a block and returns no error, and the block stays buffered with its sender and the
+    /// blocks after it:
+    /// - `TimestampInFuture`: the timestamp of the block is after the clock of this node. The pass
+    ///   holds the block. No pass checks it while the clock is before that timestamp, and the
+    ///   first pass after that checks it again. No timer starts that pass: the caller runs one at
+    ///   the next block response, or after its own timeout.
+    /// - `CommitmentsTreeUnavailable`: the record commitments tree is not ready, and no build of it
+    ///   runs. The ledger builds it only when the node starts again. Each pass checks the block
+    ///   again, and logs an error that says to restart the node.
+    ///
+    /// Such a block is no progress for [`Self::stuck_for`].
+    ///
     /// # Usage
     /// This is only called in [`Client::try_block_sync`] and should not be called concurrently by multiple tasks.
     /// Validators do not call this function, and instead invoke
     /// [`snarkos_node_bft::Sync::try_advancing_block_synchronization`] which also updates the BFT state.
     #[inline]
     pub async fn try_advancing_block_synchronization(&self) -> Result<bool, AdvanceBlockSyncError> {
+        self.try_advancing_block_synchronization_at(unix_timestamp_now).await
+    }
+
+    /// Attempts to advance synchronization (see [`Self::try_advancing_block_synchronization`]).
+    /// `clock` returns the Unix timestamp of the clock of this node.
+    async fn try_advancing_block_synchronization_at(
+        &self,
+        clock: impl Fn() -> i64,
+    ) -> Result<bool, AdvanceBlockSyncError> {
         // Acquire the lock to ensure this function is called only once at a time.
         // If the lock is already acquired, return early.
         //
@@ -974,6 +1047,19 @@ impl<N: Network> BlockSync<N> {
                 break;
             }
 
+            // The check of a block from the future cannot pass before the clock reaches its
+            // timestamp. The ledger makes the same comparison, after the costly part of the check.
+            // Hazard: with another comparison than the one of the ledger, a block can stay held
+            // after the ledger accepts it.
+            let hash = block.hash();
+            let current_timestamp = clock();
+            let held_timestamp =
+                self.kept_block.lock().as_ref().filter(|kept| kept.hash == hash).and_then(|kept| kept.timestamp);
+            if let Some(timestamp) = held_timestamp.filter(|timestamp| *timestamp > current_timestamp) {
+                self.log_held_block(Instant::now(), next_height, timestamp, current_timestamp);
+                break;
+            }
+
             let ledger = self.ledger.clone();
 
             let result = tokio::task::spawn_blocking(move || {
@@ -981,25 +1067,38 @@ impl<N: Network> BlockSync<N> {
                     Ok(update) => update,
                     Err(BeginLedgerUpdateError::ShuttingDown) => {
                         info!("BlockSync cannot advance the ledger any more. The node is shutting down.");
-                        return Ok((false, true));
+                        return Ok(AdvanceStep::ShuttingDown);
                     }
                 };
 
                 if ledger.latest_block_height() >= next_height {
                     debug!("Skipping a block at height {next_height}. The ledger already advanced",);
-                    return Ok((false, false));
-                }
-
-                // `check_next_block` rejects every Beacon block after genesis.
-                if block.authority().is_beacon() {
-                    let error = anyhow!("The block is a Beacon block");
-                    return Err(AdvanceBlockSyncError::InvalidBlock { height: next_height, peer_ip, error });
+                    return Ok(AdvanceStep::AlreadyAdvanced);
                 }
 
                 // Try to check the next block and advance to it.
-                let block = ledger_update.check_next_block(block).map_err(|err| {
-                    AdvanceBlockSyncError::FailedCheck { height: next_height, peer_ip, error: err.into_anyhow() }
-                })?;
+                let block = match ledger_update.check_next_block(block) {
+                    Ok(block) => block,
+                    Err(CheckBlockError::TimestampInFuture { timestamp, current_timestamp }) => {
+                        return Ok(AdvanceStep::FromFuture { timestamp, current_timestamp });
+                    }
+                    // The ledger waits in the check while a build runs, so no build runs for each
+                    // cause. Hazard: a new cause of a build that can still finish must not give
+                    // `BuildEnded`.
+                    Err(CheckBlockError::CommitmentsTreeUnavailable { cause, .. }) => match cause {
+                        CommitmentsBuildError::Failed { .. }
+                        | CommitmentsBuildError::Stopped
+                        | CommitmentsBuildError::NotRunning { .. } => return Ok(AdvanceStep::BuildEnded(cause)),
+                    },
+                    Err(err) => {
+                        let is_block_fault = err.is_block_fault();
+                        let error = err.into_anyhow();
+                        return Err(match is_block_fault {
+                            true => AdvanceBlockSyncError::InvalidBlock { height: next_height, peer_ip, error },
+                            false => AdvanceBlockSyncError::FailedCheck { height: next_height, peer_ip, error },
+                        });
+                    }
+                };
 
                 ledger_update.advance_to_next_block(&block).with_context(|| {
                     format!(
@@ -1009,7 +1108,7 @@ impl<N: Network> BlockSync<N> {
                     )
                 })?;
 
-                Ok((true, false))
+                Ok(AdvanceStep::Advanced)
             })
             .await
             .unwrap_or_else(|err| {
@@ -1017,8 +1116,15 @@ impl<N: Network> BlockSync<N> {
                 Err(AdvanceBlockSyncError::FailedCheck { height: next_height, peer_ip, error })
             });
 
-            let (advanced, stop) = match result {
-                Ok(outcome) => outcome,
+            // Remember the block if the pass keeps it, and forget the block of the last check.
+            *self.kept_block.lock() = match &result {
+                Ok(AdvanceStep::FromFuture { timestamp, .. }) => Some(KeptBlock { hash, timestamp: Some(*timestamp) }),
+                Ok(AdvanceStep::BuildEnded(_)) => Some(KeptBlock { hash, timestamp: None }),
+                _ => None,
+            };
+
+            let step = match result {
+                Ok(step) => step,
                 Err(error) => {
                     warn!("{error}");
                     self.remove_block_response(next_height);
@@ -1033,19 +1139,27 @@ impl<N: Network> BlockSync<N> {
                 }
             };
 
-            // Only count successful advances.
-            // We may not always advance, for example, if the block was already added to the ledger.
-            if advanced {
-                self.count_request_completed();
+            match step {
+                // Only count successful advances.
+                AdvanceStep::Advanced => self.count_request_completed(),
+                AdvanceStep::AlreadyAdvanced => {}
+                AdvanceStep::ShuttingDown => {
+                    self.remove_block_response(next_height);
+                    break;
+                }
+                // The pass ends, and the block stays buffered.
+                AdvanceStep::FromFuture { timestamp, current_timestamp } => {
+                    self.log_held_block(Instant::now(), next_height, timestamp, current_timestamp);
+                    break;
+                }
+                AdvanceStep::BuildEnded(cause) => {
+                    self.log_ended_build(Instant::now(), next_height, cause);
+                    break;
+                }
             }
 
             // Remove the block response.
             self.remove_block_response(next_height);
-
-            // If the node is shutting down, exit the loop.
-            if stop {
-                break;
-            }
 
             // Update the latest height.
             current_height = next_height;
@@ -1056,6 +1170,47 @@ impl<N: Network> BlockSync<N> {
             Ok(true)
         } else {
             Ok(false)
+        }
+    }
+
+    /// Returns `true`, and records `now`, if the last warning of a block that block sync keeps
+    /// buffered is at least `KEPT_BLOCK_WARNING_INTERVAL` old at `now`.
+    fn is_kept_block_warning_due(&self, now: Instant) -> bool {
+        let mut warned_at = self.kept_block_warned_at.lock();
+        let is_due = warned_at.is_none_or(|at| now.saturating_duration_since(at) >= KEPT_BLOCK_WARNING_INTERVAL);
+        if is_due {
+            *warned_at = Some(now);
+        }
+        is_due
+    }
+
+    /// Logs at `now` that block sync holds the block at `height`, whose `timestamp` is after
+    /// `current_timestamp`, the clock of this node: a warning if one is due (see
+    /// [`Self::is_kept_block_warning_due`]), and a debug line otherwise.
+    fn log_held_block(&self, now: Instant, height: u32, timestamp: i64, current_timestamp: i64) {
+        let line = format!(
+            "Block sync holds block {height} and checks it again later - The timestamp of the block is {} s after \
+             the clock of this node. Check that the clock of this node is synchronized",
+            timestamp.saturating_sub(current_timestamp)
+        );
+        match self.is_kept_block_warning_due(now) {
+            true => warn!("{line}"),
+            false => debug!("{line}"),
+        }
+    }
+
+    /// Logs at `now` that block sync cannot add the block at `height`, because the record
+    /// commitments tree is not ready and no build of it runs, for `cause`: an error if a warning is
+    /// due (see [`Self::is_kept_block_warning_due`]), and a debug line otherwise.
+    fn log_ended_build(&self, now: Instant, height: u32, cause: CommitmentsBuildError) {
+        let line = format!(
+            "Block sync cannot add block {height}: the record commitments tree is not ready, and no build of it runs. \
+             Restart the node to build it - {}",
+            flatten_error(anyhow::Error::new(cause))
+        );
+        match self.is_kept_block_warning_due(now) {
+            true => error!("{line}"),
+            false => debug!("{line}"),
         }
     }
 }
@@ -1496,10 +1651,15 @@ impl<N: Network> BlockSync<N> {
     }
 
     /// Returns `true` if a request can still progress from `height`: one for the next block, or
-    /// one still awaiting a response. Answered requests above a gap do not count.
+    /// one still awaiting a response. Answered requests above a gap do not count. Nor does the
+    /// request for the next block while block sync keeps its block buffered without a verdict
+    /// (see [`KeptBlock`]): the ledger does not add that block yet.
     fn can_progress(&self, height: u32) -> bool {
         let requests = self.requests.read();
-        requests.contains_key(&height.saturating_add(1))
+        let is_kept = |block: &Block<N>| self.kept_block.lock().as_ref().is_some_and(|kept| kept.hash == block.hash());
+        requests
+            .get(&height.saturating_add(1))
+            .is_some_and(|request| !request.response.as_ref().is_some_and(|(block, _)| is_kept(block)))
             || requests.values().any(|r| r.response.is_none() && !r.sync_ips().is_empty())
     }
 
@@ -2207,6 +2367,15 @@ fn construct_request<N: Network>(
     (hash, previous_hash, num_sync_ips, is_honest)
 }
 
+/// Returns the Unix timestamp of the clock of this node. The ledger compares the timestamp of a
+/// block with the same clock, `time::OffsetDateTime::now_utc`, which reads `SystemTime::now`.
+fn unix_timestamp_now() -> i64 {
+    // A clock before the Unix epoch, or too far after it, gives `i64::MAX`: no block is from the
+    // future of that timestamp.
+    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).ok();
+    since_epoch.and_then(|duration| i64::try_from(duration.as_secs()).ok()).unwrap_or(i64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2289,6 +2458,8 @@ mod tests {
             trusted_peers_only: sync.trusted_peers_only,
             stuck_since: Default::default(),
             sent_block_requests: Default::default(),
+            kept_block: Default::default(),
+            kept_block_warned_at: Default::default(),
         }
     }
 
@@ -4203,19 +4374,384 @@ mod tests {
         assert_eq!(sent_by_request_passes(&sync).await.first(), Some(&(sample_peer_ip(2), 1_001, 1_006)));
     }
 
-    /// Tests that a Beacon block is invalid, even if the ledger accepts it.
+    /// Tests that a Beacon block, which the ledger rejects as not a Quorum block, is invalid, and
+    /// that it is removed with the sender.
     #[tokio::test]
     async fn test_beacon_block_is_invalid() {
         let rng = &mut TestRng::default();
         let block = sample_block(1_001, 2_002, None, rng);
-        let ledger = sample_ledger_service(1_000).with_valid_block_hashes([block.hash()]);
-        let sync = sample_sync_with_responses(ledger, vec![block]);
+        let sync = sample_sync_with_responses(sample_ledger_service(1_000), vec![block]);
 
         let error = sync.try_advancing_block_synchronization().await.unwrap_err();
         assert!(matches!(error, AdvanceBlockSyncError::InvalidBlock { height: 1_001, .. }), "{error}");
         assert_eq!(sync.ledger.latest_block_height(), 1_000);
         assert!(sync.requests.read().is_empty());
         assert!(!sync.locators.read().contains_key(&sample_peer_ip(1)));
+    }
+
+    /// Returns the error of a Quorum block with a certificate that does not meet quorum.
+    fn quorum_not_met() -> CheckBlockError<CurrentNetwork> {
+        CheckBlockError::SubdagQuorumNotMet { certificate_id: Field::from_u32(1), round: 2 }
+    }
+
+    /// Tests that an invalid block stops a pass after the blocks before it advanced: the ledger
+    /// and the sync height keep those blocks, and the sender is removed with its other blocks.
+    #[tokio::test]
+    async fn test_invalid_block_after_advance() {
+        let rng = &mut TestRng::default();
+        let (sender, other) = (sample_peer_ip(1), sample_peer_ip(2));
+        let blocks: Vec<_> = (1_001..1_004).map(|height| sample_quorum_block(height, 2 * height as u64, rng)).collect();
+        let ledger = sample_ledger_service(1_000)
+            .with_valid_block_hashes(blocks.iter().map(|block| block.hash()))
+            .with_check_errors(blocks[1].hash(), [quorum_not_met()]);
+        let sync = sample_sync_with_responses(ledger, blocks);
+
+        let error = sync.try_advancing_block_synchronization().await.unwrap_err();
+        assert!(
+            matches!(error, AdvanceBlockSyncError::InvalidBlock { height: 1_002, peer_ip, .. } if peer_ip == sender),
+            "{error}"
+        );
+        assert_eq!(sync.ledger.latest_block_height(), 1_001);
+        assert_eq!(sync.get_sync_height(), 1_001);
+        assert!(sync.requests.read().is_empty());
+        assert!(!sync.locators.read().contains_key(&sender));
+        assert!(sent_by_request_passes(&sync).await.iter().any(|(peer, start, _)| (*peer, *start) == (other, 1_002)));
+    }
+
+    /// What a block sync pass does with a block that fails the ledger check.
+    #[derive(Debug, PartialEq, Eq)]
+    enum CheckOutcome {
+        /// The pass fails with `InvalidBlock`.
+        Invalid,
+        /// The pass fails with `FailedCheck`.
+        Failed,
+        /// The pass ends without an error, and keeps the block buffered.
+        Kept,
+    }
+
+    /// Returns what a pass does with a block that fails the ledger check with `error`.
+    ///
+    /// Hazard: the match names every variant, so that a new variant of snarkVM does not compile
+    /// until it has an outcome here. Add a sample of it to [`sample_check_errors`] as well.
+    fn expected_check_outcome(error: &CheckBlockError<CurrentNetwork>) -> CheckOutcome {
+        match error {
+            CheckBlockError::SubdagQuorumNotMet { .. } | CheckBlockError::NotQuorumBlock => CheckOutcome::Invalid,
+            CheckBlockError::BlockAlreadyExists { .. }
+            | CheckBlockError::InvalidHeight { .. }
+            | CheckBlockError::InvalidRound { .. }
+            | CheckBlockError::InvalidHash
+            | CheckBlockError::InvalidPrefix { .. }
+            | CheckBlockError::SolutionAlreadyExists { .. }
+            | CheckBlockError::SolutionsAfterPuzzleRetirement { .. }
+            | CheckBlockError::SpeculationFailed { .. }
+            | CheckBlockError::VerificationFailed { .. }
+            | CheckBlockError::SolutionLimitReached { .. }
+            | CheckBlockError::PreviousSolutionNotFound { .. }
+            | CheckBlockError::PreviousTransactionNotFound { .. }
+            | CheckBlockError::Other(_) => CheckOutcome::Failed,
+            CheckBlockError::TimestampInFuture { .. } => CheckOutcome::Kept,
+            CheckBlockError::CommitmentsTreeUnavailable { cause, .. } => match cause {
+                CommitmentsBuildError::Failed { .. }
+                | CommitmentsBuildError::Stopped
+                | CommitmentsBuildError::NotRunning { .. } => CheckOutcome::Kept,
+            },
+        }
+    }
+
+    /// Returns the error of a block that needs the record commitments tree, whose build ended
+    /// with `cause` before the tree was ready.
+    fn build_ended(cause: CommitmentsBuildError) -> CheckBlockError<CurrentNetwork> {
+        CheckBlockError::CommitmentsTreeUnavailable { height: 1_001, cause }
+    }
+
+    /// Returns one error for each variant of `CheckBlockError`: for `InvalidPrefix` one with an
+    /// inner error that is not a fault of the block and one with an inner error that is, and for
+    /// `CommitmentsTreeUnavailable` one for each cause.
+    fn sample_check_errors(rng: &mut TestRng) -> Vec<CheckBlockError<CurrentNetwork>> {
+        use snarkvm::prelude::{Address, PrivateKey};
+        let hash = Field::<CurrentNetwork>::from_u32(7).into();
+        let transaction_id = Field::<CurrentNetwork>::from_u32(8).into();
+        let prover_address = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap();
+        let invalid_prefix = |error| CheckBlockError::InvalidPrefix { index: 0, error: Box::new(error) };
+        vec![
+            CheckBlockError::BlockAlreadyExists { hash },
+            CheckBlockError::InvalidHeight { expected: 1_001, actual: 1_002 },
+            CheckBlockError::InvalidRound { new: 2_000, previous: 2_000 },
+            CheckBlockError::InvalidHash,
+            invalid_prefix(CheckBlockError::BlockAlreadyExists { hash }),
+            invalid_prefix(CheckBlockError::NotQuorumBlock),
+            CheckBlockError::SolutionAlreadyExists { solution_id: 1.into() },
+            CheckBlockError::SolutionsAfterPuzzleRetirement { height: 1_001 },
+            CheckBlockError::SpeculationFailed { inner: anyhow!("failed storage read") },
+            CheckBlockError::VerificationFailed { inner: anyhow!("invalid header") },
+            CheckBlockError::SolutionLimitReached { prover_address },
+            CheckBlockError::PreviousSolutionNotFound { solution_id: 1.into() },
+            CheckBlockError::PreviousTransactionNotFound { transaction_id },
+            quorum_not_met(),
+            CheckBlockError::NotQuorumBlock,
+            CheckBlockError::TimestampInFuture { timestamp: 120, current_timestamp: 100 },
+            build_ended(CommitmentsBuildError::Failed { error: "failed store write".into() }),
+            build_ended(CommitmentsBuildError::Stopped),
+            build_ended(CommitmentsBuildError::NotRunning { error: anyhow!("failed store read") }),
+            CheckBlockError::Other(anyhow!("failed ledger read")),
+        ]
+    }
+
+    /// Tests, for each variant of `CheckBlockError`, what a pass does with a block that fails the
+    /// ledger check with it. A block that the pass keeps stays buffered with its sender, and the
+    /// next pass adds it. The pass removes any other block with its sender. The ledger does not
+    /// advance.
+    #[tokio::test]
+    async fn test_check_error_outcomes() {
+        let rng = &mut TestRng::default();
+        for check_error in sample_check_errors(rng) {
+            let expected = expected_check_outcome(&check_error);
+            let name = format!("{check_error:?}");
+            // The mock ledger accepts the block after the error, so only the error stops the pass.
+            let block = sample_quorum_block(1_001, 2_002, rng);
+            let ledger = sample_ledger_service(1_000)
+                .with_valid_block_hashes([block.hash()])
+                .with_check_errors(block.hash(), [check_error]);
+            let sync = sample_sync_with_responses(ledger, vec![block]);
+
+            let outcome = match sync.try_advancing_block_synchronization().await {
+                Err(AdvanceBlockSyncError::InvalidBlock { height: 1_001, .. }) => CheckOutcome::Invalid,
+                Err(AdvanceBlockSyncError::FailedCheck { height: 1_001, .. }) => CheckOutcome::Failed,
+                Ok(false) => CheckOutcome::Kept,
+                result => panic!("{name}: {result:?}"),
+            };
+            assert_eq!(outcome, expected, "{name}");
+            assert_eq!(sync.ledger.latest_block_height(), 1_000, "{name}");
+            let is_kept = expected == CheckOutcome::Kept;
+            assert_eq!(sync.requests.read().contains_key(&1_001), is_kept, "{name}");
+            assert_eq!(sync.locators.read().contains_key(&sample_peer_ip(1)), is_kept, "{name}");
+            if is_kept {
+                assert!(sync.try_advancing_block_synchronization().await.unwrap(), "{name}");
+                assert_eq!(sync.ledger.latest_block_height(), 1_001, "{name}");
+            }
+        }
+    }
+
+    /// Returns the heights of the buffered block responses.
+    fn buffered_heights(sync: &BlockSync<CurrentNetwork>) -> Vec<u32> {
+        let requests = sync.requests.read();
+        requests.iter().filter(|(_, request)| request.response.is_some()).map(|(height, _)| *height).collect()
+    }
+
+    /// Tests that a block that fails the check for a reason of this node stays buffered: the pass
+    /// adds the blocks before it and ends without an error, the sender and the blocks after it
+    /// stay, no height is requested again, and one line of two passes tells the operator the
+    /// reason. Tests that a later pass adds the block once the ledger accepts it.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_kept_block_stays_buffered() {
+        let rng = &mut TestRng::default();
+        let from_future = || CheckBlockError::TimestampInFuture { timestamp: 120, current_timestamp: 100 };
+        let ended = || build_ended(CommitmentsBuildError::Failed { error: "failed store write".into() });
+        let cases = [
+            ([from_future(), from_future()], ["WARN", "holds block 1002", "20 s after the clock of this node"]),
+            ([ended(), ended()], ["ERROR", "cannot add block 1002: ", "Restart the node"]),
+        ];
+        for (errors, parts) in cases {
+            let blocks: Vec<_> =
+                (1_001..1_004).map(|height| sample_quorum_block(height, 2 * height as u64, rng)).collect();
+            let ledger = sample_ledger_service(1_000)
+                .with_valid_block_hashes(blocks.iter().map(|block| block.hash()))
+                .with_check_errors(blocks[1].hash(), errors);
+            let sync = sample_sync_with_responses(ledger, blocks);
+
+            // The first pass adds block 1_001, and the second pass adds no block.
+            for has_advanced in [true, false] {
+                assert_eq!(sync.try_advancing_block_synchronization().await.unwrap(), has_advanced, "{parts:?}");
+                assert_eq!(sync.ledger.latest_block_height(), 1_001, "{parts:?}");
+                assert_eq!(sync.get_sync_height(), 1_001, "{parts:?}");
+                assert_eq!(buffered_heights(&sync), [1_002, 1_003], "{parts:?}");
+            }
+            assert!(sync.locators.read().contains_key(&sample_peer_ip(1)), "{parts:?}");
+            let sent = sent_by_request_passes(&sync).await;
+            assert_eq!(sent.iter().map(|(_, start, _)| *start).min(), Some(1_004), "{parts:?}");
+            logs_assert(|lines| {
+                let num_lines = lines.iter().filter(|line| parts.iter().all(|part| line.contains(part))).count();
+                (num_lines == 1).then_some(()).ok_or(format!("{num_lines} lines with {parts:?}"))
+            });
+
+            // The ledger accepts the block on the third pass.
+            assert!(sync.try_advancing_block_synchronization().await.unwrap(), "{parts:?}");
+            assert_eq!(sync.ledger.latest_block_height(), 1_003, "{parts:?}");
+            assert!(buffered_heights(&sync).is_empty(), "{parts:?}");
+        }
+        assert!(logs_contain("The build of the record commitments tree failed: failed store write"));
+    }
+
+    /// Returns block sync that holds `block` at height 1_001 after a pass at the time 400: the
+    /// ledger found its timestamp, 500, after the clock. The ledger accepts `block`, and each of
+    /// `others`, at its next check.
+    async fn sample_sync_with_held_block(
+        block: &Block<CurrentNetwork>,
+        others: &[&Block<CurrentNetwork>],
+    ) -> BlockSync<CurrentNetwork> {
+        let from_future = CheckBlockError::TimestampInFuture { timestamp: 500, current_timestamp: 400 };
+        let ledger = sample_ledger_service(1_000)
+            .with_valid_block_hashes(others.iter().map(|other| other.hash()).chain([block.hash()]))
+            .with_check_errors(block.hash(), [from_future]);
+        let sync = sample_sync_with_responses(ledger, vec![block.clone()]);
+        assert!(!sync.try_advancing_block_synchronization_at(|| 400).await.unwrap());
+        assert_eq!(buffered_heights(&sync), [1_001]);
+        sync
+    }
+
+    /// Tests that a pass does not check a held block again while the clock of this node is before
+    /// the timestamp of the block, that it logs how far the clock is behind, and that the pass at
+    /// that timestamp checks the block.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_held_block_is_not_checked_before_its_timestamp() {
+        let rng = &mut TestRng::default();
+        let block = sample_quorum_block(1_001, 2_002, rng);
+        let sync = sample_sync_with_held_block(&block, &[]).await;
+
+        // A check would add the block.
+        for now in [400, 499] {
+            assert!(!sync.try_advancing_block_synchronization_at(|| now).await.unwrap(), "{now}");
+            assert_eq!(sync.ledger.latest_block_height(), 1_000, "{now}");
+            assert_eq!(buffered_heights(&sync), [1_001], "{now}");
+            assert!(sync.locators.read().contains_key(&sample_peer_ip(1)), "{now}");
+        }
+        assert!(logs_contain("holds block 1001"));
+        assert!(logs_contain("The timestamp of the block is 1 s after the clock of this node"));
+
+        assert!(sync.try_advancing_block_synchronization_at(|| 500).await.unwrap());
+        assert_eq!(sync.ledger.latest_block_height(), 1_001);
+        assert!(sync.kept_block.lock().is_none());
+    }
+
+    /// Tests that a pass compares the timestamp of a held block with the clock of this node: it
+    /// does not check a block again whose timestamp is an hour after that clock.
+    #[tokio::test]
+    async fn test_pass_reads_clock_of_this_node() {
+        let rng = &mut TestRng::default();
+        let now = unix_timestamp_now();
+        // The time is after 2023-11-14 and before 2096-10-02.
+        assert!((1_700_000_000..4_000_000_000).contains(&now), "{now}");
+        let block = sample_quorum_block(1_001, 2_002, rng);
+        let from_future = CheckBlockError::TimestampInFuture { timestamp: now + 3_600, current_timestamp: now };
+        let ledger = sample_ledger_service(1_000)
+            .with_valid_block_hashes([block.hash()])
+            .with_check_errors(block.hash(), [from_future]);
+        let sync = sample_sync_with_responses(ledger, vec![block]);
+
+        // A check on the second pass would add the block.
+        for _ in 0..2 {
+            assert!(!sync.try_advancing_block_synchronization().await.unwrap());
+            assert_eq!(sync.ledger.latest_block_height(), 1_000);
+            assert_eq!(buffered_heights(&sync), [1_001]);
+        }
+    }
+
+    /// Tests that a pass checks at once a block that replaces a held block at its height, and that
+    /// it does not check the held block again when another peer sends it.
+    #[tokio::test]
+    async fn test_replaced_held_block_is_checked_at_once() {
+        let rng = &mut TestRng::default();
+        let other = sample_peer_ip(2);
+        let (block, replacement) = (sample_quorum_block(1_001, 2_002, rng), sample_quorum_block(1_001, 2_004, rng));
+        assert_ne!(block.hash(), replacement.hash());
+
+        // The other peer sends the held block.
+        let sync = sample_sync_with_held_block(&block, &[]).await;
+        sync.remove_block_response(1_001);
+        insert_requests_to(&sync, other, 1_001..1_002);
+        sync.insert_block_responses(other, vec![block.clone()], None).unwrap();
+        assert!(!sync.try_advancing_block_synchronization_at(|| 499).await.unwrap());
+        assert_eq!(sync.ledger.latest_block_height(), 1_000);
+
+        // The other peer sends another block for the height.
+        let sync = sample_sync_with_held_block(&block, &[&replacement]).await;
+        sync.remove_block_response(1_001);
+        insert_requests_to(&sync, other, 1_001..1_002);
+        sync.insert_block_responses(other, vec![replacement.clone()], None).unwrap();
+        assert!(sync.try_advancing_block_synchronization_at(|| 400).await.unwrap());
+        assert_eq!(sync.ledger.latest_block_height(), 1_001);
+        assert_eq!(sync.ledger.get_block_hash(1_001).unwrap(), replacement.hash());
+        assert!(sync.kept_block.lock().is_none());
+    }
+
+    /// Tests that a warning of a block that block sync keeps buffered is due at most every
+    /// `KEPT_BLOCK_WARNING_INTERVAL`.
+    #[test]
+    fn test_kept_block_warning_interval() {
+        let sync = sample_sync_at_height(1_000);
+        let start = Instant::now();
+        let next = start + KEPT_BLOCK_WARNING_INTERVAL;
+        for (now, is_due) in [(start, true), (next - Duration::from_secs(1), false), (next, true), (next, false)] {
+            assert_eq!(sync.is_kept_block_warning_due(now), is_due, "{:?}", now - start);
+        }
+    }
+
+    /// Tests that a block that a pass keeps buffered without a verdict, for its timestamp or as
+    /// the build of the record commitments tree ended, is no progress for the stuck clock: block
+    /// sync is stuck if no peer ahead serves the block, up to the shutdown threshold, and it is
+    /// not stuck if a peer ahead serves the block.
+    #[tokio::test]
+    async fn test_kept_block_is_no_progress() {
+        let rng = &mut TestRng::default();
+        let errors = [
+            CheckBlockError::TimestampInFuture { timestamp: 500, current_timestamp: 400 },
+            build_ended(CommitmentsBuildError::Failed { error: "failed store write".into() }),
+        ];
+        for check_error in errors {
+            let name = format!("{check_error:?}");
+            let block = sample_quorum_block(1_001, 2_002, rng);
+            let ledger = sample_ledger_service(1_000)
+                .with_valid_block_hashes([block.hash()])
+                .with_check_errors(block.hash(), [check_error]);
+            let sync = BlockSync::<CurrentNetwork>::new(Arc::new(ledger), ConnectionMode::Router);
+            // The peers ahead no longer serve block 1_001.
+            add_peers(&sync, 1, 3, 1_100, 1_050);
+            insert_requests_to(&sync, sample_peer_ip(1), 1_001..1_002);
+            sync.insert_block_responses(sample_peer_ip(1), vec![block], None).unwrap();
+
+            // A block that waits for its check is progress.
+            assert!(!is_stuck(&sync), "{name}");
+
+            assert!(!sync.try_advancing_block_synchronization_at(|| 400).await.unwrap(), "{name}");
+            assert_eq!(buffered_heights(&sync), [1_001], "{name}");
+            assert!(is_stuck(&sync), "{name}");
+            let later = Instant::now() + STUCK_SYNC_GRACE + STUCK_SYNC_SHUTDOWN_THRESHOLD;
+            assert!(sync.stuck_for_at(later).unwrap() >= STUCK_SYNC_SHUTDOWN_THRESHOLD, "{name}");
+
+            // A peer ahead serves block 1_001.
+            add_peers(&sync, 4, 1, 1_100, 1_001);
+            assert_eq!(sync.stuck_for_at(later), None, "{name}");
+            sync.remove_peer(&sample_peer_ip(4));
+
+            // The ledger accepts the block at its next check.
+            assert!(sync.try_advancing_block_synchronization_at(|| 500).await.unwrap(), "{name}");
+            assert_eq!(sync.ledger.latest_block_height(), 1_001, "{name}");
+        }
+    }
+
+    /// Tests that a pass on a node that is shutting down ends without an error at the next block:
+    /// it removes the block response, and keeps the sender, the blocks after it and the sync height.
+    #[tokio::test]
+    async fn test_shutdown_ends_pass() {
+        let rng = &mut TestRng::default();
+        let sender = sample_peer_ip(1);
+        let blocks: Vec<_> = (1_001..1_003).map(|height| sample_quorum_block(height, 2 * height as u64, rng)).collect();
+        let ledger =
+            Arc::new(sample_ledger_service(1_000).with_valid_block_hashes(blocks.iter().map(|block| block.hash())));
+        let sync = BlockSync::<CurrentNetwork>::new(ledger.clone(), ConnectionMode::Router);
+        add_peers(&sync, 1, 2, 1_200, 0);
+        insert_requests_to(&sync, sender, 1_001..1_003);
+        sync.insert_block_responses(sender, blocks, None).unwrap();
+        let sync_height = sync.get_sync_height();
+
+        ledger.shut_down();
+        assert!(!sync.try_advancing_block_synchronization().await.unwrap());
+        assert_eq!(sync.ledger.latest_block_height(), 1_000);
+        assert_eq!(sync.get_sync_height(), sync_height);
+        assert_eq!(buffered_heights(&sync), [1_002]);
+        assert!(sync.locators.read().contains_key(&sender));
     }
 
     /// Tests that a block the ledger fails to write is removed and requested again, that its

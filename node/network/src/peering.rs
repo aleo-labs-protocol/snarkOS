@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{CandidatePeer, ConnectedPeer, ConnectionMode, NodeType, Peer, Resolver};
+use crate::{CandidatePeer, ConnectedPeer, ConnectingPeer, ConnectionMode, NodeType, Peer, Resolver, SelfDial};
 
 use snarkos_node_tcp::{ConnectError, P2P, is_bogon_ip, is_unspecified_or_broadcast_ip};
 use snarkos_utilities::locks::parking_lot::RwLock;
@@ -31,20 +31,30 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::Path,
     str::FromStr,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::task;
 use tracing::*;
+
+/// How long an address is not dialed after a first dial to it reached this node itself. Each further
+/// such dial doubles the pause. This is longer than the heartbeat intervals of the router (25 seconds)
+/// and the gateway (15 seconds), as a shorter pause could end before the next dial.
+const MIN_SELF_DIAL_PAUSE: Duration = Duration::from_secs(30);
+/// The longest time that an address is not dialed after a dial to it reached this node itself.
+const MAX_SELF_DIAL_PAUSE: Duration = Duration::from_secs(600); // 10 minutes
 
 /// A peer that [`PeerPoolHandling::add_connecting_peer`] marked as connecting.
 ///
 /// Dropping it returns the peer to the candidates, unless the handshake has upgraded it to
 /// connected by then. A handshake's timeout drops the handshake future wherever it is waiting, so
-/// this is the only rollback that runs on every way out of a handshake.
+/// this is the only rollback that runs on every way out of a handshake. For the same reason, this is
+/// where a dial that reached this node itself is recorded.
 #[must_use = "dropping it immediately returns the peer to the candidates"]
 pub struct ConnectingPeerGuard<'a, N: Network> {
     peer_pool: &'a RwLock<HashMap<SocketAddr, Peer<N>>>,
     listener_addr: SocketAddr,
+    /// The [`PeerPoolHandling::OWNER`], for the logs.
+    owner: &'static str,
 }
 
 impl<N: Network> ConnectingPeerGuard<'_, N> {
@@ -57,10 +67,28 @@ impl<N: Network> ConnectingPeerGuard<'_, N> {
 impl<N: Network> Drop for ConnectingPeerGuard<'_, N> {
     fn drop(&mut self) {
         if let Some(peer) = self.peer_pool.write().get_mut(&self.listener_addr)
-            && peer.is_connecting()
+            && let Peer::Connecting(connecting) = peer
         {
+            if connecting.reached_self {
+                mark_as_self(connecting, self.owner);
+            }
             peer.downgrade_to_candidate(self.listener_addr);
         }
+    }
+}
+
+/// Records that a dial to the peer reached this node itself, so that it is not dialed for a while.
+///
+/// The pause ends, as the address may lead to another node later. An inbound connection from the
+/// address is possible at any time, and clears the record. So does an answer from another node.
+fn mark_as_self<N: Network>(peer: &mut ConnectingPeer<N>, owner: &str) {
+    let pause = peer.self_dial.map_or(MIN_SELF_DIAL_PAUSE, |last| (last.pause * 2).min(MAX_SELF_DIAL_PAUSE));
+    let is_first = peer.self_dial.replace(SelfDial { until: Instant::now() + pause, pause }).is_none();
+    let addr = peer.listener_addr;
+    if peer.trusted && is_first {
+        warn!("{owner} The trusted peer '{addr}' is this node - not dialing it for {pause:?}");
+    } else {
+        debug!("{owner} The peer '{addr}' is this node - not dialing it for {pause:?}");
     }
 }
 
@@ -130,7 +158,7 @@ pub trait PeerPoolHandling<N: Network>: P2P {
     /// Ensure we can and are allowed to connect to the given listener address of a peer.
     fn check_connection_attempt(&self, listener_addr: SocketAddr) -> Result<(), ConnectError> {
         // Ensure the peer IP is not this node.
-        if self.is_local_ip(listener_addr) {
+        if self.is_local_ip(listener_addr) || self.peer_pool().read().get(&listener_addr).is_some_and(Peer::is_self) {
             return Err(ConnectError::SelfConnect { address: listener_addr });
         }
         // Ensure the node does not surpass the maximum number of peer connections.
@@ -322,6 +350,47 @@ pub trait PeerPoolHandling<N: Network>: P2P {
             .set_trusted();
     }
 
+    /// Records what identifies the handshake that this node starts with `dialed_addr`. This must
+    /// happen before the first message is sent, as that message may reach this node itself.
+    fn set_dial_id(&self, dialed_addr: SocketAddr, dial_id: &[u8]) {
+        if let Some(Peer::Connecting(peer)) = self.peer_pool().write().get_mut(&dialed_addr) {
+            peer.dial_id = Some(dial_id.to_vec());
+        }
+    }
+
+    /// Returns `true` if this node started the handshake with the given ID, and records that the first
+    /// message of that handshake came back to this node. An ID counts only once.
+    fn take_dial_id(&self, dial_id: &[u8]) -> bool {
+        self.peer_pool().write().values_mut().any(|peer| match peer {
+            Peer::Connecting(peer) => {
+                let is_found = peer.dial_id.take_if(|id| id == dial_id).is_some();
+                peer.reached_self |= is_found;
+                is_found
+            }
+            _ => false,
+        })
+    }
+
+    /// Checks what this node read after it sent the first message of its handshake with `dialed_addr`.
+    /// Any answer but "self connect" comes from another node, even an invalid one, so the address
+    /// does not count as this node then.
+    ///
+    /// Anyone who sees the first message can send it back to this node, so the message alone does not
+    /// show that the address is this node.
+    fn check_first_answer<T>(&self, dialed_addr: SocketAddr, answer: &Result<T, ConnectError>) {
+        let is_from_other_node = match answer {
+            Err(ConnectError::SelfConnect { .. }) => false,
+            // The other I/O errors mean that no answer arrived.
+            Err(ConnectError::IoError(error)) => error.kind() == io::ErrorKind::InvalidData,
+            _ => true,
+        };
+        if is_from_other_node && let Some(Peer::Connecting(peer)) = self.peer_pool().write().get_mut(&dialed_addr) {
+            peer.dial_id = None;
+            peer.reached_self = false;
+            peer.self_dial = None;
+        }
+    }
+
     /// Returns the connected peer address from the listener IP address.
     fn resolve_to_ambiguous(&self, listener_addr: SocketAddr) -> Option<SocketAddr> {
         if let Some(Peer::Connected(peer)) = self.peer_pool().read().get(&listener_addr) {
@@ -480,20 +549,22 @@ pub trait PeerPoolHandling<N: Network>: P2P {
         self.peer_pool().read().iter().filter_map(|(addr, peer)| peer.is_trusted().then_some(*addr)).collect()
     }
 
-    /// Returns the list of candidate peers.
+    /// Returns the list of candidate peers, without those that currently count as this node itself.
     fn get_candidate_peers(&self) -> Vec<CandidatePeer<N>> {
         self.peer_pool()
             .read()
             .values()
+            .filter(|peer| !peer.is_self())
             .filter_map(|peer| if let Peer::Candidate(peer) = peer { Some(peer.clone()) } else { None })
             .collect()
     }
 
-    /// Returns the list of trusted candidate peers.
+    /// Returns the list of trusted candidate peers, without those that currently count as this node itself.
     fn get_trusted_candidate_peers(&self) -> Vec<CandidatePeer<N>> {
         self.peer_pool()
             .read()
             .values()
+            .filter(|peer| !peer.is_self())
             .filter_map(|peer| {
                 if let Peer::Candidate(peer) = peer
                     && peer.trusted
@@ -586,7 +657,7 @@ pub trait PeerPoolHandling<N: Network>: P2P {
                 Peer::Connected(_) => return Err(ConnectError::AlreadyConnected { address: listener_addr }),
             },
         }
-        Ok(ConnectingPeerGuard { peer_pool: self.peer_pool(), listener_addr })
+        Ok(ConnectingPeerGuard { peer_pool: self.peer_pool(), listener_addr, owner: Self::OWNER })
     }
 
     /// Temporarily IP-ban and disconnect from the peer with the given listener address and an
@@ -959,5 +1030,145 @@ mod tests {
         assert!(pool.downgrade_peer_to_candidate(listener_addr));
         assert!(pool.is_trusted(listener_addr));
         assert!(!pool.is_connected(listener_addr));
+    }
+
+    /// Starts a handshake with `listener_addr` and returns its first message to this node.
+    fn dial_self(
+        pool: &MockPeerPool<CurrentNetwork>,
+        listener_addr: SocketAddr,
+    ) -> ConnectingPeerGuard<'_, CurrentNetwork> {
+        let connecting = pool.add_connecting_peer(listener_addr).unwrap();
+        pool.set_dial_id(listener_addr, b"dial");
+        assert!(pool.take_dial_id(b"dial"));
+        connecting
+    }
+
+    /// Returns the record that `listener_addr` is this node.
+    fn self_dial(pool: &MockPeerPool<CurrentNetwork>, listener_addr: SocketAddr) -> Option<SelfDial> {
+        match pool.peer_pool().read().get(&listener_addr) {
+            Some(Peer::Candidate(peer)) => peer.self_dial,
+            peer => panic!("Expected a candidate, found {peer:?}"),
+        }
+    }
+
+    #[test]
+    fn test_mark_as_self() {
+        let pool = MockPeerPool::<CurrentNetwork>::new();
+        let mut rng = TestRng::default();
+        let listener_addr = SocketAddr::from(([127, 0, 0, 1], 3000));
+        let connected_addr = SocketAddr::from(([127, 0, 0, 1], 13000));
+        let is_self = || pool.peer_pool().read().get(&listener_addr).unwrap().is_self();
+
+        pool.add_trusted_peer(listener_addr);
+
+        // A handshake that fails before its first message reached this node does not count.
+        let connecting = pool.add_connecting_peer(listener_addr).unwrap();
+        pool.set_dial_id(listener_addr, b"dial");
+        drop(connecting);
+        assert!(!is_self());
+
+        // Only the ID of a handshake that this node started counts, and only once.
+        let connecting = pool.add_connecting_peer(listener_addr).unwrap();
+        pool.set_dial_id(listener_addr, b"dial");
+        assert!(!pool.take_dial_id(b"other"));
+        assert!(pool.take_dial_id(b"dial"));
+        assert!(!pool.take_dial_id(b"dial"));
+        let before = Instant::now();
+        drop(connecting);
+        let after = Instant::now();
+
+        // The record outlasts other failed handshakes, which do not extend it.
+        assert!(is_self());
+        drop(pool.add_connecting_peer(listener_addr).unwrap());
+        assert!(is_self());
+        let until = self_dial(&pool, listener_addr).unwrap().until;
+        assert!((before + MIN_SELF_DIAL_PAUSE..=after + MIN_SELF_DIAL_PAUSE).contains(&until));
+        assert!(pool.get_candidate_peers().is_empty());
+        assert!(pool.get_trusted_candidate_peers().is_empty());
+
+        // Each further dial that reaches this node doubles the pause, up to the longest one.
+        for seconds in [60, 120, 240, 480, 600, 600] {
+            // End the pause. A failed handshake does not start it again.
+            if let Some(Peer::Candidate(peer)) = pool.peer_pool().write().get_mut(&listener_addr) {
+                peer.self_dial.as_mut().unwrap().until = Instant::now();
+            }
+            drop(pool.add_connecting_peer(listener_addr).unwrap());
+            assert!(!is_self());
+            assert_eq!(pool.get_candidate_peers().len(), 1);
+            assert_eq!(pool.get_trusted_candidate_peers().len(), 1);
+
+            let before = Instant::now();
+            drop(dial_self(&pool, listener_addr));
+            let after = Instant::now();
+            assert!(is_self());
+            let pause = Duration::from_secs(seconds);
+            assert!((before + pause..=after + pause).contains(&self_dial(&pool, listener_addr).unwrap().until));
+        }
+
+        // A connection clears the record, so the next pause is short again.
+        let connecting = pool.add_connecting_peer(listener_addr).unwrap();
+        pool.peer_pool().write().get_mut(&listener_addr).unwrap().upgrade_to_connected(
+            connected_addr,
+            listener_addr.port(),
+            Address::new(rng.random()),
+            NodeType::Client,
+            0,
+            None,
+            ConnectionMode::Router,
+        );
+        drop(connecting);
+        assert!(pool.downgrade_peer_to_candidate(listener_addr));
+        assert!(!is_self());
+        assert_eq!(pool.get_trusted_candidate_peers().len(), 1);
+        drop(dial_self(&pool, listener_addr));
+        assert_eq!(self_dial(&pool, listener_addr).unwrap().pause, MIN_SELF_DIAL_PAUSE);
+    }
+
+    #[test]
+    fn test_answer_from_another_node() {
+        let pool = MockPeerPool::<CurrentNetwork>::new();
+        let listener_addr = SocketAddr::from(([127, 0, 0, 1], 3000));
+
+        let io_error = |kind: io::ErrorKind| Err(ConnectError::IoError(kind.into()));
+
+        // A dial that ends without an answer does not count if its first message did not come back.
+        let connecting = pool.add_connecting_peer(listener_addr).unwrap();
+        pool.set_dial_id(listener_addr, b"dial");
+        pool.check_first_answer::<()>(listener_addr, &io_error(io::ErrorKind::ConnectionReset));
+        drop(connecting);
+        assert!(self_dial(&pool, listener_addr).is_none());
+
+        // It counts if the message came back and no other node answered.
+        for (dials, answer) in [
+            Err(ConnectError::SelfConnect { address: listener_addr }),
+            io_error(io::ErrorKind::BrokenPipe),
+            io_error(io::ErrorKind::ConnectionReset),
+            io_error(io::ErrorKind::UnexpectedEof),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let connecting = dial_self(&pool, listener_addr);
+            pool.check_first_answer::<()>(listener_addr, &answer);
+            drop(connecting);
+            assert_eq!(self_dial(&pool, listener_addr).unwrap().pause, MIN_SELF_DIAL_PAUSE * (1 << dials));
+        }
+
+        // Any answer from another node clears the record.
+        for answer in [Ok(()), io_error(io::ErrorKind::InvalidData), Err(ConnectError::other("too many peers"))] {
+            drop(dial_self(&pool, listener_addr));
+            let connecting = dial_self(&pool, listener_addr);
+            pool.check_first_answer(listener_addr, &answer);
+            drop(connecting);
+            assert!(self_dial(&pool, listener_addr).is_none());
+
+            // The first message no longer counts after that answer.
+            let connecting = pool.add_connecting_peer(listener_addr).unwrap();
+            pool.set_dial_id(listener_addr, b"dial");
+            pool.check_first_answer(listener_addr, &answer);
+            assert!(!pool.take_dial_id(b"dial"));
+            drop(connecting);
+            assert!(self_dial(&pool, listener_addr).is_none());
+        }
     }
 }
