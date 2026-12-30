@@ -41,7 +41,7 @@ mod request;
 pub use request::Response;
 
 mod route;
-pub use route::{Class, Refusal, RequestError, Route};
+pub use route::{Class, Pace, Refusal, RequestError, Route};
 
 mod rt;
 

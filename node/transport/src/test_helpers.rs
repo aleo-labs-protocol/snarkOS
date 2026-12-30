@@ -1026,6 +1026,7 @@ pub(crate) const fn link_route(path: &'static str, class: Class) -> Route {
         max_wait: Duration::from_secs(60),
         deadline: None,
         progress: WAIT,
+        pace: None,
         max_request_bytes: 1000,
         max_response_bytes: 64 * 1024 * 1024,
         max_item_bytes: 64 * 1024 * 1024,
@@ -1077,6 +1078,10 @@ pub(crate) static LINK_BULK_FLOW: Route = Route {
     max_item_bytes: 64 * 1024,
     ..link_route("/bulk-flow", Class::Bulk)
 };
+/// Answered with one item of 150,000 bytes, which is three chunks. The serving end waits 300 ms for
+/// a chunk of the reply to be taken.
+pub(crate) static LINK_BULK_TAIL: Route =
+    Route { progress: Duration::from_millis(300), max_item_bytes: 150_000, ..link_route("/bulk-tail", Class::Bulk) };
 /// Answered with three items of one byte, 50 ms apart.
 pub(crate) static LINK_SLOW: Route = link_route("/slow", Class::Control);
 /// Never answered. The requester gives up after 300 ms.
@@ -1095,6 +1100,7 @@ pub(crate) static LINK_ROUTES: &[&Route] = &[
     &LINK_BULK_BIG_ITEM,
     &LINK_FLOW,
     &LINK_BULK_FLOW,
+    &LINK_BULK_TAIL,
     &LINK_SLOW,
     &LINK_HASTY,
 ];
@@ -1161,6 +1167,7 @@ impl Handler<FakeIdentity> for LinkHandler {
                 tokio::spawn(async move { while sender.send(item.clone()).await.is_ok() {} });
                 reply
             }
+            "/bulk-tail" => Reply::items(vec![Bytes::from(vec![7; 150_000])]),
             "/slow" => {
                 let (sender, reply) = Reply::stream(place);
                 tokio::spawn(async move {
