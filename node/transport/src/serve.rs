@@ -1060,7 +1060,7 @@ enum Cut {
 /// What the body of a reply and its pump share.
 #[derive(Default)]
 struct Pumping {
-    /// Set by the pump after the last chunk of the last item.
+    /// Set by the pump when the body has taken the last chunk of the last item.
     done: AtomicBool,
     /// Set by the first of the two that counts the reply as cut.
     cut: AtomicBool,
@@ -1102,7 +1102,8 @@ pub(crate) struct ReplyBody(Option<Pumped>);
 /// A task, the pump, owns the items and copies them into chunks; the body hands hyper one chunk at
 /// a time. hyper takes one chunk more than the peer lets through, holds it, and does not poll the
 /// body again until the peer reads. So the body cannot time the reply out; the pump can, and it
-/// drops the items when it does.
+/// drops the items when it does. The pump ends when the body has taken its last chunk, or at a
+/// cut.
 struct Pumped {
     chunks: mpsc::Receiver<(Bytes, bool)>,
     pumping: Arc<Pumping>,
@@ -1190,6 +1191,17 @@ impl Chunks {
         }
     }
 
+    /// Waits until the body has taken the chunk that was handed over last, for at most `progress`.
+    async fn taken(&self) -> Result<(), Cut> {
+        // The channel holds one chunk: it has room when the body has taken that chunk.
+        match timeout(self.progress, self.body.reserve()).await {
+            Ok(Ok(_)) => Ok(()),
+            // The body has taken the chunk that ends the stream, or it counts its own end.
+            Ok(Err(_)) => Err(Cut::BodyGone),
+            Err(_) => Err(Cut::NoProgress),
+        }
+    }
+
     /// Appends the length prefix of `item` and its bytes, handing over each chunk they fill.
     async fn write(&mut self, item: &[u8]) -> Result<(), Cut> {
         let prefix = item_prefix(item.len());
@@ -1240,7 +1252,8 @@ impl Pump {
     /// when a chunk waits longer than `progress` for the one before it to be taken, at an item
     /// above `max_item_bytes`, or when the body is gone. The wait is for the body to take a chunk,
     /// not for HTTP/2 to send it: the body holds one chunk and hyper another, so the clock runs
-    /// about two chunks ahead of what has been sent.
+    /// about two chunks ahead of what has been sent. The last chunk is under the same clock: the
+    /// pump ends when the body has taken it, so a reply is taken whole or it is cut.
     ///
     /// A reply that is cut for want of progress gives its place among those of all peers of the
     /// listener back here, when it is counted and its items are dropped (see [`Place`]).
@@ -1274,7 +1287,8 @@ impl Pump {
     }
 }
 
-/// Writes the items of `source` into chunks. Only the last chunk is shorter than `MIN_CHUNK_BYTES`:
+/// Writes the items of `source` into chunks, and returns when the body has taken the last of them.
+/// Only the last chunk is shorter than `MIN_CHUNK_BYTES`:
 /// fewer bytes are held back until the next item or the end of the source. The requester never gets
 /// them if the producer then stalls for longer than `progress`: it gives up with `Deadline`.
 async fn feed(source: &mut Source, chunks: &mut Chunks) -> Result<(), Cut> {
@@ -1299,7 +1313,7 @@ async fn feed(source: &mut Source, chunks: &mut Chunks) -> Result<(), Cut> {
         // The source has ended and the chunk holds its last bytes, so the chunk ends the stream.
         chunks.hand_over(true).await?;
     }
-    Ok(())
+    chunks.taken().await
 }
 
 impl Body for ReplyBody {
@@ -2481,15 +2495,16 @@ mod tests {
         drop(sender);
         assert_eq!(places.available_permits(), 1);
 
-        // A sender that is dropped leaves the place to the body: a reply whose pump has ended
-        // keeps its place until its last chunk has been taken.
+        // A sender that is dropped leaves the place to the body and its pump: the pump waits
+        // for its last chunk to be taken, and the place is free when it has ended.
         let (sender, mut body) = streamed(WAIT);
         sender.send(Bytes::from_static(b"ab")).await.unwrap();
         drop(sender);
-        pump_ended(&body).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!body.0.as_ref().unwrap().pump.is_finished());
         assert_eq!(places.available_permits(), 0);
         assert_eq!(frames(&mut body).await.0.len(), ITEM_LENGTH_BYTES + 2);
-        assert_eq!(places.available_permits(), 1);
+        until(|| places.available_permits() == 1).await;
         drop(body);
         assert_eq!(places.available_permits(), 1);
 
@@ -2561,6 +2576,55 @@ mod tests {
         drop(unpolled);
         assert_eq!((free(&served, &serving), serving.counts().in_service), ((4, 8), 0));
         assert_eq!(serving.take_most_in_service(), MostInService { of_all: 1, of_a_peer: 1 });
+    }
+
+    /// The last chunk of a reply is under `progress` as every other chunk. A reply of two chunks
+    /// whose first chunk was taken and whose second is not is cut: it is counted, its place among
+    /// those of all peers of the listener is free, and the body fails at its next poll.
+    #[tokio::test]
+    async fn a_reply_whose_last_chunk_is_not_taken_is_cut() {
+        let serving = Arc::new(Serving::new(limits_with(8)));
+        let (served, _link) = served_by_hand(&serving, key_of(1));
+        let (progress, counts) = (Duration::from_millis(300), served.counts.clone());
+
+        // The two chunks of one item, which is in memory, and those of two items of a sender, with
+        // the second chunk full and not: in each the pump has handed its last chunk over when
+        // the first has been taken.
+        let full = BODY_CHUNK_BYTES - ITEM_LENGTH_BYTES;
+        for (cuts, (streamed, sizes)) in
+            [(false, &[full + 1000][..]), (true, &[full, 1000]), (true, &[full, full])].into_iter().enumerate()
+        {
+            let place = admitted(&served).await;
+            let items: Vec<_> = sizes.iter().map(|size| Bytes::from(vec![7; *size])).collect();
+            let source = if streamed {
+                let (sender, reply) = Reply::stream(place.clone());
+                tokio::spawn(async move {
+                    for item in items {
+                        sender.send(item).await.unwrap();
+                    }
+                });
+                reply.0.unwrap()
+            } else {
+                Source::Items(items.into_iter())
+            };
+            let mut body = ReplyBody::pumped(source, progress, u64::MAX, place, counts.clone(), true);
+            let first = soon(body.frame()).await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(first.len(), BODY_CHUNK_BYTES);
+            let taken_at = Instant::now();
+            assert_eq!((free(&served, &serving), serving.counts().in_service), ((3, 7), 1));
+
+            until(|| serving.of_all.available_permits() == 8).await;
+            assert!(taken_at.elapsed() >= progress * 4 / 5);
+            let stats = served.counts.stats();
+            assert_eq!((stats.replies_cut_no_progress, stats.not_read), (cuts as u64 + 1, cuts as u64 + 1));
+            assert_eq!((free(&served, &serving), serving.counts().in_service), ((3, 8), 0));
+            assert!(matches!(soon(body.frame()).await, Some(Err(ReplyCut))));
+            drop(body);
+            assert_eq!(free(&served, &serving), (4, 8));
+            // The cut is counted once: the drop of the body adds nothing.
+            let stats = served.counts.stats();
+            assert_eq!((stats.replies_cut_no_progress, stats.replies_cut_by_reset), (cuts as u64 + 1, 0));
+        }
     }
 
     /// An item that notes, as it is dropped, how many of `places` are free.

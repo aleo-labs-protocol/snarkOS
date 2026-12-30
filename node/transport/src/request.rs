@@ -2635,7 +2635,8 @@ mod tests {
         }
 
         // Of 2 MiB the pump still holds most. Of 100,000 bytes to a client that lets nothing through,
-        // hyper holds the first chunk and the pump has handed over the last one and has ended.
+        // hyper holds the first chunk and the pump has handed over the last one, and waits for it
+        // to be taken.
         tokio::join!(
             fifth_after(&[], 2 * MIB),
             fifth_after(raw::NO_STREAM_WINDOW, 100_000),
