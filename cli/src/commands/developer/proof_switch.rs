@@ -795,7 +795,7 @@ mod tests {
     /// `submit` reads the height of the node once, so that the tally and the expiry of the transaction are for
     /// the block after the same height. The node here is one block higher each time that it is asked for its
     /// height, and the payload is valid in the block after the first height only. `submit` passes every check of
-    /// the votes, and stops when it asks for the genesis block, which the node here does not have.
+    /// the votes, and stops when it asks for the genesis hash, which the node here does not have.
     ///
     /// The test needs a block that accepts the vote. No network schedules `V25`, so only the heights of
     /// `dev-network` have one.
@@ -825,7 +825,7 @@ mod tests {
         let signatures = file.path().to_str().unwrap();
         let args = ["submit", "--payload", &literal, "--signatures", signatures, "--dev-key", "0", "--dry-run"];
         let error = run(&[&args[..], &["--transaction-expires-in", "2", "--endpoint", &url]].concat()).unwrap_err();
-        assert!(format!("{error:#}").contains("The node did not return the genesis block"), "{error:#}");
+        assert!(format!("{error:#}").contains("The node did not return the genesis hash"), "{error:#}");
         let reads = requested.try_iter().filter(|path| path.ends_with(HEIGHT_ROUTE)).count();
         assert_eq!(reads, 1);
     }
