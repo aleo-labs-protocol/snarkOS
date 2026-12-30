@@ -5132,6 +5132,57 @@ pub(crate) mod tests {
         assert_eq!(failed_heights(&sync), (1_001..1_011).collect::<Vec<_>>());
     }
 
+    /// Tests the consensus version check of a block that came over a link, at the first height of
+    /// V12: with a version below the one of this node at that height, and with one above it, the
+    /// block is refused with the error of that side, and the requests to the peer are released.
+    /// With the version of this node the block is taken.
+    #[test]
+    fn test_fetched_block_with_another_consensus_version_is_refused() {
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V12).unwrap();
+        assert_eq!(CurrentNetwork::CONSENSUS_VERSION(height).unwrap(), ConsensusVersion::V12);
+        let (peer, heights) = (sample_peer_ip(1), height..height + 5);
+        let block = sample_block(height, 2 * u64::from(height), None, &mut TestRng::default());
+        // What block sync says of the block with `version`, and the heights that it still awaits
+        // of the peer after it.
+        let fetched = |version| {
+            let sync = sample_sync_at_height(10);
+            let issue = insert_requests_to(&sync, peer, heights.clone());
+            (sync.insert_fetched_block(peer, issue, block.clone(), version, 0), outstanding_heights(&sync))
+        };
+
+        let (behind, awaited) = fetched(ConsensusVersion::V11);
+        let Err(InsertBlockResponseError::ConsensusVersionBehind { peer_version, expected_version, last_height }) =
+            &behind
+        else {
+            panic!("{behind:?}")
+        };
+        assert_eq!(
+            (*peer_version, *expected_version, *last_height),
+            (ConsensusVersion::V11, ConsensusVersion::V12, height)
+        );
+        let behind = behind.unwrap_err();
+        assert!(behind.is_consensus_version_behind() && !behind.is_consensus_version_ahead() && !behind.is_benign());
+        assert!(awaited.is_empty());
+
+        let (ahead, awaited) = fetched(ConsensusVersion::V13);
+        let Err(InsertBlockResponseError::ConsensusVersionAhead { peer_version, expected_version, last_height }) =
+            &ahead
+        else {
+            panic!("{ahead:?}")
+        };
+        assert_eq!(
+            (*peer_version, *expected_version, *last_height),
+            (ConsensusVersion::V13, ConsensusVersion::V12, height)
+        );
+        let ahead = ahead.unwrap_err();
+        assert!(ahead.is_consensus_version_ahead() && !ahead.is_consensus_version_behind() && !ahead.is_benign());
+        assert!(awaited.is_empty());
+
+        let (taken, awaited) = fetched(ConsensusVersion::V12);
+        // The block is no longer awaited, and the other blocks of the peer still are.
+        assert_eq!((taken.unwrap(), awaited), (FetchedBlock::Taken, (height + 1..height + 5).collect::<Vec<_>>()));
+    }
+
     /// The bytes of each fetched block in the tests of the bound on them: block sync holds its
     /// fill with five such blocks, and not with four.
     const FETCHED: u64 = 500 << 20;
