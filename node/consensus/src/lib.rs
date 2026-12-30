@@ -1252,10 +1252,11 @@ impl<N: Network> Consensus<N> {
                 // The worker's check would fail on the transaction. The seen cache forgets it, as at its admission.
                 TransactionRootsStatus::WrongKind => {
                     let transaction_id = transaction.id();
-                    // A dropped transaction does not hold its payer.
-                    self.pending_payers.lock().release_id(&transaction_id);
-                    self.forget_unchecked_copy(transaction_id, checksum);
                     debug!("Dropping transaction '{}': {WRONG_ROOT_KIND}", fmt_id(transaction_id));
+                    self.forget_dropped_copies(
+                        &[(transaction_id, checksum)],
+                        "transactions - a root of the wrong kind",
+                    );
                     continue;
                 }
             }
@@ -2868,6 +2869,45 @@ mod tests {
 
         transaction.inclusion_roots().for_each(|root| ledger.accept_kind_of_root(&root));
         assert_eq!(offer(&consensus, &transaction).await, Some(TransactionAdmission::Inserted));
+    }
+
+    /// A copy with a root of a kind that the next block does not accept is dropped while another copy of the
+    /// transaction, with another root, is queued. The queued copy keeps its payer, so it gets no second fee check.
+    #[tokio::test]
+    async fn a_dropped_copy_with_a_root_of_the_wrong_kind_leaves_the_payer_of_a_queued_copy() {
+        let mut rng = TestRng::default();
+        let block = sample_genesis_block(&mut rng);
+        let queued = sample_signature_fee(sample_payer(&mut rng).1, &mut rng);
+        let state_root = Field::<CurrentNetwork>::rand(&mut rng).into();
+        let held_back = with_state_root(queued.clone(), state_root);
+        assert_eq!(held_back.id(), queued.id());
+        let ledger = Arc::new(
+            MockLedgerService::new(sample_committee(&mut rng)).with_block(block).with_unknown_state_roots([state_root]),
+        );
+        let (consensus, mut receiver) = sample_consensus_with_receiver(ledger.clone(), &mut rng).await;
+
+        // The first copy is held back. Its root becomes known, and it waits for room in the BFT worker.
+        assert_eq!(offer(&consensus, &held_back).await, None);
+        ledger.learn_state_root(&state_root);
+        assert!(consensus.take_awaited_transactions(0).is_empty());
+        assert_eq!(consensus.awaiting_state_root.lock().resolved.len(), 1);
+        // The second copy enters the queue, and takes the payer.
+        assert_eq!(offer(&consensus, &queued).await, Some(TransactionAdmission::Inserted));
+        assert_eq!(ledger.num_fee_checks(), 1);
+
+        // The held-back copy is dropped, and only the queued copy reaches the BFT.
+        ledger.reject_kind_of_roots([InclusionRoot::State(state_root)]);
+        let answer = async {
+            let (_, transaction, callback) = receiver.rx_unconfirmed_transaction.recv().await.unwrap();
+            assert!(matches!(transaction, Data::Object(transaction) if transaction == queued));
+            assert!(holds_payer(&consensus, &queued));
+            callback.send(Ok(true)).unwrap();
+        };
+        let (result, ()) = tokio::join!(consensus.process_unconfirmed_transactions(), answer);
+        result.unwrap();
+        assert!(receiver.rx_unconfirmed_transaction.try_recv().is_err());
+        assert_none_held_back(&consensus);
+        assert_eq!(ledger.num_fee_checks(), 1);
     }
 
     /// A queued transaction whose global state root the ledger does not contain when it leaves the queue is held
