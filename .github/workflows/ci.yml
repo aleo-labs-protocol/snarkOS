@@ -373,7 +373,7 @@ jobs:
             runs: |
               nextest run -p snarkos-node -p snarkos-node-bft-storage-service -p snarkos-node-rest -p snarkos-ledger-distribution -E package(=snarkos-node)|package(=snarkos-node-bft-storage-service) --no-tests=fail
               nextest run -p snarkos-node -p snarkos-node-bft-storage-service -p snarkos-node-rest -p snarkos-ledger-distribution -E package(=snarkos-node-rest)|package(=snarkos-ledger-distribution) --no-tests=fail
-              nextest run -p snarkos-node -p snarkos-node-rest --features dev-network -E test(transaction_broadcast_admits_one)|test(commitment) --no-tests=fail
+              nextest run -p snarkos-node -p snarkos-node-rest --lib --features dev-network -E test(transaction_broadcast_admits_one)|test(commitment) --no-tests=fail
           # Both lines use `metrics`, which the `snarkos` binary enables by
           # default. `helpers::telemetry` compiles only under it, and a line
           # without it rebuilds the snarkvm and bft crates. nextest skips the

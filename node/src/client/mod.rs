@@ -767,8 +767,8 @@ impl<N: Network, C: ConsensusStorage<N>> NodeInterface<N> for Client<N, C> {
         trace!("Shutting down the client...");
         self.handles.lock().iter().for_each(|handle| handle.abort());
 
-        // Shut down the router. A block that a sync task checks or adds outlives the task's abort, so the
-        // build that it can wait for is stopped too.
+        // Shut down the router, and stop the build of the record commitments tree. The abort of a sync task
+        // does not end the check or the advance of a block that waits for that tree.
         tokio::join!(crate::stop_commitments_build(&self.ledger), self.router.shut_down());
 
         info!("Node has shut down.");

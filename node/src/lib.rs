@@ -68,7 +68,7 @@ use snarkvm::{
 };
 
 use anyhow::{Context, Result};
-use std::{net::SocketAddr, pin::pin, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 /// How often [`wait_for_advances`] checks whether the node is stopped.
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -124,18 +124,18 @@ async fn wait_for_advances<N: Network, C: ConsensusStorage<N>, T>(
     ledger: &Ledger<N, C>,
     stoppable: &impl Stoppable,
 ) -> T {
-    let mut advances = pin!(advances);
     let stop_build = async {
         while !stoppable.is_stopped() {
             tokio::time::sleep(STOP_POLL_INTERVAL).await;
         }
         stop_commitments_build(ledger).await;
+        // Only `advances` ends the wait.
+        std::future::pending().await
     };
     tokio::select! {
-        output = &mut advances => return output,
-        () = stop_build => {}
+        output = advances => output,
+        output = stop_build => output,
     }
-    advances.await
 }
 
 /// Waits for the startup CDN sync, if any, then records the ledger height in `sync` and advertises
@@ -341,23 +341,25 @@ pub fn notification_message() -> String {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "dev-network")]
-    use snarkvm::prelude::ConsensusVersion;
-    use snarkvm::prelude::{
-        PrivateKey,
-        TestRng,
-        VM,
-        block::Block,
-        store::{
-            BlockMetadataKey,
-            BlockStorage,
-            ConsensusStore,
-            helpers::{
-                Map,
-                memory::ConsensusMemory,
-                rocksdb::{BlockDB, ConsensusDB},
+    use snarkvm::{
+        ledger::test_helpers::sample_genesis_block_and_components,
+        prelude::{
+            TestRng,
+            block::Block,
+            store::{
+                BlockMetadataKey,
+                BlockStorage,
+                helpers::{
+                    Map,
+                    rocksdb::{BlockDB, ConsensusDB},
+                },
             },
         },
+    };
+    #[cfg(feature = "dev-network")]
+    use snarkvm::{
+        ledger::{CheckBlockError, CommitmentsBuildError},
+        prelude::ConsensusVersion,
     };
 
     type CurrentNetwork = snarkvm::prelude::MainnetV0;
@@ -389,9 +391,7 @@ mod tests {
 
         fn new_blocking(tip: u32) -> Self {
             let rng = &mut TestRng::default();
-            let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
-            let store = ConsensusStore::<_, ConsensusMemory<_>>::open(StorageMode::new_test(None)).unwrap();
-            let genesis = VM::from(store).unwrap().genesis_beacon(&key, rng).unwrap();
+            let (genesis, _, key) = sample_genesis_block_and_components(rng);
             let storage_mode = StorageMode::new_test(None);
 
             let ledger = Ledger::<_, ConsensusDB<_>>::load(genesis.clone(), storage_mode.clone()).unwrap();
@@ -466,8 +466,17 @@ mod tests {
         /// has not advanced.
         #[cfg(feature = "dev-network")]
         fn check_stopped(&self, result: Result<()>) {
-            let error = format!("{:#}", result.unwrap_err());
-            assert!(error.contains("The build of the record commitments tree was stopped"), "{error}");
+            let error = result.unwrap_err();
+            assert!(
+                matches!(
+                    error.downcast_ref(),
+                    Some(CheckBlockError::<CurrentNetwork>::CommitmentsTreeUnavailable {
+                        cause: CommitmentsBuildError::Stopped,
+                        ..
+                    })
+                ),
+                "{error:#}"
+            );
             assert_eq!(self.ledger.latest_height() + 1, self.next_block.height());
         }
 
@@ -489,7 +498,7 @@ mod tests {
     async fn stop_ends_the_wait_of_cdn_sync_for_the_commitments_tree() {
         let building = BuildingLedger::below_v25().await;
         let stoppable = snarkos_utilities::SimpleStoppable::new();
-        let mut advances = pin!(wait_for_advances(building.advance(), &building.ledger, &*stoppable));
+        let mut advances = std::pin::pin!(wait_for_advances(building.advance(), &building.ledger, &*stoppable));
         assert!(tokio::time::timeout(4 * STOP_POLL_INTERVAL, &mut advances).await.is_err());
 
         stoppable.stop();
