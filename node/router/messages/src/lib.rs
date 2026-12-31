@@ -175,6 +175,7 @@ impl<N: Network> Message<N> {
         (ConsensusVersion::V23, Self::STATUS_MESSAGE_VERSION),
         (ConsensusVersion::V24, 35),
         (ConsensusVersion::V25, 36),
+        (ConsensusVersion::V26, 37),
     ];
 
     /// Returns the latest message version whose consensus upgrade has a scheduled block height.
