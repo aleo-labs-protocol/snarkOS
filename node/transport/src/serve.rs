@@ -774,7 +774,7 @@ impl Serving {
             peer.of_listener += 1;
             peer.of_listener == 1
         });
-        Claim { serving: self.clone(), key, is_first }
+        Claim { serving: self.clone(), key, is_first, granted: false }
     }
 
     /// Gives `later` permits of `of_later` back. Not called with the lock of the places held.
@@ -850,7 +850,7 @@ impl Serving {
     /// of all peers. The request is refused if it may not have a place now (see `Self::room`).
     fn grant(
         self: &Arc<Self>,
-        claim: Claim,
+        mut claim: Claim,
         of_peer: OwnedSemaphorePermit,
         of_listener: OwnedSemaphorePermit,
     ) -> Result<Place, Unplaced> {
@@ -874,7 +874,7 @@ impl Serving {
         let spare = granted?;
         self.give_later_back(spare);
         // The place has the claim from here: `OfPeer::give_back` ends it.
-        std::mem::forget(claim);
+        claim.granted = true;
         let of_listener = Mutex::new(Some(of_listener));
         Ok(Place::of(of_peer, Some(OfPeer { serving: self.clone(), key, of_listener })))
     }
@@ -925,6 +925,8 @@ struct Claim {
     /// Whether no other request of the peer held a place of the listener, or waited for one,
     /// when this one came.
     is_first: bool,
+    /// Whether the request has its place, which then counts it out.
+    granted: bool,
 }
 
 impl Claim {
@@ -945,6 +947,9 @@ impl Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
+        if self.granted {
+            return;
+        }
         let spare = self.serving.edit(self.key, |places| places.unclaim(self.key));
         self.serving.give_later_back(spare);
     }
@@ -2852,6 +2857,18 @@ mod tests {
         let counts = serving.counts();
         assert_eq!((counts.rate_limited, counts.refused_for_place, counts.refused_for_listener), (1, 0, 0));
         assert_eq!((counts.in_service, free(&second, &serving)), (4, (4, 1)));
+    }
+
+    /// A place holds the counts of its listener until it is given back, and no longer: they are
+    /// freed when a request that had a place has ended and its connection is dropped.
+    #[tokio::test]
+    async fn the_counts_of_a_listener_are_freed_after_a_request_had_a_place() {
+        let serving = Arc::new(Serving::new(limits_with(8)));
+        let (served, link) = served_by_hand(&serving, key_of(1));
+        let place = admitted(&served).await;
+        let weak = Arc::downgrade(&serving);
+        drop((place, served, link, serving));
+        assert_eq!(weak.strong_count(), 0);
     }
 
     #[tokio::test]
