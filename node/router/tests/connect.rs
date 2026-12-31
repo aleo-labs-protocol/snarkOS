@@ -408,6 +408,7 @@ async fn test_self_connect_reason_after_challenge_response() {
         restrictions_id: sample_restrictions_id(),
         signature: Data::Object(signature),
         nonce: 0,
+        validator_signature: None,
     };
     dialed.send(Message::ChallengeResponse(response)).await.unwrap();
     dialed.send(Message::Disconnect(DisconnectReason::SelfConnect.into())).await.unwrap();

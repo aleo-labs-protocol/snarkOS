@@ -3706,7 +3706,7 @@ mod tests {
         let (key, payer) = sample_payer(&mut rng);
         let transaction = sample_signed(&key, &mut rng);
         let copy = TransmissionID::Transaction(transaction.id(), 0);
-        assert!(consensus.pending_payers.lock().take(payer, copy, None, 0));
+        assert!(consensus.pending_payers.lock().take(payer.into(), copy, None, 0));
 
         let submit = || consensus.queue_unconfirmed_transaction(transaction.clone(), Via::Client, noop());
         assert_eq!(submit().await.unwrap(), Some(TransactionAdmission::PayerPending(transaction.id())));
@@ -3727,7 +3727,7 @@ mod tests {
         let (key, payer) = sample_payer(&mut rng);
         let transaction = sample_signed(&key, &mut rng);
         let copy = TransmissionID::Transaction(transaction.id(), 0);
-        assert!(consensus.pending_payers.lock().take(payer, copy, None, 0));
+        assert!(consensus.pending_payers.lock().take(payer.into(), copy, None, 0));
 
         assert_eq!(offer(&consensus, &transaction).await, Some(TransactionAdmission::AlreadyQueued));
         consensus.pending_payers.lock().release(&copy);
