@@ -356,7 +356,7 @@ mod tests {
                 request: BlockRequest { start_height: 300, end_height: 301 },
                 status: crate::BlockResponseStatus::Blocks,
                 blocks: Data::Buffer(payload.into()),
-                latest_consensus_version: Some(ConsensusVersion::V25),
+                latest_consensus_version: Some(snarkvm::prelude::IDENTITY_CONSENSUS_VERSION),
             }
         };
         assert!(CurrentNetwork::identities_active(300), "Use a dev-network build");
