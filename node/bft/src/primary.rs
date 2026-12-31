@@ -3582,7 +3582,7 @@ mod tests {
             *transition.scm(),
         )
         .unwrap();
-        let fee = Fee::from_unchecked(transition, fee.global_state_root(), fee.authorization().clone());
+        let fee = Fee::from_unchecked(transition, fee.inclusion_root(), fee.authorization().clone());
         let second = Transaction::from_execution(transaction.execution().unwrap().clone(), Some(fee)).unwrap();
         assert_ne!(second.id(), first_id);
         assert_eq!(second.fee_transition().unwrap().payer(), transaction.fee_transition().unwrap().payer());

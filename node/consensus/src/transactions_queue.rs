@@ -654,7 +654,7 @@ pub(crate) mod tests {
             *transition.scm(),
         )
         .unwrap();
-        let fee = Fee::from_unchecked(transition, fee.global_state_root(), fee.authorization().clone());
+        let fee = Fee::from_unchecked(transition, fee.inclusion_root(), fee.authorization().clone());
 
         Transaction::from_execution(execution.as_ref().clone(), Some(fee)).unwrap()
     }
@@ -679,11 +679,11 @@ pub(crate) mod tests {
 
         let other_fee = Fee::from_unchecked(
             fee.transition().clone(),
-            fee.global_state_root(),
+            fee.inclusion_root(),
             FeeAuthorization::Proof(Box::new(execution_proof)),
         );
         let other_execution =
-            Execution::from(execution.transitions().cloned(), execution.global_state_root(), Some(fee_proof))
+            Execution::from(execution.transitions().cloned(), execution.inclusion_root(), Some(fee_proof))
                 .expect("the sample's transitions form an execution");
         let copies = (
             Transaction::from_execution(execution.as_ref().clone(), Some(other_fee)),
@@ -749,7 +749,7 @@ pub(crate) mod tests {
         .unwrap();
         let signature = PrivateKey::new(rng).unwrap().sign(&[Field::rand(rng)], rng).unwrap();
         let authorization = FeeAuthorization::new_signature(signature, Field::rand(rng));
-        let fee = Fee::from_unchecked(transition, fee.global_state_root(), authorization);
+        let fee = Fee::from_unchecked(transition, fee.inclusion_root(), authorization);
         match transaction {
             Transaction::Deploy(_, _, owner, deployment, _) => {
                 Transaction::from_deployment(owner, *deployment, fee).unwrap()
