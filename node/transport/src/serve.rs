@@ -1688,6 +1688,8 @@ impl<I: Identity, H> Served<I, H> {
 /// Of the places of all peers of the listener, `LinkConfig::bulk_kept_for_first` are kept for a
 /// request whose peer holds no place among them. A request of a peer that holds one takes one of
 /// the other places, and is refused with `NoPlace` after the same wait if none of those is free.
+/// Whether its peer holds one is decided when the request comes: a request that came while its
+/// peer had another in service takes one of the other places also after that other has ended.
 ///
 /// A request to a bulk route that is not read to its end (see `LinkStats::not_read`) counts for
 /// its peer and for the IP of its peer for `LinkConfig::unread_window`. While a peer has
