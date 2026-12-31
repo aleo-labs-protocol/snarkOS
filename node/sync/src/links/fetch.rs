@@ -3673,11 +3673,15 @@ mod tests {
         both.sort();
         assert_eq!((too_large_peers(&fetch, 1_001), too_large_heights(&fetch)), (both, vec![1_001]));
 
-        // The task of a request for either peer holds it, and asks nothing.
-        offer(first.addr);
-        eventually(|| fetch.num_fetching() == 1).await;
+        // The task of a request for either peer holds it, and asks nothing. The request is offered
+        // for each of them, under its one issue.
+        let issue = insert_requests_to(&sync, first.addr, 1_001..1_002);
+        for (tasks, peer_ip) in [(1, first.addr), (2, second.addr)] {
+            assert!(fetch.fetch(peer_ip, 1_001, 1_002, issue));
+            eventually(|| fetch.num_fetching() == tasks).await;
+        }
         sleep(Duration::from_millis(200)).await;
-        assert_eq!((asked(&handlers.0), asked(&handlers.1), fetch.num_fetching()), (1, 1, 1));
+        assert_eq!((asked(&handlers.0), asked(&handlers.1), fetch.num_fetching()), (1, 1, 2));
 
         let third = SocketAddr::from(([127, 0, 0, 1], 9));
         fetch.shared.block_is_too_large(third, 7, Duration::ZERO);
