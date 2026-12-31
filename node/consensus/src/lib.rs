@@ -2150,7 +2150,14 @@ mod tests {
     use snarkvm::{
         ledger::{
             Ledger,
-            block::{Block, Execution, Fee, PROOF_SWITCH_CONSENSUS_VERSION, SIGNED_EXECUTION_CONSENSUS_VERSION},
+            block::{
+                Block,
+                Execution,
+                Fee,
+                InclusionRoot,
+                PROOF_SWITCH_CONSENSUS_VERSION,
+                SIGNED_EXECUTION_CONSENSUS_VERSION,
+            },
             committee::test_helpers::sample_committee,
             narwhal::subdag::test_helpers::sample_subdag,
             puzzle::PartialSolution,
@@ -2233,10 +2240,19 @@ mod tests {
         let Transaction::Execute(_, _, execution, Some(fee)) = transaction else {
             unreachable!("the sample is an execution with a fee")
         };
-        let execution = Execution::from(execution.transitions().cloned(), state_root, execution.proof().cloned())
+        let root = InclusionRoot::State(state_root);
+        let execution = Execution::from(execution.transitions().cloned(), root, execution.proof().cloned())
             .expect("the sample's transitions form an execution");
-        let fee = Fee::from_unchecked(fee.transition().clone(), state_root, fee.authorization().clone());
+        let fee = Fee::from_unchecked(fee.transition().clone(), root, fee.authorization().clone());
         Transaction::from_execution(execution, Some(fee)).expect("the execution and fee form a transaction")
+    }
+
+    /// Returns the global state root of the fee of the transaction.
+    fn fee_state_root(transaction: &Transaction<CurrentNetwork>) -> <CurrentNetwork as Network>::StateRoot {
+        match transaction.fee_transition().expect("the sample has a fee").inclusion_root() {
+            InclusionRoot::State(state_root) => state_root,
+            InclusionRoot::Commitments(_) => unreachable!("the fee of the sample has a global state root"),
+        }
     }
 
     /// Returns a consensus instance over the given ledger, with its gateway at the given address.
@@ -2654,7 +2670,7 @@ mod tests {
     async fn a_transaction_with_an_unknown_state_root_waits_for_the_ledger() {
         let mut rng = TestRng::default();
         let waiting = sample_execution_transaction(&mut rng);
-        let state_root = waiting.fee_transition().unwrap().global_state_root();
+        let state_root = fee_state_root(&waiting);
         let ledger =
             Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -2732,7 +2748,7 @@ mod tests {
         let mut rng = TestRng::default();
         let waiting = sample_execution_transaction(&mut rng);
         let size = waiting.to_bytes_le().unwrap().len();
-        let state_root = waiting.fee_transition().unwrap().global_state_root();
+        let state_root = fee_state_root(&waiting);
         let ledger =
             Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -2760,7 +2776,7 @@ mod tests {
     async fn a_transaction_whose_state_root_stays_unknown_is_dropped_and_forgotten() {
         let mut rng = TestRng::default();
         let waiting = sample_execution_transaction(&mut rng);
-        let state_root = waiting.fee_transition().unwrap().global_state_root();
+        let state_root = fee_state_root(&waiting);
         let ledger =
             Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -2822,7 +2838,7 @@ mod tests {
     async fn a_held_back_transaction_whose_root_is_known_waits_for_room() {
         let mut rng = TestRng::default();
         let waiting = sample_execution_transaction(&mut rng);
-        let state_root = waiting.fee_transition().unwrap().global_state_root();
+        let state_root = fee_state_root(&waiting);
         let ledger =
             Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -2847,7 +2863,7 @@ mod tests {
     async fn the_count_limit_includes_transactions_being_rechecked() {
         let mut rng = TestRng::default();
         let waiting = sample_execution_transaction(&mut rng);
-        let state_root = waiting.fee_transition().unwrap().global_state_root();
+        let state_root = fee_state_root(&waiting);
         let ledger =
             Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -3026,7 +3042,7 @@ mod tests {
     async fn a_held_back_transaction_whose_root_is_known_is_taken_without_waiting_for_a_block() {
         let mut rng = TestRng::default();
         let waiting = sample_execution_transaction(&mut rng);
-        let state_root = waiting.fee_transition().unwrap().global_state_root();
+        let state_root = fee_state_root(&waiting);
         let ledger =
             Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -3123,8 +3139,8 @@ mod tests {
         let mut rng = TestRng::default();
         let waiting = sample_execution_transaction(&mut rng);
         let later = sample_execution_transaction(&mut rng);
-        let state_root = waiting.fee_transition().unwrap().global_state_root();
-        let later_state_root = later.fee_transition().unwrap().global_state_root();
+        let state_root = fee_state_root(&waiting);
+        let later_state_root = fee_state_root(&later);
         let ledger = Arc::new(
             MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root, later_state_root]),
         );
@@ -3320,7 +3336,7 @@ mod tests {
     async fn a_transaction_that_does_not_enter_the_queue_does_not_drain_it() {
         let mut rng = TestRng::default();
         let held_back = sample_execution_transaction(&mut rng);
-        let state_root = held_back.fee_transition().unwrap().global_state_root();
+        let state_root = fee_state_root(&held_back);
         let ledger =
             Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -4072,9 +4088,9 @@ mod tests {
     async fn a_freeze_drops_and_forgets_queued_and_held_back_deployments() {
         let mut rng = TestRng::default();
         let deployment = sample_deployment_transaction(&mut rng);
-        let state_root = deployment.fee_transition().unwrap().global_state_root();
+        let state_root = fee_state_root(&deployment);
         let execution = sample_execution_transaction(&mut rng);
-        let execution_state_root = execution.fee_transition().unwrap().global_state_root();
+        let execution_state_root = fee_state_root(&execution);
         let execution_size = execution.to_bytes_le().unwrap().len();
         let ledger = Arc::new(
             MockLedgerService::new(sample_committee(&mut rng))
@@ -4141,7 +4157,7 @@ mod tests {
     async fn a_held_back_deployment_is_not_taken_while_frozen() {
         let mut rng = TestRng::default();
         let deployment = sample_deployment_transaction(&mut rng);
-        let state_root = deployment.fee_transition().unwrap().global_state_root();
+        let state_root = fee_state_root(&deployment);
         let ledger =
             Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -4348,7 +4364,7 @@ mod tests {
     async fn a_held_back_execution_is_not_taken_while_proofs_are_disabled() {
         let mut rng = TestRng::default();
         let execution = sample_execution_transaction(&mut rng);
-        let execution_state_root = execution.fee_transition().unwrap().global_state_root();
+        let execution_state_root = fee_state_root(&execution);
         let signed_execution = sample_signed_execution_transaction(&mut rng);
         let transfer_state_root = signed_execution.signed_execution().unwrap().body.header.state_root;
         let ledger = Arc::new(

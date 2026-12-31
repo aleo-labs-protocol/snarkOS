@@ -145,7 +145,8 @@ fn map_missing_resource_error(err: anyhow::Error) -> RestError {
 ///   upgrade height;
 /// - `422 Unprocessable Entity` for more commitments than the store accepts.
 ///
-/// A failure with another cause gets the status of `RestError::from`.
+/// A failure with another cause gets the status of `RestError::from`. This includes a store whose number of record
+/// commitments at the inclusion upgrade height is not the upgrade leaf index of the network.
 pub(super) fn commitments_tree_error<N: Network>(err: anyhow::Error) -> RestError {
     match err.downcast_ref::<CommitmentsTreeError<N>>() {
         Some(CommitmentsTreeError::Behind) => {
@@ -156,7 +157,9 @@ pub(super) fn commitments_tree_error<N: Network>(err: anyhow::Error) -> RestErro
             RestError::not_found(err)
         }
         Some(CommitmentsTreeError::TooManyCommitments { .. }) => RestError::unprocessable_entity(err),
-        None => RestError::from(err),
+        Some(CommitmentsTreeError::UpgradeLeafIndexMismatch { .. } | CommitmentsTreeError::Other(_)) | None => {
+            RestError::from(err)
+        }
     }
 }
 
@@ -1370,7 +1373,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         let get_json_commitment_paths = move || -> Result<ErasedJson, RestError> {
             let commitments = commitments.parse::<N>(BlockStore::<N, C::BlockStorage>::MAX_COMMITMENT_PATHS)?;
             let root_and_paths = rest.ledger.vm().block_store().get_commitment_paths(&commitments);
-            Ok(ErasedJson::new(root_and_paths.map_err(commitments_tree_error::<N>)?))
+            Ok(ErasedJson::new(root_and_paths.map_err(|err| commitments_tree_error::<N>(err.into_anyhow()))?))
         };
 
         match tokio::task::spawn_blocking(get_json_commitment_paths).await {
@@ -1387,7 +1390,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         // The read takes the lock of the store's trees, which a block commit holds while it writes.
         let get_json_root = move || -> Result<ErasedJson, RestError> {
             let root = rest.ledger.vm().block_store().current_commitments_root();
-            Ok(ErasedJson::new(root.map_err(commitments_tree_error::<N>)?))
+            Ok(ErasedJson::new(root.map_err(|err| commitments_tree_error::<N>(err.into_anyhow()))?))
         };
 
         match tokio::task::spawn_blocking(get_json_root).await {
@@ -1405,7 +1408,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     pub(crate) async fn get_commitments_upgrade_leaf_index(State(rest): State<Self>) -> Result<ErasedJson, RestError> {
         let get_json_leaf_index = move || -> Result<ErasedJson, RestError> {
             let leaf_index = LedgerQuery::upgrade_leaf_index_from_block_store(rest.ledger.vm().block_store());
-            Ok(ErasedJson::new(leaf_index.map_err(commitments_tree_error::<N>)?))
+            Ok(ErasedJson::new(leaf_index.map_err(|err| commitments_tree_error::<N>(err.into_anyhow()))?))
         };
 
         match tokio::task::spawn_blocking(get_json_leaf_index).await {
@@ -2469,21 +2472,33 @@ mod route_error_tests {
         let root = snarkvm::prelude::Field::<MainnetV0>::from_u64(1).into();
         let commitment = snarkvm::prelude::Field::<MainnetV0>::from_u64(2);
 
-        for (cause, status, code) in [
-            (Cause::Behind, StatusCode::SERVICE_UNAVAILABLE, Some(codes::COMMITMENTS_TREE_BEHIND)),
-            (Cause::RootNotAnchor { root, anchor_height: None }, StatusCode::SERVICE_UNAVAILABLE, None),
-            (Cause::RootNotAnchor { root, anchor_height: Some(27) }, StatusCode::SERVICE_UNAVAILABLE, None),
-            (Cause::CommitmentNotFound { commitment }, StatusCode::NOT_FOUND, None),
-            (Cause::NoBlockAtUpgradeHeight { height: 11 }, StatusCode::NOT_FOUND, None),
-            (Cause::TooManyCommitments { max: 512, found: 513 }, StatusCode::UNPROCESSABLE_ENTITY, None),
-        ] {
-            // The cause decides the status and the code, also under added context.
-            let err = anyhow::Error::from(cause.clone());
-            let with_context = anyhow::Error::from(cause.clone()).context("Failed to read the tree");
-            for err in [err, with_context] {
+        let causes = || {
+            [
+                (Cause::Behind, StatusCode::SERVICE_UNAVAILABLE, Some(codes::COMMITMENTS_TREE_BEHIND)),
+                (Cause::RootNotAnchor { root, anchor_height: None }, StatusCode::SERVICE_UNAVAILABLE, None),
+                (Cause::RootNotAnchor { root, anchor_height: Some(27) }, StatusCode::SERVICE_UNAVAILABLE, None),
+                (Cause::CommitmentNotFound { commitment }, StatusCode::NOT_FOUND, None),
+                (Cause::NoBlockAtUpgradeHeight { height: 11 }, StatusCode::NOT_FOUND, None),
+                (Cause::TooManyCommitments { max: 512, found: 513 }, StatusCode::UNPROCESSABLE_ENTITY, None),
+                (
+                    Cause::UpgradeLeafIndexMismatch { height: 11, expected: 3, found: 4 },
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    None,
+                ),
+                (Cause::Other(anyhow::anyhow!("Failed to read a map")), StatusCode::INTERNAL_SERVER_ERROR, None),
+            ]
+        };
+        // The cause decides the status and the code, also under added context.
+        for with_context in [false, true] {
+            for (cause, status, code) in causes() {
+                let text = cause.to_string();
+                let err = match with_context {
+                    false => cause.into_anyhow(),
+                    true => cause.into_anyhow().context("Failed to read the tree"),
+                };
                 let err = commitments_tree_error::<MainnetV0>(err);
-                assert_eq!(err, status, "{cause}");
-                assert_eq!(err.code(), code, "{cause}");
+                assert_eq!(err, status, "{text}");
+                assert_eq!(err.code(), code, "{text}");
             }
         }
 
