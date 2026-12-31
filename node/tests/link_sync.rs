@@ -295,6 +295,9 @@ fn connected_earlier(router: &Router<CurrentNetwork>, peer_addr: SocketAddr, by:
 /// either end, each above its minimum number of peers, while a client syncs to `TIP`: the link
 /// stays up. Once the client is synced, its refresh removes the peer that it synced from. Each
 /// end has been connected to the other for `NEW_PEER_GRACE`, as far as it knows.
+///
+/// The serving end is checked in every look. The syncing end is checked in the looks in which
+/// the client was not synced, and a run may have none of them.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_refresh_removes_no_peer_while_blocks_move_over_its_link() {
     let (serving, syncing, _dirs) = serving_and_syncing_apart(DIALS_AND_SYNCS, DIALS_AND_SYNCS).await;

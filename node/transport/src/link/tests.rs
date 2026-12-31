@@ -26,6 +26,7 @@ use crate::{
     Reply,
     Response,
     conn::{CLIENT_PREFACE, MAX_OWN_RESETS, READY_PATH},
+    items::BODY_CHUNK_BYTES,
     start_requester,
     start_server,
     test_helpers::{
@@ -37,8 +38,10 @@ use crate::{
         HandLink,
         LINK,
         LINK_BULK,
+        LINK_BULK_ENDS_LATE,
         LINK_BULK_LATE,
         LINK_BULK_REFUSE,
+        LINK_BULK_TWO_CHUNKS,
         LINK_BULK_WORK,
         LINK_ECHO,
         LINK_FLOW,
@@ -55,6 +58,7 @@ use crate::{
         RawFrame,
         RawServer,
         Seen,
+        TWO_CHUNKS_ITEM_BYTES,
         Target,
         TestLinks,
         WAIT,
@@ -4946,6 +4950,40 @@ async fn a_bulk_reply_whose_last_chunk_is_not_taken_is_cut() {
     let cut = LinkStats { served: 1, replies_cut_no_progress: 1, not_read: 1, ..LinkStats::default() };
     counting.counted(cut).await;
     until(|| counting.b.links.serving().in_service == 0).await;
+}
+
+/// The end of a reply is under `progress` as its chunks, also where the last bytes went out before
+/// the reply was known to have ended: a reply that fills its last chunk to the byte, and one of a
+/// sender that ends later. Of such a reply of two chunks to a peer that lets 64 KiB through,
+/// HTTP/2 holds the second chunk and does not take the end. The reply is cut: it counts as not
+/// read, and its place among those of all peers is free.
+#[tokio::test]
+async fn a_bulk_reply_whose_end_is_not_taken_is_cut() {
+    for path in ["/bulk-two-chunks", "/bulk-ends-late"] {
+        let mut counting = counting().await;
+        let id = counting.client.post(path, raw::END_STREAM).await;
+        counting.client.answer_ok(id).await;
+        assert_eq!(counting.b.links.serving().in_service, 1, "{path}");
+        let cut = LinkStats { served: 1, replies_cut_no_progress: 1, not_read: 1, ..LinkStats::default() };
+        counting.counted(cut).await;
+        until(|| counting.b.links.serving().in_service == 0).await;
+    }
+}
+
+/// A requester that reads such replies gets each whole: neither is cut, and no place is out.
+#[tokio::test]
+async fn a_reply_whose_last_bytes_go_out_before_its_end_is_read_whole() {
+    let (a, b) = linked().await;
+    for (route, bytes) in
+        [(&LINK_BULK_TWO_CHUNKS, TWO_CHUNKS_ITEM_BYTES), (&LINK_BULK_ENDS_LATE, BODY_CHUNK_BYTES + 1000)]
+    {
+        let items = ask(&a, b.addr, route, b"").await.unwrap();
+        assert_eq!(items.iter().map(Bytes::len).collect::<Vec<_>>(), [bytes]);
+    }
+    until(|| b.links.serving().in_service == 0).await;
+    // Longer than the `progress` of the routes: no clock of a reply runs on.
+    tokio::time::sleep(2 * LINK_BULK_TWO_CHUNKS.progress).await;
+    assert_eq!(requests_of(&b, a.addr).unwrap(), LinkStats { served: 2, ..LinkStats::default() });
 }
 
 #[tokio::test]

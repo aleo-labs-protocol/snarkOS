@@ -41,6 +41,7 @@ use crate::{
     StartError,
     TlsConfigs,
     conn::CLIENT_PREFACE,
+    items::{BODY_CHUNK_BYTES, ITEM_LENGTH_BYTES},
     link::Connector,
     setup::{accept, dial},
     start_requester,
@@ -1082,6 +1083,23 @@ pub(crate) static LINK_BULK_FLOW: Route = Route {
 /// a chunk of the reply to be taken.
 pub(crate) static LINK_BULK_TAIL: Route =
     Route { progress: Duration::from_millis(300), max_item_bytes: 150_000, ..link_route("/bulk-tail", Class::Bulk) };
+/// Answered with one item of `TWO_CHUNKS_ITEM_BYTES`. The serving end waits 300 ms for a chunk of
+/// the reply to be taken.
+pub(crate) static LINK_BULK_TWO_CHUNKS: Route = Route {
+    progress: Duration::from_millis(300),
+    max_item_bytes: TWO_CHUNKS_ITEM_BYTES as u64,
+    ..link_route("/bulk-two-chunks", Class::Bulk)
+};
+/// With its length prefix, an item of this size is two chunks of a reply to the byte.
+pub(crate) const TWO_CHUNKS_ITEM_BYTES: usize = 2 * BODY_CHUNK_BYTES - ITEM_LENGTH_BYTES;
+/// Answered with one item of a chunk and 1,000 bytes by a sender that ends 100 ms later: the
+/// item's second chunk goes out before the reply is known to have ended. The serving end waits
+/// 300 ms for a chunk of the reply to be taken.
+pub(crate) static LINK_BULK_ENDS_LATE: Route = Route {
+    progress: Duration::from_millis(300),
+    max_item_bytes: 2 * BODY_CHUNK_BYTES as u64,
+    ..link_route("/bulk-ends-late", Class::Bulk)
+};
 /// Answered with three items of one byte, 50 ms apart.
 pub(crate) static LINK_SLOW: Route = link_route("/slow", Class::Control);
 /// Never answered. The requester gives up after 300 ms.
@@ -1101,6 +1119,8 @@ pub(crate) static LINK_ROUTES: &[&Route] = &[
     &LINK_FLOW,
     &LINK_BULK_FLOW,
     &LINK_BULK_TAIL,
+    &LINK_BULK_TWO_CHUNKS,
+    &LINK_BULK_ENDS_LATE,
     &LINK_SLOW,
     &LINK_HASTY,
 ];
@@ -1168,6 +1188,16 @@ impl Handler<FakeIdentity> for LinkHandler {
                 reply
             }
             "/bulk-tail" => Reply::items(vec![Bytes::from(vec![7; 150_000])]),
+            "/bulk-two-chunks" => Reply::items(vec![Bytes::from(vec![7; TWO_CHUNKS_ITEM_BYTES])]),
+            "/bulk-ends-late" => {
+                let (sender, reply) = Reply::stream(place);
+                tokio::spawn(async move {
+                    let _ = sender.send(Bytes::from(vec![7; BODY_CHUNK_BYTES + 1000])).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    drop(sender);
+                });
+                reply
+            }
             "/slow" => {
                 let (sender, reply) = Reply::stream(place);
                 tokio::spawn(async move {

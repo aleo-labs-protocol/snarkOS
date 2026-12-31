@@ -127,7 +127,9 @@ pub struct LinkConfig {
     pub max_bulk_in_service: u32,
     /// How many of `max_bulk_in_service` are kept for a request to a bulk route whose peer holds
     /// none of them: the requests in service of a peer beyond its first have the others
-    /// together, and one that finds none of those free is refused with `NoPlace`. At most
+    /// together, and one that finds none of those free is refused with `NoPlace`. Whether its
+    /// peer holds one is decided when the request comes: a request that came while its peer had
+    /// another in service takes one of the others also after that other has ended. At most
     /// `max_bulk_in_service`. A peer alone has in service at most one more than are not kept, and
     /// at most its `bulk_in_flight`. With the defaults, a peer alone has four, and the requests
     /// of at least four peers are in service when all eight places are taken.
