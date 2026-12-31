@@ -359,7 +359,7 @@ pub trait Inbound<N: Network>: Reading + Outbound<N> {
                     return Ok(true);
                 }
                 // Perform the deferred non-blocking deserialization of the transaction.
-                let (transaction, serialized) = match deserialize_unconfirmed_transaction(message).await {
+                let (transaction, serialized) = match deserialize_unconfirmed_transaction(*message).await {
                     Ok(deserialized) => deserialized,
                     Err(error) => bail!("[UnconfirmedTransaction] {error}"),
                 };

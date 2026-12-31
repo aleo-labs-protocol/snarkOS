@@ -278,12 +278,12 @@ if [ "$release_consensus_version" = "$current_consensus_version" ]; then
   log "🎉 Consensus version unchanged at $release_consensus_version. Skipping test - success!"
   exit 0
 fi
-if (( current_consensus_version != release_consensus_version + 1 )); then
-  fail "This test handles one new consensus version, not $release_consensus_version to $current_consensus_version"
+if (( current_consensus_version < release_consensus_version )); then
+  fail "This test handles new consensus versions, not $release_consensus_version to $current_consensus_version"
 fi
 log "Consensus version changes from $release_consensus_version to $current_consensus_version. Proceeding with test..."
 
-# 3. Schedule the new version. The last validator stops REQUIRED_UPGRADE_SAFETY_MARGIN blocks
+# 3. Schedule the new versions. The heights below are those of the first one. The last validator stops REQUIRED_UPGRADE_SAFETY_MARGIN blocks
 # before the activation height, and the roll of the other validators must end before that stop
 # height: one window of WAIT_BETWEEN_UPGRADES per upgraded validator, after the last height of the
 # release schedule, plus slack for the stops and restarts.
@@ -291,13 +291,14 @@ heights_release="$(build_consensus_heights "$release_consensus_version")"
 stop_height=$(( ${heights_release##*,} + last_node * WAIT_BETWEEN_UPGRADES / SECONDS_PER_BLOCK + 40 ))
 activation_height=$((stop_height + REQUIRED_UPGRADE_SAFETY_MARGIN))
 export CONSENSUS_VERSION_HEIGHTS_RELEASE="$heights_release"
-export CONSENSUS_VERSION_HEIGHTS_CURRENT="$heights_release,$activation_height"
+heights_current="$(extend_consensus_heights "$heights_release" "$activation_height" "$(( current_consensus_version - release_consensus_version ))")"
+export CONSENSUS_VERSION_HEIGHTS_CURRENT="$heights_current"
 log "Release CONSENSUS_VERSION_HEIGHTS=${CONSENSUS_VERSION_HEIGHTS_RELEASE}"
 log "Current CONSENSUS_VERSION_HEIGHTS=${CONSENSUS_VERSION_HEIGHTS_CURRENT}"
 log "Validator $last_node must stop before building block $stop_height"
 
-# The activation height and the new consensus version, in the little-endian encoding of the record.
-expected_record="$(printf '%08x' "$activation_height" | sed -E 's/(..)(..)(..)(..)/\4\3\2\1/')$(printf '%04x' "$current_consensus_version" | sed -E 's/(..)(..)/\2\1/')"
+# The activation height and the first new consensus version, in the little-endian encoding of the record.
+expected_record="$(printf '%08x' "$activation_height" | sed -E 's/(..)(..)(..)(..)/\4\3\2\1/')$(printf '%04x' "$((release_consensus_version + 1))" | sed -E 's/(..)(..)/\2\1/')"
 
 stop_warning_prefix="This node stops before building block"
 stop_warning="$stop_warning_prefix $stop_height, $REQUIRED_UPGRADE_SAFETY_MARGIN blocks before that height"
@@ -414,10 +415,10 @@ fi
 check_no_fork "$last_height" "$last_hash"
 log "✅ Validator $last_node stopped before the stop height, recorded the upgrade, and did not fork."
 
-# 5. The upgraded validators continue past the activation height.
-target_height=$((activation_height + 5))
+# 5. The upgraded validators continue past the last activation height.
+target_height=$(( ${heights_current##*,} + 5 ))
 max_wait=$(( (target_height - last_height) * SECONDS_PER_BLOCK * 2 + 120 ))
-log "Waiting up to ${max_wait}s for the upgraded validators to reach height $target_height, past the activation height $activation_height..."
+log "Waiting up to ${max_wait}s for the upgraded validators to reach height $target_height, past the last activation height ${heights_current##*,}..."
 if ! wait_for_heights 0 "$last_node" "$target_height" "$network_name" "$max_wait" 5; then
   fail "The upgraded validators did not reach height $target_height."
 fi
@@ -435,7 +436,7 @@ for ((node_index = 0; node_index < last_node; node_index++)); do
     fail "At the activation height $activation_height, validator $node_index holds '$node_hash' and validator 0 '$activation_hash'."
   fi
 done
-log "✅ The upgraded validators run consensus version $current_consensus_version past height $activation_height, and agree on block $activation_height."
+log "✅ The upgraded validators run consensus version $current_consensus_version past height ${heights_current##*,}, and agree on block $activation_height."
 
 # 6. Once upgraded, the last validator removes the record and rejoins with the ledger it stopped with.
 log "Starting validator $last_node with the new binary..."

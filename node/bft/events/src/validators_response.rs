@@ -14,10 +14,13 @@
 // limitations under the License.
 
 use super::*;
+use snarkvm::console::account::Identity;
+
+const TYPED: u16 = 1 << 15;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidatorsResponse<N: Network> {
-    pub validators: IndexMap<SocketAddr, Address<N>>,
+    pub validators: IndexMap<SocketAddr, Identity<N>>,
 }
 
 impl<N: Network> EventTrait for ValidatorsResponse<N> {
@@ -31,11 +34,20 @@ impl<N: Network> EventTrait for ValidatorsResponse<N> {
 impl<N: Network> ToBytes for ValidatorsResponse<N> {
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         // Write the number of validators.
-        u16::try_from(self.validators.len()).map_err(error)?.write_le(&mut writer)?;
+        let typed = self.validators.values().any(|id| matches!(id, Identity::New(_)));
+        let count = u16::try_from(self.validators.len()).map_err(error)?;
+        if count >= TYPED {
+            return Err(error("Too many validator addresses"));
+        }
+        (count | if typed { TYPED } else { 0 }).write_le(&mut writer)?;
         // Write the validators.
         for (socket_addr, address) in &self.validators {
             socket_addr.write_le(&mut writer)?;
-            address.write_le(&mut writer)?;
+            if typed {
+                address.write_le(&mut writer)?;
+            } else {
+                address.legacy().map_err(error)?.write_le(&mut writer)?;
+            }
         }
         Ok(())
     }
@@ -44,7 +56,9 @@ impl<N: Network> ToBytes for ValidatorsResponse<N> {
 impl<N: Network> FromBytes for ValidatorsResponse<N> {
     fn read_le<R: Read>(mut reader: R) -> IoResult<Self> {
         // Read the number of validators.
-        let num_validators = u16::read_le(&mut reader)?;
+        let count = u16::read_le(&mut reader)?;
+        let typed = count & TYPED != 0;
+        let num_validators = count & !TYPED;
         let max_certificates = N::LATEST_MAX_CERTIFICATES();
 
         // Ensure the number of validators is within bounds
@@ -58,8 +72,17 @@ impl<N: Network> FromBytes for ValidatorsResponse<N> {
         let mut validators = IndexMap::with_capacity(num_validators as usize);
         for _ in 0..num_validators {
             let socket_addr = SocketAddr::read_le(&mut reader)?;
-            let address = Address::<N>::read_le(&mut reader)?;
-            validators.insert(socket_addr, address);
+            let address = if typed {
+                Identity::read_le(&mut reader)?
+            } else {
+                Identity::Old(Address::<N>::read_le(&mut reader)?)
+            };
+            if validators.insert(socket_addr, address).is_some() {
+                return Err(error("Duplicate validator endpoint"));
+            }
+        }
+        if typed && !validators.values().any(|id| matches!(id, Identity::New(_))) {
+            return Err(error("Expected a validator with a short identity"));
         }
         Ok(Self { validators })
     }
@@ -101,7 +124,11 @@ pub mod prop_tests {
     }
 
     pub fn any_validators_response() -> BoxedStrategy<ValidatorsResponse<CurrentNetwork>> {
-        any_index_map().prop_map(|map| ValidatorsResponse { validators: map }).boxed()
+        any_index_map()
+            .prop_map(|map| ValidatorsResponse {
+                validators: map.into_iter().map(|(ip, id)| (ip, id.into())).collect(),
+            })
+            .boxed()
     }
 
     #[proptest]
@@ -115,6 +142,29 @@ pub mod prop_tests {
     }
 
     #[test]
+    fn mixed_validators_response() {
+        use snarkvm::console::account::{Identity, IdentitySigningKey, MlDsa65SigningKey, ReceiveHash, ShortIdentity};
+        let first = SocketAddr::from(([127, 0, 0, 1], 4100));
+        let second = SocketAddr::from(([127, 0, 0, 1], 4101));
+        let legacy = Address::<CurrentNetwork>::rand(&mut TestRng::fixed(4055));
+        let signing = MlDsa65SigningKey::from_seed(&[7; 32]);
+        let id = ShortIdentity::from_signer(IdentitySigningKey::MlDsa65(&signing), ReceiveHash::from_digest([19; 64]));
+        let mut response = ValidatorsResponse { validators: IndexMap::from([(first, legacy.into())]) };
+        let old = response.to_bytes_le().unwrap();
+        assert_eq!(
+            old,
+            [1u16.to_bytes_le().unwrap(), first.to_bytes_le().unwrap(), legacy.to_bytes_le().unwrap()].concat()
+        );
+        response.validators.insert(second, Identity::New(id));
+        let mut bytes = response.to_bytes_le().unwrap();
+        assert_eq!(ValidatorsResponse::from_bytes_le(&bytes).unwrap(), response);
+        let offset = old.len() + 1;
+        let endpoint = first.to_bytes_le().unwrap();
+        bytes[offset..offset + endpoint.len()].copy_from_slice(&endpoint);
+        assert!(ValidatorsResponse::<CurrentNetwork>::from_bytes_le(&bytes).is_err());
+    }
+
+    #[test]
     fn oversized_validators_response_roundtrip() {
         let mut rng = TestRng::default();
 
@@ -124,7 +174,7 @@ pub mod prop_tests {
         for i in 0..num_too_many_certificates {
             let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 4130 + i as u16);
             let address = Address::<CurrentNetwork>::rand(&mut rng);
-            too_many_certificates.insert(socket_addr, address);
+            too_many_certificates.insert(socket_addr, super::Identity::Old(address));
         }
 
         let oversized_validators_response = ValidatorsResponse { validators: too_many_certificates };

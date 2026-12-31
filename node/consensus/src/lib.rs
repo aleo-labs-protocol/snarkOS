@@ -30,11 +30,13 @@ extern crate tracing;
 #[cfg(feature = "metrics")]
 extern crate snarkos_node_metrics as metrics;
 
+#[cfg(test)]
 use snarkos_account::Account;
 use snarkos_node_bft::{
     BFT,
     MAX_BATCH_DELAY,
     Primary,
+    ValidatorAccount,
     helpers::{
         ConsensusReceiver,
         ConsensusSender,
@@ -62,6 +64,7 @@ use snarkos_utilities::{
 };
 
 use snarkvm::{
+    console::account::Identity,
     ledger::{
         CheckBlockError,
         block::Transaction,
@@ -233,10 +236,7 @@ fn refusal_outcome(error: &anyhow::Error) -> &'static str {
 /// Returns `true` if every signature of the protocol vote verifies over the vote message. It stops at the
 /// first signature that does not.
 fn verify_vote_signatures<N: Network>(vote: &ProtocolVote<N>) -> bool {
-    let Ok(fields) = vote.vote.to_fields::<N>() else {
-        return false;
-    };
-    vote.entries.iter().all(|(address, signature)| signature.verify(address, &fields))
+    vote.verify_signatures().unwrap_or(false)
 }
 
 /// Returns `true` if `error` is the failure of a read of the record commitments tree while the ledger still
@@ -302,7 +302,7 @@ impl<N: Network> Consensus<N> {
     /// Initializes a new instance of consensus.
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
-        account: Account<N>,
+        account: impl Into<ValidatorAccount<N>>,
         ledger: Arc<dyn LedgerService<N>>,
         block_sync: Arc<BlockSync<N>>,
         ip: Option<SocketAddr>,
@@ -972,7 +972,7 @@ impl<N: Network> Consensus<N> {
     /// sync can add a block without [`Self::settle_pending_payers`].
     fn pending_transaction_of(
         &self,
-        payer: &Address<N>,
+        payer: &Identity<N>,
         transmission_id: &TransmissionID<N>,
     ) -> Result<Option<TransmissionID<N>>> {
         let height = self.ledger.latest_block_height();
@@ -3706,7 +3706,7 @@ mod tests {
         let (key, payer) = sample_payer(&mut rng);
         let transaction = sample_signed(&key, &mut rng);
         let copy = TransmissionID::Transaction(transaction.id(), 0);
-        assert!(consensus.pending_payers.lock().take(payer, copy, None, 0));
+        assert!(consensus.pending_payers.lock().take(payer.into(), copy, None, 0));
 
         let submit = || consensus.queue_unconfirmed_transaction(transaction.clone(), Via::Client, noop());
         assert_eq!(submit().await.unwrap(), Some(TransactionAdmission::PayerPending(transaction.id())));
@@ -3727,7 +3727,7 @@ mod tests {
         let (key, payer) = sample_payer(&mut rng);
         let transaction = sample_signed(&key, &mut rng);
         let copy = TransmissionID::Transaction(transaction.id(), 0);
-        assert!(consensus.pending_payers.lock().take(payer, copy, None, 0));
+        assert!(consensus.pending_payers.lock().take(payer.into(), copy, None, 0));
 
         assert_eq!(offer(&consensus, &transaction).await, Some(TransactionAdmission::AlreadyQueued));
         consensus.pending_payers.lock().release(&copy);
@@ -4025,7 +4025,7 @@ mod tests {
         // The payers of a transaction in the block and of another one.
         let other = sample_signed(&sample_payer(&mut rng).0, &mut rng);
         assert!(consensus.hold_payer(other.clone()).await.is_some());
-        let (_, payer) = sample_payer(&mut rng);
+        let payer = Identity::Old(sample_payer(&mut rng).1);
         assert!(consensus.pending_payers.lock().take(payer, TransmissionID::Transaction(settled, 0), None, 0));
 
         assert!(consensus.try_advance_to_next_block(sample_subdag(&mut rng), Default::default()).unwrap());

@@ -136,7 +136,10 @@ impl TestNetwork {
         let bonded_balances: IndexMap<_, _> = committee
             .members()
             .iter()
-            .map(|(address, (amount, _, _))| (*address, (*address, *address, *amount)))
+            .map(|(address, (amount, _, _))| {
+                let address = address.legacy().expect("legacy genesis validator");
+                (address, (address, address, *amount))
+            })
             .collect();
         let gen_key = *accounts[0].private_key();
         let public_balance_per_validator = (CurrentNetwork::STARTING_SUPPLY

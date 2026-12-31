@@ -315,7 +315,8 @@ fn builtin_options<N: Network>(options: &ExecuteOptions, expires_in: u32) -> Res
 
 /// Returns the inputs of `submit_votes` for the tallied signatures.
 fn submission_inputs<N: Network>(tally: &Tally<N>) -> Result<Vec<String>> {
-    let (list, count) = committee_list(tally.committee.members().keys().copied())?;
+    let (list, count) =
+        committee_list(tally.committee.members().keys().map(|member| member.legacy()).collect::<Result<Vec<_>>>()?)?;
     let (mask, signatures) = signed_slots(&list, |member| tally.signed.get(member).map(|(signature, _)| *signature))?;
     let inputs = submit_votes_inputs(&list, count, mask, &signatures, &tally.vote.literal())?;
     Ok(inputs.iter().map(ToString::to_string).collect())
@@ -858,21 +859,26 @@ mod tests {
         assert_eq!(serde_json::from_str::<Transaction<CurrentNetwork>>(&transaction.to_string()).unwrap(), transaction);
         let signed = transaction.builtin().unwrap();
         signed.verify().unwrap();
-        assert_eq!(signed.body.header.signer, Address::try_from(&payer).unwrap());
+        assert_eq!(signed.body.header.signer, Address::try_from(&payer).unwrap().into());
         assert_eq!(signed.body.header.base_fee, signed.body.minimum_base_fee().unwrap());
         assert_eq!(signed.body.action.function_name(), "protocol_vote");
         let BuiltinAction::ProtocolVote(protocol_vote) = &signed.body.action;
         assert_eq!(protocol_vote.vote, ProtocolVoteMessage::DeploymentFreeze(vote));
         assert_eq!(protocol_vote.vote.control_key(), 0);
         // It lists the signers only, each once, by stake.
-        let listed: Vec<_> = protocol_vote.entries.iter().map(|(address, _)| *address).collect();
+        let listed: Vec<_> = protocol_vote.entries.iter().map(|(address, _)| address.legacy().unwrap()).collect();
         assert_eq!(listed, vec![addresses[4], addresses[3], addresses[2], addresses[1], addresses[0]]);
         let carried_fields = protocol_vote.vote.to_fields::<CurrentNetwork>().unwrap();
         assert_eq!(carried_fields, fields);
-        assert!(protocol_vote.entries.iter().all(|(address, signature)| signature.verify(address, &carried_fields)));
+        assert!(protocol_vote.verify_signatures().unwrap());
         // A signature does not verify over another vote.
         let thaw = FreezeVote { action: ACTION_THAW, duration: 0, ..vote };
-        let (address, signature) = protocol_vote.entries[0];
-        assert!(!signature.verify(&address, &thaw.to_fields::<CurrentNetwork>().unwrap()));
+        let (address, signature) = &protocol_vote.entries[0];
+        assert!(
+            !signature
+                .as_legacy()
+                .unwrap()
+                .verify(&address.legacy().unwrap(), &thaw.to_fields::<CurrentNetwork>().unwrap())
+        );
     }
 }

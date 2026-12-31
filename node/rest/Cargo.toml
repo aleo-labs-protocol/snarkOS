@@ -130,6 +130,9 @@ workspace = true
 version = "0.5"
 features = ["util"]
 
+[dev-dependencies.snarkos-account]
+workspace = true
+
 [dev-dependencies.snarkos-node-bft-ledger-service]
 workspace = true
 features = [ "mock" ]

@@ -18,7 +18,10 @@ use crate::{commands::ApiVersion, helpers::dev::get_development_key};
 use snarkos_utilities::NodeDataDir;
 
 use snarkvm::{
-    console::network::{MainnetV0, TestnetV0},
+    console::{
+        account::{MlDsa65SigningKey, P521SigningKey},
+        network::{MainnetV0, TestnetV0},
+    },
     ledger::store::aleo_dir,
     prelude::{Network, PrivateKey},
 };
@@ -28,6 +31,34 @@ use clap::builder::RangedU64ValueParser;
 use snarkos_node_rest::{API_VERSION_V1, API_VERSION_V2};
 use std::{path::PathBuf, str::FromStr};
 use ureq::http::{Uri, uri};
+
+fn decode_signing_key_hex<const SIZE: usize>(encoded: &str) -> Result<zeroize::Zeroizing<[u8; SIZE]>> {
+    let mut bytes = zeroize::Zeroizing::new([0; SIZE]);
+    hex::decode_to_slice(encoded.trim(), &mut *bytes).map_err(|_| anyhow!("Expected a {SIZE}-byte hex signing key"))?;
+    Ok(bytes)
+}
+
+pub(crate) fn ml_dsa_signing_key(encoded: &str) -> Result<Box<MlDsa65SigningKey>> {
+    let seed = decode_signing_key_hex(encoded)?;
+    Ok(Box::new(MlDsa65SigningKey::from_seed(&seed)))
+}
+
+pub(crate) fn p521_signing_key(encoded: &str) -> Result<Box<P521SigningKey>> {
+    let scalar = decode_signing_key_hex::<66>(encoded)?;
+    P521SigningKey::from_slice(scalar.as_slice()).map(Box::new).map_err(|_| anyhow!("Invalid P-521 scalar"))
+}
+
+pub(crate) fn public_tag(value: &str) -> Result<snarkvm::console::account::ReceiveHash> {
+    let mut tag = [0u8; 64];
+    hex::decode_to_slice(value, &mut tag).context("Expected a 64-byte hex public tag")?;
+    Ok(snarkvm::console::account::ReceiveHash::public_only(tag))
+}
+
+pub(crate) fn receive_hash(value: &str) -> Result<snarkvm::console::account::ReceiveHash> {
+    let mut digest = [0u8; 64];
+    hex::decode_to_slice(value, &mut digest).context("Expected a 64-byte hex receive hash")?;
+    Ok(snarkvm::console::account::ReceiveHash::from_digest(digest))
+}
 
 pub(crate) fn network_id_parser() -> RangedU64ValueParser<u16> {
     RangedU64ValueParser::<u16>::new().range((MainnetV0::ID as u64)..=(TestnetV0::ID as u64))
@@ -120,6 +151,20 @@ pub(crate) fn parse_node_data_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validator_signing_key_formats() -> Result<()> {
+        let seed = "42".repeat(32);
+        let key = ml_dsa_signing_key(&format!("{seed}\n"))?;
+        assert_eq!(key.public_key(), MlDsa65SigningKey::from_seed(&[0x42; 32]).public_key());
+        let scalar = format!("{}01", "00".repeat(65));
+        assert_eq!(hex::encode(p521_signing_key(&scalar)?.to_bytes()), scalar);
+        assert!(p521_signing_key(&"00".repeat(66)).is_err());
+        assert!(p521_signing_key(&seed).is_err());
+        assert!(ml_dsa_signing_key(&scalar).is_err());
+        assert!(ml_dsa_signing_key(&"xx".repeat(32)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn test_prepare_endpoint() {

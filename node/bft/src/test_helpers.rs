@@ -125,7 +125,7 @@ fn sample_vote_transaction_of(rng: &mut TestRng, message: ProtocolVoteMessage) -
     let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
     let signer = Address::try_from(&key).unwrap();
     let signature = key.sign(&message.to_fields::<CurrentNetwork>().unwrap(), rng).unwrap();
-    let vote = ProtocolVote::new(message, vec![(signer, signature)]).unwrap();
+    let vote = ProtocolVote::new_legacy(message, vec![(signer, signature)]).unwrap();
     let genesis = Field::<CurrentNetwork>::rand(rng).into();
     let state_root = Field::<CurrentNetwork>::rand(rng).into();
     sample_builtin_transaction_of(genesis, state_root, BuiltinAction::ProtocolVote(Box::new(vote)), rng)

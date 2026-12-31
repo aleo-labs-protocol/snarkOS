@@ -138,7 +138,7 @@ pub enum Message<N: Network> {
     PuzzleRequest(PuzzleRequest),
     PuzzleResponse(PuzzleResponse<N>),
     UnconfirmedSolution(UnconfirmedSolution<N>),
-    UnconfirmedTransaction(UnconfirmedTransaction<N>),
+    UnconfirmedTransaction(Box<UnconfirmedTransaction<N>>),
 }
 
 impl<N: Network> From<DisconnectReason> for Message<N> {
@@ -175,6 +175,10 @@ impl<N: Network> Message<N> {
         (ConsensusVersion::V23, Self::STATUS_MESSAGE_VERSION),
         (ConsensusVersion::V24, 35),
         (ConsensusVersion::V25, 36),
+        // Message version 37, sent once V26 has a height:
+        // - a node that sends it understands the short identities of validators.
+        // - a validator that sends it proves its own short identity in the handshake.
+        (ConsensusVersion::V26, 37),
     ];
 
     /// Returns the latest message version whose consensus upgrade has a scheduled block height.
@@ -352,7 +356,7 @@ impl<N: Network> FromBytes for Message<N> {
             MessageId::PuzzleResponse => Self::PuzzleResponse(PuzzleResponse::read_le(&mut reader)?),
             MessageId::UnconfirmedSolution => Self::UnconfirmedSolution(UnconfirmedSolution::read_le(&mut reader)?),
             MessageId::UnconfirmedTransaction => {
-                Self::UnconfirmedTransaction(UnconfirmedTransaction::read_le(&mut reader)?)
+                Self::UnconfirmedTransaction(Box::new(UnconfirmedTransaction::read_le(&mut reader)?))
             }
         };
 
@@ -369,7 +373,7 @@ impl<N: Network> FromBytes for Message<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snarkvm::prelude::{MainnetV0, TestnetV0};
+    use snarkvm::prelude::{IDENTITY_CONSENSUS_VERSION, MainnetV0, TestnetV0};
 
     /// Ensure that the message versions used at genesis is correct.
     fn consensus_constants_at_genesis<N: Network>() {
@@ -456,6 +460,29 @@ mod tests {
         assert_eq!(Versions::latest_message_version_with(up_to(ConsensusVersion::V25)), version);
         assert_eq!(Versions::message_version_of(version_at(v25_height - 1)), previous_version);
         assert_eq!(Versions::message_version_of(version_at(v25_height)), version);
+    }
+
+    /// Tests that the message version of the short identities (ARC-54) takes effect with
+    /// `IDENTITY_CONSENSUS_VERSION` and not with `ConsensusVersion::V25`, under snarkVM's test heights: a node
+    /// advertises it once that version is scheduled, and requires it from that version's height on.
+    #[test]
+    fn test_message_version_follows_identities() {
+        type Versions = Message<MainnetV0>;
+        let (previous_version, version) = (36, 37);
+        assert!(IDENTITY_CONSENSUS_VERSION > ConsensusVersion::V25);
+        assert!(Versions::VERSIONS.contains(&(ConsensusVersion::V25, previous_version)));
+        assert!(Versions::VERSIONS.contains(&(IDENTITY_CONSENSUS_VERSION, version)));
+
+        let heights = snarkvm::console::network::TEST_CONSENSUS_VERSION_HEIGHTS;
+        let height_of = |version| heights.iter().find(|(v, _)| *v == version).map(|(_, height)| *height);
+        let version_at = |height| heights.iter().rev().find(|(_, start)| *start <= height).unwrap().0;
+        let height = height_of(IDENTITY_CONSENSUS_VERSION).unwrap();
+
+        let up_to = |last| move |version| (version <= last).then(|| height_of(version)).flatten();
+        assert_eq!(Versions::latest_message_version_with(up_to(ConsensusVersion::V25)), previous_version);
+        assert_eq!(Versions::latest_message_version_with(up_to(IDENTITY_CONSENSUS_VERSION)), version);
+        assert_eq!(Versions::message_version_of(version_at(height - 1)), previous_version);
+        assert_eq!(Versions::message_version_of(version_at(height)), version);
     }
 
     #[test]

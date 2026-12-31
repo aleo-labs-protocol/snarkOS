@@ -628,7 +628,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Transaction<CurrentNetwork>>(&transaction.to_string()).unwrap(), transaction);
         let signed = transaction.builtin().unwrap();
         signed.verify().unwrap();
-        assert_eq!(signed.body.header.signer, Address::try_from(&payer).unwrap());
+        assert_eq!(signed.body.header.signer, Address::try_from(&payer).unwrap().into());
         assert_eq!(signed.body.header.base_fee, signed.body.minimum_base_fee().unwrap());
         assert_eq!(signed.body.action.function_name(), "protocol_vote");
         let BuiltinAction::ProtocolVote(protocol_vote) = &signed.body.action;
@@ -636,11 +636,18 @@ mod tests {
         assert_eq!(protocol_vote.vote.control_key(), ProofSystem::Varuna.control_key());
         // The entries are listed by stake, largest first.
         entries.reverse();
-        assert_eq!(protocol_vote.entries, entries);
+        assert_eq!(
+            protocol_vote
+                .entries
+                .iter()
+                .map(|(address, signature)| (address.legacy().unwrap(), *signature.as_legacy().unwrap()))
+                .collect::<Vec<_>>(),
+            entries
+        );
         // The node verifies each entry over the fields of the carried vote message.
         assert_eq!(fields, protocol_vote.vote.to_fields::<CurrentNetwork>().unwrap());
         assert_eq!(fields, crate::commands::aleo_literal_to_fields::<CurrentNetwork>(&literal).unwrap());
-        assert!(protocol_vote.entries.iter().all(|(address, signature)| signature.verify(address, &fields)));
+        assert!(protocol_vote.verify_signatures().unwrap());
         // The signature does not verify over the other action.
         let enable = ProofSwitchVote { action: Action::Enable.code(), ..vote };
         assert!(!entries[0].1.verify(&entries[0].0, &enable.to_fields::<CurrentNetwork>().unwrap()));
@@ -701,13 +708,13 @@ mod tests {
         assert!(result.reaches_quorum());
         result.ensure_quorum().unwrap();
         let BuiltinAction::ProtocolVote(protocol_vote) = result.action().unwrap();
-        let listed: Vec<_> = protocol_vote.entries.iter().map(|(address, _)| *address).collect();
+        let listed: Vec<_> = protocol_vote.entries.iter().map(|(address, _)| address.legacy().unwrap()).collect();
         assert_eq!(listed, vec![addresses[4], addresses[3], addresses[2], addresses[1]]);
         // The node's rule passes on the submitted list: members, once each, at the threshold, valid signatures.
         let stake: u64 = listed.iter().map(|address| committee.get_stake(*address)).sum();
         assert!(listed.iter().all(|address| committee.is_committee_member(*address)));
         assert!(stake >= committee.quorum_threshold());
-        assert!(protocol_vote.entries.iter().all(|(address, signature)| signature.verify(address, &fields)));
+        assert!(protocol_vote.verify_signatures().unwrap());
 
         // One microcredit below the threshold is not enough: members 0, 3 and 4 hold 100 units.
         let entries = [0, 3, 4].map(|index| sign(index, rng)).to_vec();

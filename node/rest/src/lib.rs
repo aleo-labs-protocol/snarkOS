@@ -916,6 +916,15 @@ mod route_tests {
     /// succession is never the thing that trips it.
     const TEST_RPS: u32 = 1_000;
 
+    /// The genesis coinbase and proof targets depend on the network build.
+    fn test_genesis() -> snarkvm::ledger::Block<CurrentNetwork> {
+        if cfg!(feature = "dev-network") {
+            snarkvm::ledger::test_helpers::sample_genesis_block(&mut TestRng::default())
+        } else {
+            sample_genesis_block::<CurrentNetwork>()
+        }
+    }
+
     /// Builds a `Rest` over an in-memory ledger containing only the genesis block.
     ///
     /// This constructs the struct directly rather than calling `Rest::start`, which would bind a
@@ -926,10 +935,7 @@ mod route_tests {
         // which panics if called from an async context. Production always drives these from a
         // blocking task, so do the same here.
         let ledger = tokio::task::spawn_blocking(|| {
-            Ledger::<CurrentNetwork, ConsensusMemory<CurrentNetwork>>::load(
-                sample_genesis_block::<CurrentNetwork>(),
-                StorageMode::new_test(None),
-            )
+            Ledger::<CurrentNetwork, ConsensusMemory<CurrentNetwork>>::load(test_genesis(), StorageMode::new_test(None))
         })
         .await
         .expect("the ledger task panicked")
@@ -1154,7 +1160,7 @@ mod route_tests {
         let mut rest = sample_rest_with(ledger.clone()).await;
         let ledger_service = Arc::new(CoreLedgerService::new(ledger.clone(), SimpleStoppable::new()));
         let consensus = Consensus::new(
-            PrivateKey::new(rng).unwrap().try_into().unwrap(),
+            snarkos_account::Account::new(rng).unwrap(),
             ledger_service.clone(),
             Arc::new(BlockSync::new(ledger_service, ConnectionMode::Gateway)),
             Some(SocketAddr::from(([127, 0, 0, 1], 0))),
@@ -1275,7 +1281,7 @@ mod route_tests {
         assert_eq!(status, StatusCode::OK);
 
         let hashes: Vec<<CurrentNetwork as Network>::BlockHash> = serde_json::from_str(&body).unwrap();
-        assert_eq!(hashes, vec![sample_genesis_block::<CurrentNetwork>().hash()]);
+        assert_eq!(hashes, vec![test_genesis().hash()]);
     }
 
     #[tokio::test]
@@ -1286,7 +1292,7 @@ mod route_tests {
         assert_eq!(status, StatusCode::OK);
 
         let headers: Vec<Header<CurrentNetwork>> = serde_json::from_str(&body).unwrap();
-        assert_eq!(headers, vec![*sample_genesis_block::<CurrentNetwork>().header()]);
+        assert_eq!(headers, vec![*test_genesis().header()]);
     }
 
     #[tokio::test]
@@ -1313,7 +1319,7 @@ mod route_tests {
         // confirms the bootstrap deployments, so this is a real payload rather than an empty one.
         let per_block: Vec<Transactions<CurrentNetwork>> = serde_json::from_str(&body).unwrap();
         assert_eq!(per_block.len(), 1);
-        assert_eq!(per_block[0], *sample_genesis_block::<CurrentNetwork>().transactions());
+        assert_eq!(per_block[0], *test_genesis().transactions());
         assert!(!per_block[0].is_empty(), "genesis should confirm transactions");
     }
 
@@ -1848,7 +1854,7 @@ mod route_tests {
         let (status, body) = get_versioned(&rest, "/v2/mainnet/block/hash/latest").await;
         assert_eq!(status, StatusCode::OK);
         let hash: <CurrentNetwork as Network>::BlockHash = serde_json::from_str(&body).unwrap();
-        assert_eq!(hash, sample_genesis_block::<CurrentNetwork>().hash());
+        assert_eq!(hash, test_genesis().hash());
     }
 
     #[tokio::test]
@@ -1860,7 +1866,7 @@ mod route_tests {
         assert_eq!(status, StatusCode::OK);
 
         let hash: <CurrentNetwork as Network>::BlockHash = serde_json::from_str(&body).unwrap();
-        assert_eq!(hash, sample_genesis_block::<CurrentNetwork>().hash());
+        assert_eq!(hash, test_genesis().hash());
     }
 
     /// Returns a test ledger and the key its genesis funds, since the mainnet genesis funds no key
@@ -2277,7 +2283,7 @@ mod route_tests {
     /// Returns a transaction that is not in the genesis ledger and whose proof cannot verify: the transitions
     /// of two genesis transactions under one proof.
     fn sample_unverifiable_transaction() -> Transaction<CurrentNetwork> {
-        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let genesis = test_genesis();
         let mut executions = genesis.transactions().iter().filter_map(|confirmed| match confirmed.transaction() {
             Transaction::Execute(_, _, execution, _) => Some(execution.clone()),
             _ => None,
@@ -2293,7 +2299,7 @@ mod route_tests {
     fn sample_transaction_with_unknown_state_root() -> Transaction<CurrentNetwork> {
         // Not `1field`, which is the global state root of the genesis block under `dev-network`.
         let state_root = InclusionRoot::State(Field::<CurrentNetwork>::from_u64(2).into());
-        transaction_with_root(&sample_genesis_block::<CurrentNetwork>(), state_root)
+        transaction_with_root(&test_genesis(), state_root)
     }
 
     /// Returns the transitions of an execution of `block` under the given root.
@@ -2316,7 +2322,7 @@ mod route_tests {
     #[tokio::test]
     async fn broadcasting_an_accepted_transaction_is_an_idempotent_success() {
         let rest = sample_rest().await;
-        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let genesis = test_genesis();
         let transaction = genesis.transactions().iter().next().unwrap().transaction().clone();
 
         // `check_transaction=false` is ignored, so it gets the same answer.
@@ -2474,8 +2480,7 @@ mod route_tests {
                     other => panic!("the payer has no public balance: {other:?}"),
                 };
                 let mut transfer = |amount: u64| {
-                    let inputs =
-                        [Value::from(Literal::Address(recipient)), Value::from(Literal::U64(U64::new(amount)))];
+                    let inputs = [Value::from(Literal::from(recipient)), Value::from(Literal::U64(U64::new(amount)))];
                     let locator = ("credits.aleo", "transfer_public");
                     ledger.vm().execute(&private_key, locator, inputs.into_iter(), None, 0, None, rng).unwrap()
                 };
@@ -2532,8 +2537,7 @@ mod route_tests {
                     other => panic!("the payer has no public balance: {other:?}"),
                 };
                 let mut transfer = |amount: u64, priority_fee: u64| {
-                    let inputs =
-                        [Value::from(Literal::Address(recipient)), Value::from(Literal::U64(U64::new(amount)))];
+                    let inputs = [Value::from(Literal::from(recipient)), Value::from(Literal::U64(U64::new(amount)))];
                     let locator = ("credits.aleo", "transfer_public");
                     ledger
                         .vm()
@@ -2655,12 +2659,12 @@ mod route_tests {
     #[tokio::test]
     async fn a_client_with_no_peers_reaches_none() {
         let rest = sample_rest().await;
-        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let genesis = test_genesis();
         let transaction = genesis.transactions().iter().next().unwrap().transaction().clone();
-        let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
+        let message = Message::UnconfirmedTransaction(Box::new(UnconfirmedTransaction {
             transaction_id: transaction.id(),
             transaction: Data::Object(transaction),
-        });
+        }));
         assert!(rest.routing.propagate_submission(message).is_empty());
     }
 

@@ -36,7 +36,13 @@ use snarkvm::{
         network::{ConsensusVersion, Network},
         types::Field,
     },
-    ledger::{CheckBlockError, PendingBlock, authority::Authority, block::Block, narwhal::BatchCertificate},
+    ledger::{
+        CheckBlockError,
+        PendingBlock,
+        authority::Authority,
+        block::Block,
+        narwhal::{BatchCertificate, Subdag},
+    },
     utilities::{ensure_equals, flatten_error},
 };
 
@@ -686,6 +692,27 @@ impl<N: Network> Sync<N> {
         );
     }
 
+    /// Verifies the certificates of a subdag whose signatures deserialization leaves unchecked.
+    ///
+    /// Hazard: a version-2 certificate that is read as part of a block has no verified batch ID and no
+    /// verified signature. `Ledger::check_block_subdag` verifies both, but it runs after the certificates
+    /// of the block are in the storage and the DAG.
+    fn verify_deferred_certificates(&self, subdag: &Subdag<N>) -> Result<()> {
+        if !subdag.has_typed_certificate() {
+            return Ok(());
+        }
+        let genesis = self.ledger.get_block_hash(0)?;
+        cfg_iter!(subdag).try_for_each(|(_, certificates)| {
+            certificates.iter().filter(|certificate| certificate.genesis_hash().is_some()).try_for_each(|certificate| {
+                // Check the members and the stake first, as this verifies no signature.
+                self.storage.check_incoming_certificate(certificate)?;
+                certificate.verify_signatures(genesis).with_context(|| {
+                    format!("Invalid certificate '{}' for round {}", fmt_id(certificate.id()), certificate.round())
+                })
+            })
+        })
+    }
+
     /// Helper function for [`Self::sync_storage_with_block`].
     /// It syncs the batch certificates with the BFT, if the block's authority is a sub-DAG.
     ///
@@ -696,6 +723,9 @@ impl<N: Network> Sync<N> {
         let Authority::Quorum(subdag) = block.authority() else {
             return Ok(());
         };
+
+        // This runs before any certificate of the block reaches the storage or the DAG.
+        self.verify_deferred_certificates(subdag)?;
 
         // Reconstruct the unconfirmed transactions.
         let unconfirmed_transactions = cfg_iter!(block.transactions())
@@ -1338,8 +1368,9 @@ mod tests {
 
                 // Generate all certificates for the round.
                 for (i, private_key) in private_keys.iter().enumerate() {
-                    let previous_leader_index =
-                        addresses.iter().position(|&addr| prev_leader.is_some_and(|prev_leader| addr == prev_leader));
+                    let previous_leader_index = addresses
+                        .iter()
+                        .position(|&addr| prev_leader.is_some_and(|prev_leader| prev_leader == addr.into()));
 
                     // For the first two blocks non-leaders will not reference the leader certificate.
                     // This means, while there was an anchor in the previous round, it is not committed until later.
@@ -1623,6 +1654,120 @@ mod tests {
             last_committed_block.round(),
             "Ledger round should match last committed block"
         );
+    }
+
+    /// A block carries the signatures of its version-2 certificates unverified. None of its certificates
+    /// may reach the storage or the DAG if one of these signatures is invalid.
+    #[tokio::test]
+    async fn test_sync_rejects_block_with_forged_typed_certificate() {
+        use snarkvm::{
+            console::account::{MlDsa65SigningKey, ReceiveHash, ValidatorSigningKey},
+            ledger::committee::{Committee, MIN_VALIDATOR_STAKE},
+        };
+
+        /// Records the certificates that the DAG receives.
+        #[derive(Default)]
+        struct RecordingCallback(Mutex<Vec<Field<CurrentNetwork>>>);
+
+        #[async_trait::async_trait]
+        impl SyncCallback<CurrentNetwork> for RecordingCallback {
+            fn add_certificate_from_sync(&self, certificate: BatchCertificate<CurrentNetwork>) {
+                self.0.lock().push(certificate.id());
+            }
+
+            fn commit_certificate_from_sync(&self, _: &BatchCertificate<CurrentNetwork>) {}
+        }
+
+        let rng = &mut TestRng::default();
+        let mut keys = vec![ValidatorSigningKey::MlDsa65(
+            Box::new(MlDsa65SigningKey::from_seed(&[7; 32])),
+            ReceiveHash::from_digest([53; 64]),
+        )];
+        keys.extend((0..3).map(|_| ValidatorSigningKey::Legacy(PrivateKey::new(rng).unwrap())));
+        let members = keys.iter().map(|key| (key.identity().unwrap(), (MIN_VALIDATOR_STAKE, true, 0))).collect();
+        let committee = Committee::<CurrentNetwork>::new_typed(1, members).unwrap();
+
+        let ledger = Arc::new(MockLedgerService::new_at_height(committee.clone(), 1));
+        let genesis = ledger.get_block_hash(0).unwrap();
+        let storage = Storage::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 10).unwrap();
+        let account = Account::new(rng).unwrap();
+        let data_dir = NodeDataDir::new_test(None);
+        let gateway = Gateway::new(account, storage.clone(), ledger.clone(), None, &[], false, data_dir, None).unwrap();
+        let block_sync = Arc::new(BlockSync::new(ledger.clone(), ConnectionMode::Gateway));
+        let sync = Sync::new(gateway, storage.clone(), ledger, block_sync);
+        let callback = Arc::new(RecordingCallback::default());
+        sync.sync_callback.set(Arc::downgrade(&callback) as _).unwrap();
+
+        // The author with the short identity, and a legacy author that it endorses.
+        let mut certify = |author: usize| {
+            let header = BatchHeader::new_with_signer(
+                &keys[author],
+                genesis,
+                1,
+                now(),
+                committee.id(),
+                Default::default(),
+                Default::default(),
+                rng,
+            )
+            .unwrap();
+            let endorsements: Vec<_> = (0..keys.len())
+                .filter(|signer| *signer != author)
+                .map(|signer| header.sign_endorsement(&keys[signer], genesis, rng).unwrap())
+                .collect();
+            BatchCertificate::from_with_signatures(header, genesis, endorsements).unwrap()
+        };
+        let certificates = [certify(0), certify(1)];
+        assert!(certificates.iter().all(|certificate| certificate.genesis_hash().is_some()));
+
+        // This read leaves the signatures unverified, as the read of a block does.
+        let read_certificate = |bytes: &[u8]| BatchCertificate::<CurrentNetwork>::read_le_unchecked(bytes);
+        let (template, _) = sample_genesis(rng).await;
+        let block_with = |certificates: Vec<BatchCertificate<CurrentNetwork>>| {
+            Block::from_unchecked(
+                template.hash(),
+                template.previous_hash(),
+                *template.header(),
+                Authority::Quorum(Subdag::from_unchecked(BTreeMap::from([(1, certificates.into_iter().collect())]))),
+                template.ratifications().clone(),
+                template.solutions().clone(),
+                vec![],
+                template.transactions().clone(),
+                vec![],
+            )
+            .unwrap()
+        };
+
+        // Corrupt the ML-DSA-65 signature of each certificate in turn: the author's, then an endorser's.
+        for (index, certificate) in certificates.iter().enumerate() {
+            let mut bytes = certificate.to_bytes_le().unwrap();
+            let signature = match index {
+                0 => certificate.batch_header().validator_signature().to_bytes_le().unwrap(),
+                _ => {
+                    let mut signatures = certificate.validator_signatures();
+                    signatures.find(|signature| signature.as_legacy().is_none()).unwrap().to_bytes_le().unwrap()
+                }
+            };
+            let start = bytes.windows(signature.len()).position(|window| window == signature).unwrap();
+            // The middle of the encoding is inside the lattice response of the signature.
+            bytes[start + signature.len() / 2] ^= 1;
+            let forged = read_certificate(&bytes).expect("this read does not verify the signatures");
+            assert_eq!(forged.id(), certificate.id());
+
+            // The other certificate of the block is genuine.
+            let block = block_with(vec![certificates[1 - index].clone(), forged]);
+            let error = sync.add_block_subdag_to_bft(&block).unwrap_err();
+            assert!(format!("{error:#}").contains("Invalid certificate"), "{error:#}");
+            assert!(certificates.iter().all(|certificate| !storage.contains_certificate(certificate.id())));
+            assert!(callback.0.lock().is_empty());
+        }
+
+        // The genuine certificates pass after the same round trip.
+        let read =
+            certificates.iter().map(|certificate| read_certificate(&certificate.to_bytes_le().unwrap()).unwrap());
+        sync.add_block_subdag_to_bft(&block_with(read.collect())).unwrap();
+        assert!(certificates.iter().all(|certificate| storage.contains_certificate(certificate.id())));
+        assert_eq!(callback.0.lock().len(), certificates.len());
     }
 
     #[tokio::test]
@@ -2871,7 +3016,7 @@ mod tests {
                         [SocketAddr::from(([127, 0, 0, 1], 5001)), SocketAddr::from(([127, 0, 0, 1], 5002))];
                     let mut sent_requests = Vec::new();
                     for (peer_ip, address) in sent_peers.into_iter().zip(validators) {
-                        sync.gateway.insert_connected_peer(peer_ip, peer_ip, address);
+                        sync.gateway.insert_connected_peer(peer_ip, peer_ip, address.legacy().unwrap());
                         sent_requests.push(insert_sent_request(&sync, certificate.id(), peer_ip));
                     }
 

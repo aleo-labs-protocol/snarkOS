@@ -89,8 +89,8 @@ impl<N: Network> Encoder<MessageOrEvent<N>> for BootstrapClientCodec<N> {
     fn encode(&mut self, item: MessageOrEvent<N>, dst: &mut BytesMut) -> Result<(), Self::Error> {
         // Serialize the payload directly into dst.
         match item {
-            MessageOrEvent::Message(message) => self.encode(message, dst),
-            MessageOrEvent::Event(event) => self.encode(event, dst),
+            MessageOrEvent::Message(message) => self.encode(*message, dst),
+            MessageOrEvent::Event(event) => self.encode(*event, dst),
         }
     }
 }
@@ -118,14 +118,14 @@ impl<N: Network> Decoder for BootstrapClientCodec<N> {
         // Discard messages that aren't of interest to a bootstrapper node.
         match message_id {
             2..=5 => match Message::read_le(&bytes[..]) {
-                Ok(message) => Ok(Some(MessageOrEvent::Message(message))),
+                Ok(message) => Ok(Some(MessageOrEvent::Message(Box::new(message)))),
                 Err(error) => {
                     warn!("Failed to deserialize a message: {error}");
                     Err(std::io::ErrorKind::InvalidData.into())
                 }
             },
             7..=9 | 13 => match Event::read_le(&bytes[..]) {
-                Ok(event) => Ok(Some(MessageOrEvent::Event(event))),
+                Ok(event) => Ok(Some(MessageOrEvent::Event(Box::new(event)))),
                 Err(error) => {
                     warn!("Failed to deserialize a message: {error}");
                     Err(std::io::ErrorKind::InvalidData.into())
