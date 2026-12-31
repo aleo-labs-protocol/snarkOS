@@ -3584,10 +3584,9 @@ mod tests {
             let _own_proposal = primary.own_proposal.write().await;
             assert!(primary.take_discarded_transactions(|_| false).is_empty());
         }
-        let certifying =
-            std::mem::replace(&mut *primary.proposed_batch.write(), ProposedBatchState::Certified(Field::from_u8(0)));
+        let proposal = primary.proposed_batch.write().begin_certification();
         assert!(primary.take_discarded_transactions(|_| false).is_empty());
-        *primary.proposed_batch.write() = certifying;
+        *primary.proposed_batch.write() = ProposedBatchState::Certifying(Box::new(proposal.as_ref().clone()));
         // A transaction of the proposed batch is left out.
         primary.discarded_transactions.lock().push(first_id);
         assert_eq!(primary.take_discarded_transactions(|_| false), [invalid_id]);

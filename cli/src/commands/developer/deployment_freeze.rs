@@ -634,10 +634,9 @@ mod tests {
         let first = first_builtin_height();
         assert_eq!(form(0), SubmissionForm::Execution);
         assert_eq!(form(first - 1), SubmissionForm::Execution);
-        let expected = if first == u32::MAX { SubmissionForm::Execution } else { SubmissionForm::Builtin };
-        assert_eq!(form(first), expected);
-        assert_eq!(form(first.saturating_add(1)), expected);
-        assert_eq!(form(u32::MAX), expected);
+        assert_eq!(form(first), SubmissionForm::Builtin);
+        assert_eq!(form(first.saturating_add(1)), SubmissionForm::Builtin);
+        assert_eq!(form(u32::MAX), SubmissionForm::Builtin);
     }
 
     /// Before the version of the vote, `tally`, `status` and `payload` report a submission in an execution.
@@ -723,17 +722,11 @@ mod tests {
     fn test_commands_from_the_vote_version() {
         let (_, _, committee) = sample_committee(3, &mut TestRng::default());
         let literal = sample_vote().literal();
-        let first = first_builtin_height();
-        let height = first - 1;
+        // The next block is the first one of the version of the vote.
+        let height = first_builtin_height() - 1;
         let stub = || stub_node(node_routes(height, 3, &committee));
 
         let output = run(&["status", "--endpoint", &stub().0]).unwrap();
-        if first == u32::MAX {
-            let last =
-                "At the next block, `submit` sends them in an execution of `aleo_protocol_controls.aleo/submit_votes`.";
-            assert_eq!(output.lines().last(), Some(last), "{output}");
-            return;
-        }
         let last = "At the next block, `submit` sends them in a `protocol_vote` built-in transaction.";
         assert_eq!(output.lines().last(), Some(last), "{output}");
 

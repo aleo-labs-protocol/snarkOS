@@ -34,7 +34,7 @@ use snarkos_node_network::{ConnectingPeerGuard, get_repo_commit_hash, log_repo_s
 use snarkos_node_tcp::{ConnectError, ConnectionSide, P2P, Tcp};
 use snarkvm::prelude::{Address, ConsensusVersion, Field, Network, block::Header};
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use futures::TryStreamExt;
 
 use std::{io, net::SocketAddr};
@@ -172,7 +172,7 @@ impl<N: Network> Router<N> {
             // If the IP is already banned reject the connection.
             if self.is_ip_banned(peer_addr.ip()) {
                 trace!("Rejected a connection request from banned IP '{}'", peer_addr.ip());
-                return Err(ConnectError::other(anyhow!("'{}' is a banned IP address", peer_addr.ip())));
+                return Err(ConnectError::other(anyhow::anyhow!("'{}' is a banned IP address", peer_addr.ip())));
             }
 
             let num_attempts =
@@ -182,7 +182,10 @@ impl<N: Network> Router<N> {
             if num_attempts > Router::<N>::MAX_CONNECTION_ATTEMPTS {
                 self.update_ip_ban(peer_addr.ip());
                 trace!("Rejected a consecutive connection request from IP '{}'", peer_addr.ip());
-                return Err(ConnectError::other(anyhow!("'{}' appears to be spamming connections", peer_addr.ip())));
+                return Err(ConnectError::other(anyhow::anyhow!(
+                    "'{}' appears to be spamming connections",
+                    peer_addr.ip()
+                )));
             }
         }
 

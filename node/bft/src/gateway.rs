@@ -2115,9 +2115,9 @@ impl<N: Network> Gateway<N> {
 
         // If this node sent the first message, it may have dialed itself. The initiator side decides,
         // and does not depend on this reply, which may get lost.
-        if hint.address == self.account.address() && self.take_dial_id(pending.first_message()) {
+        if hint.address == self.account().address() && self.take_dial_id(pending.first_message()) {
             let our_info =
-                PeerInfo::new(self.local_ip().port(), self.account.address(), restrictions_id, self.snarkos_sha());
+                PeerInfo::new(self.local_ip().port(), self.account().address(), restrictions_id, self.snarkos_sha());
             let schedule = ConsensusSchedule::of::<N>();
             let mut noise = pending.into_session()?;
             let _ = noise.send(&encode_responder_info(hint.version, our_info, schedule, genesis_hash)?).await;
