@@ -28,7 +28,7 @@ use snarkvm::{
         CheckBlockError,
         PendingBlock,
         Transaction,
-        block::PROOF_SWITCH_CONSENSUS_VERSION,
+        block::{InclusionRoot, PROOF_SWITCH_CONSENSUS_VERSION},
         committee::Committee,
         narwhal::{BatchCertificate, Data, Subdag, Transmission, TransmissionID},
         puzzle::{Solution, SolutionID},
@@ -586,7 +586,9 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         if self.root_lookup_fails.load(Ordering::Relaxed) {
             bail!("[MockLedgerService] Unable to read the roots of transaction {}", fmt_id(transaction.id()));
         }
-        for state_root in transaction.global_state_roots() {
+        for root in transaction.inclusion_roots() {
+            // The mock knows every record commitments root.
+            let InclusionRoot::State(state_root) = root else { continue };
             let contains = !self.unknown_state_roots.lock().contains(&state_root);
             let barrier = {
                 let mut paused = self.paused_state_root.lock();
