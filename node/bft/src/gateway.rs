@@ -27,6 +27,7 @@ use crate::{
     spawn_blocking,
 };
 mod validator_proof;
+pub use validator_proof::{ValidatorProof, split_initiator_payload};
 
 use smol_str::SmolStr;
 use snarkos_account::Account;
@@ -128,11 +129,12 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 /// The first gateway handshake version carrying the short identity validator proof.
-const VALIDATOR_PROOF_VERSION: u32 = 17;
+pub const VALIDATOR_PROOF_VERSION: u32 = 17;
 /// Bounds encrypted proof and verdict frames while the validator's identity is still unverified.
-const MAX_VALIDATOR_AUTH_FRAME_LEN: usize = 8 * 1024;
-// An initiator payload starts with its event version; zero is reserved for the framed proof.
-const VALIDATOR_INITIATOR_PROOF: [u8; 4] = [0; 4];
+pub const MAX_VALIDATOR_AUTH_FRAME_LEN: usize = 8 * 1024;
+/// The start of an initiator payload that carries a short identity proof. Any other payload starts
+/// with its event version, which is never zero.
+pub const VALIDATOR_INITIATOR_PROOF: [u8; 4] = [0; 4];
 // ResponderProof uses tags 0 and 1 for legacy acceptance and rejection.
 const VALIDATOR_RESPONDER_PROOF: u8 = 2;
 
@@ -457,9 +459,14 @@ impl<N: Network> CommunicationService for Gateway<N> {
         Event::BlockRequest(BlockRequest { start_height, end_height })
     }
 
-    /// Returns `None`: the block requests sent to validators are not limited.
+    /// Returns how many block requests a validator accepts from this node, as `Gateway::inbound` counts them.
+    ///
+    /// A validator drops the requests above its limit without a reply, and each one then waits for the
+    /// block request timeout. The cache of a validator counts whole seconds, so its interval is up to
+    /// one second longer than `CACHE_REQUESTS_INTERVAL`.
     fn block_request_limit(&self) -> Option<(usize, Duration)> {
-        None
+        let interval = Duration::from_secs(CACHE_REQUESTS_INTERVAL as u64 + 1);
+        Some((self.max_cache_duplicates().saturating_sub(1), interval))
     }
 
     /// Sends the given message to specified peer.
@@ -1596,8 +1603,13 @@ impl<N: Network> Reading for Gateway<N> {
 
     /// Creates a [`Decoder`] used to interpret messages from the network.
     /// The `side` param indicates the connection side **from the node's perspective**.
-    fn codec(&self, _peer_addr: SocketAddr, _side: ConnectionSide) -> Self::Codec {
-        Default::default()
+    fn codec(&self, peer_addr: SocketAddr, _side: ConnectionSide) -> Self::Codec {
+        let gateway = self.clone();
+        EventCodec::for_block_requests(Box::new(move |request| {
+            gateway
+                .resolve_to_listener(&peer_addr)
+                .is_some_and(|peer_ip| gateway.cache.contains_outbound_block_request(peer_ip, request))
+        }))
     }
 
     /// Processes a message received from the network.
@@ -2166,13 +2178,11 @@ impl<N: Network> Gateway<N> {
         let mut noise = noise.into_transport_mode()?;
 
         let decoded = if validator_proof && let Some(payload) = message_3.strip_prefix(&VALIDATOR_INITIATOR_PROOF) {
-            validator_proof::split_initiator_payload(payload).map_err(ConnectError::other).and_then(
-                |(peer_metadata, proof)| {
-                    let ResponderInfo { info, trailer } =
-                        decode_responder_info(our_info.version, peer_addr, peer_metadata)?;
-                    Ok((info, trailer, InitiatorBinding::ShortIdentity { metadata: peer_metadata, proof }))
-                },
-            )
+            split_initiator_payload(payload).map_err(ConnectError::other).and_then(|(peer_metadata, proof)| {
+                let ResponderInfo { info, trailer } =
+                    decode_responder_info(our_info.version, peer_addr, peer_metadata)?;
+                Ok((info, trailer, InitiatorBinding::ShortIdentity { metadata: peer_metadata, proof }))
+            })
         } else {
             decode_initiator_info(our_info.version, peer_addr, &message_3)
                 .map(|InitiatorInfo { info, signature, trailer }| (info, trailer, InitiatorBinding::Legacy(signature)))
@@ -2679,6 +2689,30 @@ mod prop_tests {
 
         assert!(!gateway.supports_status_replies(old_peer));
         assert!(gateway.supports_status_replies(new_peer));
+    }
+
+    /// Tests that a node asks a validator for as many blocks as the validator serves, and no more.
+    #[test]
+    fn test_block_request_limit_matches_the_inbound_limit() {
+        use crate::gateway::CACHE_REQUESTS_INTERVAL;
+        use snarkos_node_sync::communication_service::CommunicationService;
+
+        let rng = &mut TestRng::default();
+        let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
+        let ledger = Arc::new(MockLedgerService::new(committee));
+        let storage = Storage::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 10).unwrap();
+        let account = Account::new(rng).unwrap();
+        let gateway =
+            Gateway::new(account, storage, ledger, None, &[], false, NodeDataDir::new_test(None), Some(0)).unwrap();
+
+        let (limit, interval) = gateway.block_request_limit().unwrap();
+        assert!(interval.as_secs() > CACHE_REQUESTS_INTERVAL as u64);
+
+        // The interval of these insertions is long enough to count all of them.
+        let peer_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5001);
+        let is_dropped = || gateway.cache.insert_inbound_block_request(peer_ip, 60) >= gateway.max_cache_duplicates();
+        assert!((0..limit).all(|_| !is_dropped()));
+        assert!(is_dropped());
     }
 
     /// Tests that the gateway removes a validator it bans from block sync and from the resolver

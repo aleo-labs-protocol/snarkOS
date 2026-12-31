@@ -15,22 +15,32 @@
 
 use crate::{
     BootstrapClient,
-    bft::events::{
-        ConsensusSchedule,
-        DisconnectReason,
-        Event,
-        HANDSHAKE_DOMAIN,
-        HandshakeHint,
-        InitiatorInfo,
-        PeerInfo,
-        ResponderProof,
-        decode_initiator_info,
-        decode_payload,
-        encode_payload,
-        encode_responder_info,
+    bft::{
+        MAX_VALIDATOR_AUTH_FRAME_LEN,
+        VALIDATOR_INITIATOR_PROOF,
+        VALIDATOR_PROOF_VERSION,
+        ValidatorProof,
+        events::{
+            ConsensusSchedule,
+            DisconnectReason,
+            Event,
+            HANDSHAKE_DOMAIN,
+            HandshakeHint,
+            InitiatorInfo,
+            PeerInfo,
+            ResponderInfo,
+            ResponderProof,
+            decode_initiator_info,
+            decode_payload,
+            decode_responder_info,
+            encode_payload,
+            encode_responder_info,
+        },
+        spawn_blocking,
+        split_initiator_payload,
     },
     bootstrap_client::{codec::BootstrapClientCodec, network::MessageOrEvent},
-    network::{ConnectionMode, NodeType, PeerPoolHandling, log_repo_sha_comparison},
+    network::{ConnectionMode, NodeType, Peer, PeerPoolHandling, log_repo_sha_comparison},
     router::messages::{self, Message},
     tcp::{ConnectError, Connection, ConnectionSide, protocols::*},
 };
@@ -48,8 +58,9 @@ use snarkos_node_network::{
     },
 };
 use snarkvm::{
+    console::account::Identity,
     ledger::narwhal::Data,
-    prelude::{Address, Network, io_error},
+    prelude::{Address, FromBytes, Network, Signature, io_error},
 };
 
 use futures_util::sink::SinkExt;
@@ -143,8 +154,16 @@ impl<N: Network> Handshake for BootstrapClient<N> {
 
         // On failure, the handshake has already returned any peer it marked as connecting to the
         // candidates.
-        let (peer_port, peer_aleo_addr, peer_node_type, peer_version, peer_snarkos_sha, connection_mode, connecting) =
-            handshake_result?;
+        let (
+            peer_port,
+            peer_aleo_addr,
+            identity,
+            peer_node_type,
+            peer_version,
+            peer_snarkos_sha,
+            connection_mode,
+            connecting,
+        ) = handshake_result?;
         if let Some(peer) = self.peer_pool.write().get_mut(&connecting.listener_addr()) {
             // Due to only having a single Resolver, the BootstrapClient only adds an Aleo
             // address mapping for Gateway-mode connections, as it is only used there, and
@@ -161,6 +180,9 @@ impl<N: Network> Handshake for BootstrapClient<N> {
                 peer_snarkos_sha,
                 connection_mode,
             );
+            if let Peer::Connected(connected) = peer {
+                connected.validator = (peer_node_type == NodeType::Validator).then_some(identity);
+            }
         }
         // The connecting peer takes the peer pool's lock when dropped.
         drop(connecting);
@@ -168,6 +190,14 @@ impl<N: Network> Handshake for BootstrapClient<N> {
 
         Ok(connection)
     }
+}
+
+/// How the initiator of a gateway handshake proves which validator it is.
+enum InitiatorProof<'a, N: Network> {
+    /// The signature of a validator that uses one legacy account for transport and consensus.
+    Legacy(Data<Signature<N>>),
+    /// The metadata and the encoded [`ValidatorProof`] of a validator with a short identity.
+    ShortIdentity { metadata: &'a [u8], proof: &'a [u8] },
 }
 
 impl<N: Network> BootstrapClient<N> {
@@ -183,7 +213,7 @@ impl<N: Network> BootstrapClient<N> {
         peer_addr: SocketAddr,
         stream: &'a mut TcpStream,
     ) -> Result<
-        (u16, Address<N>, NodeType, u32, Option<[u8; 40]>, ConnectionMode, ConnectingPeerGuard<'a, N>),
+        (u16, Address<N>, Identity<N>, NodeType, u32, Option<[u8; 40]>, ConnectionMode, ConnectingPeerGuard<'a, N>),
         ConnectError,
     > {
         /* Message 1: the peer's cleartext hint, read without deriving anything. */
@@ -199,7 +229,14 @@ impl<N: Network> BootstrapClient<N> {
         // Nothing here is trustworthy yet - message 3 runs it again against the authenticated copy -
         // but a peer that fails one of these would fail it there too, so it is not worth a
         // Diffie-Hellman.
-        if let Some(reason) = self.verify_peer_claims(peer_addr, hint.version, hint.address).await? {
+        //
+        // The committee may hold the identity of a peer that proves one, rather than the address in
+        // its hint, so its membership is checked with the proof.
+        let validator_proof = N::identities_active(u32::MAX) && hint.version >= VALIDATOR_PROOF_VERSION;
+        if let Some(reason) = Self::verify_peer_version(peer_addr, hint.version) {
+            return Err(reason.into_connect_error(peer_addr));
+        }
+        if !validator_proof && let Some(reason) = self.verify_committee_member(peer_addr, hint.address.into()).await? {
             return Err(reason.into_connect_error(peer_addr));
         }
 
@@ -211,7 +248,10 @@ impl<N: Network> BootstrapClient<N> {
 
         let mut noise = pending.into_session()?;
         // The bootstrap client does not track the block height, so it discloses no commit hash.
-        let our_info = PeerInfo::new(self.local_ip().port(), self.account.address(), self.restrictions_id, None);
+        let mut our_info = PeerInfo::new(self.local_ip().port(), self.account.address(), self.restrictions_id, None);
+        if validator_proof {
+            our_info.version = VALIDATOR_PROOF_VERSION;
+        }
         let schedule = ConsensusSchedule::of::<N>();
         noise.send(&encode_responder_info(hint.version, our_info, schedule, self.genesis_hash)?).await?;
 
@@ -224,16 +264,22 @@ impl<N: Network> BootstrapClient<N> {
         let binding = binding_message(HANDSHAKE_DOMAIN, Role::Responder, &noise.handshake_hash()?);
         let mut noise = noise.into_transport_mode()?;
 
-        let InitiatorInfo { info: peer_info, signature: peer_signature, .. } =
-            match decode_initiator_info(our_info.version, peer_addr, &message_3) {
-                Ok(initiator_info) => initiator_info,
-                Err(error) => {
-                    warn!("{} Handshake with '{peer_addr}' failed ({error})", Self::OWNER);
-                    return Err(self
-                        .reject_noise_handshake(peer_addr, noise, DisconnectReason::ProtocolViolation)
-                        .await);
-                }
-            };
+        let decoded = if validator_proof && let Some(payload) = message_3.strip_prefix(&VALIDATOR_INITIATOR_PROOF) {
+            split_initiator_payload(payload).map_err(ConnectError::other).and_then(|(metadata, proof)| {
+                let ResponderInfo { info, .. } = decode_responder_info(our_info.version, peer_addr, metadata)?;
+                Ok((info, InitiatorProof::ShortIdentity { metadata, proof }))
+            })
+        } else {
+            decode_initiator_info(our_info.version, peer_addr, &message_3)
+                .map(|InitiatorInfo { info, signature, .. }| (info, InitiatorProof::Legacy(signature)))
+        };
+        let (peer_info, peer_proof) = match decoded {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                warn!("{} Handshake with '{peer_addr}' failed ({error})", Self::OWNER);
+                return Err(self.reject_noise_handshake(peer_addr, noise, DisconnectReason::ProtocolViolation).await);
+            }
+        };
 
         // The hint is a claim: reject the peer if it contradicts what it has now authenticated,
         // as otherwise it could be checked as one validator and admitted as another.
@@ -251,25 +297,26 @@ impl<N: Network> BootstrapClient<N> {
                 .reject_noise_handshake(peer_addr, noise, DisconnectReason::InvalidChallengeResponse)
                 .await);
         }
-        if let Some(reason) = self.verify_peer_claims(peer_addr, peer_info.version, peer_info.address).await? {
-            return Err(self.reject_noise_handshake(peer_addr, noise, reason).await);
-        }
 
         /* Message 4: verify the peer's proof, then produce our own. */
 
-        // Perform the deferred non-blocking deserialization of the signature.
-        let Ok(signature) = peer_signature.deserialize().await else {
-            warn!("{} Handshake with '{peer_addr}' failed (cannot deserialize the signature)", Self::OWNER);
-            return Err(self
-                .reject_noise_handshake(peer_addr, noise, DisconnectReason::InvalidChallengeResponse)
-                .await);
+        // A proof that does not fit in the third message follows it in one of its own.
+        let verdict = match peer_proof {
+            InitiatorProof::ShortIdentity { metadata, proof: [] } => {
+                let proof = noise.recv_bounded(MAX_VALIDATOR_AUTH_FRAME_LEN).await?;
+                self.verify_short_identity(peer_addr, peer_info.address, peer_binding, metadata, &proof).await?
+            }
+            InitiatorProof::ShortIdentity { metadata, proof } => {
+                self.verify_short_identity(peer_addr, peer_info.address, peer_binding, metadata, proof).await?
+            }
+            InitiatorProof::Legacy(signature) => {
+                self.verify_legacy_validator(peer_addr, peer_info.address, peer_binding, signature).await?
+            }
         };
-        if !signature.verify_bytes(&peer_info.address, &peer_binding) {
-            warn!("{} Handshake with '{peer_addr}' failed (invalid signature)", Self::OWNER);
-            return Err(self
-                .reject_noise_handshake(peer_addr, noise, DisconnectReason::InvalidChallengeResponse)
-                .await);
-        }
+        let identity = match verdict {
+            Ok(identity) => identity,
+            Err(reason) => return Err(self.reject_noise_handshake(peer_addr, noise, reason).await),
+        };
 
         let Ok(our_signature) = self.account.sign_bytes(&binding, &mut rand::rng()) else {
             return Err(ConnectError::other(format!("Failed to sign the handshake binding for '{peer_addr}'")));
@@ -279,6 +326,7 @@ impl<N: Network> BootstrapClient<N> {
         Ok((
             peer_info.listener_port,
             peer_info.address,
+            identity,
             NodeType::Validator,
             peer_info.version,
             peer_info.snarkos_sha,
@@ -304,26 +352,80 @@ impl<N: Network> BootstrapClient<N> {
         sent.err().unwrap_or_else(|| reason.into_connect_error(peer_addr))
     }
 
-    /// The checks a peer's claimed identity can be held to without any cryptography, run first
-    /// against the cleartext hint and then against the authenticated payload.
-    async fn verify_peer_claims(
+    /// Verifies that a validator with a legacy address is in the committee and signed the handshake.
+    async fn verify_legacy_validator(
         &self,
         peer_addr: SocketAddr,
-        version: u32,
         address: Address<N>,
-    ) -> Result<Option<DisconnectReason>, ConnectError> {
-        if version < Event::<N>::MINIMUM_VERSION {
-            warn!("{} Dropping '{peer_addr}' on version {version} (outdated)", Self::OWNER);
-            return Ok(Some(DisconnectReason::OutdatedClientVersion));
+        binding: Vec<u8>,
+        signature: Data<Signature<N>>,
+    ) -> Result<Result<Identity<N>, DisconnectReason>, ConnectError> {
+        let identity = Identity::Old(address);
+        if let Some(reason) = self.verify_committee_member(peer_addr, identity).await? {
+            return Ok(Err(reason));
         }
+        // Perform the deferred non-blocking deserialization of the signature.
+        let Ok(signature) = signature.deserialize().await else {
+            warn!("{} Handshake with '{peer_addr}' failed (cannot deserialize the signature)", Self::OWNER);
+            return Ok(Err(DisconnectReason::InvalidChallengeResponse));
+        };
+        if !signature.verify_bytes(&address, &binding) {
+            warn!("{} Handshake with '{peer_addr}' failed (invalid signature)", Self::OWNER);
+            return Ok(Err(DisconnectReason::InvalidChallengeResponse));
+        }
+        Ok(Ok(identity))
+    }
 
-        // Reject validators that aren't members of the committee.
+    /// Verifies that a validator with a short identity is in the committee, and that the validator
+    /// and its transport account both signed the handshake.
+    async fn verify_short_identity(
+        &self,
+        peer_addr: SocketAddr,
+        transport: Address<N>,
+        binding: Vec<u8>,
+        metadata: &[u8],
+        proof: &[u8],
+    ) -> Result<Result<Identity<N>, DisconnectReason>, ConnectError> {
+        let invalid = || {
+            warn!("{} Handshake with '{peer_addr}' failed (invalid validator proof)", Self::OWNER);
+            Ok(Err(DisconnectReason::InvalidChallengeResponse))
+        };
+        let Ok(proof) = ValidatorProof::<N>::decode(proof) else { return invalid() };
+        let Ok(identity) = proof.identity() else { return invalid() };
+        if proof.transport() != transport {
+            return invalid();
+        }
+        if let Some(reason) = self.verify_committee_member(peer_addr, identity).await? {
+            return Ok(Err(reason));
+        }
+        let genesis = N::BlockHash::from_bytes_le(&self.genesis_hash).map_err(ConnectError::other)?;
+        let metadata = metadata.to_vec();
+        if spawn_blocking!(proof.verify(genesis, &binding, &metadata, &identity)).is_err() {
+            return invalid();
+        }
+        Ok(Ok(identity))
+    }
+
+    /// Returns the reason to turn away a peer at `version`, if it is outdated.
+    fn verify_peer_version(peer_addr: SocketAddr, version: u32) -> Option<DisconnectReason> {
+        (version < Event::<N>::MINIMUM_VERSION).then(|| {
+            warn!("{} Dropping '{peer_addr}' on version {version} (outdated)", Self::OWNER);
+            DisconnectReason::OutdatedClientVersion
+        })
+    }
+
+    /// Returns the reason to turn away a validator, if it is known not to be in the committee.
+    async fn verify_committee_member(
+        &self,
+        peer_addr: SocketAddr,
+        identity: Identity<N>,
+    ) -> Result<Option<DisconnectReason>, ConnectError> {
         let committee =
             self.get_or_update_committee().await.map_err(|_| ConnectError::other("Couldn't load the committee"))?;
         if let Some(committee) = committee
-            && !committee.contains(&address)
+            && !committee.contains(&identity)
         {
-            warn!("{} Dropping '{peer_addr}' for not being a committee member ({address})", Self::OWNER);
+            warn!("{} Dropping '{peer_addr}' for not being a committee member ({identity})", Self::OWNER);
             return Ok(Some(DisconnectReason::UnauthorizedValidator));
         }
 
@@ -340,7 +442,7 @@ impl<N: Network> BootstrapClient<N> {
         stream: &'a mut TcpStream,
         prefix: &[u8],
     ) -> Result<
-        (u16, Address<N>, NodeType, u32, Option<[u8; 40]>, ConnectionMode, ConnectingPeerGuard<'a, N>),
+        (u16, Address<N>, Identity<N>, NodeType, u32, Option<[u8; 40]>, ConnectionMode, ConnectingPeerGuard<'a, N>),
         ConnectError,
     > {
         // Construct the stream.
@@ -405,9 +507,26 @@ impl<N: Network> BootstrapClient<N> {
             return Err(ConnectError::application(DisconnectReason::InvalidChallengeResponse));
         }
 
+        // The response of a validator with a short identity proves that identity. `verify` checked it.
+        let identity = match &peer_response.validator_signature {
+            Some(proof) if peer_request.node_type == NodeType::Validator => {
+                proof.identity().map_err(ConnectError::other)?
+            }
+            Some(_) => return Err(ConnectError::application(DisconnectReason::InvalidChallengeResponse)),
+            None => Identity::Old(peer_request.address),
+        };
+        if peer_request.node_type == NodeType::Validator
+            && self.verify_committee_member(peer_addr, identity).await?.is_some()
+        {
+            let msg = Message::Disconnect::<N>(messages::DisconnectReason::ProtocolViolation.into());
+            send_msg!(msg, framed, peer_addr)?;
+            return Err(ConnectError::application(DisconnectReason::UnauthorizedValidator));
+        }
+
         Ok((
             peer_request.listener_port,
             peer_request.address,
+            identity,
             peer_request.node_type,
             peer_request.version,
             peer_request.snarkos_sha,
@@ -430,11 +549,13 @@ impl<N: Network> BootstrapClient<N> {
             return Ok(false);
         }
 
-        // Reject validators that aren't members of the committee.
+        // Reject validators that aren't members of the committee. Once short identities are scheduled,
+        // the request does not say which identity the validator will prove, so its response decides.
         if msg.node_type == NodeType::Validator
+            && !N::identities_active(u32::MAX)
             && let Some(current_committee) =
                 self.get_or_update_committee().await.map_err(|_| io_error("Couldn't load the committee"))?
-            && !current_committee.contains(&msg.address)
+            && !current_committee.contains(&Identity::Old(msg.address))
         {
             let msg = Message::Disconnect::<N>(messages::DisconnectReason::ProtocolViolation.into());
             send_msg!(msg, framed, peer_addr)?;

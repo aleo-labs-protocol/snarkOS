@@ -170,6 +170,8 @@ pub struct MockLedgerService<N: Network> {
     public_balance: Option<u64>,
     /// The public fees that `reserve_public_fees` holds.
     pending_fees: Mutex<PendingFees<N>>,
+    /// The restrictions ID the ledger reports.
+    restrictions_id: Field<N>,
 }
 
 impl<N: Network> MockLedgerService<N> {
@@ -209,6 +211,7 @@ impl<N: Network> MockLedgerService<N> {
             num_puzzle_retired_checks: Default::default(),
             public_balance: None,
             pending_fees: Default::default(),
+            restrictions_id: Field::zero(),
         }
     }
 
@@ -312,6 +315,12 @@ impl<N: Network> MockLedgerService<N> {
     pub fn with_block(mut self, block: Block<N>) -> Self {
         self.valid_block_hashes.insert(block.hash());
         self.block = Some(block);
+        self
+    }
+
+    /// Makes the ledger report the given restrictions ID.
+    pub fn with_restrictions_id(mut self, restrictions_id: Field<N>) -> Self {
+        self.restrictions_id = restrictions_id;
         self
     }
 
@@ -497,7 +506,7 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
 
     /// Returns the latest restrictions ID in the ledger.
     fn latest_restrictions_id(&self) -> Field<N> {
-        Field::zero()
+        self.restrictions_id
     }
 
     /// Returns the latest cached leader and its associated round.

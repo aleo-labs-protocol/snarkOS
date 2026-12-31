@@ -114,8 +114,13 @@ impl<N: Network, C: ConsensusStorage<N>> Reading for Client<N, C> {
 
     /// Creates a [`Decoder`] used to interpret messages from the network.
     /// The `side` param indicates the connection side **from the node's perspective**.
-    fn codec(&self, _peer_addr: SocketAddr, _side: ConnectionSide) -> Self::Codec {
-        Default::default()
+    fn codec(&self, peer_addr: SocketAddr, _side: ConnectionSide) -> Self::Codec {
+        let router = self.router().clone();
+        MessageCodec::for_block_requests(Box::new(move |request| {
+            router
+                .resolve_to_listener(peer_addr)
+                .is_some_and(|peer_ip| router.cache().contains_outbound_block_request(&peer_ip, request))
+        }))
     }
 
     /// Processes a message received from the network.

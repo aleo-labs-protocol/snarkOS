@@ -28,8 +28,12 @@ pub fn sample_account(rng: &mut TestRng) -> Account<CurrentNetwork> {
     Account::<CurrentNetwork>::try_from(&private_key).unwrap()
 }
 
-/// Loads the current network's genesis block.
+/// Returns the genesis block that every node of a test shares. A `dev-network` build cannot load the
+/// one of the current network, as its proof targets differ.
 pub fn sample_genesis_block() -> Block<CurrentNetwork> {
+    if cfg!(feature = "dev-network") {
+        return snarkvm::ledger::test_helpers::sample_genesis_block(&mut TestRng::fixed(0));
+    }
     Block::<CurrentNetwork>::from_bytes_le(CurrentNetwork::genesis_bytes()).unwrap()
 }
 

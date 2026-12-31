@@ -283,10 +283,10 @@ if (( current_consensus_version < release_consensus_version )); then
 fi
 log "Consensus version changes from $release_consensus_version to $current_consensus_version. Proceeding with test..."
 
-# 3. Schedule the new versions. The heights below are those of the first one. The last validator stops REQUIRED_UPGRADE_SAFETY_MARGIN blocks
-# before the activation height, and the roll of the other validators must end before that stop
-# height: one window of WAIT_BETWEEN_UPGRADES per upgraded validator, after the last height of the
-# release schedule, plus slack for the stops and restarts.
+# 3. Schedule the new versions; the activation height below is that of the first one. The last
+# validator stops REQUIRED_UPGRADE_SAFETY_MARGIN blocks before it, and the roll of the other
+# validators must end before that stop height: one window of WAIT_BETWEEN_UPGRADES per upgraded
+# validator, after the last height of the release schedule, plus slack for the stops and restarts.
 heights_release="$(build_consensus_heights "$release_consensus_version")"
 stop_height=$(( ${heights_release##*,} + last_node * WAIT_BETWEEN_UPGRADES / SECONDS_PER_BLOCK + 40 ))
 activation_height=$((stop_height + REQUIRED_UPGRADE_SAFETY_MARGIN))

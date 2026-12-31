@@ -142,6 +142,11 @@ impl<N: Network> Cache<N> {
         self.seen_outbound_block_requests.write().entry(peer_ip).or_default().insert(request);
     }
 
+    /// Returns `true` if the peer has not answered the given block request yet.
+    pub fn contains_outbound_block_request(&self, peer_ip: SocketAddr, request: &BlockRequest) -> bool {
+        self.seen_outbound_block_requests.read().get(&peer_ip).is_some_and(|requests| requests.contains(request))
+    }
+
     /// Removes the block request for the given peer. Returns whether the request was present.
     pub fn remove_outbound_block_request(&self, peer_ip: SocketAddr, request: &BlockRequest) -> bool {
         self.seen_outbound_block_requests

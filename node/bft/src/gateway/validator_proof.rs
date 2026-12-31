@@ -24,7 +24,7 @@ use snarkvm::{
 use std::net::SocketAddr;
 
 /// The validator signs the handshake transcript. The transport binds that proof to its metadata.
-struct ValidatorProof<N: Network> {
+pub struct ValidatorProof<N: Network> {
     transport: Address<N>,
     transport_signature: Signature<N>,
     validator_signature: AccountSignature<N>,
@@ -43,13 +43,26 @@ impl<N: Network> ValidatorProof<N> {
         Ok(Self { transport, transport_signature, validator_signature })
     }
 
-    fn identity(&self) -> Result<Identity<N>> {
+    /// Returns the transport address that the proof binds to the validator identity.
+    pub const fn transport(&self) -> Address<N> {
+        self.transport
+    }
+
+    /// Returns the claimed validator identity. The claim holds only once `verify` succeeds.
+    pub fn identity(&self) -> Result<Identity<N>> {
         let identity = self.validator_signature.identity()?;
         ensure!(matches!(identity, Identity::New(_)), "Expected a short identity proof");
         Ok(identity)
     }
 
-    fn verify(&self, genesis: N::BlockHash, transcript: &[u8], metadata: &[u8], identity: &Identity<N>) -> Result<()> {
+    /// Checks both signatures over the handshake transcript and the metadata of the prover.
+    pub fn verify(
+        &self,
+        genesis: N::BlockHash,
+        transcript: &[u8],
+        metadata: &[u8],
+        identity: &Identity<N>,
+    ) -> Result<()> {
         let mut binding = validator_binding::<N>(genesis, transcript, metadata, self.transport)?;
         self.validator_signature.write_le(&mut binding)?;
         ensure!(self.transport_signature.verify_bytes(&self.transport, &binding), "Invalid transport binding");
@@ -83,7 +96,8 @@ impl<N: Network> ValidatorProof<N> {
         Ok(bytes)
     }
 
-    fn decode(mut bytes: &[u8]) -> IoResult<Self> {
+    /// Reads a proof, which must span all of `bytes`.
+    pub fn decode(mut bytes: &[u8]) -> IoResult<Self> {
         let transport = Address::read_le(&mut bytes)?;
         let transport_signature = Signature::read_le(&mut bytes)?;
         let validator_signature = AccountSignature::read_le(&mut bytes)?;
@@ -94,7 +108,9 @@ impl<N: Network> ValidatorProof<N> {
     }
 }
 
-pub(super) fn split_initiator_payload(mut bytes: &[u8]) -> IoResult<(&[u8], &[u8])> {
+/// Splits the third handshake message of a short identity into its metadata and its proof. The proof
+/// is empty if it follows in a message of its own.
+pub fn split_initiator_payload(mut bytes: &[u8]) -> IoResult<(&[u8], &[u8])> {
     let len = usize::from(u16::read_le(&mut bytes)?);
     bytes.split_at_checked(len).ok_or_else(|| error("Truncated validator handshake metadata"))
 }

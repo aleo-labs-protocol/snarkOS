@@ -17,6 +17,7 @@ use crate::{
     BootstrapClient,
     bft::{
         MAX_VALIDATORS_TO_SEND,
+        VALIDATOR_PROOF_VERSION,
         events::{self, Event},
     },
     bootstrap_client::codec::BootstrapClientCodec,
@@ -27,7 +28,7 @@ use crate::{
     },
     tcp::{ConnectionSide, P2P, Tcp, connections::DisconnectOrigin, protocols::*},
 };
-use snarkvm::prelude::Network;
+use snarkvm::{console::account::Identity, prelude::Network};
 
 use indexmap::IndexMap;
 use snarkos_utilities::locks::parking_lot::RwLock;
@@ -84,7 +85,9 @@ impl<N: Network> OnConnect for BootstrapClient<N> {
             && let Some(peer) = self.get_connected_peer(listener_addr)
             && peer.node_type == NodeType::Validator
         {
-            self.known_validators.write().insert(listener_addr, (peer.aleo_addr, peer.connection_mode));
+            self.known_validators
+                .write()
+                .insert(listener_addr, (peer.validator.unwrap_or_else(|| peer.aleo_addr.into()), peer.connection_mode));
         }
         // The peers should only ask us for the peer list; spawn a task that will
         // terminate the connection after a while.
@@ -168,13 +171,19 @@ impl<N: Network> Reading for BootstrapClient<N> {
             MessageOrEvent::Event(event) if matches!(event.as_ref(), Event::ValidatorsRequest(_)) => {
                 debug!("Received a ValidatorsRequest from '{listener_addr}'");
 
+                // A peer below the validator proof version cannot read a list with short identities.
+                let reads_short_identities =
+                    self.get_connected_peer(listener_addr).is_some_and(|peer| peer.version >= VALIDATOR_PROOF_VERSION);
+
                 // Procure a list of applicable validator addresses.
                 let validators = self.get_validator_addrs().await;
                 let validators = validators
                     .into_iter()
-                    .filter_map(|(listener_addr, (aleo_addr, connection_mode))| {
+                    .filter_map(|(listener_addr, (identity, connection_mode))| {
                         // Only pick addresses connected in Gateway mode.
-                        (connection_mode == ConnectionMode::Gateway).then_some((listener_addr, aleo_addr.into()))
+                        (connection_mode == ConnectionMode::Gateway
+                            && (reads_short_identities || matches!(identity, Identity::Old(_))))
+                        .then_some((listener_addr, identity))
                     })
                     .take(MAX_VALIDATORS_TO_SEND)
                     .collect::<IndexMap<_, _>>();
