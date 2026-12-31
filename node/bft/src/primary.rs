@@ -3611,7 +3611,7 @@ mod tests {
         let (skipped, first) = sample_signed_execution_from(&key, &mut rng);
         let (accepted, second) = sample_signed_execution_from(&key, &mut rng);
         let (deferred, third) = sample_signed_execution_from(&key, &mut rng);
-        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap() - 1;
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(snarkvm::prelude::IDENTITY_CONSENSUS_VERSION).unwrap() - 1;
         let ledger =
             MockLedgerService::new_at_height(committee, height).with_unreserved_fees([skipped.transaction().unwrap()]);
         let primary = primary_with_ledger(0, &accounts, ledger);
