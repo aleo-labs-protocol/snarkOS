@@ -1190,7 +1190,8 @@ enum Cut {
 /// What the body of a reply and its pump share.
 #[derive(Default)]
 struct Pumping {
-    /// Set by the first of the two that counts the reply as cut.
+    /// Set by the first of the two that counts the reply as cut, and by the body when it gives
+    /// hyper the end of the reply: a reply that ended whole is not counted as cut.
     cut: AtomicBool,
     /// Whether the reply is to a request to a bulk route: one that is cut by a reset or for want
     /// of progress then counts as not read.
@@ -1199,8 +1200,9 @@ struct Pumping {
 }
 
 impl Pumping {
-    /// Counts the reply as cut in `kind` of the counts, unless it is counted as cut already. With
-    /// `not_read`, a reply to a request to a bulk route also counts as not read, for that.
+    /// Counts the reply as cut in `kind` of the counts, unless it is counted as cut already or its
+    /// body has given hyper its end. With `not_read`, a reply to a request to a bulk route also
+    /// counts as not read, for that.
     fn cut(&self, kind: impl FnOnce(&LinkCounts) -> &AtomicU64, not_read: Option<NotRead>) {
         if !self.cut.swap(true, Ordering::AcqRel) {
             count(kind(&self.counts));
@@ -1545,6 +1547,11 @@ impl Body for ReplyBody {
             Some((chunk, last)) => {
                 if let Some(on_taken) = pumped.on_taken.as_mut().filter(|_| !chunk.is_empty()) {
                     on_taken(chunk.len());
+                }
+                // A reply is counted as cut or it ends whole, whichever comes first: the pump may
+                // have counted the cut and not yet dropped the chunks.
+                if last && pumped.pumping.cut.swap(true, Ordering::AcqRel) {
+                    return Poll::Ready(Some(Err(ReplyCut)));
                 }
                 if last {
                     pumped.whole = true;
@@ -3082,6 +3089,40 @@ mod tests {
         }
         let cut = |n: u64| ((n, n, (3, 8)), 0, true, (4, 8), (n, 0, 0, n));
         assert_eq!(seen, [cut(1), cut(2)]);
+    }
+
+    /// A reply is counted as cut or it ends whole, never both. A body that finds the end of its
+    /// reply after the cut was counted fails, and a cut after the body gave the end of its reply
+    /// is not counted.
+    #[tokio::test]
+    async fn a_reply_is_not_both_cut_and_whole() {
+        // The body of a reply whose pump has handed the end over, and what the pump holds.
+        let by_hand = || {
+            let (body, chunks) = mpsc::channel(1);
+            let pumping = Arc::new(Pumping { is_bulk: true, ..Pumping::default() });
+            body.try_send((Bytes::from_static(b"end"), true)).unwrap();
+            let pump = tokio::spawn(async {});
+            let pumped =
+                Pumped { chunks, pumping: pumping.clone(), whole: false, on_taken: None, pump, _place: Place::none() };
+            (ReplyBody(Some(pumped)), body, pumping)
+        };
+        let cuts =
+            |pumping: &Pumping| (pumping.counts.stats().replies_cut_no_progress, pumping.counts.stats().not_read);
+
+        // The pump counts the cut, and the body is polled before the pump drops the chunks.
+        let (mut body, chunks, pumping) = by_hand();
+        pumping.cut(|counts| &counts.cut_no_progress, Some(NotRead::ReplyStalled));
+        assert!(matches!(soon(body.frame()).await, Some(Err(ReplyCut))));
+        drop((body, chunks));
+        assert_eq!(cuts(&pumping), (1, 1));
+
+        // The body gives the end of the reply, and the pump's wait runs out after that.
+        let (mut body, chunks, pumping) = by_hand();
+        assert_eq!(soon(body.frame()).await.unwrap().unwrap().into_data().unwrap(), "end");
+        assert!(body.is_end_stream());
+        pumping.cut(|counts| &counts.cut_no_progress, Some(NotRead::ReplyStalled));
+        drop((body, chunks));
+        assert_eq!((cuts(&pumping), pumping.counts.stats().replies_cut_by_reset), ((0, 0), 0));
     }
 
     /// A body that is polled gets the end of such a reply after its last bytes. The reply is not
