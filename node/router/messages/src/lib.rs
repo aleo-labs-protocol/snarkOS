@@ -182,8 +182,8 @@ impl<N: Network> Message<N> {
         (ConsensusVersion::V23, Self::STATUS_MESSAGE_VERSION),
         (ConsensusVersion::V24, 35),
         (ConsensusVersion::V25, 36),
-        // Message version 37, sent once V26 has a height. A node that sends it:
-        // - accepts links from its connected peers and serves blocks over them.
+        // Message version 37, sent once V26 has a height:
+        // - a client or validator that sends it accepts links from its connected peers and serves blocks over them.
         (ConsensusVersion::V26, Self::LINK_MESSAGE_VERSION),
     ];
 
