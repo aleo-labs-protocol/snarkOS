@@ -19,6 +19,9 @@ use crate::{
     BeginLedgerUpdateError,
     LedgerService,
     LedgerUpdateService,
+    PendingFee,
+    PendingFees,
+    PublicFeeReservation,
     VoteState,
     fmt_id,
 };
@@ -160,6 +163,10 @@ pub struct MockLedgerService<N: Network> {
     puzzle_retired_from_check: Option<usize>,
     /// The number of calls of `is_puzzle_retired`.
     num_puzzle_retired_checks: AtomicUsize,
+    /// The confirmed public balance of every account, or `None` if public fees are not reserved.
+    public_balance: Option<u64>,
+    /// The public fees that `reserve_public_fees` holds.
+    pending_fees: Mutex<PendingFees<N>>,
 }
 
 impl<N: Network> MockLedgerService<N> {
@@ -196,6 +203,8 @@ impl<N: Network> MockLedgerService<N> {
             is_solution_cutoff_reached: false,
             puzzle_retired_from_check: None,
             num_puzzle_retired_checks: Default::default(),
+            public_balance: None,
+            pending_fees: Default::default(),
         }
     }
 
@@ -204,6 +213,17 @@ impl<N: Network> MockLedgerService<N> {
         let height_to_hash: BTreeMap<_, _> =
             (0..=height).map(|i| (i, (i as u64 * 2, Field::<N>::from_u32(i).into()))).collect();
         Self { height_to_round_and_hash: Mutex::new(height_to_hash), ..Self::new(committee) }
+    }
+
+    /// Initializes a new mock ledger service at the specified height, with every block in round 0, so that a
+    /// primary on it starts at round 1. `reserve_public_fees` reserves against the given balance of each account.
+    pub fn new_with_public_balance(committee: Committee<N>, height: u32, balance: u64) -> Self {
+        let height_to_hash = (0..=height).map(|i| (i, (0, Field::<N>::from_u32(i).into()))).collect();
+        Self {
+            height_to_round_and_hash: Mutex::new(height_to_hash),
+            public_balance: Some(balance),
+            ..Self::new(committee)
+        }
     }
 
     /// Initializes a new mock ledger service that knows the given transmission IDs.
@@ -711,14 +731,21 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
     fn reserve_public_fees(
         &self,
         transactions: &[&Transaction<N>],
-        _round: u64,
-        _gc_round: u64,
-        _from_peer: bool,
-    ) -> Result<crate::PublicFeeReservation> {
+        round: u64,
+        gc_round: u64,
+    ) -> Result<PublicFeeReservation> {
         if transactions.iter().any(|tx| self.unreserved_fee_ids.contains(&tx.id())) {
             bail!(crate::UnreservedPublicFee);
         }
-        Ok(Default::default())
+        let Some(balance) = self.public_balance else {
+            return Ok(PublicFeeReservation::default());
+        };
+        let fees = transactions
+            .iter()
+            .filter_map(|transaction| PendingFee::from_transaction(transaction, round).transpose())
+            .collect::<Result<Vec<_>>>()?;
+        let height = self.latest_block_height().saturating_add(1);
+        self.pending_fees.lock().reserve(&fees, height, gc_round, |_| Ok(balance), |_| Ok(false))
     }
 
     fn is_stopped(&self) -> bool {

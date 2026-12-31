@@ -78,8 +78,8 @@ use std::{
     },
 };
 
-#[derive(Clone, Copy)]
-struct PendingFee<N: Network> {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingFee<N: Network> {
     payer: Identity<N>,
     id: N::TransactionID,
     amount: u64,
@@ -88,7 +88,7 @@ struct PendingFee<N: Network> {
 }
 
 impl<N: Network> PendingFee<N> {
-    fn from_transaction(transaction: &Transaction<N>, round: u64) -> Result<Option<Self>> {
+    pub(crate) fn from_transaction(transaction: &Transaction<N>, round: u64) -> Result<Option<Self>> {
         let (payer, expires) = match transaction {
             Transaction::Builtin(..) | Transaction::SignedExecution(..) => {
                 let header = transaction.intent_header().ok_or_else(|| anyhow!("Missing signed header"))?;
@@ -122,7 +122,7 @@ impl PublicFeeReservation {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct ReservedFee<N: Network> {
     fee: PendingFee<N>,
     // Round zero means no proposal containing this fee has been published.
@@ -139,8 +139,12 @@ impl<N: Network> ReservedFee<N> {
     }
 }
 
-/// Local signing policy. Reservations are shared across the primary's own proposals and peer endorsements.
-struct PendingFees<N: Network> {
+/// The public fees in the primary's own proposals, for each payer. This is a local policy for what to propose.
+///
+/// Hazard: a peer's proposal must not be checked against these fees. The balance of one payer can cover a
+/// different transaction at each validator, so such a check can stop every proposal from reaching a quorum.
+#[derive(Debug)]
+pub(crate) struct PendingFees<N: Network> {
     by_payer: HashMap<Identity<N>, HashMap<N::TransactionID, ReservedFee<N>>>,
     gc_round: u64,
 }
@@ -152,7 +156,7 @@ impl<N: Network> Default for PendingFees<N> {
 }
 
 impl<N: Network> PendingFees<N> {
-    fn reserve(
+    pub(crate) fn reserve(
         &mut self,
         fees: &[PendingFee<N>],
         height: u32,
@@ -803,13 +807,12 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
         Ok(compute_spend)
     }
 
-    /// Checks the public fees in a batch before signing. Local candidates already passed transaction validation.
+    /// Reserves the public fees of the validator's own candidates, which already passed transaction validation.
     fn reserve_public_fees(
         &self,
         transactions: &[&Transaction<N>],
         round: u64,
         gc_round: u64,
-        from_peer: bool,
     ) -> Result<PublicFeeReservation> {
         use snarkvm::console::program::{Literal, Plaintext, ProgramID, Value};
         if !N::identities_active(self.latest_block_height().saturating_add(1)) {
@@ -818,10 +821,6 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
         let mut fees = Vec::new();
         for tx in transactions {
             if let Some(fee) = PendingFee::from_transaction(tx, round)? {
-                // A peer must prove that the payer authorized the fee before it can consume the payer's budget.
-                if from_peer {
-                    self.ledger.vm().check_fee(tx, None, false)?;
-                }
                 fees.push(fee);
             }
         }
