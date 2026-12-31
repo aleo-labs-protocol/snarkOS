@@ -66,6 +66,11 @@ pub(crate) enum FirstBytes {
 ///
 /// `Tcp` applies no connection limit to a connection it hands off, sets no socket option on it,
 /// and keeps no record of it.
+///
+/// `Tcp` counts no connection attempt for a connection that ends before its handshake: one that
+/// it hands to the sink, one that is closed before its first byte, one that cannot be read. An
+/// IP has at most [`Config::max_waiting_per_ip`] such connections at once, and a loopback IP at
+/// most [`Config::max_waiting_per_loopback_ip`] where that is set.
 pub trait TlsSink: Send + Sync + 'static {
     /// Takes the connection. Its bytes are unread.
     ///
@@ -178,14 +183,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn classify_partial_tls_prefix_times_out() {
-        let (mut client, server) = pair().await;
-        client.write_all(&[0x16, 0x03]).await.unwrap();
-        let result = tokio::time::timeout(Duration::from_millis(300), classify_first_bytes(&server)).await;
-        assert!(result.is_err(), "two matching bytes must not be classified");
-    }
-
-    #[tokio::test]
     async fn classify_stalled_prefix_waits_between_peeks() {
         let (mut client, server) = pair().await;
         client.write_all(&[0x16, 0x03]).await.unwrap();
@@ -193,7 +190,7 @@ mod tests {
         let wait = Duration::from_millis(300);
         let mut peeks = 0;
         let result = tokio::time::timeout(wait, classify_counting_peeks(&server, &mut peeks)).await;
-        assert!(result.is_err());
+        assert!(result.is_err(), "two matching bytes must not be classified");
 
         let most = 2 * wait.as_millis() / PEEK_RETRY.as_millis() + 5;
         assert!(peeks > 1 && peeks as u128 <= most, "{peeks} peeks in {wait:?}");

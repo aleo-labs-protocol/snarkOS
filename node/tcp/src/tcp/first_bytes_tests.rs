@@ -69,7 +69,7 @@ const TLS: &[u8] = &[0x16, 0x03, 0x01];
 const OTHER: &[u8] = &[0x40, 0x00, 0x00, 0x00];
 
 /// Passes connections to `handle_connection` under made-up peer addresses: loopback has one
-/// IP, and a real listener has only `max_connections` inbound permits.
+/// IP, and a real listener has only the inbound permits that its `max_connections` gives it.
 struct Inbound {
     tcp: Tcp,
     source: TcpListener,
@@ -413,6 +413,29 @@ async fn sink_wait_is_over_at_the_hand_off() {
     assert_eq!(handed_off(&mut rx).await, 0);
 }
 
+/// On a listener with a sink and a peer connected, as many connections wait as may wait and two
+/// more are in their handshake: the listener has a permit for the next connection, which is set
+/// up, and for the one after it, which is turned away at the limit.
+#[tokio::test]
+async fn sink_listener_has_a_permit_while_connections_wait() {
+    // Of the four connections one is the peer's. Two may wait.
+    let (tcp, addr, _rx) = listen_with_sink(tcp_with_limits(4, 4, NO_DEADLINE_MS)).await;
+    ReadingHandshake(tcp.clone()).enable_handshake().await;
+    establish(&tcp, Ipv4Addr::LOCALHOST).await;
+
+    let mut silent = Vec::new();
+    for _ in 0..4 {
+        silent.push(connect_client(addr, &[]).await);
+    }
+    assert!(eventually(|| (tcp.num_waiting(), tcp.num_connecting()) == (2, 2)).await);
+
+    silent.push(connect_client(addr, &[]).await);
+    assert!(eventually(|| tcp.num_connecting() == 3).await, "the listener did not accept the next connection");
+    let mut turned_away = connect_client(addr, &[]).await;
+    assert!(closed_by_server(&mut turned_away).await);
+    assert_eq!((tcp.num_waiting(), tcp.num_connecting(), tcp.num_connected()), (2, 3, 1));
+}
+
 /// A sink that reports how many of the permits are held when it is given a connection.
 struct HeldPermitsSink {
     permits: Arc<Semaphore>,
@@ -656,7 +679,7 @@ async fn sink_shut_down_ends_waiting_tasks() {
     assert_eq!(tcp.num_waiting_tasks(), Some(2));
     assert_eq!(inbound.num_busy(), 2);
 
-    // With no connection to disconnect, `shut_down` yields only to wait for the tasks.
+    // With no connection to disconnect, `shut_down` waits only for the tasks.
     tcp.connections.remove(established);
 
     timeout(WAIT, tcp.shut_down()).await.expect("shut_down did not end the waiting tasks");
@@ -850,6 +873,42 @@ async fn shut_down_after_a_dropped_call_ends_the_tasks_of_the_stack() {
     assert!(TcpStream::connect(listening_addr).await.is_err());
     // The tasks of the two protocols have ended: each held the node.
     assert_eq!(Arc::strong_count(&let_go), 1);
+}
+
+/// A task of the stack that is in the middle of a poll: `shut_down` does not return in the 200 ms
+/// before the poll ends, and the task has ended when it returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shut_down_waits_for_a_task_of_the_stack_in_its_poll() {
+    let tcp = tcp_with_limits(4, 4, NO_DEADLINE_MS);
+    tcp.enable_listener().await.unwrap();
+    let (begun, mut has_begun) = mpsc::unbounded_channel();
+    let (let_go, held) = std::sync::mpsc::channel::<()>();
+    let ended = Arc::new(());
+    // The task is kept as the tasks of the protocols are. It holds `ended` until it has ended.
+    let task = tokio::spawn({
+        let ended = ended.clone();
+        async move {
+            let _ended = ended;
+            let _ = begun.send(());
+            parking(|| {
+                let _ = held.recv();
+            });
+        }
+    });
+    tcp.tasks.lock().push(task);
+    handed_off(&mut has_begun).await;
+
+    let call = tokio::spawn({
+        let tcp = tcp.clone();
+        async move { tcp.shut_down().await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!call.is_finished());
+    assert_eq!(Arc::strong_count(&ended), 2);
+
+    let_go.send(()).unwrap();
+    timeout(WAIT, call).await.expect("shut_down did not return").unwrap();
+    assert_eq!(Arc::strong_count(&ended), 1);
 }
 
 /// A disconnect handler that reports how many connections are waiting when it runs.
