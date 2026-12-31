@@ -148,7 +148,7 @@ pub struct LinkStats {
     /// the end of an item nor another `step_bytes` of the reply was taken. Names nobody: a slow
     /// link does this to any reader.
     pub replies_cut_below_pace: u64,
-    /// Replies whose stream ended before their last chunk was handed to HTTP/2: the requester
+    /// Replies whose stream ended before their end was handed to HTTP/2: the requester
     /// reset it, or the connection ended. The two look the same here. Names nobody: a requester
     /// cancels, and gives up at its own deadline.
     pub replies_cut_by_reset: u64,
@@ -774,7 +774,7 @@ impl Serving {
             peer.of_listener += 1;
             peer.of_listener == 1
         });
-        Claim { serving: self.clone(), key, is_first }
+        Claim { serving: self.clone(), key, is_first, granted: false }
     }
 
     /// Gives `later` permits of `of_later` back. Not called with the lock of the places held.
@@ -850,7 +850,7 @@ impl Serving {
     /// of all peers. The request is refused if it may not have a place now (see `Self::room`).
     fn grant(
         self: &Arc<Self>,
-        claim: Claim,
+        mut claim: Claim,
         of_peer: OwnedSemaphorePermit,
         of_listener: OwnedSemaphorePermit,
     ) -> Result<Place, Unplaced> {
@@ -874,7 +874,7 @@ impl Serving {
         let spare = granted?;
         self.give_later_back(spare);
         // The place has the claim from here: `OfPeer::give_back` ends it.
-        std::mem::forget(claim);
+        claim.granted = true;
         let of_listener = Mutex::new(Some(of_listener));
         Ok(Place::of(of_peer, Some(OfPeer { serving: self.clone(), key, of_listener })))
     }
@@ -925,6 +925,8 @@ struct Claim {
     /// Whether no other request of the peer held a place of the listener, or waited for one,
     /// when this one came.
     is_first: bool,
+    /// Whether the request has its place, which then counts it out.
+    granted: bool,
 }
 
 impl Claim {
@@ -945,6 +947,9 @@ impl Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
+        if self.granted {
+            return;
+        }
         let spare = self.serving.edit(self.key, |places| places.unclaim(self.key));
         self.serving.give_later_back(spare);
     }
@@ -957,16 +962,23 @@ impl Drop for Claim {
 /// task that does not end keeps the place, also after the connection and the link of the request
 /// have ended.
 ///
-/// A reply has two copies. Its body has one until its last chunk has been taken, or until the body
-/// is dropped. The task that feeds the body has the other until it has ended and has dropped the
-/// items that it held: a place is not free while that task holds an item of its reply. The sender
-/// of a streamed reply has one more (see [`Reply::stream`]).
+/// A reply has two copies. Its body has one until HTTP/2 has taken the end of the reply from it,
+/// or until the body is dropped. The task that feeds the body has the other until it has ended and
+/// has dropped the items that it held: a place is not free while that task holds an item of its
+/// reply. The sender of a streamed reply has one more (see [`Reply::stream`]).
+///
+/// The task ends when HTTP/2 has taken the end of the reply, or at a cut. So a reply that was not
+/// cut holds no place once its task has ended, and a reply that was cut holds one for as long as
+/// its body or its sender is not dropped.
 ///
 /// A reply that is cut by a clock of its route, for want of progress or below its pace, gives back
 /// its place among those of all peers of the listener at the cut, when the task has dropped its
 /// items. Its place among those of the peer stays until every copy is dropped, as that of any
 /// other reply. Its peer then holds one place of the listener fewer: a reply that was cut is not
 /// the first request in service of its peer, nor one beyond the first.
+///
+/// A reply that is cut at an item above the `max_item_bytes` of its route gives no place back at
+/// the cut: it keeps both places until its body is dropped, and its sender if it has one.
 #[derive(Clone)]
 pub struct Place {
     held: Option<Arc<Held>>,
@@ -1178,9 +1190,8 @@ enum Cut {
 /// What the body of a reply and its pump share.
 #[derive(Default)]
 struct Pumping {
-    /// Set by the pump when the body has taken the last chunk of the last item.
-    done: AtomicBool,
-    /// Set by the first of the two that counts the reply as cut.
+    /// Set by the first of the two that counts the reply as cut, and by the body when it gives
+    /// hyper the end of the reply: a reply that ended whole is not counted as cut.
     cut: AtomicBool,
     /// Whether the reply is to a request to a bulk route: one that is cut by a reset or for want
     /// of progress then counts as not read.
@@ -1189,8 +1200,9 @@ struct Pumping {
 }
 
 impl Pumping {
-    /// Counts the reply as cut in `kind` of the counts, unless it is counted as cut already. With
-    /// `not_read`, a reply to a request to a bulk route also counts as not read, for that.
+    /// Counts the reply as cut in `kind` of the counts, unless it is counted as cut already or its
+    /// body has given hyper its end. With `not_read`, a reply to a request to a bulk route also
+    /// counts as not read, for that.
     fn cut(&self, kind: impl FnOnce(&LinkCounts) -> &AtomicU64, not_read: Option<NotRead>) {
         if !self.cut.swap(true, Ordering::AcqRel) {
             count(kind(&self.counts));
@@ -1220,8 +1232,8 @@ pub(crate) struct ReplyBody(Option<Pumped>);
 /// A task, the pump, owns the items and copies them into chunks; the body hands hyper one chunk at
 /// a time. hyper takes one chunk more than the peer lets through, holds it, and does not poll the
 /// body again until the peer reads. So the body cannot time the reply out; the pump can, and it
-/// drops the items when it does. The pump ends when the body has taken its last chunk, or at a
-/// cut.
+/// drops the items when it does. The pump ends when the body has taken the end of the reply, or
+/// at a cut.
 struct Pumped {
     chunks: mpsc::Receiver<(Bytes, bool)>,
     pumping: Arc<Pumping>,
@@ -1230,9 +1242,10 @@ struct Pumped {
     /// Called with the bytes of each chunk that the body gives hyper.
     on_taken: Option<OnTaken>,
     pump: JoinHandle<()>,
-    /// The body's copy of the place of the request, dropped when the last chunk has been taken, or
-    /// with the body: a reply with chunks that the peer does not let through keeps the place of
-    /// its peer, also when the pump has cut it. The pump has a copy of its own (see `Pump`).
+    /// The body's copy of the place of the request, dropped when the end of the reply has been
+    /// taken, or with the body: a reply with chunks that the peer does not let through keeps the
+    /// place of its peer, also when the pump has cut it. The pump has a copy of its own (see
+    /// `Pump`).
     _place: Place,
 }
 
@@ -1448,8 +1461,11 @@ impl Pump {
     /// when a chunk waits longer than `progress` for the one before it to be taken, at an item
     /// above `max_item_bytes`, or when the body is gone. The wait is for the body to take a chunk,
     /// not for HTTP/2 to send it: the body holds one chunk and hyper another, so the clock runs
-    /// about two chunks ahead of what has been sent. The last chunk is under the same clock: the
-    /// pump ends when the body has taken it, so a reply is taken whole or it is cut.
+    /// about two chunks ahead of what has been sent.
+    ///
+    /// Every reply ends with a chunk that is marked as its end: the chunk with its last bytes, or
+    /// an empty one where those went out before the source ended. That chunk is under the same
+    /// clock: the pump ends when the body has taken it, so a reply is taken whole or it is cut.
     ///
     /// A reply whose route has a `pace` is also cut when it is taken below that (see [`Pace`]).
     ///
@@ -1458,13 +1474,11 @@ impl Pump {
     async fn run(mut self) {
         // `self` stays whole across the wait: its fields are dropped in their order.
         let fed = feed(&mut self.source, &mut self.chunks).await;
-        // The end of the reply is told, or its cut counted, before the chunks are dropped: the
-        // body finds either when it finds that the pump has ended.
+        // The cut is counted before the chunks are dropped: the body finds it when it finds that
+        // the pump has ended.
         let by_a_clock = match fed {
-            Ok(()) => {
-                self.pumping.done.store(true, Ordering::Release);
-                false
-            }
+            // The body has taken the end of the reply.
+            Ok(()) => false,
             Err(Cut::NoProgress) => {
                 self.pumping.cut(|counts| &counts.cut_no_progress, Some(NotRead::ReplyStalled));
                 true
@@ -1489,8 +1503,9 @@ impl Pump {
     }
 }
 
-/// Writes the items of `source` into chunks, and returns when the body has taken the last of them.
-/// Only the last chunk is shorter than `MIN_CHUNK_BYTES`:
+/// Writes the items of `source` into chunks, and returns when the body has taken the last of them:
+/// the one that is marked as the end of the reply, which is empty where the last bytes went out
+/// before the source ended. Only the last chunk is shorter than `MIN_CHUNK_BYTES`:
 /// fewer bytes are held back until the next item or the end of the source. The requester never gets
 /// them if the producer then stalls for longer than `progress`: it gives up with `Deadline`.
 async fn feed(source: &mut Source, chunks: &mut Chunks) -> Result<(), Cut> {
@@ -1511,10 +1526,9 @@ async fn feed(source: &mut Source, chunks: &mut Chunks) -> Result<(), Cut> {
         }
         chunks.write(&item).await?;
     }
-    if !chunks.chunk.is_empty() {
-        // The source has ended and the chunk holds its last bytes, so the chunk ends the stream.
-        chunks.hand_over(true).await?;
-    }
+    // The source has ended, so the chunk ends the stream: with the last bytes of the reply, or
+    // empty where the body has them already.
+    chunks.hand_over(true).await?;
     chunks.taken().await
 }
 
@@ -1524,24 +1538,27 @@ impl Body for ReplyBody {
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, ReplyCut>>> {
         let Some(pumped) = &mut self.0 else { return Poll::Ready(None) };
-        // The pump ended before the last item: the reply must not look complete.
-        if pumped.chunks.is_closed() && !pumped.pumping.done.load(Ordering::Acquire) {
+        // The pump ends only when the body has taken the end of the reply, or at a cut: the reply
+        // must not look complete.
+        if pumped.chunks.is_closed() {
             return Poll::Ready(Some(Err(ReplyCut)));
         }
         Poll::Ready(match ready!(pumped.chunks.poll_recv(cx)) {
             Some((chunk, last)) => {
-                if let Some(on_taken) = &mut pumped.on_taken {
+                if let Some(on_taken) = pumped.on_taken.as_mut().filter(|_| !chunk.is_empty()) {
                     on_taken(chunk.len());
+                }
+                // A reply is counted as cut or it ends whole, whichever comes first: the pump may
+                // have counted the cut and not yet dropped the chunks.
+                if last && pumped.pumping.cut.swap(true, Ordering::AcqRel) {
+                    return Poll::Ready(Some(Err(ReplyCut)));
                 }
                 if last {
                     pumped.whole = true;
                     self.0 = None;
                 }
-                Some(Ok(Frame::data(chunk)))
-            }
-            None if pumped.pumping.done.load(Ordering::Acquire) => {
-                pumped.whole = true;
-                None
+                // An empty chunk is the end of a reply whose last bytes went out before it.
+                (!chunk.is_empty()).then(|| Ok(Frame::data(chunk)))
             }
             None => Some(Err(ReplyCut)),
         })
@@ -1657,8 +1674,8 @@ impl<I: Identity, H> Served<I, H> {
 ///
 /// At most `Config::bulk_in_flight` requests of a peer to routes of `Class::Bulk` are in service at
 /// once, over all its connections and links, each from the call of the handler until every copy of
-/// its [`Place`] is dropped. The body of the reply has one until its last chunk has been handed to
-/// HTTP/2 or the stream has been reset, the task that feeds the body has one until it has ended
+/// its [`Place`] is dropped. The body of the reply has one until its end has been handed to HTTP/2
+/// or the stream has been reset, the task that feeds the body has one until it has ended
 /// and dropped the items it held, and the sender of a streamed reply has one: a reply that the peer
 /// does not read stays in service, also once `progress` has cut it or its link has ended, and so
 /// does one that nobody reads while its producer works. A reply that `progress` has cut, or the
@@ -1671,6 +1688,8 @@ impl<I: Identity, H> Served<I, H> {
 /// Of the places of all peers of the listener, `LinkConfig::bulk_kept_for_first` are kept for a
 /// request whose peer holds no place among them. A request of a peer that holds one takes one of
 /// the other places, and is refused with `NoPlace` after the same wait if none of those is free.
+/// Whether its peer holds one is decided when the request comes: a request that came while its
+/// peer had another in service takes one of the other places also after that other has ended.
 ///
 /// A request to a bulk route that is not read to its end (see `LinkStats::not_read`) counts for
 /// its peer and for the IP of its peer for `LinkConfig::unread_window`. While a peer has
@@ -2849,6 +2868,18 @@ mod tests {
         assert_eq!((counts.in_service, free(&second, &serving)), (4, (4, 1)));
     }
 
+    /// A place holds the counts of its listener until it is given back, and no longer: they are
+    /// freed when a request that had a place has ended and its connection is dropped.
+    #[tokio::test]
+    async fn the_counts_of_a_listener_are_freed_after_a_request_had_a_place() {
+        let serving = Arc::new(Serving::new(limits_with(8)));
+        let (served, link) = served_by_hand(&serving, key_of(1));
+        let place = admitted(&served).await;
+        let weak = Arc::downgrade(&serving);
+        drop((place, served, link, serving));
+        assert_eq!(weak.strong_count(), 0);
+    }
+
     #[tokio::test]
     async fn a_place_is_freed_where_the_reply_and_its_sender_have_ended() {
         let places = Arc::new(Semaphore::new(2));
@@ -2965,8 +2996,8 @@ mod tests {
         let (progress, counts) = (Duration::from_millis(300), served.counts.clone());
 
         // The two chunks of one item, which is in memory, and those of two items of a sender, with
-        // the second chunk full and not: in each the pump has handed its last chunk over when
-        // the first has been taken.
+        // the second chunk full and not: in each the pump has handed the last bytes over when
+        // the first chunk has been taken.
         let full = BODY_CHUNK_BYTES - ITEM_LENGTH_BYTES;
         for (cuts, (streamed, sizes)) in
             [(false, &[full + 1000][..]), (true, &[full, 1000]), (true, &[full, full])].into_iter().enumerate()
@@ -3001,6 +3032,117 @@ mod tests {
             // The cut is counted once: the drop of the body adds nothing.
             let stats = served.counts.stats();
             assert_eq!((stats.replies_cut_no_progress, stats.replies_cut_by_reset), (cuts as u64 + 1, 0));
+        }
+    }
+
+    /// A reply of two chunks whose second chunk went out before the reply was known to have
+    /// ended: one item that fills them to the byte, and the item of a sender that ends when both
+    /// are taken. The body takes the two chunks, the last without the mark of the end.
+    async fn two_chunks_taken(
+        streamed: bool,
+        place: Place,
+        counts: Arc<LinkCounts>,
+        progress: Duration,
+    ) -> (ReplyBody, tokio::sync::oneshot::Sender<()>) {
+        let full = BODY_CHUNK_BYTES - ITEM_LENGTH_BYTES;
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        let (source, second) = if streamed {
+            let (sender, reply) = Reply::stream(place.clone());
+            tokio::spawn(async move {
+                sender.send(Bytes::from(vec![7; full + 1000])).await.unwrap();
+                let _ = ended.await;
+            });
+            (reply.0.unwrap(), 1000)
+        } else {
+            (Source::Items(vec![Bytes::from(vec![7; full + BODY_CHUNK_BYTES])].into_iter()), BODY_CHUNK_BYTES)
+        };
+        let mut body = ReplyBody::pumped(source, progress, u64::MAX, place, counts, true);
+        for bytes in [BODY_CHUNK_BYTES, second] {
+            assert_eq!(soon(body.frame()).await.unwrap().unwrap().into_data().unwrap().len(), bytes);
+            assert!(!body.is_end_stream());
+        }
+        (body, end)
+    }
+
+    /// The end of a reply is under `progress` as every chunk, also where the last bytes went out
+    /// before the reply was known to have ended. A body that has taken all the bytes of such a
+    /// reply and is not polled again is cut: it is counted, its place among those of all peers of
+    /// the listener is free, and the body fails at its next poll.
+    #[tokio::test]
+    async fn a_reply_whose_end_is_not_taken_is_cut() {
+        let serving = Arc::new(Serving::new(limits_with(8)));
+        let (served, _link) = served_by_hand(&serving, key_of(1));
+        let (progress, counts) = (Duration::from_millis(300), served.counts.clone());
+
+        let mut seen = Vec::new();
+        for streamed in [false, true] {
+            let (mut body, end) = two_chunks_taken(streamed, admitted(&served).await, counts.clone(), progress).await;
+            assert_eq!((free(&served, &serving), serving.counts().in_service), ((3, 7), 1));
+            drop(end);
+
+            // Well after the `progress` of the reply.
+            tokio::time::sleep(3 * progress).await;
+            let stats = served.counts.stats();
+            let after_the_wait = (stats.replies_cut_no_progress, stats.not_read, free(&served, &serving));
+            let failed = matches!(soon(body.frame()).await, Some(Err(ReplyCut)));
+            drop(body);
+            // The cut is counted once: the drop of the body adds nothing.
+            seen.push((after_the_wait, serving.counts().in_service, failed, free(&served, &serving), cuts(&served)));
+        }
+        let cut = |n: u64| ((n, n, (3, 8)), 0, true, (4, 8), (n, 0, 0, n));
+        assert_eq!(seen, [cut(1), cut(2)]);
+    }
+
+    /// A reply is counted as cut or it ends whole, never both. A body that finds the end of its
+    /// reply after the cut was counted fails, and a cut after the body gave the end of its reply
+    /// is not counted.
+    #[tokio::test]
+    async fn a_reply_is_not_both_cut_and_whole() {
+        // The body of a reply whose pump has handed the end over, and what the pump holds.
+        let by_hand = || {
+            let (body, chunks) = mpsc::channel(1);
+            let pumping = Arc::new(Pumping { is_bulk: true, ..Pumping::default() });
+            body.try_send((Bytes::from_static(b"end"), true)).unwrap();
+            let pump = tokio::spawn(async {});
+            let pumped =
+                Pumped { chunks, pumping: pumping.clone(), whole: false, on_taken: None, pump, _place: Place::none() };
+            (ReplyBody(Some(pumped)), body, pumping)
+        };
+        let cuts =
+            |pumping: &Pumping| (pumping.counts.stats().replies_cut_no_progress, pumping.counts.stats().not_read);
+
+        // The pump counts the cut, and the body is polled before the pump drops the chunks.
+        let (mut body, chunks, pumping) = by_hand();
+        pumping.cut(|counts| &counts.cut_no_progress, Some(NotRead::ReplyStalled));
+        assert!(matches!(soon(body.frame()).await, Some(Err(ReplyCut))));
+        drop((body, chunks));
+        assert_eq!(cuts(&pumping), (1, 1));
+
+        // The body gives the end of the reply, and the pump's wait runs out after that.
+        let (mut body, chunks, pumping) = by_hand();
+        assert_eq!(soon(body.frame()).await.unwrap().unwrap().into_data().unwrap(), "end");
+        assert!(body.is_end_stream());
+        pumping.cut(|counts| &counts.cut_no_progress, Some(NotRead::ReplyStalled));
+        drop((body, chunks));
+        assert_eq!((cuts(&pumping), pumping.counts.stats().replies_cut_by_reset), ((0, 0), 0));
+    }
+
+    /// A body that is polled gets the end of such a reply after its last bytes. The reply is not
+    /// cut, and its place is free when its end has been taken.
+    #[tokio::test]
+    async fn a_reply_whose_end_is_taken_after_its_last_bytes_is_whole() {
+        let serving = Arc::new(Serving::new(limits_with(8)));
+        let (served, _link) = served_by_hand(&serving, key_of(1));
+        let (progress, counts) = (Duration::from_millis(300), served.counts.clone());
+
+        for streamed in [false, true] {
+            let (mut body, end) = two_chunks_taken(streamed, admitted(&served).await, counts.clone(), progress).await;
+            drop(end);
+            assert!(soon(body.frame()).await.is_none() && body.is_end_stream());
+            until(|| free(&served, &serving) == (4, 8)).await;
+            tokio::time::sleep(2 * progress).await;
+            drop(body);
+            assert_eq!((cuts(&served), serving.counts().in_service), ((0, 0, 0, 0), 0));
         }
     }
 
