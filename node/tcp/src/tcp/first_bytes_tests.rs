@@ -69,7 +69,7 @@ const TLS: &[u8] = &[0x16, 0x03, 0x01];
 const OTHER: &[u8] = &[0x40, 0x00, 0x00, 0x00];
 
 /// Passes connections to `handle_connection` under made-up peer addresses: loopback has one
-/// IP, and a real listener has only the inbound permits that its `max_connections` gives it.
+/// IP, and a real listener has only the inbound permits that its limits give it.
 struct Inbound {
     tcp: Tcp,
     source: TcpListener,
@@ -1088,13 +1088,18 @@ async fn sink_closed_before_first_byte() {
     assert!(handled.is_ok(), "the close did not end the wait");
     assert_eq!(tcp.num_waiting(), 0);
 
-    // Through the listener: there is one inbound permit, so a hand-off means the closed
-    // connection was dealt with.
-    drop(connect_client(addr, &[]).await);
+    // Through the listener, where one connection may wait: the TLS connection comes once the
+    // closed one no longer counts as waiting, so it waits in its turn and is handed off.
+    let closed = connect_client(addr, &[]).await;
+    assert!(eventually(|| tcp.num_waiting() == 1).await);
+    drop(closed);
+    assert!(eventually(|| tcp.num_waiting() == 0).await, "the close did not end the wait");
     let _client = connect_client(addr, TLS).await;
     handed_off(&mut rx).await;
     assert_eq!(tcp.num_connecting(), 0);
     assert_eq!(tcp.num_connected(), 1);
+    // Both connections gave their permit back: the listener holds one for the next connection.
+    assert!(eventually(|| tcp.inbound_permits.available_permits() == 1).await);
 }
 
 #[tokio::test]
