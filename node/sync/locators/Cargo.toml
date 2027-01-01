@@ -1,6 +1,6 @@
 [package]
 name = "snarkos-node-sync-locators"
-version = "5.1.1"
+version = "5.2.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "Locators to synchronize a decentralized operating system"
 homepage = "https://aleo.org"

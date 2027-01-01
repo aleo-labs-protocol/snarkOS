@@ -5765,7 +5765,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "built",
  "clap",
@@ -5788,7 +5788,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-account"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "colored",
  "snarkvm",
@@ -5796,7 +5796,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-cli"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "anstyle",
  "anyhow",
@@ -5837,7 +5837,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-display"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "anyhow",
  "crossterm",
@@ -5851,7 +5851,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-ledger-distribution"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5879,7 +5879,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-node"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5921,7 +5921,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-node-bft"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "anyhow",
  "async-recursion",
@@ -5973,7 +5973,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-node-bft-events"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5997,7 +5997,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-node-bft-ledger-service"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6015,7 +6015,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-node-bft-storage-service"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -6028,7 +6028,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-node-cdn"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -6049,7 +6049,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-node-consensus"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "anyhow",
  "cfg-if",
@@ -6075,7 +6075,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-node-metrics"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "built",
  "metrics-exporter-prometheus",
@@ -6088,7 +6088,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-node-network"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "anyhow",
  "built",
@@ -6109,7 +6109,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-node-rest"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -6149,7 +6149,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-node-router"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6182,7 +6182,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-node-router-messages"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "bytes",
  "indexmap 2.14.2",
@@ -6200,7 +6200,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-node-sync"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6228,7 +6228,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-node-sync-communication-service"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "async-trait",
  "shuttle-tokio-impl",
@@ -6237,7 +6237,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-node-sync-locators"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "anyhow",
  "indexmap 2.14.2",
@@ -6248,7 +6248,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-node-tcp"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6266,7 +6266,7 @@ dependencies = [
 
 [[package]]
 name = "snarkos-utilities"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "anyhow",
  "parking_lot",
