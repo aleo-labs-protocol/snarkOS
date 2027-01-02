@@ -1,4 +1,4 @@
-// Copyright (c) 2019-2026 Provable Inc.
+// Copyright (c) 2019-2027 Provable Inc.
 // This file is part of the snarkOS library.
 
 // Licensed under the Apache License, Version 2.0 (the "License");
