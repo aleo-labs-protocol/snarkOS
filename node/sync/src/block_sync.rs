@@ -23,7 +23,7 @@ use snarkos_node_router::{
     MINIMUM_NUMBER_OF_PEERS,
     messages::{BlockRequest, BlockResponseStatus, DataBlocks},
 };
-use snarkos_node_sync_communication_service::CommunicationService;
+use snarkos_node_sync_communication_service::{BlockFetch, CommunicationService};
 use snarkos_node_sync_locators::{CHECKPOINT_INTERVAL, NUM_RECENT_BLOCKS};
 use snarkos_utilities::locks::{
     parking_lot::{Mutex, RwLock},
@@ -41,10 +41,15 @@ use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 use rand::seq::{IteratorRandom, SliceRandom};
 use std::{
+    cmp,
     collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     ops::Range,
-    sync::Arc,
+    sync::{
+        Arc,
+        OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Notify;
@@ -76,6 +81,9 @@ pub const REDUNDANCY_FACTOR: usize = 3;
 // TODO(kaimast): base rate limits on how many requests were sent to each peer instead.
 pub const BLOCK_REQUEST_BATCH_DELAY: Duration = Duration::from_millis(10);
 
+/// The shortest wait for peers that get no block request now that block sync logs at DEBUG.
+const MIN_LOGGED_REQUEST_WAIT: Duration = Duration::from_secs(1);
+
 const EXTRA_REDUNDANCY_FACTOR: usize = REDUNDANCY_FACTOR * 3;
 const NUM_SYNC_CANDIDATE_PEERS: usize = REDUNDANCY_FACTOR * 5;
 
@@ -103,6 +111,27 @@ pub const STUCK_SYNC_SHUTDOWN_THRESHOLD: Duration = Duration::from_secs(5 * 60);
 /// verdict (see [`KeptBlock`]).
 const KEPT_BLOCK_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
+// These numbers are starting points: expect them to change with measurements on real networks.
+
+/// The most bytes of fetched blocks that block sync holds before it requests only the block it
+/// needs next: twice the most that an item of the blocks route may have. The bytes of a block are
+/// those of the item that brought it over a link; a block from a message counts none.
+///
+/// From then on block sync is at its fill, until it holds [`HELD_BLOCK_BYTES_LOW`] or less. At its
+/// fill, a fetched block above the height it needs next is dropped as it arrives. So it holds at
+/// most this and one item above that height, whatever it holds at and below it. Nothing that it
+/// holds is removed to make room.
+const MAX_HELD_BLOCK_BYTES: u64 = 2 * crate::links::route::MAX_ITEM_BYTES;
+
+/// The bytes of fetched blocks at which a stay of block sync at its fill ends: half of
+/// [`MAX_HELD_BLOCK_BYTES`]. Were it that number, block sync would request every chunk that
+/// waits each time one block leaves, and drop all but the first block that comes.
+const HELD_BLOCK_BYTES_LOW: u64 = MAX_HELD_BLOCK_BYTES / 2;
+
+/// How long the height that block sync needs next may have no block before a second peer is asked
+/// for that block (see [`BlockSync::ask_another_peer_for_the_next_height`]).
+const SECOND_ASK_AFTER: Duration = Duration::from_secs(120);
+
 /// This is a dummy IP address that is used to represent the local node.
 /// Note: This here does not need to be a real IP address, but it must be unique/distinct from all other connections.
 pub const DUMMY_SELF_IP: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 0);
@@ -116,9 +145,70 @@ type FailedRequests<H> = BTreeMap<u32, (Option<H>, Option<H>)>;
 struct OutstandingRequest<N: Network> {
     request: SyncRequest<N>,
     timestamp: Instant,
+    /// The number of the chunk that the request was issued in. A later request for the height
+    /// has another.
+    issue: u64,
     /// The corresponding response (if any), and the peer that sent it.
     /// This is guaranteed to be Some if sync_ips for the given request are empty.
     response: Option<(Block<N>, SocketAddr)>,
+    /// The bytes of the item that brought the response over a link, if one did (see
+    /// [`MAX_HELD_BLOCK_BYTES`]).
+    wire_bytes: u64,
+    /// When a second peer was last put on this request, if one was: it may be off it again. The
+    /// first block that a fetcher brings then completes the request, and the sweep counts its
+    /// age from here.
+    asked_again_at: Option<Instant>,
+}
+
+/// What the second ask keeps for the height that block sync needs next (see
+/// `BlockSync::next_height_since`).
+#[derive(Copy, Clone)]
+struct NextHeight {
+    height: u32,
+    /// When the time of the height began.
+    since: Instant,
+    /// When a second peer was last put on a request of the height, if one was.
+    asked_again_at: Option<Instant>,
+}
+
+/// What block sync did with a fetched block (see [`BlockSync::insert_fetched_block`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FetchedBlock {
+    /// It holds the block.
+    Taken,
+    /// The request for the block is not the one that the block was fetched for, or no longer
+    /// awaits the peer.
+    NotAwaited,
+    /// It has no room for the block (see [`BlockSync::has_room_for_fetched_block`]).
+    NoRoom,
+}
+
+/// What block sync remembers of the fetched blocks that it holds (see [`MAX_HELD_BLOCK_BYTES`]).
+#[derive(Default)]
+struct HeldBlocks {
+    /// Whether block sync was at its fill when last asked (see [`Self::is_at_fill`]).
+    was_at_fill: AtomicBool,
+    /// Whether the stay at the fill that is under way has been logged.
+    fill_logged: AtomicBool,
+    /// The most bytes that block sync has held, and how many MiB of them the log has said.
+    most_bytes: AtomicU64,
+    most_logged_mib: AtomicU64,
+}
+
+impl HeldBlocks {
+    /// Whether block sync, whose requests hold `held_bytes` of fetched blocks, is at its fill
+    /// (see [`MAX_HELD_BLOCK_BYTES`]). To be asked with the requests locked. The bytes rise only
+    /// as a fetched block is inserted, and the insert asks before and after it under one lock.
+    /// They fall unseen: between the two marks the answer is the last one, and at the low mark
+    /// or below it is no, whatever was answered before.
+    fn is_at_fill(&self, held_bytes: u64) -> bool {
+        if held_bytes >= MAX_HELD_BLOCK_BYTES {
+            self.was_at_fill.store(true, Ordering::Relaxed);
+        } else if held_bytes <= HELD_BLOCK_BYTES_LOW {
+            self.was_at_fill.store(false, Ordering::Relaxed);
+        }
+        self.was_at_fill.load(Ordering::Relaxed)
+    }
 }
 
 /// A peer's block locators, and which of the blocks they advertise it serves.
@@ -277,7 +367,8 @@ struct StuckSince {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChunkOutcome {
     Sent,
-    /// Its peers are at their block request limit until the given time.
+    /// Its peers get no block request until the given time: they are at their block request limit,
+    /// or the fetcher does not ask them.
     Deferred(Instant),
     NotSent,
 }
@@ -289,10 +380,25 @@ impl<N: Network> OutstandingRequest<N> {
         sync_ips
     }
 
+    /// Whether this is the request of `issue`, and still awaits the block from `peer_ip`.
+    fn awaits(&self, peer_ip: &SocketAddr, issue: u64) -> bool {
+        self.issue == issue && self.sync_ips().contains(peer_ip)
+    }
+
     /// Get a mutable reference to the IPs of peers that have not responded to the request (yet).
     fn sync_ips_mut(&mut self) -> &mut IndexSet<SocketAddr> {
         let (_, _, sync_ips) = &mut self.request;
         sync_ips
+    }
+
+    /// When a peer was last put on this request: when it was made, or at its last second ask.
+    fn last_asked_at(&self) -> Instant {
+        self.asked_again_at.unwrap_or(self.timestamp)
+    }
+
+    /// The peer of this request, if it has exactly one and no block has come for it.
+    fn sole_peer_without_block(&self) -> Option<SocketAddr> {
+        (self.sync_ips().len() == 1 && self.response.is_none()).then(|| self.sync_ips()[0])
     }
 }
 
@@ -364,9 +470,34 @@ pub struct BlockSync<N: Network> {
     /// Since when block sync has been stuck (see [`Self::stuck_for`]).
     stuck_since: Mutex<Option<StuckSince>>,
 
-    /// When this node sent each peer its recent block requests, within the interval of the
-    /// peers' block request limit.
+    /// When this node sent each peer its recent block requests as messages, within the interval
+    /// of the peers' block request limit. A request that the fetcher took is not among them.
     sent_block_requests: Mutex<HashMap<SocketAddr, VecDeque<Instant>>>,
+
+    /// The fetcher that is offered each block request before it is sent, if one is set.
+    block_fetch: OnceLock<Arc<dyn BlockFetch>>,
+
+    /// The number of the next chunk of block requests (see `OutstandingRequest::issue`).
+    next_issue: AtomicU64,
+
+    /// Whether the wait that is under way, for peers that get no block request now, has been logged.
+    /// The wait is over when a chunk is sent. With a fetcher, whose peers may take one request at
+    /// a time, it is over only after a pass that defers no chunk (see [`Self::no_chunk_waited`]).
+    wait_logged: AtomicBool,
+
+    /// What block sync remembers of the fetched blocks that it holds.
+    held: HeldBlocks,
+
+    /// The times of the second ask, kept with the height that block sync needs next. The time
+    /// of a height begins when a fetcher is first seen at work on a request of it with one
+    /// peer, and ends when block sync needs another height. The first second ask is due
+    /// `second_ask_after` after it began, whatever tasks came and went, also for a request made
+    /// long after it began (the seconds of the log line are the height's). A later one is due
+    /// `second_ask_after` after the last second ask of the height.
+    next_height_since: Mutex<Option<NextHeight>>,
+
+    /// [`SECOND_ASK_AFTER`], or what a test sets.
+    second_ask_after: Duration,
 
     /// The block that the last check in [`Self::try_advancing_block_synchronization`] kept
     /// buffered, if it kept one.
@@ -408,6 +539,12 @@ impl<N: Network> BlockSync<N> {
             trusted_peers_only: false,
             stuck_since: Default::default(),
             sent_block_requests: Default::default(),
+            block_fetch: OnceLock::new(),
+            next_issue: AtomicU64::new(0),
+            wait_logged: AtomicBool::new(false),
+            held: Default::default(),
+            next_height_since: Default::default(),
+            second_ask_after: SECOND_ASK_AFTER,
             kept_block: Default::default(),
             kept_block_warned_at: Default::default(),
         }
@@ -416,6 +553,14 @@ impl<N: Network> BlockSync<N> {
     /// Sets whether the node only connects to trusted peers.
     pub fn with_trusted_peers_only(self, trusted_peers_only: bool) -> Self {
         Self { trusted_peers_only, ..self }
+    }
+
+    /// Sets the fetcher that is offered each block request before it is sent: a request that it
+    /// takes is not sent with the [`CommunicationService`], and a peer that it does not ask (see
+    /// [`BlockFetch::not_asked`]) gets no block request. Returns `false`, and changes nothing, if
+    /// a fetcher is already set.
+    pub(crate) fn set_block_fetch(&self, block_fetch: Arc<dyn BlockFetch>) -> bool {
+        self.block_fetch.set(block_fetch).is_ok()
     }
 
     /// Blocks until something about a peer changes,
@@ -656,9 +801,11 @@ impl<N: Network> BlockSync<N> {
     }
 
     /// Returns when a chunk for `heights` that no `sync_peers` took can be sent, if it waits only for
-    /// the block request limit: all of them are still connected and serve `heights`. That is when
-    /// enough `capped` peers (see [`Self::capped_peers`]) have freed up to make up the
-    /// min(`max_num_sync_ips`, `sync_peers.len()`) peers [`Self::select_sync_ips`] needs.
+    /// `capped` peers: all of the sync peers are still connected and serve `heights`. `capped` holds
+    /// the peers at the block request limit (see [`Self::capped_peers`]) and those that the fetcher
+    /// does not ask (see [`BlockFetch::not_asked`]), each with when it frees up. The chunk can be
+    /// sent when enough of them have, to make up the min(`max_num_sync_ips`, `sync_peers.len()`)
+    /// peers [`Self::select_sync_ips`] needs.
     fn deferred_request_slot(
         &self,
         sync_peers: &IndexMap<SocketAddr, BlockLocators<N>>,
@@ -678,7 +825,8 @@ impl<N: Network> BlockSync<N> {
     }
 
     /// Sends a chunk of block requests, staying below the peers' block request `limit` (see
-    /// [`CommunicationService::block_request_limit`]). A chunk that is not sent is queued for re-issue.
+    /// [`CommunicationService::block_request_limit`]) and leaving out the peers that the fetcher does
+    /// not ask (see [`BlockFetch::not_asked`]). A chunk that is not sent is queued for re-issue.
     async fn send_block_requests<C: CommunicationService>(
         &self,
         communication: &C,
@@ -699,20 +847,39 @@ impl<N: Network> BlockSync<N> {
 
         let heights = start_height..end_height;
         let now = Instant::now();
+        // The fetcher is asked before `prepare_requests_lock` is taken: it has a lock of its own.
+        let not_asked = self.block_fetch.get().map(|block_fetch| block_fetch.not_asked()).unwrap_or_default();
 
         // Hold `prepare_requests_lock` (shared with remove_peer), so that selecting peers that are
         // still connected and inserting the requests are atomic.
-        let sync_ips = {
+        let (sync_ips, issue) = {
             let _prepare_requests_lock = self.prepare_requests_lock.lock();
-            let capped = self.capped_peers(limit, now);
+            // The peers that get no block request now, each with the later of its two times.
+            let mut capped = self.capped_peers(limit, now);
+            for (peer_ip, until) in &not_asked {
+                capped.entry(*peer_ip).and_modify(|slot| *slot = (*slot).max(*until)).or_insert(*until);
+            }
             let at_limit = |ip: &SocketAddr| capped.contains_key(ip);
             let Some(sync_ips) = self.select_sync_ips(sync_peers, heights.clone(), max_num_sync_ips, at_limit) else {
                 let inclusive_end = end_height.saturating_sub(1);
                 self.requeue_requests(requests);
                 if let Some(slot) = self.deferred_request_slot(sync_peers, heights, max_num_sync_ips, &capped) {
+                    let num_not_asked = sync_peers.keys().filter(|ip| not_asked.contains_key(*ip)).count();
+                    let or_not_asked =
+                        if num_not_asked > 0 { ", or the block fetcher does not ask them now" } else { "" };
                     trace!(
-                        "Deferring block requests for heights {start_height}-{inclusive_end}: peers reached their block request limit"
+                        "Deferring block requests for heights {start_height}-{inclusive_end}: peers reached their block request limit{or_not_asked}"
                     );
+                    // Say once that block sync pauses, unless the wait is short.
+                    let wait = slot.saturating_duration_since(now);
+                    if wait >= MIN_LOGGED_REQUEST_WAIT && !self.wait_logged.swap(true, Ordering::Relaxed) {
+                        let limited = self.capped_peers(limit, now);
+                        let num_at_limit = sync_peers.keys().filter(|ip| limited.contains_key(*ip)).count();
+                        debug!(
+                            "Block sync waits {wait:.1?} before it requests block {start_height}: of its {} sync peer(s), {num_at_limit} reached their block request limit and the block fetcher does not ask {num_not_asked} now",
+                            sync_peers.len()
+                        );
+                    }
                     return ChunkOutcome::Deferred(slot);
                 }
                 trace!(
@@ -723,23 +890,23 @@ impl<N: Network> BlockSync<N> {
                 return ChunkOutcome::NotSent;
             };
 
+            // With a fetcher the wait goes on (see `wait_logged`).
+            if self.block_fetch.get().is_none() {
+                self.wait_logged.store(false, Ordering::Relaxed);
+            }
+
             // Insert the chunk of block requests (still holding lock so remove_peer cannot run).
+            let issue = self.next_issue.fetch_add(1, Ordering::Relaxed);
             for (i, (height, (hash, previous_hash, _))) in requests.iter().enumerate() {
                 // Insert the block request into the sync pool using the sync IPs from the last block request in the chunk.
-                if let Err(err) = self.insert_block_request(*height, (*hash, *previous_hash, sync_ips.clone())) {
+                if let Err(err) = self.insert_block_request(*height, (*hash, *previous_hash, sync_ips.clone()), issue) {
                     let err = err.context(format!("Failed to insert block request for height {height}"));
                     warn!("{}", flatten_error(&err));
                     self.abandon_chunk(&requests[..i], requests);
                     return ChunkOutcome::NotSent;
                 }
             }
-            if limit.is_some() {
-                let mut sent_block_requests = self.sent_block_requests.lock();
-                for sync_ip in &sync_ips {
-                    sent_block_requests.entry(*sync_ip).or_default().push_back(now);
-                }
-            }
-            sync_ips
+            (sync_ips, issue)
         };
 
         debug!("Sending {len} block requests to peer(s) at {peers:?}", len = requests.len(), peers = sync_ips);
@@ -752,6 +919,15 @@ impl<N: Network> BlockSync<N> {
         // Send the message to the peers.
         let mut tasks = Vec::with_capacity(sync_ips.len());
         for sync_ip in sync_ips {
+            // A fetcher that takes the request answers for it from here on.
+            let block_fetch = self.block_fetch.get();
+            if block_fetch.is_some_and(|block_fetch| block_fetch.fetch(sync_ip, start_height, end_height, issue)) {
+                continue;
+            }
+            // The peers' block request limit counts messages: a request the fetcher took is not one.
+            if limit.is_some() {
+                self.sent_block_requests.lock().entry(sync_ip).or_default().push_back(now);
+            }
             let sender = communication.send(sync_ip, message.clone()).await;
             let task = tokio::spawn(async move {
                 // Ensure the request is sent successfully.
@@ -794,8 +970,10 @@ impl<N: Network> BlockSync<N> {
     }
 
     /// Handles timeouts, checks if block sync is possible, prepares block requests,
-    /// and sends them via the given [`CommunicationService`]. Returns when a peer's block request
-    /// limit next allows a request that had to wait, if any.
+    /// and sends them via the given [`CommunicationService`]. Returns the earlier of two times,
+    /// if there is one: when a peer's block request limit, or the fetcher, next allows a request
+    /// that had to wait, and when a second peer is next due for the block that block sync needs
+    /// next (see `Self::ask_another_peer_for_the_next_height`).
     ///
     /// Callers typically call this in a loop after waiting for peer updates until that time, or
     /// at most `MAX_SYNC_INTERVAL`.
@@ -812,6 +990,7 @@ impl<N: Network> BlockSync<N> {
         // Clients fetch the tip even while within the validator sync tolerance.
         if self.connection_mode == ConnectionMode::Gateway && self.is_block_synced() {
             trace!("Node is already synced. Will not issue new block requests");
+            self.no_chunk_waited();
             return None;
         }
 
@@ -852,7 +1031,121 @@ impl<N: Network> BlockSync<N> {
                 }
             }
         }
-        next_request_slot
+        // A peer that takes one request at a time has every pass send a chunk and defer the next:
+        // that is one wait.
+        if next_request_slot.is_none() {
+            self.no_chunk_waited();
+        }
+        // After the chunks: a peer that is free gets a chunk that waited for it first.
+        let second_ask_slot = self.ask_another_peer_for_the_next_height();
+        [next_request_slot, second_ask_slot].into_iter().flatten().min()
+    }
+
+    /// Notes, on a node with a fetcher, that a pass deferred no chunk: the wait that was logged
+    /// is over (see `wait_logged`).
+    fn no_chunk_waited(&self) {
+        if self.block_fetch.get().is_some() {
+            self.wait_logged.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Asks one more peer for the block at the height that block sync needs next, if a fetcher
+    /// works on its request and the height has had no block for [`SECOND_ASK_AFTER`]: that long
+    /// since its time began and since its last second ask (see `next_height_since`). Every block
+    /// above waits for that one, and a peer may send it as slowly as the fetcher lets it. Returns
+    /// when the request is next due, if it is one that can be asked again.
+    ///
+    /// Only a request with one peer, on which the fetcher works, is asked again: not one that
+    /// was sent as a message, and not one that goes to several peers for a cross-check. The
+    /// second peer is one that serves the height, that the fetcher asks now, and that has no
+    /// task of the request: of those the one with the fewest tasks that the fetcher takes. Each
+    /// is offered to the fetcher only, for that one height, and taken out of the request again
+    /// if the fetcher does not take it, as it does not take a peer without a link.
+    pub(crate) fn ask_another_peer_for_the_next_height(&self) -> Option<Instant> {
+        let block_fetch = self.block_fetch.get()?;
+        // Read with nothing locked: the sync state and the ledger, then the fetcher's own lock.
+        let current_height = self.retention_height();
+        let next_height = current_height.saturating_add(1);
+        let heights = next_height..next_height.saturating_add(1);
+        let fetching = block_fetch.fetching();
+
+        let now = Instant::now();
+        let (first_peer, issue) = {
+            let requests = self.requests.read();
+            let request = requests.get(&next_height)?;
+            let first_peer = request.sole_peer_without_block().filter(|ip| fetching.contains(&(*ip, request.issue)))?;
+            (first_peer, request.issue)
+        };
+        let next = self.note_next_height(next_height, now);
+        let due = next.asked_again_at.unwrap_or(next.since) + self.second_ask_after;
+        if now < due {
+            return Some(due);
+        }
+
+        // The peers that can be the second, those with the fewest tasks first. The first peer
+        // is not among them: it has a task of the request.
+        let (sync_peers, _) = self.find_sync_peers_inner(current_height, Some(next_height))?;
+        let not_asked = block_fetch.not_asked();
+        let num_tasks = |peer_ip: &SocketAddr| fetching.iter().filter(|(ip, _)| ip == peer_ip).count();
+        let mut candidates: Vec<SocketAddr> = sync_peers
+            .into_keys()
+            .filter(|ip| !not_asked.contains_key(ip) && !fetching.contains(&(*ip, issue)))
+            .collect();
+        candidates.shuffle(&mut rand::rng());
+        candidates.sort_by_cached_key(num_tasks);
+
+        let mut asked_again_at = None;
+        for second_peer in candidates {
+            {
+                // Hold `prepare_requests_lock` (shared with remove_peer), so that a peer that
+                // is removed is not put on the request after its requests were released.
+                let _prepare_requests_lock = self.prepare_requests_lock.lock();
+                let is_served =
+                    self.locators.read().get(&second_peer).is_some_and(|peer| peer.can_serve(heights.clone()));
+                if !is_served {
+                    continue;
+                }
+                // The request may have changed since it was judged.
+                let mut requests = self.requests.write();
+                let request = requests.get_mut(&next_height).filter(|request| request.issue == issue);
+                let Some(request) = request.filter(|request| request.sole_peer_without_block() == Some(first_peer))
+                else {
+                    break;
+                };
+                request.sync_ips_mut().insert(second_peer);
+                request.asked_again_at = Some(Instant::now());
+                asked_again_at = request.asked_again_at;
+            }
+            // The fetcher is offered the peer with nothing locked.
+            if block_fetch.fetch(second_peer, heights.start, heights.end, issue) {
+                debug!(
+                    "Asking '{second_peer}' too for block {next_height}: none in {}s ('{first_peer}' is asked)",
+                    next.since.elapsed().as_secs()
+                );
+                break;
+            }
+            // Not taken: off the request again, with no message and no DEBUG line of a removal.
+            self.take_peer_off_block_requests(&second_peer, heights.clone(), Some(issue));
+        }
+        let asked_again_at = asked_again_at?;
+        if let Some(next) = self.next_height_since.lock().as_mut().filter(|next| next.height == next_height) {
+            next.asked_again_at = Some(asked_again_at);
+        }
+        Some(asked_again_at + self.second_ask_after)
+    }
+
+    /// Returns what is kept in `next_height_since` for `next_height`, and starts its time at
+    /// `now` if another height or none was kept.
+    fn note_next_height(&self, next_height: u32, now: Instant) -> NextHeight {
+        let mut kept = self.next_height_since.lock();
+        match *kept {
+            Some(next) if next.height == next_height => next,
+            _ => {
+                let next = NextHeight { height: next_height, since: now, asked_again_at: None };
+                *kept = Some(next);
+                next
+            }
+        }
     }
 
     /// Inserts a new block response from the given peer IP.
@@ -878,33 +1171,15 @@ impl<N: Network> BlockSync<N> {
             let expected_consensus_version =
                 N::CONSENSUS_VERSION(last_height).map_err(InsertBlockResponseError::Other)?;
 
-            // Perform consensus version check, if possible.
-            // This check is only enabled after nodes have reached V12.
-            if expected_consensus_version >= ConsensusVersion::V12 {
-                if let Some(peer_version) = latest_consensus_version {
-                    if peer_version != expected_consensus_version {
-                        break 'outer Err(if peer_version > expected_consensus_version {
-                            InsertBlockResponseError::ConsensusVersionAhead {
-                                peer_version,
-                                expected_version: expected_consensus_version,
-                                last_height,
-                            }
-                        } else {
-                            InsertBlockResponseError::ConsensusVersionBehind {
-                                peer_version,
-                                expected_version: expected_consensus_version,
-                                last_height,
-                            }
-                        });
-                    }
-                } else {
-                    break 'outer Err(InsertBlockResponseError::NoConsensusVersion);
-                }
+            if let Err(error) =
+                Self::check_consensus_version(expected_consensus_version, latest_consensus_version, last_height)
+            {
+                break 'outer Err(error);
             }
 
             // Insert the candidate blocks into the sync pool.
             for block in blocks {
-                if let Err(error) = self.insert_block_response(peer_ip, block) {
+                if let Err(error) = self.insert_block_response(&mut self.requests.write(), peer_ip, block) {
                     break 'outer Err(error);
                 }
             }
@@ -921,6 +1196,140 @@ impl<N: Network> BlockSync<N> {
         result
     }
 
+    /// Checks the consensus version a peer has at `last_height` against the `expected` one, if
+    /// possible. This check is only enabled after nodes have reached V12.
+    fn check_consensus_version(
+        expected: ConsensusVersion,
+        peer_version: Option<ConsensusVersion>,
+        last_height: u32,
+    ) -> Result<(), InsertBlockResponseError<N>> {
+        if expected < ConsensusVersion::V12 {
+            return Ok(());
+        }
+        let Some(peer_version) = peer_version else {
+            return Err(InsertBlockResponseError::NoConsensusVersion);
+        };
+        match peer_version.cmp(&expected) {
+            cmp::Ordering::Equal => Ok(()),
+            cmp::Ordering::Greater => Err(InsertBlockResponseError::ConsensusVersionAhead {
+                peer_version,
+                expected_version: expected,
+                last_height,
+            }),
+            cmp::Ordering::Less => Err(InsertBlockResponseError::ConsensusVersionBehind {
+                peer_version,
+                expected_version: expected,
+                last_height,
+            }),
+        }
+    }
+
+    /// Inserts a block that `peer_ip` served for its block request of `issue` (see
+    /// [`BlockFetch::fetch`]), with the peer's consensus `version` at the height of the block.
+    ///
+    /// `wire_bytes` is the length of the item that brought the block.
+    ///
+    /// Changes nothing if the request for the block is not the one of `issue` or no longer awaits
+    /// `peer_ip` (it was removed, or issued again), or if block sync has no room for the block
+    /// (see [`Self::has_room_for_fetched_block`]): the block is then dropped unchecked, which
+    /// says nothing against the peer. Otherwise this is [`Self::insert_block_responses`] for one
+    /// block, which removes all block requests to the peer on failure.
+    pub(crate) fn insert_fetched_block(
+        &self,
+        peer_ip: SocketAddr,
+        issue: u64,
+        block: Block<N>,
+        version: ConsensusVersion,
+        wire_bytes: u64,
+    ) -> Result<FetchedBlock, InsertBlockResponseError<N>> {
+        let height = block.height();
+        // Read before the requests are locked: the sync state is locked first.
+        let next_height = self.retention_height().saturating_add(1);
+        let result = {
+            // Whether the request is still that of `issue`, and whether there is room for the
+            // block, is decided under the lock that the block is inserted under.
+            let mut requests = self.requests.write();
+            if !requests.get(&height).is_some_and(|request| request.awaits(&peer_ip, issue)) {
+                return Ok(FetchedBlock::NotAwaited);
+            }
+            let (held_bytes, is_at_fill) = self.held_blocks(&requests);
+            if !Self::has_room(is_at_fill, height, || next_height) {
+                trace!(
+                    "Block {height} from '{peer_ip}' is dropped for want of room: block sync holds {} MiB of fetched blocks",
+                    held_bytes >> 20
+                );
+                return Ok(FetchedBlock::NoRoom);
+            }
+            let inserted = N::CONSENSUS_VERSION(height)
+                .map_err(InsertBlockResponseError::Other)
+                .and_then(|expected| Self::check_consensus_version(expected, Some(version), height))
+                .and_then(|()| self.insert_block_response(&mut requests, peer_ip, block));
+            if inserted.is_ok()
+                && let Some(request) = requests.get_mut(&height)
+            {
+                // The first block completes a request that was asked again: the block of the
+                // other peer is no longer awaited.
+                if request.asked_again_at.is_some() && !request.sync_ips().is_empty() {
+                    request.sync_ips_mut().clear();
+                    debug!("Block {height} came from '{peer_ip}' after a second ask");
+                }
+                // The bytes of a block that another peer brought before stay as they are.
+                if request.wire_bytes == 0 {
+                    request.wire_bytes = wire_bytes;
+                    // With this block, block sync may be at its fill. Nothing else notes that.
+                    let held_bytes = held_bytes.saturating_add(wire_bytes);
+                    self.held.is_at_fill(held_bytes);
+                    self.held.most_bytes.fetch_max(held_bytes, Ordering::Relaxed);
+                }
+            }
+            inserted
+        };
+        if result.is_err() {
+            self.remove_block_requests_to_peer(&peer_ip);
+        }
+        result.map(|()| FetchedBlock::Taken)
+    }
+
+    /// The bytes of the fetched blocks that `requests` hold (see [`MAX_HELD_BLOCK_BYTES`]).
+    fn held_block_bytes(requests: &BTreeMap<u32, OutstandingRequest<N>>) -> u64 {
+        requests.values().map(|request| request.wire_bytes).sum()
+    }
+
+    /// The bytes of the fetched blocks that `requests`, which the caller has locked, hold, and
+    /// whether block sync is at its fill of them (see [`HeldBlocks::is_at_fill`]). The planner,
+    /// the room rule of the fetch tasks and the insert all ask here.
+    fn held_blocks(&self, requests: &BTreeMap<u32, OutstandingRequest<N>>) -> (u64, bool) {
+        let held_bytes = Self::held_block_bytes(requests);
+        (held_bytes, self.held.is_at_fill(held_bytes))
+    }
+
+    /// Whether block sync, which needs `next_height()` next, has room for a fetched block at
+    /// `height`: it is not at its fill (see [`Self::held_blocks`]), or the block is the one it
+    /// needs next, or below that. Block sync advances only by the block it needs next, so there
+    /// is always room for that one. A validator reads blocks below it again when it has cleared
+    /// its pending blocks.
+    fn has_room(is_at_fill: bool, height: u32, next_height: impl FnOnce() -> u32) -> bool {
+        !is_at_fill || height <= next_height()
+    }
+
+    /// The bytes of the fetched blocks that block sync holds, if it is at its fill of them (see
+    /// [`Self::held_blocks`]). It never is without a fetcher.
+    fn fill_of_fetched_blocks(&self) -> Option<u64> {
+        self.block_fetch.get()?;
+        let (held_bytes, is_at_fill) = self.held_blocks(&self.requests.read());
+        is_at_fill.then_some(held_bytes)
+    }
+
+    /// Whether block sync has room for a fetched block at `height` now (see [`Self::has_room`]).
+    /// A fetch task asks this for each block: the height of the ledger is read only at the fill.
+    /// That height lags while a block is added: until the add is over, the block after that one
+    /// has no room at the fill.
+    pub(crate) fn has_room_for_fetched_block(&self, height: u32) -> bool {
+        // The requests are unlocked again before the sync state is locked.
+        let (_, is_at_fill) = self.held_blocks(&self.requests.read());
+        Self::has_room(is_at_fill, height, || self.retention_height().saturating_add(1))
+    }
+
     /// Handles the peer's reply that it cannot serve `request`, and releases the peer's requests
     /// in the range for re-issue.
     ///
@@ -929,6 +1338,30 @@ impl<N: Network> BlockSync<N> {
     /// them. Replies carry no request ID, so a late reply to a request that was issued again is
     /// judged by when the new request was sent.
     pub fn insert_block_unavailable(&self, peer_ip: SocketAddr, request: BlockRequest, status: BlockResponseStatus) {
+        self.block_unavailable(peer_ip, None, request, status)
+    }
+
+    /// As [`Self::insert_block_unavailable`], for the block request of `issue` (see
+    /// [`BlockFetch::fetch`]): this releases only the heights that are still requested for `issue`,
+    /// and learns nothing of the peer if the first height of `request` is not one of them.
+    pub(crate) fn insert_fetched_block_unavailable(
+        &self,
+        peer_ip: SocketAddr,
+        issue: u64,
+        request: BlockRequest,
+        status: BlockResponseStatus,
+    ) {
+        self.block_unavailable(peer_ip, Some(issue), request, status)
+    }
+
+    /// Handles the peer's reply that it cannot serve `request`: of `issue`, if one is given.
+    fn block_unavailable(
+        &self,
+        peer_ip: SocketAddr,
+        issue: Option<u64>,
+        request: BlockRequest,
+        status: BlockResponseStatus,
+    ) {
         let BlockRequest { start_height, end_height } = request;
         debug!("Peer '{peer_ip}' cannot serve blocks {start_height}..{end_height} ({status:?})");
 
@@ -937,8 +1370,13 @@ impl<N: Network> BlockSync<N> {
             .read()
             .get(&start_height)
             .filter(|request| request.sync_ips().contains(&peer_ip))
+            .filter(|request| issue.is_none_or(|issue| request.issue == issue))
             .map(|request| request.timestamp);
-        if let Some(peer) = self.locators.write().get_mut(&peer_ip) {
+        // The reply to a request that is no longer that of `issue` says nothing of the peer now.
+        // This is read before the lock under which the release is decided: if the request is
+        // issued again in between, what is learnt is still a floor or a tip that the peer reported.
+        let says_of_peer = issue.is_none() || sent_at.is_some();
+        if says_of_peer && let Some(peer) = self.locators.write().get_mut(&peer_ip) {
             match status {
                 BlockResponseStatus::Blocks => {}
                 BlockResponseStatus::Pruned { oldest_retained } => peer.floor = peer.floor.max(oldest_retained),
@@ -949,7 +1387,36 @@ impl<N: Network> BlockSync<N> {
                 }
             }
         }
-        self.remove_block_requests_to_peer_in(&peer_ip, start_height..end_height);
+        self.remove_block_requests_to_peer_in(&peer_ip, start_height..end_height, issue);
+    }
+
+    /// Releases the block requests of `issue` (see [`BlockFetch::fetch`]) to `peer_ip` in `heights`
+    /// that have no response from it. The next pass of the request loop requests a height again if
+    /// no other peer was asked for it. A request that was issued again since is not released.
+    pub(crate) fn release_block_requests(&self, peer_ip: SocketAddr, issue: u64, heights: Range<u32>) {
+        self.remove_block_requests_to_peer_in(&peer_ip, heights, Some(issue));
+    }
+
+    /// Removes `peer_ip` as [`Self::handle_block_request_timeouts`] removes a peer whose block
+    /// request timed out, if a block in `heights` is still awaited from it for the block request
+    /// of `issue` (see [`BlockFetch::fetch`]): the fetcher of that request gave it up, because
+    /// the peer let it run out. Every block request to the peer is released, and it gets no
+    /// other until its next block locators.
+    ///
+    /// The peer is removed whatever else it answered in the last `BLOCK_REQUEST_TIMEOUT`.
+    pub(crate) fn fetch_ran_out(&self, peer_ip: SocketAddr, issue: u64, heights: Range<u32>) {
+        // The lock on the requests is not held into `remove_peer`. A request that is issued in
+        // between is released with the others of the peer.
+        if self.awaits_fetched_blocks(peer_ip, issue, heights.clone()) {
+            debug!("Peer '{peer_ip}' let the fetch of blocks {}..{} run out", heights.start, heights.end);
+            self.remove_peer(&peer_ip);
+        }
+    }
+
+    /// Returns whether a block in `heights` is still awaited from `peer_ip` for the block request
+    /// of `issue` (see [`BlockFetch::fetch`]).
+    pub(crate) fn awaits_fetched_blocks(&self, peer_ip: SocketAddr, issue: u64, heights: Range<u32>) -> bool {
+        self.requests.read().range(heights).any(|(_, request)| request.awaits(&peer_ip, issue))
     }
 
     /// Returns the next block for the given `next_height` if the request is complete,
@@ -1454,6 +1921,13 @@ impl<N: Network> BlockSync<N> {
         let current_height = self.retention_height();
         let tips = self.peer_tips();
 
+        // While block sync is at its fill of fetched blocks, a pass requests one chunk at most,
+        // and only from the height it needs next (see `MAX_HELD_BLOCK_BYTES`).
+        let next_height = current_height.saturating_add(1);
+        let only_next_height = self.requests_only(next_height);
+        let most_new_blocks =
+            if only_next_height { DataBlocks::<N>::MAXIMUM_NUMBER_OF_BLOCKS as u32 } else { u32::MAX };
+
         // Determine if there are any failed requests that need to be re-issued.
         //
         // The entries are only removed once the requests are successfully re-issued.
@@ -1509,6 +1983,11 @@ impl<N: Network> BlockSync<N> {
                 if max_new_blocks_to_request == 0 {
                     continue;
                 }
+                // The requests above the next height stay queued while block sync holds its fill.
+                if only_next_height && start != next_height {
+                    continue;
+                }
+                let max_new_blocks_to_request = max_new_blocks_to_request.min(most_new_blocks);
                 // No peer serves `start`, so `find_sync_peers_inner` would find no sync peers.
                 if tips.is_some_and(|(served_tip, _)| served_tip < start) {
                     continue;
@@ -1563,18 +2042,22 @@ impl<N: Network> BlockSync<N> {
         // Ensure there is a finite bound on the number of block respnoses we receive, that have not been processed yet.
         let max_total_requests = Self::MAX_TOTAL_BLOCK_REQUESTS;
 
-        let max_new_blocks_to_request =
-            max_outstanding_block_requests.saturating_sub(self.num_outstanding_block_requests() as u32);
+        let max_new_blocks_to_request = max_outstanding_block_requests
+            .saturating_sub(self.num_outstanding_block_requests() as u32)
+            .min(most_new_blocks);
 
         // The first height to request: the next one this node needs, or the first above it not
         // already requested.
-        let start_height = self.first_unrequested_height(current_height.saturating_add(1));
+        let start_height = self.first_unrequested_height(next_height);
         // The total request cap does not apply to a gap below a requested height: the answered
         // requests above the gap leave the map only once the gap is filled.
         let fills_gap = self.requests.read().last_key_value().is_some_and(|(height, _)| start_height < *height);
 
         // Prepare the block requests and sync peers, or returns an empty result if there is nothing to request.
-        if !fills_gap && self.num_total_block_requests() >= max_total_requests as usize {
+        if only_next_height && start_height != next_height {
+            // The next height is requested, and block sync holds its fill of fetched blocks.
+            vec![]
+        } else if !fills_gap && self.num_total_block_requests() >= max_total_requests as usize {
             trace!(
                 "We are already requested at least {max_total_requests} blocks that have not been fully processed yet. Will not issue more."
             );
@@ -1750,6 +2233,24 @@ impl<N: Network> BlockSync<N> {
         self.ledger.latest_block_height().max(self.get_sync_height())
     }
 
+    /// Whether a pass of the request loop requests only the chunk from `next_height`, the height
+    /// that block sync needs next: it is at its fill of fetched blocks (see
+    /// [`Self::fill_of_fetched_blocks`]). Logs once for each stay at the fill.
+    fn requests_only(&self, next_height: u32) -> bool {
+        let Some(held_bytes) = self.fill_of_fetched_blocks() else {
+            self.held.fill_logged.store(false, Ordering::Relaxed);
+            return false;
+        };
+        if !self.held.fill_logged.swap(true, Ordering::Relaxed) {
+            debug!(
+                "Block sync holds {} MiB of fetched blocks: it requests only block {next_height} ({} MiB at most so far)",
+                held_bytes >> 20,
+                self.held.most_bytes.load(Ordering::Relaxed) >> 20
+            );
+        }
+        true
+    }
+
     /// Set the sync height to a the given value.
     /// This is a no-op if `new_height` is equal or less to the current sync height.
     pub fn set_sync_height(&self, new_height: u32) {
@@ -1763,6 +2264,14 @@ impl<N: Network> BlockSync<N> {
         if fully_synced {
             self.metrics.mark_fully_synced();
         }
+
+        // While block sync is at its fill of fetched blocks, only the request loop makes room:
+        // its pass drops the blocks that the ledger has, and requests the height needed next. A
+        // validator calls this as it takes blocks, also when the height does not rise, and
+        // nothing else wakes its request loop then.
+        if self.fill_of_fetched_blocks().is_some() {
+            self.peer_notify.notify_one();
+        }
     }
 
     /// Inserts a block request for the given height.
@@ -1772,7 +2281,12 @@ impl<N: Network> BlockSync<N> {
     /// `construct_requests` skips heights already in `requests`. If this returns "already in
     /// requests map", logging the existing entry (e.g. has response? peers still in locators?)
     /// may help diagnose why the height was included in the batch.
-    fn insert_block_request(&self, height: u32, (hash, previous_hash, sync_ips): SyncRequest<N>) -> Result<()> {
+    fn insert_block_request(
+        &self,
+        height: u32,
+        (hash, previous_hash, sync_ips): SyncRequest<N>,
+        issue: u64,
+    ) -> Result<()> {
         // Ensure the block request does not already exist.
         self.check_block_request(height)?;
         // Ensure the sync IPs are not empty.
@@ -1781,17 +2295,25 @@ impl<N: Network> BlockSync<N> {
         self.requests.write().insert(height, OutstandingRequest {
             request: (hash, previous_hash, sync_ips),
             timestamp: Instant::now(),
+            issue,
             response: None,
+            wire_bytes: 0,
+            asked_again_at: None,
         });
         Ok(())
     }
 
     /// Inserts the given block response, after checking that the request exists and the response is well-formed.
     /// On success, this function removes the peer IP from the request sync peers and inserts the response.
-    fn insert_block_response(&self, peer_ip: SocketAddr, block: Block<N>) -> Result<(), InsertBlockResponseError<N>> {
+    /// `requests` is the map of `self.requests`, which the caller has locked.
+    fn insert_block_response(
+        &self,
+        requests: &mut BTreeMap<u32, OutstandingRequest<N>>,
+        peer_ip: SocketAddr,
+        block: Block<N>,
+    ) -> Result<(), InsertBlockResponseError<N>> {
         // Retrieve the block height.
         let height = block.height();
-        let mut requests = self.requests.write();
 
         if self.ledger.contains_block_height(height) {
             return Err(InsertBlockResponseError::BlockSyncAlreadyAdvanced { height });
@@ -1910,19 +2432,37 @@ impl<N: Network> BlockSync<N> {
     /// This is used when disconnecting from a peer or when a peer sends invalid block responses.
     fn remove_block_requests_to_peer(&self, peer_ip: &SocketAddr) {
         trace!("Block sync is removing all block requests to peer {peer_ip}...");
-        self.remove_block_requests_to_peer_in(peer_ip, 0..u32::MAX);
+        self.remove_block_requests_to_peer_in(peer_ip, 0..u32::MAX, None);
     }
 
-    /// Removes the block requests to the given peer IP in `range`, as in
-    /// [`Self::remove_block_requests_to_peer`].
-    fn remove_block_requests_to_peer_in(&self, peer_ip: &SocketAddr, range: Range<u32>) {
+    /// As [`Self::take_peer_off_block_requests`], with a DEBUG line of the heights.
+    fn remove_block_requests_to_peer_in(&self, peer_ip: &SocketAddr, range: Range<u32>, issue: Option<u64>) {
+        let (heights, num_removed) = self.take_peer_off_block_requests(peer_ip, range, issue);
+        if !heights.is_empty() {
+            debug!(
+                "Removed outstanding block requests to peer '{peer_ip}' at heights: {}. {num_removed} were fully removed.",
+                rangify_heights(heights),
+            );
+        }
+    }
+
+    /// Takes the peer off the block requests in `range`: only those of `issue`, if one is given.
+    /// A request that is left with no peer and no block is removed and marked as failed, to be
+    /// requested again. Returns the heights of the requests that awaited a block from the peer,
+    /// and how many of those were removed.
+    fn take_peer_off_block_requests(
+        &self,
+        peer_ip: &SocketAddr,
+        range: Range<u32>,
+        issue: Option<u64>,
+    ) -> (Vec<u32>, usize) {
         let mut heights = vec![];
         let mut removed_requests = vec![];
 
         // Remove the peer IP from the requests map. If any request entry is now empty,
         // and its corresponding response entry is also empty, then remove that request entry altogether.
         self.requests.write().retain(|height, e| {
-            if !range.contains(height) {
+            if !range.contains(height) || issue.is_some_and(|issue| e.issue != issue) {
                 return true;
             }
             let had_peer = e.sync_ips_mut().swap_remove(peer_ip);
@@ -1943,14 +2483,7 @@ impl<N: Network> BlockSync<N> {
             retain
         });
 
-        if !heights.is_empty() {
-            debug!(
-                "Removed outstanding block requests to peer '{peer_ip}' at heights: {}. {} were fully removed.",
-                rangify_heights(heights),
-                removed_requests.len(),
-            );
-        }
-
+        let num_removed = removed_requests.len();
         // Mark all requests that were removed as failed.
         if !removed_requests.is_empty() {
             let mut failed_requests = self.failed_requests.lock();
@@ -1968,12 +2501,18 @@ impl<N: Network> BlockSync<N> {
         }
 
         // No need to remove responses here, because requests with responses will be retained.
+        (heights, num_removed)
     }
 
     /// Removes block requests that have timed out, i.e, requests we sent that did not receive a response in time.
     ///
     /// Timed-out requests will be marked as "failed" and re-issued on the next call to `prepare_block_requests`.
     pub fn handle_block_request_timeouts(&self) {
+        // Retrieve the current block height, before anything else: the read can wait while the
+        // ledger swaps in its latest block. `requests` must not be locked meanwhile, nor the
+        // snapshots below taken long before the time that the requests are judged by.
+        let current_height = self.ledger.latest_block_height();
+
         // Snapshot, before locking `requests`, the peers that responded within `BLOCK_REQUEST_TIMEOUT`
         // and the latest timestamp of any request each one answered. A request is not timed out, even
         // if its own timer has elapsed, while an assigned peer is responsive and has not answered a
@@ -1991,6 +2530,13 @@ impl<N: Network> BlockSync<N> {
                 .collect()
         };
 
+        // The requests that a fetcher still works on. Its task is the clock of each: it gives up a
+        // request that makes no progress, and releases it or says that the peer let it run out
+        // (see `Self::fetch_ran_out`). The rule above does not fit them: a
+        // link carries several replies at once and gives their blocks one at a time, so a block of
+        // a later request arrives while an earlier one is still read.
+        let fetching = self.block_fetch.get().map(|block_fetch| block_fetch.fetching()).unwrap_or_default();
+
         // Avoid locking `locators` and `requests` at the same time.
         let (timed_out_requests, peers_to_ban) = {
             // Acquire the write lock on the requests map.
@@ -1998,9 +2544,6 @@ impl<N: Network> BlockSync<N> {
 
             // Retrieve the current time.
             let now = Instant::now();
-
-            // Retrieve the current block height
-            let current_height = self.ledger.latest_block_height();
 
             // Track the number of timed out block requests (only used to print a log message).
             let mut timed_out_requests = vec![];
@@ -2012,7 +2555,8 @@ impl<N: Network> BlockSync<N> {
             requests.retain(|height, e| {
                 let is_obsolete = *height <= current_height;
                 // Determine if the duration since the request timestamp has exceeded the request timeout.
-                let timer_elapsed = now.duration_since(e.timestamp) > BLOCK_REQUEST_TIMEOUT;
+                // A request that was asked again counts from then: its second peer may have no task yet.
+                let timer_elapsed = now.duration_since(e.last_asked_at()) > BLOCK_REQUEST_TIMEOUT;
                 // Determine if the request is complete.
                 let is_complete = e.sync_ips().is_empty() && e.response.is_some();
                 // If any assigned peer is still actively responding and has not skipped this request, it is not stuck.
@@ -2020,8 +2564,11 @@ impl<N: Network> BlockSync<N> {
                     responsive_peers.get(ip).is_some_and(|answered_at| *answered_at <= e.timestamp)
                 });
 
+                // Determine if a fetcher still works on the request to one of its peers.
+                let is_fetched = e.sync_ips().iter().any(|ip| fetching.contains(&(*ip, e.issue)));
+
                 // Determine if the request has timed out.
-                let is_timeout = timer_elapsed && !is_complete && !has_responsive_peer;
+                let is_timeout = timer_elapsed && !is_complete && !has_responsive_peer && !is_fetched;
 
                 // Retain if this is not a timeout and is not obsolete.
                 let retain = !is_timeout && !is_obsolete;
@@ -2052,6 +2599,13 @@ impl<N: Network> BlockSync<N> {
                     num = timed_out_requests.len(),
                     list = rangify_heights(timed_out_requests.iter().map(|(height, _)| *height))
                 );
+            }
+
+            // Say the most bytes of fetched blocks that block sync has held, once none is left.
+            let most_mib = self.held.most_bytes.load(Ordering::Relaxed) >> 20;
+            if most_mib > self.held.most_logged_mib.load(Ordering::Relaxed) && Self::held_block_bytes(&requests) == 0 {
+                self.held.most_logged_mib.store(most_mib, Ordering::Relaxed);
+                debug!("Block sync held up to {most_mib} MiB of fetched blocks");
             }
 
             (timed_out_requests, peers_to_ban)
@@ -2377,7 +2931,7 @@ fn unix_timestamp_now() -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::locators::{
         CHECKPOINT_INTERVAL,
@@ -2414,13 +2968,21 @@ mod tests {
     }
 
     /// Returns the ledger service, initialized to the given height.
-    fn sample_ledger_service(height: u32) -> MockLedgerService<CurrentNetwork> {
+    pub(crate) fn sample_ledger_service(height: u32) -> MockLedgerService<CurrentNetwork> {
         MockLedgerService::new_at_height(sample_committee(), height)
     }
 
     /// Returns the sync pool, with the ledger initialized to the given height.
-    fn sample_sync_at_height(height: u32) -> BlockSync<CurrentNetwork> {
-        BlockSync::<CurrentNetwork>::new(Arc::new(sample_ledger_service(height)), ConnectionMode::Router)
+    pub(crate) fn sample_sync_at_height(height: u32) -> BlockSync<CurrentNetwork> {
+        sample_sync_with_ledger(height).0
+    }
+
+    /// Returns the sync pool and its ledger, initialized to the given height.
+    pub(crate) fn sample_sync_with_ledger(
+        height: u32,
+    ) -> (BlockSync<CurrentNetwork>, Arc<MockLedgerService<CurrentNetwork>>) {
+        let ledger = Arc::new(sample_ledger_service(height));
+        (BlockSync::<CurrentNetwork>::new(ledger.clone(), ConnectionMode::Router), ledger)
     }
 
     /// Returns a vector of randomly sampled block heights in [0, max_height].
@@ -2458,6 +3020,12 @@ mod tests {
             trusted_peers_only: sync.trusted_peers_only,
             stuck_since: Default::default(),
             sent_block_requests: Default::default(),
+            block_fetch: OnceLock::new(),
+            next_issue: AtomicU64::new(0),
+            wait_logged: AtomicBool::new(false),
+            held: Default::default(),
+            next_height_since: Default::default(),
+            second_ask_after: sync.second_ask_after,
             kept_block: Default::default(),
             kept_block_warned_at: Default::default(),
         }
@@ -2723,7 +3291,7 @@ mod tests {
             // Construct the sync IPs.
             let sync_ips: IndexSet<_> = sync_peers.keys().sample(rng, num_sync_ips).into_iter().copied().collect();
             // Insert the block request.
-            sync.insert_block_request(height, (hash, previous_hash, sync_ips.clone())).unwrap();
+            sync.insert_block_request(height, (hash, previous_hash, sync_ips.clone()), 0).unwrap();
             // Check that the block requests were inserted.
             assert_eq!(sync.get_block_request(height), Some((hash, previous_hash, sync_ips)));
             assert!(sync.get_block_request_timestamp(height).is_some());
@@ -2741,7 +3309,7 @@ mod tests {
             // Construct the sync IPs.
             let sync_ips: IndexSet<_> = sync_peers.keys().sample(rng, num_sync_ips).into_iter().copied().collect();
             // Ensure that the block requests cannot be inserted twice.
-            sync.insert_block_request(height, (hash, previous_hash, sync_ips.clone())).unwrap_err();
+            sync.insert_block_request(height, (hash, previous_hash, sync_ips.clone()), 0).unwrap_err();
             // Check that the block requests are still inserted.
             assert_eq!(sync.get_block_request(height), Some((hash, previous_hash, sync_ips)));
             assert!(sync.get_block_request_timestamp(height).is_some());
@@ -2756,9 +3324,9 @@ mod tests {
         sync.update_peer_locators(sample_peer_ip(1), &sample_block_locators(10), None).unwrap();
 
         // Inserting a block height that is already in the ledger should fail.
-        sync.insert_block_request(9, (None, None, indexset![sample_peer_ip(1)])).unwrap_err();
+        sync.insert_block_request(9, (None, None, indexset![sample_peer_ip(1)]), 0).unwrap_err();
         // Inserting a block height that is not in the ledger should succeed.
-        sync.insert_block_request(10, (None, None, indexset![sample_peer_ip(1)])).unwrap();
+        sync.insert_block_request(10, (None, None, indexset![sample_peer_ip(1)]), 0).unwrap();
     }
 
     /// Returns the peer heights for `test_update_peer_locators`, in ascending order.
@@ -2862,7 +3430,7 @@ mod tests {
             // Construct the sync IPs.
             let sync_ips: IndexSet<_> = sync_peers.keys().sample(rng, num_sync_ips).into_iter().copied().collect();
             // Insert the block request.
-            sync.insert_block_request(height, (hash, previous_hash, sync_ips.clone())).unwrap();
+            sync.insert_block_request(height, (hash, previous_hash, sync_ips.clone()), 0).unwrap();
             // Check that the block requests were inserted.
             assert_eq!(sync.get_block_request(height), Some((hash, previous_hash, sync_ips)));
             assert!(sync.get_block_request_timestamp(height).is_some());
@@ -2892,7 +3460,7 @@ mod tests {
             // Construct the sync IPs.
             let sync_ips: IndexSet<_> = sync_peers.keys().sample(rng, num_sync_ips).into_iter().copied().collect();
             // Insert the block request.
-            sync.insert_block_request(height, (hash, previous_hash, sync_ips.clone())).unwrap();
+            sync.insert_block_request(height, (hash, previous_hash, sync_ips.clone()), 0).unwrap();
             // Check that the block requests were inserted.
             assert_eq!(sync.get_block_request(height), Some((hash, previous_hash, sync_ips)));
             assert!(sync.get_block_request_timestamp(height).is_some());
@@ -2922,7 +3490,7 @@ mod tests {
             // Construct the sync IPs.
             let sync_ips: IndexSet<_> = sync_peers.keys().sample(rng, num_sync_ips).into_iter().copied().collect();
             // Insert the block request.
-            sync.insert_block_request(height, (hash, previous_hash, sync_ips.clone())).unwrap();
+            sync.insert_block_request(height, (hash, previous_hash, sync_ips.clone()), 0).unwrap();
             // Check that the block requests were inserted.
             assert_eq!(sync.get_block_request(height), Some((hash, previous_hash, sync_ips)));
             assert!(sync.get_block_request_timestamp(height).is_some());
@@ -2959,7 +3527,10 @@ mod tests {
         sync.requests.write().insert(1, OutstandingRequest {
             request: (block_hash, None, [peer_ip].into()),
             timestamp,
+            issue: 0,
             response: None,
+            wire_bytes: 0,
+            asked_again_at: None,
         });
 
         assert_eq!(sync.requests.read().len(), 1);
@@ -2991,7 +3562,10 @@ mod tests {
         sync.requests.write().insert(1, OutstandingRequest {
             request: (block_hash, None, [peer_ip].into()),
             timestamp,
+            issue: 0,
             response: None,
+            wire_bytes: 0,
+            asked_again_at: None,
         });
 
         // The peer recently answered a request that was sent after the one above.
@@ -3025,7 +3599,10 @@ mod tests {
         sync.requests.write().insert(1, OutstandingRequest {
             request: (block_hash, None, [peer_ip].into()),
             timestamp,
+            issue: 0,
             response: None,
+            wire_bytes: 0,
+            asked_again_at: None,
         });
 
         // The peer recently answered a request that was sent before the one above.
@@ -3037,6 +3614,124 @@ mod tests {
         assert_eq!(sync.requests.read().len(), 1);
         assert_eq!(sync.locators.read().len(), 1);
         assert!(sync.failed_requests.lock().is_empty());
+    }
+
+    /// Tests that a request is not timed out while a fetcher works on it, for the peer and the
+    /// issue that the fetcher names, and that it is timed out as any other once the fetcher is done.
+    #[test]
+    fn test_retain_block_request_that_a_fetcher_works_on() {
+        let (sync, fetch) = sample_sync_with_fetch(true);
+        let peer_ip = sample_peer_ip(1);
+        let timestamp = Instant::now() - BLOCK_REQUEST_TIMEOUT - Duration::from_secs(1);
+
+        // Two timed-out requests of two issues.
+        for (height, issue) in [(1_001, 7), (1_002, 8)] {
+            let request = (None, None, [peer_ip].into());
+            sync.requests.write().insert(height, OutstandingRequest {
+                request,
+                timestamp,
+                issue,
+                response: None,
+                wire_bytes: 0,
+                asked_again_at: None,
+            });
+        }
+        // The peer recently answered a request that was sent after them.
+        sync.last_response_at.lock().insert(peer_ip, (Instant::now(), timestamp + Duration::from_millis(1)));
+
+        // The fetcher works on the request of the first issue, and on one of another peer.
+        *fetch.fetching.lock().unwrap() = [(peer_ip, 7), (sample_peer_ip(2), 8)].into();
+        assert!(sync.awaits_fetched_blocks(peer_ip, 7, 1_001..1_003));
+        assert!(!sync.awaits_fetched_blocks(peer_ip, 7, 1_002..1_003));
+        assert!(!sync.awaits_fetched_blocks(sample_peer_ip(2), 7, 1_001..1_003));
+        sync.handle_block_request_timeouts();
+        assert_eq!(sync.requests.read().keys().copied().collect::<Vec<_>>(), [1_001]);
+        assert_eq!(failed_heights(&sync), [1_002]);
+
+        // The fetcher is done.
+        fetch.fetching.lock().unwrap().clear();
+        sync.handle_block_request_timeouts();
+        assert!(sync.requests.read().is_empty());
+        assert_eq!(failed_heights(&sync), [1_001, 1_002]);
+        assert_eq!(sync.locators.read().len(), 1);
+    }
+
+    /// Tests that a request for a block that the ledger has is removed although a fetcher still
+    /// works on it, and that it is not planned again.
+    #[test]
+    fn test_obsolete_block_request_that_a_fetcher_works_on_is_removed() {
+        let (sync, ledger) = sample_sync_with_ledger(1_000);
+        add_peers(&sync, 1, 1, 1_020, 0);
+        let fetch = Arc::new(RecordingFetch { takes: true, ..Default::default() });
+        assert!(sync.set_block_fetch(fetch.clone()));
+        let peer_ip = sample_peer_ip(1);
+        let issue = insert_requests_to(&sync, peer_ip, 1_001..1_003);
+        *fetch.fetching.lock().unwrap() = [(peer_ip, issue)].into();
+
+        sync.handle_block_request_timeouts();
+        assert_eq!(outstanding_heights(&sync), [1_001, 1_002]);
+        // The ledger takes block 1,001 another way.
+        ledger.advance_height();
+        sync.handle_block_request_timeouts();
+        assert_eq!(outstanding_heights(&sync), [1_002]);
+        assert!(failed_heights(&sync).is_empty());
+        assert!(sync.awaits_fetched_blocks(peer_ip, issue, 1_002..1_003));
+        assert!(!sync.awaits_fetched_blocks(peer_ip, issue, 1_001..1_002));
+    }
+
+    /// Tests the insert of a fetched block against the release and the new issue of its request,
+    /// on two threads. Either the block is taken for the issue it was fetched for, and the request
+    /// is not issued again; or it is not taken, and the request of the new issue has no block.
+    #[test]
+    fn test_insert_of_a_fetched_block_races_the_new_issue_of_its_request() {
+        use crate::links::route::test_helpers::{block_at, version_at};
+
+        const ROUNDS: u32 = 40;
+        let sync = Arc::new(sample_sync_at_height(1_000));
+        let peer_ip = sample_peer_ip(1);
+        let locators = sample_block_locators(1_200);
+        sync.update_peer_locators(peer_ip, &locators, Some(0)).unwrap();
+
+        let (mut taken_first, mut failures) = (0, Vec::new());
+        for round in 0..ROUNDS {
+            let height = 1_001 + round;
+            let (block, version) = (block_at(height), version_at(height));
+            let old = insert_requests_to(&sync, peer_ip, height..height + 1);
+            // Each thread spins for a time of its own after the barrier, which differs by round.
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let start = |spins: u32| {
+                barrier.wait();
+                (0..spins % 4_000).for_each(|_| std::hint::spin_loop());
+            };
+            let (taken, new) = std::thread::scope(|scope| {
+                let inserting = scope.spawn(|| {
+                    start(round.wrapping_mul(7_919));
+                    sync.insert_fetched_block(peer_ip, old, block, version, 0).map_err(|error| error.to_string())
+                });
+                let issuing = scope.spawn(|| {
+                    start(round.wrapping_mul(104_729));
+                    // The request is released by its fetcher, or with its peer.
+                    if round % 2 == 0 {
+                        sync.release_block_requests(peer_ip, old, height..height + 1);
+                    } else {
+                        sync.remove_peer(&peer_ip);
+                        sync.update_peer_locators(peer_ip, &locators, Some(0)).unwrap();
+                    }
+                    // It is issued again if it is gone, as the request loop does.
+                    sync.failed_requests.lock().remove(&height);
+                    let is_gone = !sync.requests.read().contains_key(&height);
+                    is_gone.then(|| insert_requests_to(&sync, peer_ip, height..height + 1))
+                });
+                (inserting.join().unwrap(), issuing.join().unwrap())
+            });
+            let (issue, has_block) = (issue_at(&sync, height), response_heights(&sync).contains(&height));
+            match (&taken, new) {
+                (Ok(FetchedBlock::Taken), None) if issue == Some(old) && has_block => taken_first += 1,
+                (Ok(FetchedBlock::NotAwaited), Some(new)) if issue == Some(new) && !has_block => {}
+                _ => failures.push(format!("round {round}: {taken:?}, {new:?}, {issue:?} (was {old}), {has_block}")),
+            }
+        }
+        assert!(failures.is_empty(), "{} of {ROUNDS} rounds, {taken_first} taken first: {failures:?}", failures.len());
     }
 
     #[test]
@@ -3054,7 +3749,10 @@ mod tests {
         sync.requests.write().insert(1, OutstandingRequest {
             request: (block_hash, None, [peer_ip].into()),
             timestamp,
+            issue: 0,
             response: None,
+            wire_bytes: 0,
+            asked_again_at: None,
         });
 
         // The peer recently answered a request that was sent after the one above.
@@ -3091,14 +3789,20 @@ mod tests {
         sync.requests.write().insert(1, OutstandingRequest {
             request: (block_hash1, None, [peer_ip1].into()),
             timestamp,
+            issue: 0,
             response: None,
+            wire_bytes: 0,
+            asked_again_at: None,
         });
 
         // Add a timed-out request
         sync.requests.write().insert(2, OutstandingRequest {
             request: (block_hash2, None, [peer_ip2].into()),
             timestamp: Instant::now(),
+            issue: 0,
             response: None,
+            wire_bytes: 0,
+            asked_again_at: None,
         });
 
         assert_eq!(sync.requests.read().len(), 2);
@@ -3135,22 +3839,164 @@ mod tests {
         }
     }
 
-    /// Inserts outstanding requests for `heights`, all assigned to `peer_ip`.
-    fn insert_requests_to(sync: &BlockSync<CurrentNetwork>, peer_ip: SocketAddr, heights: Range<u32>) {
+    /// Inserts outstanding requests for `heights`, all assigned to `peer_ip`, as one chunk. Returns
+    /// its issue.
+    pub(crate) fn insert_requests_to(
+        sync: &BlockSync<CurrentNetwork>,
+        peer_ip: SocketAddr,
+        heights: Range<u32>,
+    ) -> u64 {
+        let issue = sync.next_issue.fetch_add(1, Ordering::Relaxed);
         for height in heights {
-            sync.insert_block_request(height, (None, None, indexset![peer_ip])).unwrap();
+            sync.insert_block_request(height, (None, None, indexset![peer_ip]), issue).unwrap();
         }
+        issue
+    }
+
+    /// Makes the request for `height` expect a block with `hash`.
+    pub(crate) fn expect_hash(
+        sync: &BlockSync<CurrentNetwork>,
+        height: u32,
+        hash: <CurrentNetwork as Network>::BlockHash,
+    ) {
+        sync.requests.write().get_mut(&height).unwrap().request.0 = Some(hash);
+    }
+
+    /// Returns the issue of the request at `height`, if there is one.
+    pub(crate) fn issue_at(sync: &BlockSync<CurrentNetwork>, height: u32) -> Option<u64> {
+        sync.requests.read().get(&height).map(|request| request.issue)
+    }
+
+    /// Tests that the sweep of the request loop does not hold the requests locked while it waits
+    /// for the height of the ledger.
+    #[test]
+    fn test_the_sweep_reads_the_ledger_height_before_it_locks_the_requests() {
+        let (sync, ledger) = sample_sync_with_ledger(1_000);
+        let sync = Arc::new(sync);
+        add_peers(&sync, 1, 1, 1_200, 0);
+        insert_requests_to(&sync, sample_peer_ip(1), 1_001..1_006);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        ledger.pause_next_read_of_height(barrier.clone());
+        let sweep = {
+            let sync = sync.clone();
+            std::thread::spawn(move || sync.handle_block_request_timeouts())
+        };
+        // The sweep waits for the height.
+        barrier.wait();
+        let is_unlocked = sync.requests.try_read().is_some();
+        barrier.wait();
+        sweep.join().unwrap();
+        assert!(is_unlocked);
+        assert_eq!(outstanding_heights(&sync), [1_001, 1_002, 1_003, 1_004, 1_005]);
+    }
+
+    /// Tests a request that turns older than the timeout while the sweep waits for the height of
+    /// the ledger, to a peer that answers an earlier request during that wait: the sweep keeps
+    /// the request and the peer, as it keeps those of any peer that works through a backlog.
+    #[test]
+    fn test_a_peer_that_answers_while_the_sweep_waits_for_the_ledger_is_kept() {
+        let (sync, ledger) = sample_sync_with_ledger(1_000);
+        let sync = Arc::new(sync);
+        let peer_ip = sample_peer_ip(1);
+        add_peers(&sync, 1, 1, 1_200, 0);
+        // A request that times out in 300 ms.
+        let timestamp = Instant::now() - BLOCK_REQUEST_TIMEOUT + Duration::from_millis(300);
+        let request = (None, None, [peer_ip].into());
+        let request =
+            OutstandingRequest { request, timestamp, issue: 0, response: None, wire_bytes: 0, asked_again_at: None };
+        sync.requests.write().insert(1_001, request);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        ledger.pause_next_read_of_height(barrier.clone());
+        let sweep = {
+            let sync = sync.clone();
+            std::thread::spawn(move || sync.handle_block_request_timeouts())
+        };
+        // The sweep waits for the height, for longer than the request has left.
+        barrier.wait();
+        std::thread::sleep(Duration::from_millis(400));
+        // The peer answers a request that was sent before that one.
+        sync.last_response_at.lock().insert(peer_ip, (Instant::now(), timestamp - Duration::from_millis(1)));
+        barrier.wait();
+        sweep.join().unwrap();
+
+        assert_eq!(outstanding_heights(&sync), [1_001]);
+        assert!(sync.locators.read().contains_key(&peer_ip) && failed_heights(&sync).is_empty());
+    }
+
+    /// Locks the requests of `sync` for writing from a thread. Returns once they are locked.
+    /// The thread asks `is_done` every millisecond and unlocks when it says so, or
+    /// after ten seconds, and then sends whether it said so: `is_done` is asked under the lock.
+    pub(crate) fn lock_requests_until(
+        sync: &Arc<BlockSync<CurrentNetwork>>,
+        is_done: impl Fn() -> bool + Send + 'static,
+    ) -> tokio::sync::oneshot::Receiver<bool> {
+        let (sync, (locked, is_locked)) = (sync.clone(), std::sync::mpsc::channel());
+        let (unlocked, is_unlocked) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let requests = sync.requests.write();
+            locked.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !is_done() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let was_done = is_done();
+            drop(requests);
+            let _ = unlocked.send(was_done);
+        });
+        is_locked.recv().unwrap();
+        is_unlocked
+    }
+
+    /// Returns the most block requests that block sync has at a time.
+    pub(crate) fn max_total_block_requests() -> u32 {
+        BlockSync::<CurrentNetwork>::MAX_TOTAL_BLOCK_REQUESTS
+    }
+
+    /// Returns the number of chunks of block requests that were issued.
+    pub(crate) fn num_issues(sync: &BlockSync<CurrentNetwork>) -> u64 {
+        sync.next_issue.load(Ordering::Relaxed)
+    }
+
+    /// Returns the heights that hold a request without a block.
+    pub(crate) fn outstanding_heights(sync: &BlockSync<CurrentNetwork>) -> Vec<u32> {
+        let requests = sync.requests.read();
+        requests.iter().filter(|(_, request)| request.response.is_none()).map(|(height, _)| *height).collect()
+    }
+
+    /// Makes every request, and the stamp of the latest request that `peer_ip` answered, `by` older:
+    /// as if `by` had passed and nothing else had happened. The peer's last response stays as
+    /// recent as it is.
+    pub(crate) fn age_requests(sync: &BlockSync<CurrentNetwork>, peer_ip: SocketAddr, by: Duration) {
+        for request in sync.requests.write().values_mut() {
+            request.timestamp -= by;
+        }
+        if let Some((_, answered_at)) = sync.last_response_at.lock().get_mut(&peer_ip) {
+            *answered_at -= by;
+        }
+    }
+
+    /// Returns the heights whose requests are to be issued again.
+    pub(crate) fn failed_heights(sync: &BlockSync<CurrentNetwork>) -> Vec<u32> {
+        sync.failed_requests.lock().keys().copied().collect()
+    }
+
+    /// Returns the heights whose requests hold a block.
+    pub(crate) fn response_heights(sync: &BlockSync<CurrentNetwork>) -> Vec<u32> {
+        let requests = sync.requests.read();
+        requests.iter().filter(|(_, request)| request.response.is_some()).map(|(height, _)| *height).collect()
     }
 
     fn heights_of(requests: &[(u32, PrepareSyncRequest<CurrentNetwork>)]) -> Vec<u32> {
         requests.iter().map(|(height, _)| *height).collect()
     }
 
-    fn floor_of(sync: &BlockSync<CurrentNetwork>, peer_ip: SocketAddr) -> Option<u32> {
+    pub(crate) fn floor_of(sync: &BlockSync<CurrentNetwork>, peer_ip: SocketAddr) -> Option<u32> {
         sync.locators.read().get(&peer_ip).map(|peer| peer.floor)
     }
 
-    fn tip_cap_of(sync: &BlockSync<CurrentNetwork>, peer_ip: SocketAddr) -> Option<u32> {
+    pub(crate) fn tip_cap_of(sync: &BlockSync<CurrentNetwork>, peer_ip: SocketAddr) -> Option<u32> {
         sync.locators.read().get(&peer_ip).and_then(|peer| peer.tip_cap)
     }
 
@@ -3192,12 +4038,16 @@ mod tests {
         assert!(sync_peers.contains_key(&sample_peer_ip(2)));
     }
 
-    /// Returns the number of log lines the enclosing `traced_test` has captured.
+    /// Returns the number of log lines the enclosing `traced_test` has captured, or of those
+    /// with the given text.
     macro_rules! num_log_lines {
-        () => {{
+        () => {
+            num_log_lines!("")
+        };
+        ($text:expr) => {{
             let count = std::cell::Cell::new(0);
             logs_assert(|lines| {
-                count.set(lines.len());
+                count.set(lines.iter().filter(|line| line.contains($text)).count());
                 Ok(())
             });
             count.get()
@@ -3335,7 +4185,10 @@ mod tests {
             requests.insert(height, OutstandingRequest {
                 request: (None, None, IndexSet::new()),
                 timestamp: Instant::now(),
+                issue: 0,
                 response: Some((genesis.clone(), sample_peer_ip(1))),
+                wire_bytes: 0,
+                asked_again_at: None,
             });
         }
     }
@@ -3380,7 +4233,10 @@ mod tests {
             sync.requests.write().insert(height, OutstandingRequest {
                 request: (None, None, indexset![peer_ip]),
                 timestamp,
+                issue: 0,
                 response: None,
+                wire_bytes: 0,
+                asked_again_at: None,
             });
         }
         fill_response_buffer(&sync, 1_006);
@@ -3649,7 +4505,10 @@ mod tests {
         let request = |sync_ips: IndexSet<SocketAddr>, response| OutstandingRequest {
             request: (None, None, sync_ips),
             timestamp: Instant::now(),
+            issue: 0,
             response,
+            wire_bytes: 0,
+            asked_again_at: None,
         };
 
         sync.requests
@@ -3723,8 +4582,8 @@ mod tests {
     }
 
     /// A communication service that records the block requests it sends.
-    struct RecordingService {
-        sent: std::sync::Mutex<Vec<(SocketAddr, u32, u32)>>,
+    pub(crate) struct RecordingService {
+        pub(crate) sent: std::sync::Mutex<Vec<(SocketAddr, u32, u32)>>,
         block_request_limit: Option<(usize, Duration)>,
     }
 
@@ -3740,6 +4599,11 @@ mod tests {
     }
 
     impl RecordingService {
+        /// Returns a service without a block request limit, as the gateway is.
+        pub(crate) fn unlimited() -> Self {
+            Self { sent: Default::default(), block_request_limit: None }
+        }
+
         /// Returns the number of block requests sent to `peer_ip`.
         fn num_sent_to(&self, peer_ip: SocketAddr) -> usize {
             self.sent.lock().unwrap().iter().filter(|(ip, _, _)| *ip == peer_ip).count()
@@ -3768,6 +4632,1746 @@ mod tests {
             sender.send(Ok(())).unwrap();
             Some(receiver)
         }
+    }
+
+    /// A fetcher that records the block requests it is offered, and takes them if `takes`,
+    /// but for those to a peer in `refuses`.
+    #[derive(Default)]
+    struct RecordingFetch {
+        takes: bool,
+        refuses: std::sync::Mutex<HashSet<SocketAddr>>,
+        offered: std::sync::Mutex<Vec<(SocketAddr, u32, u32)>>,
+        /// The issue of each request in `offered`.
+        issues: std::sync::Mutex<Vec<u64>>,
+        /// The requests that it says it still works on.
+        fetching: std::sync::Mutex<HashSet<(SocketAddr, u64)>>,
+        /// The peers that it says get no block request now.
+        not_asked: std::sync::Mutex<HashMap<SocketAddr, Instant>>,
+        /// Runs once, in the next call of `not_asked`. The second ask calls that between its two
+        /// looks at the request; a pass of the request loop calls it before that, as it plans.
+        in_not_asked: Hook,
+        /// Runs once, in the next call of `fetch`, after the request is recorded.
+        in_fetch: Hook,
+    }
+
+    /// What a test has a [`RecordingFetch`] do once inside a call.
+    type Hook = std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
+    /// Sets `hook` to do `what` to `sync` when it runs.
+    fn set_hook(
+        hook: &Hook,
+        sync: &Arc<BlockSync<CurrentNetwork>>,
+        what: impl FnOnce(&BlockSync<CurrentNetwork>) + Send + 'static,
+    ) {
+        let sync = sync.clone();
+        *hook.lock().unwrap() = Some(Box::new(move || what(&sync)));
+    }
+
+    /// Runs `hook`, if a test has set it and it has not run.
+    fn run_once(hook: &Hook) {
+        let hook = hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook()
+        }
+    }
+
+    impl BlockFetch for RecordingFetch {
+        fn fetch(&self, peer_ip: SocketAddr, start: u32, end: u32, issue: u64) -> bool {
+            self.offered.lock().unwrap().push((peer_ip, start, end));
+            self.issues.lock().unwrap().push(issue);
+            run_once(&self.in_fetch);
+            self.takes && !self.refuses.lock().unwrap().contains(&peer_ip)
+        }
+
+        fn fetching(&self) -> HashSet<(SocketAddr, u64)> {
+            self.fetching.lock().unwrap().clone()
+        }
+
+        fn not_asked(&self) -> HashMap<SocketAddr, Instant> {
+            run_once(&self.in_not_asked);
+            self.not_asked.lock().unwrap().clone()
+        }
+    }
+
+    /// Returns block sync at height 1_000 with one peer at 1_020 and a fetcher, which takes the
+    /// requests it is offered if `takes`.
+    fn sample_sync_with_fetch(takes: bool) -> (BlockSync<CurrentNetwork>, Arc<RecordingFetch>) {
+        let sync = sample_sync_at_height(1_000);
+        add_peers(&sync, 1, 1, 1_020, 0);
+        let fetch = Arc::new(RecordingFetch { takes, ..Default::default() });
+        assert!(sync.set_block_fetch(fetch.clone()));
+        assert!(!sync.set_block_fetch(fetch.clone()));
+        (sync, fetch)
+    }
+
+    /// Returns the chunks of `start..end` as requests to the first sample peer.
+    fn chunks_to_peer(start: u32, end: u32) -> Vec<(SocketAddr, u32, u32)> {
+        (start..end).step_by(5).map(|start| (sample_peer_ip(1), start, (start + 5).min(end))).collect()
+    }
+
+    /// Tests that a block request the fetcher takes is not sent or counted, and stays outstanding.
+    #[tokio::test]
+    async fn test_fetcher_takes_block_requests() {
+        let (sync, fetch) = sample_sync_with_fetch(true);
+        let service = RecordingService::default();
+        sync.try_issuing_block_requests(&service).await;
+        assert_eq!(*fetch.offered.lock().unwrap(), chunks_to_peer(1_001, 1_021));
+        assert!(service.sent.lock().unwrap().is_empty());
+        // They do not count against the peer's block request limit.
+        assert!(sync.sent_block_requests.lock().is_empty());
+        let requests = sync.requests.read();
+        assert_eq!(requests.keys().copied().collect::<Vec<_>>(), (1_001..1_021).collect::<Vec<_>>());
+        assert!(requests.values().all(|request| request.sync_ips() == &indexset![sample_peer_ip(1)]));
+
+        // Each chunk has an issue of its own, which its requests hold.
+        let issues = fetch.issues.lock().unwrap().clone();
+        assert_eq!(issues.iter().collect::<HashSet<_>>().len(), 4);
+        for ((_, start, end), issue) in fetch.offered.lock().unwrap().iter().zip(issues) {
+            assert!(requests.range(start..end).all(|(_, request)| request.issue == issue));
+        }
+    }
+
+    /// Tests that a block request the fetcher does not take is sent and counted.
+    #[tokio::test]
+    async fn test_block_request_not_taken_is_sent() {
+        let (sync, fetch) = sample_sync_with_fetch(false);
+        let service = RecordingService::default();
+        sync.try_issuing_block_requests(&service).await;
+        assert_eq!(*fetch.offered.lock().unwrap(), chunks_to_peer(1_001, 1_021));
+        assert_eq!(*service.sent.lock().unwrap(), chunks_to_peer(1_001, 1_021));
+        assert_eq!(sync.sent_block_requests.lock()[&sample_peer_ip(1)].len(), 4);
+    }
+
+    /// Tests that a peer the fetcher does not ask gets no block request: nothing is offered or sent
+    /// for it, with or without a block request limit, and the request loop is told when to look
+    /// again. For a peer that is also at its block request limit, that is the later of the two
+    /// times.
+    #[tokio::test]
+    async fn test_peer_the_fetcher_does_not_ask_gets_no_block_request() {
+        let (sync, fetch) = sample_sync_with_fetch(false);
+        let peer_ip = sample_peer_ip(1);
+        let not_asked_until = |until| *fetch.not_asked.lock().unwrap() = HashMap::from([(peer_ip, until)]);
+        let now = Instant::now();
+        let until = now + Duration::from_secs(5);
+        not_asked_until(until);
+
+        let (limited, unlimited) = (RecordingService::default(), RecordingService::unlimited());
+        assert_eq!(sync.try_issuing_block_requests(&unlimited).await, Some(until));
+        assert_eq!(sync.try_issuing_block_requests(&limited).await, Some(until));
+
+        let interval = limited.block_request_limit.unwrap().1;
+        cap_peer(&sync, &limited, peer_ip, now);
+        assert_eq!(sync.try_issuing_block_requests(&limited).await, Some(now + interval));
+        not_asked_until(now + 2 * interval);
+        assert_eq!(sync.try_issuing_block_requests(&limited).await, Some(now + 2 * interval));
+
+        assert!(fetch.offered.lock().unwrap().is_empty() && sync.requests.read().is_empty());
+        assert!(limited.sent.lock().unwrap().is_empty() && unlimited.sent.lock().unwrap().is_empty());
+        assert_eq!(failed_heights(&sync), (1_001..1_021).collect::<Vec<_>>());
+
+        // The peer is asked again.
+        fetch.not_asked.lock().unwrap().clear();
+        assert_eq!(sync.try_issuing_block_requests(&unlimited).await, None);
+        assert_eq!(*unlimited.sent.lock().unwrap(), chunks_to_peer(1_001, 1_021));
+    }
+
+    /// Has the fetcher not ask the first sample peer, for a time that block sync logs as a wait.
+    fn not_asked_for_a_logged_wait(fetch: &RecordingFetch) {
+        let until = Instant::now() + 2 * MIN_LOGGED_REQUEST_WAIT;
+        fetch.not_asked.lock().unwrap().insert(sample_peer_ip(1), until);
+    }
+
+    /// A pass in which the first sample peer takes one chunk, and is then not asked: the pass
+    /// defers the next chunk.
+    async fn pass_with_one_chunk_at_a_time(sync: &BlockSync<CurrentNetwork>, fetch: &Arc<RecordingFetch>) {
+        fetch.not_asked.lock().unwrap().clear();
+        let taking = fetch.clone();
+        *fetch.in_fetch.lock().unwrap() = Some(Box::new(move || not_asked_for_a_logged_wait(&taking)));
+        assert!(sync.try_issuing_block_requests(&RecordingService::unlimited()).await.is_some());
+    }
+
+    /// Tests that block sync with a fetcher says once that it waits while its peer takes one
+    /// request at a time: each pass sends a chunk and defers the next. The wait is over after a
+    /// pass that defers no chunk, and the next one is said again.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_block_sync_says_once_that_it_waits_while_chunks_go_out_one_at_a_time() {
+        let (sync, fetch) = sample_sync_with_fetch(true);
+        let (peer_ip, service) = (sample_peer_ip(1), RecordingService::unlimited());
+        for chunk in 1..4 {
+            pass_with_one_chunk_at_a_time(&sync, &fetch).await;
+            assert_eq!(*fetch.offered.lock().unwrap(), chunks_to_peer(1_001, 1_001 + 5 * chunk));
+            assert_eq!(num_log_lines!("Block sync waits"), 1);
+        }
+
+        // The peer takes the last chunk and is asked on.
+        fetch.not_asked.lock().unwrap().clear();
+        assert_eq!(sync.try_issuing_block_requests(&service).await, None);
+        assert_eq!(*fetch.offered.lock().unwrap(), chunks_to_peer(1_001, 1_021));
+
+        // A chunk that is released waits for the peer: block sync says so again.
+        not_asked_for_a_logged_wait(&fetch);
+        sync.release_block_requests(peer_ip, fetch.issues.lock().unwrap()[0], 1_001..1_006);
+        assert!(sync.try_issuing_block_requests(&service).await.is_some());
+        assert_eq!(num_log_lines!("Block sync waits"), 2);
+    }
+
+    /// Tests that a pass which defers no chunk ends the wait also when it returns a time: the
+    /// fetcher works on the request of the next height, so the pass returns the time of the
+    /// second ask.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_a_pass_that_defers_no_chunk_ends_the_wait_whatever_the_second_ask_returns() {
+        let (sync, fetch) = sample_sync_with_fetch(true);
+        let (peer_ip, service) = (sample_peer_ip(1), RecordingService::unlimited());
+        for _ in 1..4 {
+            pass_with_one_chunk_at_a_time(&sync, &fetch).await;
+        }
+        assert_eq!(num_log_lines!("Block sync waits"), 1);
+
+        // The peer takes the last chunk while a task fetches the first.
+        let issues = fetch.issues.lock().unwrap().clone();
+        fetch.fetching.lock().unwrap().insert((peer_ip, issues[0]));
+        fetch.not_asked.lock().unwrap().clear();
+        let slot = sync.try_issuing_block_requests(&service).await;
+        assert!(slot.is_some_and(|slot| slot > Instant::now() + SECOND_ASK_AFTER / 2), "{slot:?}");
+        assert_eq!(*fetch.offered.lock().unwrap(), chunks_to_peer(1_001, 1_021));
+
+        // A chunk that is released waits for the peer: block sync says so again.
+        not_asked_for_a_logged_wait(&fetch);
+        sync.release_block_requests(peer_ip, issues[1], 1_006..1_011);
+        assert!(sync.try_issuing_block_requests(&service).await.is_some());
+        assert_eq!(num_log_lines!("Block sync waits"), 2);
+    }
+
+    /// Tests that the wait of a validator is over once it is synced, although its last pass
+    /// deferred a chunk: when it has fallen behind and a chunk waits, block sync says so again.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_a_validator_that_was_synced_says_again_that_it_waits() {
+        let sync = BlockSync::<CurrentNetwork>::new(Arc::new(sample_ledger_service(1_000)), ConnectionMode::Gateway);
+        add_peers(&sync, 1, 1, 1_020, 0);
+        let fetch = Arc::new(RecordingFetch { takes: true, ..Default::default() });
+        assert!(sync.set_block_fetch(fetch.clone()));
+        pass_with_one_chunk_at_a_time(&sync, &fetch).await;
+        assert_eq!(num_log_lines!("Block sync waits"), 1);
+
+        // The validator has the blocks up to the tip of its peer: the pass issues nothing.
+        sync.set_sync_height(1_020);
+        assert!(sync.is_block_synced());
+        assert_eq!(sync.try_issuing_block_requests(&RecordingService::unlimited()).await, None);
+        assert_eq!(fetch.offered.lock().unwrap().len(), 1);
+
+        // The peer has moved on.
+        add_peers(&sync, 1, 1, 1_200, 0);
+        assert!(!sync.is_block_synced());
+        pass_with_one_chunk_at_a_time(&sync, &fetch).await;
+        assert_eq!((fetch.offered.lock().unwrap().len(), num_log_lines!("Block sync waits")), (2, 2));
+    }
+
+    /// Tests that block sync without a fetcher says again that it waits after each chunk that it
+    /// sent: here in every pass.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_the_wait_line_without_a_fetcher_is_as_before() {
+        let sync = sample_sync_at_height(1_000);
+        let peer_ip = sample_peer_ip(1);
+        add_peers(&sync, 1, 1, 100_000, 0);
+        let service = RecordingService { block_request_limit: Some((4, Duration::from_secs(5))), ..Default::default() };
+
+        // The peer gets the three requests of its limit, and the next chunk waits.
+        assert!(sync.try_issuing_block_requests(&service).await.is_some());
+        assert_eq!((service.num_sent_to(peer_ip), num_log_lines!("Block sync waits")), (3, 1));
+
+        // One request has left the interval: a chunk is sent, and the next waits.
+        sync.sent_block_requests.lock().get_mut(&peer_ip).unwrap().pop_front();
+        assert!(sync.try_issuing_block_requests(&service).await.is_some());
+        assert_eq!((service.num_sent_to(peer_ip), num_log_lines!("Block sync waits")), (4, 2));
+    }
+
+    /// Tests that a validator without a fetcher that is synced while a chunk waits, and falls
+    /// behind while its peer is still at its limit, does not say again that it waits: only a
+    /// chunk that is sent ends its wait.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_the_wait_of_a_validator_without_a_fetcher_ends_only_at_a_chunk_sent() {
+        let sync = BlockSync::<CurrentNetwork>::new(Arc::new(sample_ledger_service(1_000)), ConnectionMode::Gateway);
+        add_peers(&sync, 1, 1, 1_020, 0);
+        let service = RecordingService { block_request_limit: Some((4, Duration::from_secs(5))), ..Default::default() };
+        assert!(sync.try_issuing_block_requests(&service).await.is_some());
+        assert_eq!((service.sent.lock().unwrap().len(), num_log_lines!("Block sync waits")), (3, 1));
+
+        sync.set_sync_height(1_020);
+        assert_eq!((sync.is_block_synced(), sync.try_issuing_block_requests(&service).await), (true, None));
+
+        // The peer has moved on, and is still at its limit.
+        add_peers(&sync, 1, 1, 1_200, 0);
+        assert!(sync.try_issuing_block_requests(&service).await.is_some());
+        assert_eq!((service.sent.lock().unwrap().len(), num_log_lines!("Block sync waits")), (3, 1));
+    }
+
+    /// A fetcher that does not ask `marked` until `until`. The first time block sync asks it which
+    /// peers get no request, between the pass's choice of sync peers and its choice of the peers
+    /// of a chunk, the tip of `lowered` drops to 1,000, as a `NotYet` reply of that peer does.
+    struct LoweringFetch {
+        sync: std::sync::Weak<BlockSync<CurrentNetwork>>,
+        marked: SocketAddr,
+        until: Instant,
+        lowered: SocketAddr,
+        calls: AtomicU64,
+    }
+
+    impl BlockFetch for LoweringFetch {
+        fn fetch(&self, peer_ip: SocketAddr, start: u32, end: u32, _issue: u64) -> bool {
+            panic!("{start}..{end} was offered for '{peer_ip}'");
+        }
+
+        fn fetching(&self) -> HashSet<(SocketAddr, u64)> {
+            HashSet::new()
+        }
+
+        fn not_asked(&self) -> HashMap<SocketAddr, Instant> {
+            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                let sync = self.sync.upgrade().unwrap();
+                insert_requests_to(&sync, self.lowered, 1_001..1_002);
+                let not_yet = BlockResponseStatus::NotYet { latest_height: 1_000 };
+                sync.insert_block_unavailable(self.lowered, BlockRequest::new(1_001, 1_006).unwrap(), not_yet);
+                assert_eq!(tip_cap_of(&sync, self.lowered), Some(1_000));
+            }
+            HashMap::from([(self.marked, self.until)])
+        }
+    }
+
+    /// Tests the request loop with a chunk whose sync peers are one that the fetcher does not ask
+    /// and one that stopped serving the chunk after the pass chose it. That pass wakes the loop
+    /// itself. The next pass waits for the peer that is not asked: the loop does not spin.
+    #[tokio::test]
+    async fn test_peer_not_asked_beside_one_that_stops_serving_does_not_spin_the_loop() {
+        let sync = Arc::new(sample_sync_at_height(1_000));
+        add_peers(&sync, 1, 2, 1_020, 0);
+        let (marked, lowered) = (sample_peer_ip(1), sample_peer_ip(2));
+        let until = Instant::now() + Duration::from_secs(5);
+        let fetch =
+            Arc::new(LoweringFetch { sync: Arc::downgrade(&sync), marked, until, lowered, calls: AtomicU64::new(0) });
+        assert!(sync.set_block_fetch(fetch.clone()));
+        let service = RecordingService::unlimited();
+
+        // The request loop as a node runs it, for two seconds, and what each pass returned.
+        let (end, mut next_request_slot, mut slots) = (Instant::now() + Duration::from_secs(2), None, vec![]);
+        while Instant::now() < end {
+            let deadline = next_request_slot.map_or(end, |slot: Instant| slot.min(end));
+            let _ = tokio::time::timeout_at(deadline.into(), sync.wait_for_peer_update()).await;
+            next_request_slot = sync.try_issuing_block_requests(&service).await;
+            slots.push(next_request_slot);
+        }
+        // The first pass woke the loop; each pass after it returned when the peer is asked again.
+        assert!(slots.len() <= 4, "{} passes", slots.len());
+        assert_eq!((slots[0], slots[1..].iter().all(|slot| *slot == Some(until))), (None, true), "{slots:?}");
+        assert!(slots.len() > 1 && service.sent.lock().unwrap().is_empty() && sync.requests.read().is_empty());
+    }
+
+    /// Tests that released block requests wake the request loop, whose next pass issues them again.
+    #[tokio::test]
+    async fn test_released_block_requests_are_issued_again() {
+        let (sync, fetch) = sample_sync_with_fetch(true);
+        let service = RecordingService::default();
+        sync.try_issuing_block_requests(&service).await;
+        let _ = tokio::time::timeout(Duration::ZERO, sync.wait_for_peer_update()).await;
+        fetch.offered.lock().unwrap().clear();
+
+        // Without a release, a pass issues nothing.
+        sync.try_issuing_block_requests(&service).await;
+        assert!(fetch.offered.lock().unwrap().is_empty());
+
+        // The issue of the chunk 1,001..1,006.
+        let issue = fetch.issues.lock().unwrap()[0];
+        sync.release_block_requests(sample_peer_ip(1), issue, 1_003..1_006);
+        assert_eq!(failed_heights(&sync), [1_003, 1_004, 1_005]);
+        assert_eq!(sync.requests.read().len(), 17);
+        tokio::time::timeout(Duration::from_secs(1), sync.wait_for_peer_update()).await.unwrap();
+
+        sync.try_issuing_block_requests(&service).await;
+        assert_eq!(*fetch.offered.lock().unwrap(), [(sample_peer_ip(1), 1_003, 1_006)]);
+        assert_eq!(sync.requests.read().len(), 20);
+        assert!(service.sent.lock().unwrap().is_empty());
+
+        // A release of heights that hold no request of the issue to the peer changes nothing: of
+        // another peer, of other heights, and of the heights that were issued again.
+        sync.release_block_requests(sample_peer_ip(2), issue, 1_001..1_021);
+        sync.release_block_requests(sample_peer_ip(1), issue, 1_021..1_100);
+        sync.release_block_requests(sample_peer_ip(1), issue, 1_003..1_006);
+        assert_eq!(sync.requests.read().len(), 20);
+        assert!(sync.failed_requests.lock().is_empty());
+    }
+
+    /// Tests that what a fetcher gives for a request that is not of its issue, or not to its peer,
+    /// changes nothing, and that a block for the request of its issue is taken once.
+    #[test]
+    fn test_fetched_blocks_are_taken_for_their_issue_only() {
+        let sync = sample_sync_at_height(1_000);
+        let (peer, other_peer) = (sample_peer_ip(1), sample_peer_ip(2));
+        add_peers(&sync, 1, 2, 1_200, 0);
+        let rng = &mut TestRng::default();
+        let mut block = |height: u32| sample_block(height, 2 * u64::from(height), None, rng);
+        let version = |height: u32| CurrentNetwork::CONSENSUS_VERSION(height).unwrap();
+        let request = BlockRequest::new(1_001, 1_006).unwrap();
+        let floor = |sync: &BlockSync<CurrentNetwork>| sync.locators.read()[&peer].floor;
+        let mut is_taken = |peer, issue, height| {
+            sync.insert_fetched_block(peer, issue, block(height), version(height), 0).unwrap() == FetchedBlock::Taken
+        };
+
+        let old = insert_requests_to(&sync, peer, 1_001..1_006);
+        let others = insert_requests_to(&sync, peer, 1_006..1_011);
+        assert!(is_taken(peer, old, 1_001));
+        // The same block again, a block of another issue, one for another peer, and one with no request.
+        assert!(!is_taken(peer, old, 1_001));
+        assert!(!is_taken(peer, others, 1_002));
+        assert!(!is_taken(other_peer, old, 1_002));
+        assert!(!is_taken(peer, old, 1_050));
+        assert_eq!(response_heights(&sync), [1_001]);
+        assert_eq!(outstanding_heights(&sync), (1_002..1_011).collect::<Vec<_>>());
+
+        // The heights 1,002 to 1,005 are issued again, to the same peer.
+        sync.release_block_requests(peer, old, 1_002..1_006);
+        assert_eq!(failed_heights(&sync), [1_002, 1_003, 1_004, 1_005]);
+        sync.failed_requests.lock().clear();
+        let new = insert_requests_to(&sync, peer, 1_002..1_006);
+
+        // Nothing of the old issue changes the new requests, or the peer's floor.
+        assert!(!is_taken(peer, old, 1_002));
+        sync.release_block_requests(peer, old, 1_001..1_011);
+        sync.insert_fetched_block_unavailable(peer, old, request, BlockResponseStatus::Pruned {
+            oldest_retained: 1_100,
+        });
+        assert_eq!(response_heights(&sync), [1_001]);
+        assert_eq!(outstanding_heights(&sync), (1_002..1_011).collect::<Vec<_>>());
+        assert!(failed_heights(&sync).is_empty());
+        assert_eq!(floor(&sync), 0);
+
+        // The new issue is served, and its reply that the peer has pruned the blocks is heard.
+        assert!(is_taken(peer, new, 1_002));
+        let request = BlockRequest::new(1_003, 1_006).unwrap();
+        sync.insert_fetched_block_unavailable(peer, new, request, BlockResponseStatus::Pruned {
+            oldest_retained: 1_100,
+        });
+        assert_eq!(response_heights(&sync), [1_001, 1_002]);
+        assert_eq!(failed_heights(&sync), [1_003, 1_004, 1_005]);
+        assert_eq!(outstanding_heights(&sync), (1_006..1_011).collect::<Vec<_>>());
+        assert_eq!(floor(&sync), 1_100);
+    }
+
+    /// Tests that a fetcher's `Pruned` for a request whose first height is no longer requested
+    /// releases the heights that still are, and leaves the floor of the peer.
+    #[test]
+    fn test_fetched_block_unavailable_releases_what_is_left_of_its_request() {
+        let sync = sample_sync_at_height(1_000);
+        let peer = sample_peer_ip(1);
+        add_peers(&sync, 1, 2, 1_200, 0);
+        let issue = insert_requests_to(&sync, peer, 1_001..1_006);
+        sync.requests.write().remove(&1_001);
+
+        let request = BlockRequest::new(1_001, 1_006).unwrap();
+        let pruned = BlockResponseStatus::Pruned { oldest_retained: 1_100 };
+        sync.insert_fetched_block_unavailable(peer, issue, request, pruned);
+        assert!(outstanding_heights(&sync).is_empty());
+        assert_eq!(failed_heights(&sync), [1_002, 1_003, 1_004, 1_005]);
+        assert_eq!(sync.locators.read()[&peer].floor, 0);
+    }
+
+    /// Tests that a fetch that ran out removes its peer, with every request to it, and that one
+    /// whose request is gone, was issued again or awaits another peer removes nobody.
+    #[test]
+    fn test_fetch_that_ran_out_removes_the_peer() {
+        let sync = sample_sync_at_height(1_000);
+        let (peer, other) = (sample_peer_ip(1), sample_peer_ip(2));
+        add_peers(&sync, 1, 2, 1_200, 0);
+        let old = insert_requests_to(&sync, peer, 1_001..1_006);
+        sync.remove_block_requests_to_peer(&peer);
+        sync.failed_requests.lock().clear();
+        let issue = insert_requests_to(&sync, peer, 1_001..1_006);
+        let later = insert_requests_to(&sync, peer, 1_006..1_011);
+        insert_requests_to(&sync, other, 1_011..1_016);
+        // The peer answered a request a moment ago.
+        sync.last_response_at.lock().insert(peer, (Instant::now(), Instant::now()));
+
+        sync.fetch_ran_out(peer, old, 1_001..1_006);
+        sync.fetch_ran_out(other, issue, 1_001..1_006);
+        sync.fetch_ran_out(peer, issue, 1_006..1_011);
+        sync.fetch_ran_out(peer, later, 1_001..1_006);
+        assert_eq!(sync.locators.read().len(), 2);
+        assert_eq!(outstanding_heights(&sync), (1_001..1_016).collect::<Vec<_>>());
+        assert!(failed_heights(&sync).is_empty());
+
+        // The last block of the request is still awaited.
+        sync.fetch_ran_out(peer, issue, 1_005..1_006);
+        assert_eq!(sync.locators.read().keys().copied().collect::<Vec<_>>(), [other]);
+        assert_eq!(failed_heights(&sync), (1_001..1_011).collect::<Vec<_>>());
+        assert_eq!(outstanding_heights(&sync), (1_011..1_016).collect::<Vec<_>>());
+    }
+
+    /// Tests that a fetched block that block sync refuses releases every request to the peer, as a
+    /// block response does.
+    #[test]
+    fn test_fetched_block_that_is_refused_releases_the_requests_to_the_peer() {
+        let sync = sample_sync_at_height(1_000);
+        let peer = sample_peer_ip(1);
+        add_peers(&sync, 1, 1, 1_200, 0);
+        let rng = &mut TestRng::default();
+        let block = sample_block(1_001, 2_002, None, rng);
+        let version = CurrentNetwork::CONSENSUS_VERSION(1_001).unwrap();
+
+        // The request expects another block at height 1,001.
+        let issue = sync.next_issue.fetch_add(1, Ordering::Relaxed);
+        let expected_hash = sample_block(1_001, 2_004, None, rng).hash();
+        sync.insert_block_request(1_001, (Some(expected_hash), None, indexset![peer]), issue).unwrap();
+        insert_requests_to(&sync, peer, 1_002..1_011);
+
+        let refused = sync.insert_fetched_block(peer, issue, block, version, 0);
+        assert!(matches!(refused, Err(InsertBlockResponseError::InvalidBlockHash { height: 1_001, .. })));
+        assert!(sync.requests.read().is_empty());
+        assert_eq!(failed_heights(&sync), (1_001..1_011).collect::<Vec<_>>());
+    }
+
+    /// Tests the consensus version check of a block that came over a link, at the first height of
+    /// V12: with a version below the one of this node at that height, and with one above it, the
+    /// block is refused with the error of that side, and the requests to the peer are released.
+    /// With the version of this node the block is taken.
+    #[test]
+    fn test_fetched_block_with_another_consensus_version_is_refused() {
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V12).unwrap();
+        assert_eq!(CurrentNetwork::CONSENSUS_VERSION(height).unwrap(), ConsensusVersion::V12);
+        let (peer, heights) = (sample_peer_ip(1), height..height + 5);
+        let block = sample_block(height, 2 * u64::from(height), None, &mut TestRng::default());
+        // What block sync says of the block with `version`, and the heights that it still awaits
+        // of the peer after it.
+        let fetched = |version| {
+            let sync = sample_sync_at_height(10);
+            let issue = insert_requests_to(&sync, peer, heights.clone());
+            (sync.insert_fetched_block(peer, issue, block.clone(), version, 0), outstanding_heights(&sync))
+        };
+
+        let (behind, awaited) = fetched(ConsensusVersion::V11);
+        let Err(InsertBlockResponseError::ConsensusVersionBehind { peer_version, expected_version, last_height }) =
+            &behind
+        else {
+            panic!("{behind:?}")
+        };
+        assert_eq!(
+            (*peer_version, *expected_version, *last_height),
+            (ConsensusVersion::V11, ConsensusVersion::V12, height)
+        );
+        let behind = behind.unwrap_err();
+        assert!(behind.is_consensus_version_behind() && !behind.is_consensus_version_ahead() && !behind.is_benign());
+        assert!(awaited.is_empty());
+
+        let (ahead, awaited) = fetched(ConsensusVersion::V13);
+        let Err(InsertBlockResponseError::ConsensusVersionAhead { peer_version, expected_version, last_height }) =
+            &ahead
+        else {
+            panic!("{ahead:?}")
+        };
+        assert_eq!(
+            (*peer_version, *expected_version, *last_height),
+            (ConsensusVersion::V13, ConsensusVersion::V12, height)
+        );
+        let ahead = ahead.unwrap_err();
+        assert!(ahead.is_consensus_version_ahead() && !ahead.is_consensus_version_behind() && !ahead.is_benign());
+        assert!(awaited.is_empty());
+
+        let (taken, awaited) = fetched(ConsensusVersion::V12);
+        // The block is no longer awaited, and the other blocks of the peer still are.
+        assert_eq!((taken.unwrap(), awaited), (FetchedBlock::Taken, (height + 1..height + 5).collect::<Vec<_>>()));
+    }
+
+    /// The bytes of each fetched block in the tests of the bound on them: block sync holds its
+    /// fill with five such blocks, and not with four.
+    const FETCHED: u64 = 500 << 20;
+
+    /// Returns block sync at height 1,000 with its ledger, a peer at 1,200 and a fetcher.
+    fn sample_sync_that_fetches() -> (Arc<BlockSync<CurrentNetwork>>, Arc<MockLedgerService<CurrentNetwork>>) {
+        let (sync, ledger) = sample_sync_with_ledger(1_000);
+        add_peers(&sync, 1, 1, 1_200, 0);
+        assert!(sync.set_block_fetch(Arc::new(RecordingFetch { takes: true, ..Default::default() })));
+        (Arc::new(sync), ledger)
+    }
+
+    /// Gives `sync` the block at `height` as the first sample peer fetched it for `issue`, with
+    /// [`FETCHED`] bytes. Returns what block sync did with it.
+    fn insert_fetched(sync: &BlockSync<CurrentNetwork>, issue: u64, height: u32) -> FetchedBlock {
+        insert_fetched_of(sync, issue, height, FETCHED)
+    }
+
+    /// As [`insert_fetched`], with `bytes` bytes.
+    fn insert_fetched_of(sync: &BlockSync<CurrentNetwork>, issue: u64, height: u32, bytes: u64) -> FetchedBlock {
+        insert_fetched_from(sync, sample_peer_ip(1), issue, height, bytes)
+    }
+
+    /// As [`insert_fetched_of`], as fetched from `peer_ip`.
+    fn insert_fetched_from(
+        sync: &BlockSync<CurrentNetwork>,
+        peer_ip: SocketAddr,
+        issue: u64,
+        height: u32,
+        bytes: u64,
+    ) -> FetchedBlock {
+        use crate::links::route::test_helpers::{block_at, version_at};
+        sync.insert_fetched_block(peer_ip, issue, block_at(height), version_at(height), bytes).unwrap()
+    }
+
+    /// Requests `heights` from the first sample peer as one chunk, and gives `sync` each block as
+    /// fetched (see [`insert_fetched`]). Returns what block sync did with each.
+    fn fetch_blocks(sync: &BlockSync<CurrentNetwork>, heights: Range<u32>) -> Vec<FetchedBlock> {
+        let issue = insert_requests_to(sync, sample_peer_ip(1), heights.clone());
+        heights.map(|height| insert_fetched(sync, issue, height)).collect()
+    }
+
+    /// Returns the bytes of the fetched blocks that `sync` holds.
+    fn held_bytes(sync: &BlockSync<CurrentNetwork>) -> u64 {
+        BlockSync::held_block_bytes(&sync.requests.read())
+    }
+
+    /// Queues requests for `heights` as failed ones.
+    fn fail_requests(sync: &BlockSync<CurrentNetwork>, heights: Range<u32>) {
+        sync.failed_requests.lock().extend(heights.map(|height| (height, (None, None))));
+    }
+
+    /// Returns the heights of each batch that a pass of the request loop plans.
+    fn planned(sync: &BlockSync<CurrentNetwork>) -> Vec<Vec<u32>> {
+        let batches = sync.prepare_block_requests();
+        batches.iter().map(|(requests, _)| heights_of(requests)).filter(|heights| !heights.is_empty()).collect()
+    }
+
+    fn heights(heights: Range<u32>) -> Vec<u32> {
+        heights.collect()
+    }
+
+    /// A consumer shaped as a validator's pass over its blocks. It sets the sync height to the
+    /// ledger's, takes the blocks after `from` by a peek and removes none, and sets the sync
+    /// height to the last block it took. Returns that height.
+    fn validator_pass(sync: &BlockSync<CurrentNetwork>, from: u32) -> u32 {
+        sync.set_sync_height(sync.ledger.latest_block_height());
+        let mut current = from;
+        while sync.peek_next_block(current + 1).is_some() {
+            current += 1;
+        }
+        if current > from {
+            sync.set_sync_height(current);
+        }
+        current
+    }
+
+    /// Tests the passes of the request loop while block sync holds its fill of fetched blocks:
+    /// a pass plans one chunk, from the height it needs next, and nothing once that is in flight.
+    #[test]
+    fn test_over_its_held_bytes_block_sync_plans_only_the_next_height() {
+        let (sync, _) = sample_sync_that_fetches();
+        fail_requests(&sync, 1_001..1_009);
+        assert_eq!(fetch_blocks(&sync, 1_009..1_014), [FetchedBlock::Taken; 5]);
+        fail_requests(&sync, 1_020..1_025);
+        assert!(held_bytes(&sync) >= MAX_HELD_BLOCK_BYTES);
+
+        // One chunk of the failed requests from the next height, and none of those above it.
+        assert_eq!(planned(&sync), [heights(1_001..1_006)]);
+        let still_failed = [heights(1_006..1_009), heights(1_020..1_025)].concat();
+        assert_eq!(failed_heights(&sync), still_failed);
+
+        // With the next height in flight a pass plans nothing: no failed request, no new height.
+        insert_requests_to(&sync, sample_peer_ip(1), 1_001..1_006);
+        assert!(planned(&sync).is_empty());
+        assert_eq!(failed_heights(&sync), still_failed);
+
+        // Below the low mark, block sync plans the failed requests as before, and then new heights.
+        (1_011..1_014).for_each(|height| sync.remove_block_response(height));
+        assert!(held_bytes(&sync) <= HELD_BLOCK_BYTES_LOW);
+        assert_eq!(planned(&sync), [heights(1_006..1_009), heights(1_020..1_025)]);
+        insert_requests_to(&sync, sample_peer_ip(1), 1_006..1_009);
+        insert_requests_to(&sync, sample_peer_ip(1), 1_020..1_025);
+        assert_eq!(planned(&sync)[0][..3], [1_011, 1_012, 1_013]);
+    }
+
+    /// Whether a call of `set_sync_height` wakes the request loop of `sync`.
+    async fn setter_wakes(sync: &BlockSync<CurrentNetwork>) -> bool {
+        let _ = tokio::time::timeout(Duration::ZERO, sync.wait_for_peer_update()).await;
+        sync.set_sync_height(sync.get_sync_height());
+        tokio::time::timeout(Duration::ZERO, sync.wait_for_peer_update()).await.is_ok()
+    }
+
+    /// Tests block sync one block under its fill: it is still at its fill. A pass plans none of
+    /// the chunks that wait, none of them has room, a block of one is dropped, and the setter
+    /// still wakes the request loop. So one block that leaves does not have every chunk
+    /// requested for the one block there is room for.
+    #[tokio::test]
+    async fn test_one_block_under_its_fill_block_sync_plans_only_the_next_height() {
+        let (sync, _) = sample_sync_that_fetches();
+        assert_eq!(fetch_blocks(&sync, 1_001..1_006), [FetchedBlock::Taken; 5]);
+        fail_requests(&sync, 1_006..1_046);
+
+        // The consumer takes the block at 1,001, before anything asks block sync for its fill.
+        sync.remove_block_response(1_001);
+        sync.set_sync_height(1_001);
+        assert_eq!(held_bytes(&sync), 4 * FETCHED);
+        assert!((HELD_BLOCK_BYTES_LOW + 1..MAX_HELD_BLOCK_BYTES).contains(&held_bytes(&sync)));
+
+        assert!(planned(&sync).is_empty());
+        assert_eq!(failed_heights(&sync), heights(1_006..1_046));
+        assert!((1_006..1_046).all(|height| !sync.has_room_for_fetched_block(height)));
+        assert!(sync.has_room_for_fetched_block(1_002));
+        let issue = insert_requests_to(&sync, sample_peer_ip(1), 1_046..1_051);
+        assert_eq!(insert_fetched(&sync, issue, 1_046), FetchedBlock::NoRoom);
+        assert!(setter_wakes(&sync).await);
+    }
+
+    /// Tests that block sync leaves its fill at the low mark: it then plans the chunks that wait,
+    /// has room for their blocks and takes them, and the setter does not wake the request loop.
+    /// Exactly the low mark is below the fill, and one byte more is not.
+    #[tokio::test]
+    async fn test_below_the_low_mark_block_sync_plans_as_before() {
+        let (sync, _) = sample_sync_that_fetches();
+        assert_eq!(fetch_blocks(&sync, 1_001..1_006), [FetchedBlock::Taken; 5]);
+        fail_requests(&sync, 1_006..1_046);
+        // The consumer takes three blocks.
+        for height in 1_001..1_004 {
+            sync.remove_block_response(height);
+            sync.set_sync_height(height);
+        }
+        assert_eq!(held_bytes(&sync), 2 * FETCHED);
+        assert!(held_bytes(&sync) <= HELD_BLOCK_BYTES_LOW);
+
+        assert!(!setter_wakes(&sync).await);
+        assert!(sync.has_room_for_fetched_block(1_006));
+        assert_eq!(planned(&sync), [heights(1_006..1_046)]);
+        let issue = insert_requests_to(&sync, sample_peer_ip(1), 1_046..1_051);
+        assert_eq!(insert_fetched(&sync, issue, 1_046), FetchedBlock::Taken);
+
+        // Three blocks that are the fill to the byte, and of which the first is the low mark.
+        let (sync, _) = sample_sync_that_fetches();
+        let issue = insert_requests_to(&sync, sample_peer_ip(1), 1_002..1_005);
+        let rest = MAX_HELD_BLOCK_BYTES - HELD_BLOCK_BYTES_LOW - 1;
+        for (height, bytes) in [(1_002, HELD_BLOCK_BYTES_LOW), (1_003, 1), (1_004, rest)] {
+            assert_eq!(insert_fetched_of(&sync, issue, height, bytes), FetchedBlock::Taken);
+        }
+        fail_requests(&sync, 1_010..1_015);
+        assert_eq!(planned(&sync), [vec![1_001]]);
+        sync.remove_block_response(1_004);
+        assert_eq!(held_bytes(&sync), HELD_BLOCK_BYTES_LOW + 1);
+        assert!(!sync.has_room_for_fetched_block(1_010));
+        assert_eq!(planned(&sync), [vec![1_001]]);
+        sync.remove_block_response(1_003);
+        assert_eq!(held_bytes(&sync), HELD_BLOCK_BYTES_LOW);
+        assert!(sync.has_room_for_fetched_block(1_010));
+        assert_eq!(planned(&sync), [heights(1_010..1_015)]);
+    }
+
+    /// Tests the fill to the byte: with exactly the most bytes that block sync holds it is at
+    /// its fill, for the room rule, the planner and the setter alike, and with one byte less it
+    /// is not.
+    #[tokio::test]
+    async fn test_exactly_the_cap_is_the_fill() {
+        let (sync, _) = sample_sync_that_fetches();
+        let issue = insert_requests_to(&sync, sample_peer_ip(1), 1_002..1_004);
+        assert_eq!(insert_fetched_of(&sync, issue, 1_002, MAX_HELD_BLOCK_BYTES - 1), FetchedBlock::Taken);
+        assert_eq!(insert_fetched_of(&sync, issue, 1_003, 1), FetchedBlock::Taken);
+        assert_eq!(held_bytes(&sync), MAX_HELD_BLOCK_BYTES);
+        fail_requests(&sync, 1_010..1_015);
+        assert!(sync.has_room_for_fetched_block(1_001) && !sync.has_room_for_fetched_block(1_004));
+        assert_eq!(planned(&sync), [vec![1_001]]);
+        assert!(setter_wakes(&sync).await);
+
+        let (sync, _) = sample_sync_that_fetches();
+        let issue = insert_requests_to(&sync, sample_peer_ip(1), 1_002..1_003);
+        assert_eq!(insert_fetched_of(&sync, issue, 1_002, MAX_HELD_BLOCK_BYTES - 1), FetchedBlock::Taken);
+        fail_requests(&sync, 1_010..1_015);
+        assert!(sync.has_room_for_fetched_block(1_004));
+        assert_eq!(planned(&sync), [heights(1_010..1_015)]);
+        assert!(!setter_wakes(&sync).await);
+    }
+
+    /// Tests what the log says of the fetched blocks that block sync holds: each stay at the fill
+    /// once, with the bytes held and the most held so far, and the most held once nothing is.
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_the_log_says_each_stay_at_the_fill_and_the_most_held() {
+        let (sync, _) = sample_sync_that_fetches();
+
+        // The first stay, of two passes.
+        assert_eq!(fetch_blocks(&sync, 1_002..1_007), [FetchedBlock::Taken; 5]);
+        (0..2).for_each(|_| drop(planned(&sync)));
+        assert_eq!(num_log_lines!("Block sync holds"), 1);
+        assert!(logs_contain(
+            "Block sync holds 2500 MiB of fetched blocks: it requests only block 1001 (2500 MiB at most so far)"
+        ));
+
+        // The blocks leave. The sweep says the most that was held, once.
+        (1_002..1_007).for_each(|height| sync.remove_block_response(height));
+        assert_eq!(num_log_lines!("Block sync held up to"), 0);
+        (0..2).for_each(|_| sync.handle_block_request_timeouts());
+        assert_eq!(num_log_lines!("Block sync held up to"), 1);
+        assert!(logs_contain("Block sync held up to 2500 MiB of fetched blocks"));
+        drop(planned(&sync));
+
+        // The second stay, with one block more: the one at the height needed next.
+        assert_eq!(fetch_blocks(&sync, 1_002..1_007), [FetchedBlock::Taken; 5]);
+        assert_eq!(fetch_blocks(&sync, 1_001..1_002), [FetchedBlock::Taken]);
+        drop(planned(&sync));
+        assert_eq!(num_log_lines!("Block sync holds"), 2);
+        assert!(logs_contain(
+            "Block sync holds 3000 MiB of fetched blocks: it requests only block 1001 (3000 MiB at most so far)"
+        ));
+    }
+
+    /// Tests the insert as the first to ask after a stay at the fill: the blocks have left, and a
+    /// block above the next height comes. The insert asks with what block sync holds now, so the
+    /// block is taken.
+    #[test]
+    fn test_after_a_stay_at_the_fill_the_insert_asks_with_what_is_held_now() {
+        let (sync, _) = sample_sync_that_fetches();
+        assert_eq!(fetch_blocks(&sync, 1_001..1_006), [FetchedBlock::Taken; 5]);
+        let issue = insert_requests_to(&sync, sample_peer_ip(1), 1_010..1_011);
+        // Four blocks leave, and nothing asks block sync meanwhile.
+        (1_002..1_006).for_each(|height| sync.remove_block_response(height));
+        assert!(held_bytes(&sync) <= HELD_BLOCK_BYTES_LOW);
+        assert_eq!(insert_fetched(&sync, issue, 1_010), FetchedBlock::Taken);
+    }
+
+    /// Tests that block sync is not at its fill once it holds nothing, whichever of the room
+    /// rule, the setter and the planner is asked first, and that it is again at the next fill.
+    #[tokio::test]
+    async fn test_the_fill_ends_when_nothing_is_held() {
+        for first_asked in 0..3 {
+            let (sync, _) = sample_sync_that_fetches();
+            assert_eq!(fetch_blocks(&sync, 1_002..1_007), [FetchedBlock::Taken; 5]);
+            fail_requests(&sync, 1_010..1_015);
+            assert_eq!(planned(&sync), [vec![1_001]]);
+
+            // The blocks leave, and nothing asks block sync meanwhile.
+            (1_002..1_007).for_each(|height| sync.remove_block_response(height));
+            assert_eq!(held_bytes(&sync), 0);
+            for asked in (0..3).map(|n| (first_asked + n) % 3) {
+                match asked {
+                    0 => assert!(sync.has_room_for_fetched_block(1_010), "{first_asked}"),
+                    1 => assert!(!setter_wakes(&sync).await, "{first_asked}"),
+                    _ => assert_eq!(planned(&sync), [heights(1_010..1_015)], "{first_asked}"),
+                }
+            }
+
+            assert_eq!(fetch_blocks(&sync, 1_002..1_007), [FetchedBlock::Taken; 5]);
+            assert_eq!(planned(&sync), [vec![1_001]]);
+        }
+    }
+
+    /// Tests that the height block sync needs next is fetched whatever it holds: its request is
+    /// planned if it failed or was never made, and left alone if it is in flight; there is room
+    /// for its block, and for no block above it. Once the ledger has the blocks, there is room.
+    #[test]
+    fn test_the_next_height_is_fetched_whatever_block_sync_holds() {
+        for case in ["failed", "never requested", "in flight"] {
+            let (sync, ledger) = sample_sync_that_fetches();
+            let peer_ip = sample_peer_ip(1);
+            assert_eq!(fetch_blocks(&sync, 1_002..1_007), [FetchedBlock::Taken; 5], "{case}");
+            fail_requests(&sync, 1_010..1_015);
+            let in_flight = match case {
+                "failed" => {
+                    fail_requests(&sync, 1_001..1_002);
+                    None
+                }
+                "never requested" => None,
+                _ => Some(insert_requests_to(&sync, peer_ip, 1_001..1_002)),
+            };
+
+            let planned_heights = planned(&sync);
+            let issue = match in_flight {
+                Some(issue) => {
+                    assert!(planned_heights.is_empty(), "{case}");
+                    issue
+                }
+                None => {
+                    assert_eq!(planned_heights, [[1_001]], "{case}");
+                    insert_requests_to(&sync, peer_ip, 1_001..1_002)
+                }
+            };
+            assert_eq!(failed_heights(&sync), heights(1_010..1_015), "{case}");
+
+            assert!(sync.has_room_for_fetched_block(1_001), "{case}");
+            assert!((1_002..1_020).all(|height| !sync.has_room_for_fetched_block(height)), "{case}");
+            assert_eq!(insert_fetched(&sync, issue, 1_001), FetchedBlock::Taken, "{case}");
+            assert_eq!(held_bytes(&sync), 6 * FETCHED, "{case}");
+
+            // The ledger takes the six blocks, as a client applies them.
+            for height in 1_001..1_007 {
+                assert!(sync.peek_next_block(height).is_some(), "{case}");
+                ledger.advance_height();
+                sync.remove_block_response(height);
+            }
+            assert_eq!(held_bytes(&sync), 0, "{case}");
+            assert!((1_007..1_020).all(|height| sync.has_room_for_fetched_block(height)), "{case}");
+            assert_eq!(planned(&sync), [heights(1_010..1_015)], "{case}");
+        }
+    }
+
+    /// Tests the height a validator needs next: the one after its sync height, which is above the
+    /// ledger's while blocks are pending. While block sync holds its fill there is room up to that
+    /// height and for none above. A block that arrives above it in the middle of the validator's
+    /// pass is dropped, and fetched again when the pass has ended.
+    #[test]
+    fn test_a_validators_next_height_is_above_its_pending_blocks() {
+        let (sync, ledger) = sample_sync_that_fetches();
+        let peer_ip = sample_peer_ip(1);
+        assert_eq!(fetch_blocks(&sync, 1_001..1_006), [FetchedBlock::Taken; 5]);
+        // The pass takes the five blocks. None is in the ledger yet.
+        assert_eq!(validator_pass(&sync, 1_000), 1_005);
+        assert_eq!((ledger.latest_block_height(), sync.get_sync_height()), (1_000, 1_005));
+        assert_eq!(held_bytes(&sync), 5 * FETCHED);
+
+        assert!((1_001..=1_006).all(|height| sync.has_room_for_fetched_block(height)));
+        assert!((1_007..1_020).all(|height| !sync.has_room_for_fetched_block(height)));
+        assert_eq!(planned(&sync), [heights(1_006..1_011)]);
+        let issue = insert_requests_to(&sync, peer_ip, 1_006..1_011);
+        assert_eq!(insert_fetched(&sync, issue, 1_006), FetchedBlock::Taken);
+
+        // The pass has not ended: block 1,007 is dropped, and its task releases the rest.
+        assert_eq!(insert_fetched(&sync, issue, 1_007), FetchedBlock::NoRoom);
+        assert_eq!(response_heights(&sync), heights(1_001..1_007));
+        sync.release_block_requests(peer_ip, issue, 1_007..1_011);
+        assert!(planned(&sync).is_empty());
+
+        // The pass ends at 1,006: the request loop plans 1,007 again, and its block is held.
+        assert_eq!(validator_pass(&sync, 1_005), 1_006);
+        assert_eq!(planned(&sync), [heights(1_007..1_011)]);
+        let issue = insert_requests_to(&sync, peer_ip, 1_007..1_011);
+        assert_eq!(insert_fetched(&sync, issue, 1_007), FetchedBlock::Taken);
+        assert_eq!(insert_fetched(&sync, issue, 1_008), FetchedBlock::NoRoom);
+        assert_eq!(held_bytes(&sync), 7 * FETCHED);
+    }
+
+    /// Tests a validator that reads its blocks again from the ledger's height, as it does when it
+    /// has cleared its pending blocks, while block sync holds its fill: every block up to the sync
+    /// height is still there. A call that sets the sync height to what it is wakes the request
+    /// loop, whose pass drops the blocks that the ledger has by then.
+    #[tokio::test]
+    async fn test_a_replay_from_the_ledger_height_finds_every_block_under_the_cap() {
+        let (sync, ledger) = sample_sync_that_fetches();
+        assert_eq!(fetch_blocks(&sync, 1_001..1_006), [FetchedBlock::Taken; 5]);
+        assert_eq!(validator_pass(&sync, 1_000), 1_005);
+        // A pass of the request loop requests the next height. Its block is held, the block after
+        // it is dropped for want of room, and the validator takes the one that is held.
+        let service = RecordingService::unlimited();
+        sync.try_issuing_block_requests(&service).await;
+        let issue = issue_at(&sync, 1_006).unwrap();
+        assert_eq!(insert_fetched(&sync, issue, 1_006), FetchedBlock::Taken);
+        assert_eq!(insert_fetched(&sync, issue, 1_007), FetchedBlock::NoRoom);
+        assert_eq!(validator_pass(&sync, 1_005), 1_006);
+        sync.try_issuing_block_requests(&service).await;
+
+        // The validator reads from the ledger's height again.
+        assert_eq!(validator_pass(&sync, ledger.latest_block_height()), 1_006);
+        assert_eq!(held_bytes(&sync), 6 * FETCHED);
+
+        // The sync height does not rise in such a pass. The call wakes the request loop all the same.
+        let _ = tokio::time::timeout(Duration::ZERO, sync.wait_for_peer_update()).await;
+        sync.set_sync_height(sync.get_sync_height());
+        tokio::time::timeout(Duration::from_secs(1), sync.wait_for_peer_update()).await.unwrap();
+
+        // The ledger has passed two heights: the next pass of the request loop drops their blocks.
+        ledger.advance_height();
+        ledger.advance_height();
+        sync.try_issuing_block_requests(&service).await;
+        assert_eq!(response_heights(&sync), heights(1_003..1_007));
+        assert_eq!(held_bytes(&sync), 4 * FETCHED);
+    }
+
+    /// A fetcher that takes every request, and releases at once those that block sync has no room
+    /// for, as a fetch task does.
+    struct ReleasingFetch(std::sync::Weak<BlockSync<CurrentNetwork>>);
+
+    impl BlockFetch for ReleasingFetch {
+        fn fetch(&self, peer_ip: SocketAddr, start: u32, end: u32, issue: u64) -> bool {
+            let sync = self.0.upgrade().unwrap();
+            if !sync.has_room_for_fetched_block(start) {
+                sync.release_block_requests(peer_ip, issue, start..end);
+            }
+            true
+        }
+
+        /// It works on every request.
+        fn fetching(&self) -> HashSet<(SocketAddr, u64)> {
+            let sync = self.0.upgrade().unwrap();
+            let requests = sync.requests.read();
+            requests.values().flat_map(|request| request.sync_ips().iter().map(|ip| (*ip, request.issue))).collect()
+        }
+
+        fn not_asked(&self) -> HashMap<SocketAddr, Instant> {
+            HashMap::new()
+        }
+    }
+
+    /// Tests the request loop while block sync holds its fill and the height it needs next is in
+    /// flight: the failed requests above that height stay queued, so the loop does not issue
+    /// them to a fetcher that releases them at once, again and again.
+    #[tokio::test]
+    async fn test_no_room_does_not_spin_the_request_loop() {
+        let (sync, _) = sample_sync_with_ledger(1_000);
+        let sync = Arc::new(sync);
+        add_peers(&sync, 1, 1, 1_200, 0);
+        assert!(sync.set_block_fetch(Arc::new(ReleasingFetch(Arc::downgrade(&sync)))));
+        insert_requests_to(&sync, sample_peer_ip(1), 1_001..1_002);
+        assert_eq!(fetch_blocks(&sync, 1_002..1_007), [FetchedBlock::Taken; 5]);
+        fail_requests(&sync, 1_010..1_020);
+        let (service, issues) = (RecordingService::unlimited(), num_issues(&sync));
+
+        // The request loop as a client runs it, for one second.
+        let (end, mut next_request_slot, mut passes) = (Instant::now() + Duration::from_secs(1), None, 0);
+        while Instant::now() < end {
+            let deadline = next_request_slot.map_or(end, |slot: Instant| slot.min(end));
+            let _ = tokio::time::timeout_at(deadline.into(), sync.wait_for_peer_update()).await;
+            next_request_slot = sync.try_issuing_block_requests(&service).await;
+            passes += 1;
+        }
+        assert_eq!(num_issues(&sync), issues, "{passes} passes");
+        assert_eq!(failed_heights(&sync), heights(1_010..1_020));
+        assert!(service.sent.lock().unwrap().is_empty());
+
+        // Below the low mark, the loop issues them, and the fetcher keeps them.
+        (1_004..1_007).for_each(|height| sync.remove_block_response(height));
+        sync.try_issuing_block_requests(&service).await;
+        assert_eq!(num_issues(&sync), issues + 2);
+        assert!(failed_heights(&sync).is_empty());
+    }
+
+    /// Tests two blocks whose tasks both had room when they asked: the first takes block sync to
+    /// its fill, and the second is dropped. Its request stays until its task releases it, the
+    /// other requests to the peer stay, and the height is planned again once there is room.
+    #[test]
+    fn test_a_block_that_arrives_over_the_cap_is_dropped_and_its_height_released() {
+        let (sync, _) = sample_sync_that_fetches();
+        let peer_ip = sample_peer_ip(1);
+        insert_requests_to(&sync, peer_ip, 1_001..1_002);
+        assert_eq!(fetch_blocks(&sync, 1_002..1_006), [FetchedBlock::Taken; 4]);
+        let (first, second) =
+            (insert_requests_to(&sync, peer_ip, 1_006..1_011), insert_requests_to(&sync, peer_ip, 1_011..1_016));
+        assert!(sync.has_room_for_fetched_block(1_006) && sync.has_room_for_fetched_block(1_011));
+
+        assert_eq!(insert_fetched(&sync, first, 1_006), FetchedBlock::Taken);
+        assert_eq!(insert_fetched(&sync, second, 1_011), FetchedBlock::NoRoom);
+        assert_eq!(response_heights(&sync), heights(1_002..1_007));
+        assert_eq!(held_bytes(&sync), 5 * FETCHED);
+        // Nothing is released, and the peer stays.
+        assert_eq!(outstanding_heights(&sync), [heights(1_001..1_002), heights(1_007..1_016)].concat());
+        assert!(failed_heights(&sync).is_empty() && sync.locators.read().contains_key(&peer_ip));
+
+        // The task of the block releases its height with the rest of its request.
+        sync.release_block_requests(peer_ip, second, 1_011..1_016);
+        assert_eq!(outstanding_heights(&sync), [heights(1_001..1_002), heights(1_007..1_011)].concat());
+        assert_eq!(failed_heights(&sync), heights(1_011..1_016));
+        assert!(planned(&sync).is_empty());
+
+        // Below the low mark, the height is planned again.
+        (1_003..1_006).for_each(|height| sync.remove_block_response(height));
+        assert_eq!(planned(&sync), [heights(1_011..1_016)]);
+    }
+
+    /// Tests that the bytes of a fetched block are no longer held when the block leaves block
+    /// sync: a client applies it, the request loop finds it in the ledger, the consumer removes
+    /// it after a failure, or its sender is removed with its blocks.
+    #[tokio::test]
+    async fn test_held_bytes_fall_when_a_block_leaves() {
+        use crate::links::route::test_helpers::version_at;
+        let peer_ip = sample_peer_ip(1);
+
+        // A client applies the blocks.
+        let rng = &mut TestRng::default();
+        let blocks = [sample_quorum_block(1_001, 2_002, rng), sample_quorum_block(1_002, 2_004, rng)];
+        let ledger = sample_ledger_service(1_000).with_valid_block_hashes(blocks.iter().map(|block| block.hash()));
+        let sync = BlockSync::<CurrentNetwork>::new(Arc::new(ledger), ConnectionMode::Router);
+        add_peers(&sync, 1, 1, 1_200, 0);
+        let issue = insert_requests_to(&sync, peer_ip, 1_001..1_003);
+        for (block, wire_bytes) in blocks.into_iter().zip([7, 11]) {
+            let height = block.height();
+            let fetched = sync.insert_fetched_block(peer_ip, issue, block, version_at(height), wire_bytes).unwrap();
+            assert_eq!(fetched, FetchedBlock::Taken);
+        }
+        assert_eq!(held_bytes(&sync), 18);
+        assert!(sync.try_advancing_block_synchronization().await.unwrap());
+        assert_eq!((sync.ledger.latest_block_height(), held_bytes(&sync)), (1_002, 0));
+
+        // The ledger gets a block another way, and the request loop finds it there.
+        let (sync, ledger) = sample_sync_that_fetches();
+        assert_eq!(fetch_blocks(&sync, 1_001..1_005), [FetchedBlock::Taken; 4]);
+        assert_eq!(held_bytes(&sync), 4 * FETCHED);
+        ledger.advance_height();
+        sync.handle_block_request_timeouts();
+        assert_eq!((response_heights(&sync), held_bytes(&sync)), (heights(1_002..1_005), 3 * FETCHED));
+
+        // The consumer removes a block that failed.
+        sync.remove_block_response(1_003);
+        assert_eq!((response_heights(&sync), held_bytes(&sync)), (vec![1_002, 1_004], 2 * FETCHED));
+
+        // The sender of the blocks is removed with them.
+        sync.remove_block_responses_from(peer_ip);
+        assert_eq!((response_heights(&sync), held_bytes(&sync)), (vec![], 0));
+    }
+
+    /// Tests that block sync without a fetcher decides as if it held no bytes: its passes plan
+    /// every failed request, and a call that sets the sync height wakes nobody.
+    #[tokio::test]
+    async fn test_block_sync_without_a_fetcher_never_counts_bytes() {
+        for has_fetcher in [false, true] {
+            let (sync, _) = sample_sync_with_ledger(1_000);
+            add_peers(&sync, 1, 1, 1_200, 0);
+            if has_fetcher {
+                assert!(sync.set_block_fetch(Arc::new(RecordingFetch { takes: true, ..Default::default() })));
+            }
+            assert_eq!(fetch_blocks(&sync, 1_002..1_007), [FetchedBlock::Taken; 5]);
+            fail_requests(&sync, 1_001..1_002);
+            fail_requests(&sync, 1_010..1_015);
+            assert!(held_bytes(&sync) >= MAX_HELD_BLOCK_BYTES);
+
+            let _ = tokio::time::timeout(Duration::ZERO, sync.wait_for_peer_update()).await;
+            sync.set_sync_height(1_000);
+            let woke = tokio::time::timeout(Duration::ZERO, sync.wait_for_peer_update()).await.is_ok();
+            assert_eq!(woke, has_fetcher);
+
+            let all = vec![heights(1_001..1_002), heights(1_010..1_015)];
+            assert_eq!(planned(&sync), if has_fetcher { all[..1].to_vec() } else { all });
+        }
+    }
+
+    /// Marks the request at `height` as asked again at `asked_again_at`, with `peers`.
+    fn mark_asked_again(sync: &BlockSync<CurrentNetwork>, height: u32, peers: &[SocketAddr], asked_again_at: Instant) {
+        let mut requests = sync.requests.write();
+        let request = requests.get_mut(&height).unwrap();
+        *request.sync_ips_mut() = peers.iter().copied().collect();
+        request.asked_again_at = Some(asked_again_at);
+    }
+
+    /// Returns the peers that the request at `height` still awaits.
+    fn peers_at(sync: &BlockSync<CurrentNetwork>, height: u32) -> Vec<SocketAddr> {
+        sync.requests.read()[&height].sync_ips().iter().copied().collect()
+    }
+
+    /// Returns block sync and its ledger at `height` (see [`sample_sync_with_ledger`]). Block
+    /// sync asks another peer for the block it needs next after `second_ask_after`.
+    pub(crate) fn sample_sync_that_asks_after(
+        height: u32,
+        second_ask_after: Duration,
+    ) -> (BlockSync<CurrentNetwork>, Arc<MockLedgerService<CurrentNetwork>>) {
+        let (mut sync, ledger) = sample_sync_with_ledger(height);
+        sync.second_ask_after = second_ask_after;
+        (sync, ledger)
+    }
+
+    /// Returns the peer that sent the block which block sync holds for `height`, if it holds one.
+    pub(crate) fn sender_at(sync: &BlockSync<CurrentNetwork>, height: u32) -> Option<SocketAddr> {
+        sync.requests.read().get(&height)?.response.as_ref().map(|(_, sender)| *sender)
+    }
+
+    /// Returns block sync at height 1,000 with a fetcher that takes what it is offered and
+    /// `num_peers` peers at 1,005, and requests for the five blocks up to there from the first
+    /// of them, on which the fetcher works. Block sync asks another peer after `second_ask_after`.
+    /// A pass of its request loop has nothing to plan.
+    fn sample_sync_that_asks_again(
+        num_peers: usize,
+        second_ask_after: Duration,
+    ) -> (Arc<BlockSync<CurrentNetwork>>, Arc<RecordingFetch>, u64) {
+        let (sync, _) = sample_sync_that_asks_after(1_000, second_ask_after);
+        add_peers(&sync, 1, num_peers, 1_005, 0);
+        let fetch = Arc::new(RecordingFetch { takes: true, ..Default::default() });
+        assert!(sync.set_block_fetch(fetch.clone()));
+        let issue = insert_requests_to(&sync, sample_peer_ip(1), 1_001..1_006);
+        fetch.fetching.lock().unwrap().insert((sample_peer_ip(1), issue));
+        (Arc::new(sync), fetch, issue)
+    }
+
+    /// Returns since when `height` has been the next height for the second ask, if it is the one
+    /// whose time is kept, and when the request at `height` was last asked again.
+    fn second_ask_times(sync: &BlockSync<CurrentNetwork>, height: u32) -> (Option<Instant>, Option<Instant>) {
+        let next_since = sync.next_height_since.lock().filter(|next| next.height == height).map(|next| next.since);
+        (next_since, sync.requests.read()[&height].asked_again_at)
+    }
+
+    /// Tests the order within a pass of the request loop: the chunks that the pass plans are
+    /// offered to the fetcher first, and then the second peer for the block that block sync needs
+    /// next. So a peer that is free gets a chunk that waited for it before it can be the second.
+    #[tokio::test]
+    async fn test_the_second_ask_comes_after_the_chunks_of_its_pass() {
+        let (sync, fetch, _) = sample_sync_that_asks_again(2, Duration::ZERO);
+        // The peers have five more blocks now: the pass plans a chunk.
+        add_peers(&sync, 1, 2, 1_010, 0);
+        assert!(sync.try_issuing_block_requests(&RecordingService::unlimited()).await.is_some());
+
+        let offered = fetch.offered.lock().unwrap().clone();
+        let (second_ask, chunks) = offered.split_last().unwrap();
+        assert_eq!(*second_ask, (sample_peer_ip(2), 1_001, 1_002));
+        assert!(!chunks.is_empty() && chunks.iter().all(|(_, start, end)| (*start, *end) == (1_006, 1_011)));
+    }
+
+    /// Has `what` done to `sync` between the two looks of its next second ask at the request of
+    /// height 1,001: a direct call of the ask, not a pass.
+    fn between_the_looks(
+        fetch: &RecordingFetch,
+        sync: &Arc<BlockSync<CurrentNetwork>>,
+        what: impl FnOnce(&BlockSync<CurrentNetwork>) + Send + 'static,
+    ) {
+        set_hook(&fetch.in_not_asked, sync, move |sync| {
+            // The first look has seen the request.
+            assert!(second_ask_times(sync, 1_001).0.is_some());
+            what(sync)
+        });
+    }
+
+    /// Tests the second look of the ask at the request: the block of the first peer comes
+    /// between the two looks. No peer is put on the request, which is complete, or offered.
+    #[test]
+    fn test_a_block_that_comes_between_the_two_looks_ends_the_second_ask() {
+        let (sync, fetch, issue) = sample_sync_that_asks_again(3, Duration::ZERO);
+        between_the_looks(&fetch, &sync, move |sync| {
+            assert_eq!(insert_fetched(sync, issue, 1_001), FetchedBlock::Taken);
+        });
+        assert_eq!(sync.ask_another_peer_for_the_next_height(), None);
+        assert!(fetch.offered.lock().unwrap().is_empty());
+        assert!(peers_at(&sync, 1_001).is_empty() && sync.peek_next_block(1_001).is_some());
+        assert_eq!(second_ask_times(&sync, 1_001).1, None);
+    }
+
+    /// Tests the second look between two candidates: the fetcher does not take the first of
+    /// them, and the block of the first peer comes while it is offered. No other is offered.
+    #[test]
+    fn test_a_block_that_comes_while_a_candidate_is_offered_ends_the_second_ask() {
+        let (sync, fetch, issue) = sample_sync_that_asks_again(3, Duration::ZERO);
+        *fetch.refuses.lock().unwrap() = [2, 3].map(sample_peer_ip).into();
+        set_hook(&fetch.in_fetch, &sync, move |sync| {
+            assert_eq!(insert_fetched(sync, issue, 1_001), FetchedBlock::Taken);
+        });
+        assert!(sync.ask_another_peer_for_the_next_height().is_some());
+        assert_eq!(fetch.offered.lock().unwrap().len(), 1);
+        assert!(peers_at(&sync, 1_001).is_empty() && sync.peek_next_block(1_001).is_some());
+        assert_eq!(sender_at(&sync, 1_001), Some(sample_peer_ip(1)));
+    }
+
+    /// Tests the second look for a request that was released and issued again, to the same peer,
+    /// between the two looks: it is not the request that was judged, and gets no second peer and
+    /// no mark.
+    #[test]
+    fn test_a_request_issued_again_between_the_two_looks_is_not_asked_again() {
+        let (sync, fetch, issue) = sample_sync_that_asks_again(3, Duration::ZERO);
+        let first = sample_peer_ip(1);
+        between_the_looks(&fetch, &sync, move |sync| {
+            sync.release_block_requests(first, issue, 1_001..1_002);
+            sync.failed_requests.lock().clear();
+            insert_requests_to(sync, first, 1_001..1_002);
+        });
+        assert_eq!(sync.ask_another_peer_for_the_next_height(), None);
+        assert!(fetch.offered.lock().unwrap().is_empty());
+        assert_eq!(peers_at(&sync, 1_001), [first]);
+        assert_ne!(issue_at(&sync, 1_001), Some(issue));
+        assert_eq!(second_ask_times(&sync, 1_001).1, None);
+    }
+
+    /// Tests the look at the locators: the one peer that can be the second is removed between
+    /// the list of candidates and its turn. It is not put on the request after its requests
+    /// were released.
+    #[test]
+    fn test_a_peer_removed_before_its_turn_is_not_put_on_the_request() {
+        let (sync, fetch, _) = sample_sync_that_asks_again(2, Duration::ZERO);
+        let (first, second) = (sample_peer_ip(1), sample_peer_ip(2));
+        between_the_looks(&fetch, &sync, move |sync| sync.remove_peer(&second));
+        assert_eq!(sync.ask_another_peer_for_the_next_height(), None);
+        assert!(fetch.offered.lock().unwrap().is_empty());
+        assert_eq!(peers_at(&sync, 1_001), [first]);
+        assert_eq!(second_ask_times(&sync, 1_001).1, None);
+    }
+
+    /// Tests the second ask while block sync holds its fill of fetched blocks: the next height
+    /// has room for the block of either peer. The second peer's is taken, the first peer's is
+    /// then not awaited, and the bytes are counted once.
+    #[test]
+    fn test_at_the_fill_the_block_of_the_second_peer_is_taken_and_counted_once() {
+        let (sync, _, issue) = sample_sync_that_asks_again(2, Duration::ZERO);
+        let (first, second) = (sample_peer_ip(1), sample_peer_ip(2));
+        for height in 1_002..1_006 {
+            assert_eq!(insert_fetched_of(&sync, issue, height, 600 << 20), FetchedBlock::Taken);
+        }
+        assert!(held_bytes(&sync) >= MAX_HELD_BLOCK_BYTES && !sync.has_room_for_fetched_block(1_006));
+        assert!(sync.has_room_for_fetched_block(1_001));
+        assert!(sync.ask_another_peer_for_the_next_height().is_some());
+        assert_eq!(peers_at(&sync, 1_001), [first, second]);
+        assert_eq!(insert_fetched_from(&sync, second, issue, 1_001, 7), FetchedBlock::Taken);
+        assert_eq!(insert_fetched_from(&sync, first, issue, 1_001, 9), FetchedBlock::NotAwaited);
+        assert_eq!(held_bytes(&sync), (4 * (600 << 20)) + 7);
+        assert_eq!(sync.requests.read()[&1_001].wire_bytes, 7);
+    }
+
+    /// Tests the height of the second ask on a validator: the one after its sync height, which is
+    /// above the ledger's while blocks wait to be committed.
+    #[test]
+    fn test_a_validators_second_ask_is_for_the_height_after_its_sync_height() {
+        let (sync, fetch, issue) = sample_sync_that_asks_again(2, Duration::ZERO);
+        let second = sample_peer_ip(2);
+        for height in 1_001..1_003 {
+            assert_eq!(insert_fetched_of(&sync, issue, height, 7), FetchedBlock::Taken);
+        }
+        assert_eq!(validator_pass(&sync, 1_000), 1_002);
+        assert_eq!((sync.ledger.latest_block_height(), sync.get_sync_height()), (1_000, 1_002));
+        assert!(sync.ask_another_peer_for_the_next_height().is_some());
+        assert_eq!(*fetch.offered.lock().unwrap(), [(second, 1_003, 1_004)]);
+        assert_eq!(peers_at(&sync, 1_003), [sample_peer_ip(1), second]);
+    }
+
+    /// Tests that a request which was sent as a message is not asked again, and the time of its
+    /// height does not start, although the fetcher works on another request to its peer.
+    #[test]
+    fn test_a_message_request_to_a_peer_with_another_task_is_not_asked_again() {
+        let (sync, fetch, issue) = sample_sync_that_asks_again(3, Duration::ZERO);
+        let first = sample_peer_ip(1);
+        *fetch.fetching.lock().unwrap() = HashSet::from([(first, issue + 77)]);
+        assert_eq!(sync.ask_another_peer_for_the_next_height(), None);
+        assert_eq!(second_ask_times(&sync, 1_001), (None, None));
+        assert!(fetch.offered.lock().unwrap().is_empty());
+        assert_eq!(peers_at(&sync, 1_001), [first]);
+    }
+
+    /// Tests that a second peer which the fetcher does not take leaves the one request only: its
+    /// other requests, here two that were sent to it as a message, stay as they are.
+    #[test]
+    fn test_a_second_peer_the_fetcher_does_not_take_keeps_its_other_requests() {
+        let (sync, fetch, _) = sample_sync_that_asks_again(2, Duration::ZERO);
+        let second = sample_peer_ip(2);
+        *fetch.refuses.lock().unwrap() = HashSet::from([second]);
+        insert_requests_to(&sync, second, 1_010..1_012);
+        assert!(sync.ask_another_peer_for_the_next_height().is_some());
+        assert_eq!(fetch.offered.lock().unwrap().len(), 1);
+        assert_eq!((peers_at(&sync, 1_001), peers_at(&sync, 1_010)), (vec![sample_peer_ip(1)], vec![second]));
+        assert!(failed_heights(&sync).is_empty());
+    }
+
+    /// Tests the seconds in the log line of a second ask: how long the height has had no block,
+    /// by the time that is kept with it. That is not how long the request has been out, or how
+    /// long the peer that the line names has been asked.
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_the_line_of_a_second_ask_says_how_long_its_height_has_had_no_block() {
+        let (sync, fetch, issue) = sample_sync_that_asks_again(3, SECOND_ASK_AFTER);
+        let [first, second, third] = [1, 2, 3].map(sample_peer_ip);
+        let just_over = SECOND_ASK_AFTER + Duration::from_secs(1);
+        fetch.not_asked.lock().unwrap().insert(third, Instant::now() + Duration::from_secs(10));
+        // The request was made five minutes ago, and its height became the next two minutes ago.
+        sync.requests.write().get_mut(&1_001).unwrap().timestamp = Instant::now() - Duration::from_secs(300);
+        set_next_since(&sync, 1_001, just_over);
+        assert!(sync.ask_another_peer_for_the_next_height().is_some());
+        assert!(logs_contain(&format!("Asking '{second}' too for block 1001: none in 121s ('{first}' is asked)")));
+
+        // The task of the first peer ends and releases its heights: the second has the request.
+        *fetch.fetching.lock().unwrap() = HashSet::from([(second, issue)]);
+        sync.release_block_requests(first, issue, 1_001..1_006);
+        assert_eq!(peers_at(&sync, 1_001), [second]);
+        // Two minutes on, the third peer is asked.
+        *fetch.not_asked.lock().unwrap() = HashMap::from([(first, Instant::now() + Duration::from_secs(10))]);
+        age_next_height(&sync, just_over);
+        assert!(sync.ask_another_peer_for_the_next_height().is_some());
+        assert_eq!(peers_at(&sync, 1_001), [second, third]);
+        assert!(logs_contain(&format!("Asking '{third}' too for block 1001: none in 242s ('{second}' is asked)")));
+    }
+
+    /// Makes `height` one that has been the next height for the second ask for `age`, with no
+    /// second ask yet.
+    fn set_next_since(sync: &BlockSync<CurrentNetwork>, height: u32, age: Duration) {
+        *sync.next_height_since.lock() = Some(NextHeight { height, since: Instant::now() - age, asked_again_at: None });
+    }
+
+    /// Makes the times that the second ask keeps for the next height older by `age`.
+    fn age_next_height(sync: &BlockSync<CurrentNetwork>, age: Duration) {
+        let mut kept = sync.next_height_since.lock();
+        let next = kept.as_mut().unwrap();
+        next.since -= age;
+        next.asked_again_at = next.asked_again_at.map(|at| at - age);
+    }
+
+    /// Returns how many second asks for height 1,001 `fetch` was offered.
+    fn num_second_asks(fetch: &RecordingFetch) -> usize {
+        let offered = fetch.offered.lock().unwrap();
+        offered.iter().filter(|(_, start, end)| (*start, *end) == (1_001, 1_002)).count()
+    }
+
+    /// Tests the time of the second ask over tasks that end with no block: the request of the
+    /// next height is released and planned again four times, and the fetcher takes it each time.
+    /// The ask stays due at the one time, that of the height. Once that has passed a second peer
+    /// is asked, although the request was made a moment ago.
+    #[tokio::test]
+    async fn test_a_request_made_anew_does_not_start_the_time_of_the_second_ask_again() {
+        let (sync, fetch, mut issue) = sample_sync_that_asks_again(3, SECOND_ASK_AFTER);
+        let mut peer = sample_peer_ip(1);
+        let due = sync.ask_another_peer_for_the_next_height().unwrap();
+        for _ in 0..4 {
+            // The task ends: its heights are released, a pass plans them again, and the fetcher
+            // takes them.
+            sync.release_block_requests(peer, issue, 1_001..1_006);
+            fetch.fetching.lock().unwrap().clear();
+            sync.try_issuing_block_requests(&RecordingService::unlimited()).await;
+            let (planned, _, _) = *fetch.offered.lock().unwrap().last().unwrap();
+            assert_ne!(issue_at(&sync, 1_001), Some(issue));
+            (peer, issue) = (planned, issue_at(&sync, 1_001).unwrap());
+            assert_eq!(peers_at(&sync, 1_001), [peer]);
+            fetch.fetching.lock().unwrap().insert((peer, issue));
+            assert_eq!(sync.ask_another_peer_for_the_next_height(), Some(due));
+        }
+        assert_eq!(num_second_asks(&fetch), 0);
+
+        set_next_since(&sync, 1_001, SECOND_ASK_AFTER + Duration::from_secs(1));
+        assert!(sync.ask_another_peer_for_the_next_height().is_some_and(|due| due > Instant::now()));
+        assert_eq!((num_second_asks(&fetch), peers_at(&sync, 1_001).len()), (1, 2));
+    }
+
+    /// Tests the time between two second asks of one height over requests made anew: after a
+    /// second ask every task of the height ends with no block and its request is made anew,
+    /// three times. Each is due when the one that was asked again was, and no sooner. When that
+    /// time has passed another peer is asked, once.
+    #[test]
+    fn test_second_asks_of_a_height_are_the_time_apart_over_requests_made_anew() {
+        let (sync, fetch, _) = sample_sync_that_asks_again(4, SECOND_ASK_AFTER);
+        set_next_since(&sync, 1_001, 10 * SECOND_ASK_AFTER);
+        let due = sync.ask_another_peer_for_the_next_height().unwrap();
+        assert_eq!((num_second_asks(&fetch), peers_at(&sync, 1_001).len()), (1, 2));
+
+        for n in 1..4 {
+            // Every task of the height ends with no block: its chunk is released.
+            let issue = issue_at(&sync, 1_001).unwrap();
+            for peer_ip in peers_at(&sync, 1_001) {
+                sync.release_block_requests(peer_ip, issue, 1_001..1_006);
+            }
+            sync.failed_requests.lock().clear();
+            // It is requested anew, and a fetcher works on it.
+            let peer_ip = sample_peer_ip(n);
+            let issue = insert_requests_to(&sync, peer_ip, 1_001..1_006);
+            *fetch.fetching.lock().unwrap() = HashSet::from([(peer_ip, issue)]);
+            assert_eq!(sync.ask_another_peer_for_the_next_height(), Some(due));
+            assert_eq!((num_second_asks(&fetch), peers_at(&sync, 1_001)), (1, vec![peer_ip]));
+        }
+
+        // At half the time it is not due, and after the time another peer is asked.
+        let half = SECOND_ASK_AFTER / 2;
+        age_next_height(&sync, half);
+        assert_eq!(sync.ask_another_peer_for_the_next_height(), Some(due - half));
+        assert_eq!(num_second_asks(&fetch), 1);
+        age_next_height(&sync, half);
+        assert!(sync.ask_another_peer_for_the_next_height().is_some_and(|due| due > Instant::now()));
+        assert_eq!((num_second_asks(&fetch), peers_at(&sync, 1_001).len()), (2, 2));
+    }
+
+    /// Tests that the times of the second ask are those of one height: when block sync moves on,
+    /// the next height starts its own, however long the height before it had no block and
+    /// however long ago that was asked again. Its first second ask is due after its own time.
+    #[test]
+    fn test_the_time_of_the_second_ask_starts_again_when_the_height_moves() {
+        let (sync, fetch, issue) = sample_sync_that_asks_again(2, SECOND_ASK_AFTER);
+        let old = SECOND_ASK_AFTER + Duration::from_secs(1);
+        // The height was asked again, and that is long ago too.
+        set_next_since(&sync, 1_001, old);
+        assert!(sync.ask_another_peer_for_the_next_height().is_some());
+        age_next_height(&sync, old);
+        assert_eq!(insert_fetched_of(&sync, issue, 1_001, 7), FetchedBlock::Taken);
+        assert_eq!(validator_pass(&sync, 1_000), 1_001);
+
+        let asked_at = Instant::now();
+        let due = sync.ask_another_peer_for_the_next_height().unwrap();
+        assert!(due >= asked_at + SECOND_ASK_AFTER);
+        assert_eq!(second_ask_times(&sync, 1_002), (Some(due - SECOND_ASK_AFTER), None));
+        assert_eq!(*fetch.offered.lock().unwrap(), [(sample_peer_ip(2), 1_001, 1_002)]);
+    }
+
+    /// Tests the second ask where most peers have no link: the fetcher takes none of the three
+    /// that have no task, and they are offered first. The peer with a link and a task is offered
+    /// in the same pass, after them. A peer that the fetcher does not take leaves the request
+    /// without the log line of a peer's removal.
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_peers_that_the_fetcher_does_not_take_do_not_use_up_the_second_ask() {
+        let (sync, fetch, _) = sample_sync_that_asks_again(5, SECOND_ASK_AFTER);
+        let (first, linked) = (sample_peer_ip(1), sample_peer_ip(5));
+        *fetch.refuses.lock().unwrap() = [2, 3, 4].map(sample_peer_ip).into();
+        fetch.fetching.lock().unwrap().insert((linked, 90));
+        set_next_since(&sync, 1_001, SECOND_ASK_AFTER + Duration::from_secs(1));
+
+        let asked_at = Instant::now();
+        let due = sync.ask_another_peer_for_the_next_height().unwrap();
+        assert!(due >= asked_at + SECOND_ASK_AFTER);
+        assert_eq!(peers_at(&sync, 1_001), [first, linked]);
+        let offered = fetch.offered.lock().unwrap().clone();
+        assert_eq!(offered.len(), 4);
+        assert_eq!(offered[3], (linked, 1_001, 1_002));
+        assert!(failed_heights(&sync).is_empty());
+        let line = format!("Asking '{linked}' too for block 1001: none in 121s ('{first}' is asked)");
+        assert_eq!(num_log_lines!(line.as_str()), 1);
+        assert_eq!(num_log_lines!("Removed outstanding block requests to peer"), 0);
+    }
+
+    /// Tests the second ask and the block that follows it: the second peer is put on the request
+    /// of the next height only and offered to the fetcher for that height with the request's
+    /// issue. Its block completes the request, and the block of the first peer is then not
+    /// awaited: one block is held, and its bytes are counted once.
+    #[test]
+    fn test_the_first_block_completes_a_request_that_was_asked_again() {
+        let (sync, fetch, issue) = sample_sync_that_asks_again(2, Duration::ZERO);
+        let (first, second) = (sample_peer_ip(1), sample_peer_ip(2));
+
+        let asked_at = Instant::now();
+        let due = sync.ask_another_peer_for_the_next_height().unwrap();
+        assert!(due >= asked_at && due <= Instant::now());
+        assert_eq!((peers_at(&sync, 1_001), peers_at(&sync, 1_002)), (vec![first, second], vec![first]));
+        assert_eq!(*fetch.offered.lock().unwrap(), [(second, 1_001, 1_002)]);
+        assert_eq!(*fetch.issues.lock().unwrap(), [issue]);
+        assert_eq!(second_ask_times(&sync, 1_002).1, None);
+
+        assert_eq!(insert_fetched_from(&sync, second, issue, 1_001, 7), FetchedBlock::Taken);
+        assert!(peers_at(&sync, 1_001).is_empty());
+        assert!(sync.peek_next_block(1_001).is_some());
+        assert_eq!(sender_at(&sync, 1_001), Some(second));
+        assert_eq!(insert_fetched(&sync, issue, 1_001), FetchedBlock::NotAwaited);
+        assert_eq!((response_heights(&sync), held_bytes(&sync)), (vec![1_001], 7));
+        // The request is complete: it is not asked again.
+        assert_eq!(sync.ask_another_peer_for_the_next_height(), None);
+        assert_eq!(fetch.offered.lock().unwrap().len(), 1);
+    }
+
+    /// Tests when a second peer is asked: for the request of the next height only, once the
+    /// height has been that for the time, and not when a block has come for it. Before that the
+    /// ask says when it is due.
+    #[test]
+    fn test_no_second_ask_above_the_next_height_or_before_the_time() {
+        let after = Duration::from_secs(120);
+        let old = after + Duration::from_secs(1);
+        let offered = |fetch: &RecordingFetch| fetch.offered.lock().unwrap().clone();
+
+        // The next height is not requested, and the time that is kept is of the height above.
+        let (sync, fetch, issue) = sample_sync_that_asks_again(3, after);
+        sync.requests.write().remove(&1_001);
+        set_next_since(&sync, 1_002, old);
+        assert_eq!(sync.ask_another_peer_for_the_next_height(), None);
+        assert!(offered(&fetch).is_empty());
+        assert_eq!(peers_at(&sync, 1_002), [sample_peer_ip(1)]);
+
+        // The next height is requested: the first call notes the time, and says when it is due.
+        sync.insert_block_request(1_001, (None, None, indexset![sample_peer_ip(1)]), issue).unwrap();
+        let due = sync.ask_another_peer_for_the_next_height().unwrap();
+        let (next_since, asked_again_at) = second_ask_times(&sync, 1_001);
+        assert_eq!((due, asked_again_at), (next_since.unwrap() + after, None));
+        assert_eq!(sync.ask_another_peer_for_the_next_height(), Some(due));
+        set_next_since(&sync, 1_001, after - Duration::from_secs(1));
+        assert!(sync.ask_another_peer_for_the_next_height().is_some_and(|due| due > Instant::now()));
+        assert!(offered(&fetch).is_empty());
+        assert_eq!(peers_at(&sync, 1_001), [sample_peer_ip(1)]);
+
+        // A block has come for it from one of two peers, and the other is still awaited.
+        set_next_since(&sync, 1_001, old);
+        sync.requests.write().get_mut(&1_001).unwrap().sync_ips_mut().insert(sample_peer_ip(3));
+        fetch.fetching.lock().unwrap().insert((sample_peer_ip(3), issue));
+        assert_eq!(insert_fetched(&sync, issue, 1_001), FetchedBlock::Taken);
+        assert_eq!(peers_at(&sync, 1_001), [sample_peer_ip(3)]);
+        assert_eq!(sync.ask_another_peer_for_the_next_height(), None);
+        assert!(offered(&fetch).is_empty());
+
+        // The time has passed, and no block has come: the second peer is asked.
+        let (sync, fetch, _) = sample_sync_that_asks_again(3, after);
+        set_next_since(&sync, 1_001, old);
+        let asked_at = Instant::now();
+        let due = sync.ask_another_peer_for_the_next_height().unwrap();
+        assert!(due >= asked_at + after && second_ask_times(&sync, 1_001).1 == Some(due - after));
+        assert_eq!(offered(&fetch).len(), 1);
+        assert_eq!(peers_at(&sync, 1_001).len(), 2);
+        // With two peers on the request no third is asked, however long ago the second was.
+        mark_asked_again(&sync, 1_001, &peers_at(&sync, 1_001), Instant::now() - old);
+        assert_eq!(sync.ask_another_peer_for_the_next_height(), None);
+        assert_eq!(offered(&fetch).len(), 1);
+
+        // The fetcher takes none of the two that can be the second: the time counts from that ask.
+        let (sync, fetch, _) = sample_sync_that_asks_again(3, after);
+        *fetch.refuses.lock().unwrap() = [2, 3].map(sample_peer_ip).into();
+        set_next_since(&sync, 1_001, old);
+        let due = sync.ask_another_peer_for_the_next_height().unwrap();
+        assert_eq!((offered(&fetch).len(), peers_at(&sync, 1_001)), (2, vec![sample_peer_ip(1)]));
+        assert_eq!(sync.ask_another_peer_for_the_next_height(), Some(due));
+        assert_eq!(offered(&fetch).len(), 2);
+    }
+
+    /// Tests the requests that are never asked again, and for which the time of their height
+    /// does not start: one with more than one peer, as a cross-check has, and one that no
+    /// fetcher works on, as one sent by message.
+    #[test]
+    fn test_no_second_ask_for_a_request_with_two_peers_or_none_in_fetching() {
+        for by_message in [false, true] {
+            let (sync, fetch, issue) = sample_sync_that_asks_again(4, Duration::ZERO);
+            if by_message {
+                fetch.fetching.lock().unwrap().clear();
+            } else {
+                sync.requests.write().get_mut(&1_001).unwrap().sync_ips_mut().insert(sample_peer_ip(2));
+                fetch.fetching.lock().unwrap().insert((sample_peer_ip(2), issue));
+            }
+            let peers = peers_at(&sync, 1_001);
+
+            assert_eq!(sync.ask_another_peer_for_the_next_height(), None, "{by_message}");
+            assert_eq!(second_ask_times(&sync, 1_001), (None, None), "{by_message}");
+            assert_eq!(peers_at(&sync, 1_001), peers, "{by_message}");
+            assert!(fetch.offered.lock().unwrap().is_empty(), "{by_message}");
+        }
+    }
+
+    /// Tests a pass of the request loop with a second ask whose peer the fetcher does not take:
+    /// the peer is taken out of the request again and the next one is offered, in the same pass.
+    /// No peer gets a message, nothing is failed, and no block that block sync holds is removed.
+    /// With every peer refused the request is as it was, and is next due after the time.
+    #[tokio::test]
+    async fn test_a_second_peer_the_fetcher_does_not_take_is_dropped_again() {
+        let after = Duration::from_millis(1);
+        for num_taken in [1, 0] {
+            let (sync, fetch, issue) = sample_sync_that_asks_again(4, after);
+            let (first, last) = (sample_peer_ip(1), sample_peer_ip(4));
+            *fetch.refuses.lock().unwrap() = (2..5 - num_taken).map(sample_peer_ip).collect();
+            assert_eq!(insert_fetched(&sync, issue, 1_003), FetchedBlock::Taken);
+            let service = RecordingService::unlimited();
+
+            // The first pass sees the request as the one of the next height.
+            let due = sync.try_issuing_block_requests(&service).await.unwrap();
+            assert!(fetch.offered.lock().unwrap().is_empty());
+            tokio::time::sleep_until(due.into()).await;
+            let asked_at = Instant::now();
+            let due = sync.try_issuing_block_requests(&service).await.unwrap();
+
+            let offered = fetch.offered.lock().unwrap().clone();
+            assert!(offered.iter().all(|(peer_ip, start, end)| *peer_ip != first && (*start, *end) == (1_001, 1_002)));
+            assert!(fetch.issues.lock().unwrap().iter().all(|offered| *offered == issue));
+            if num_taken == 1 {
+                assert_eq!(offered.last().unwrap().0, last);
+                assert_eq!(peers_at(&sync, 1_001), [first, last]);
+            } else {
+                assert_eq!(offered.len(), 3);
+                assert_eq!(peers_at(&sync, 1_001), [first]);
+            }
+            assert_eq!(offered.iter().map(|(peer_ip, ..)| *peer_ip).collect::<HashSet<_>>().len(), offered.len());
+            assert!(due >= asked_at + after && second_ask_times(&sync, 1_001).1 == Some(due - after));
+            assert!(service.sent.lock().unwrap().is_empty() && sync.sent_block_requests.lock().is_empty());
+            assert!(failed_heights(&sync).is_empty());
+            assert_eq!(outstanding_heights(&sync), [1_001, 1_002, 1_004, 1_005]);
+            assert_eq!(response_heights(&sync), [1_003]);
+            assert_eq!(sync.locators.read().len(), 4);
+        }
+    }
+
+    /// Tests which peer is the second: not the first, not one that the fetcher does not ask now,
+    /// not one with a task of the request, not one that does not serve the height; of the rest
+    /// the one with the fewest tasks. With none, nothing is written and nothing is due, and the
+    /// next call asks at once.
+    #[test]
+    fn test_the_second_peer_is_one_that_is_asked_now_with_the_fewest_tasks() {
+        // The order of peers with as many tasks is random: often enough for a wrong order to show.
+        for _ in 0..20 {
+            let (sync, fetch, issue) = sample_sync_that_asks_again(3, Duration::ZERO);
+            let [not_asked, with_task] = [2, 3].map(sample_peer_ip);
+            let [two_tasks, one_task, no_task] = [5, 6, 7].map(sample_peer_ip);
+            // A fourth peer, which does not serve the height.
+            add_peers(&sync, 4, 1, 1_005, 1_002);
+            fetch.not_asked.lock().unwrap().insert(not_asked, Instant::now() + Duration::from_secs(10));
+            fetch.fetching.lock().unwrap().insert((with_task, issue));
+
+            assert_eq!(sync.ask_another_peer_for_the_next_height(), None);
+            assert_eq!(second_ask_times(&sync, 1_001).1, None);
+            assert_eq!(peers_at(&sync, 1_001), [sample_peer_ip(1)]);
+            assert!(fetch.offered.lock().unwrap().is_empty());
+
+            add_peers(&sync, 5, 3, 1_005, 0);
+            fetch.fetching.lock().unwrap().extend([(two_tasks, 90), (two_tasks, 91), (one_task, 92)]);
+            *fetch.refuses.lock().unwrap() = HashSet::from([no_task]);
+            assert!(sync.ask_another_peer_for_the_next_height().is_some());
+            assert_eq!(*fetch.offered.lock().unwrap(), [(no_task, 1_001, 1_002), (one_task, 1_001, 1_002)]);
+            assert_eq!(peers_at(&sync, 1_001), [sample_peer_ip(1), one_task]);
+        }
+    }
+
+    /// Tests a block from the second peer that is not the one the request expects: it is an
+    /// error, as from any peer. It completes nothing: the first peer stays on the request, and
+    /// its block completes it. The other requests to the second peer are released.
+    #[test]
+    fn test_a_wrong_block_from_the_second_peer_completes_nothing() {
+        use crate::links::route::test_helpers::{block_at, version_at};
+        let (sync, _, issue) = sample_sync_that_asks_again(2, Duration::ZERO);
+        let (first, second) = (sample_peer_ip(1), sample_peer_ip(2));
+        expect_hash(&sync, 1_001, block_at(1_001).hash());
+        let other_issue = insert_requests_to(&sync, second, 1_010..1_012);
+        assert!(sync.ask_another_peer_for_the_next_height().is_some());
+        assert_eq!(peers_at(&sync, 1_001), [first, second]);
+
+        let wrong = sample_block(1_001, 2_004, None, &mut TestRng::default());
+        let refused = sync.insert_fetched_block(second, issue, wrong, version_at(1_001), FETCHED);
+        assert!(matches!(refused, Err(InsertBlockResponseError::InvalidBlockHash { height: 1_001, .. })));
+        assert_eq!(peers_at(&sync, 1_001), [first]);
+        assert!(response_heights(&sync).is_empty() && sync.peek_next_block(1_001).is_none());
+        assert_eq!((failed_heights(&sync), issue_at(&sync, 1_010)), (vec![1_010, 1_011], None));
+        assert_ne!(issue, other_issue);
+
+        assert_eq!(insert_fetched(&sync, issue, 1_001), FetchedBlock::Taken);
+        assert!(peers_at(&sync, 1_001).is_empty() && sync.peek_next_block(1_001).is_some());
+    }
+
+    /// Tests that a node without a fetcher asks no second peer: its passes start no time for the
+    /// next height, whose request is old, and are due for nothing.
+    #[tokio::test]
+    async fn test_nothing_of_the_second_ask_without_a_fetcher() {
+        let (sync, _) = sample_sync_that_asks_after(1_000, Duration::ZERO);
+        add_peers(&sync, 1, 3, 1_005, 0);
+        insert_requests_to(&sync, sample_peer_ip(1), 1_001..1_006);
+        let service = RecordingService::unlimited();
+        for _ in 0..2 {
+            assert_eq!(sync.try_issuing_block_requests(&service).await, None);
+            assert_eq!(sync.ask_another_peer_for_the_next_height(), None);
+            assert_eq!(second_ask_times(&sync, 1_001), (None, None));
+            assert_eq!(peers_at(&sync, 1_001), [sample_peer_ip(1)]);
+        }
+        assert!(service.sent.lock().unwrap().is_empty() && failed_heights(&sync).is_empty());
+        assert_eq!(outstanding_heights(&sync), [1_001, 1_002, 1_003, 1_004, 1_005]);
+    }
+
+    /// Tests the first block that a fetcher brings for a request with two peers: it completes
+    /// the request if that was asked again, and leaves the other peer on it if not, as the
+    /// cross-check of a request to several peers needs.
+    #[test]
+    fn test_a_fetched_block_completes_only_a_request_that_was_asked_again() {
+        let (sync, _) = sample_sync_that_fetches();
+        let (first, second) = (sample_peer_ip(1), sample_peer_ip(2));
+        let issue = insert_requests_to(&sync, first, 1_001..1_003);
+        mark_asked_again(&sync, 1_001, &[first, second], Instant::now());
+        sync.requests.write().get_mut(&1_002).unwrap().sync_ips_mut().insert(second);
+
+        for height in [1_001, 1_002] {
+            assert_eq!(insert_fetched_from(&sync, second, issue, height, FETCHED), FetchedBlock::Taken);
+        }
+        assert!(peers_at(&sync, 1_001).is_empty() && sync.peek_next_block(1_001).is_some());
+        assert_eq!(peers_at(&sync, 1_002), [first]);
+        assert!(sync.peek_next_block(1_002).is_none());
+        // The block of the other peer is no longer awaited for the first, and completes the second.
+        assert_eq!(insert_fetched(&sync, issue, 1_001), FetchedBlock::NotAwaited);
+        assert_eq!(insert_fetched(&sync, issue, 1_002), FetchedBlock::Taken);
+        assert!(sync.peek_next_block(1_002).is_some());
+        assert_eq!(held_bytes(&sync), 2 * FETCHED);
+    }
+
+    /// Tests the sweep on a request that was asked again and whose second peer has no task yet,
+    /// with the first peer gone: it is kept, and the peer with it, for the timeout from the
+    /// second ask on. After that it times out as any other.
+    #[test]
+    fn test_a_request_asked_again_is_not_timed_out_before_its_second_peer_has_a_task() {
+        let (sync, _) = sample_sync_that_fetches();
+        add_peers(&sync, 2, 1, 1_200, 0);
+        let second = sample_peer_ip(2);
+        insert_requests_to(&sync, sample_peer_ip(1), 1_001..1_002);
+        let old = Instant::now() - BLOCK_REQUEST_TIMEOUT - Duration::from_secs(1);
+        sync.requests.write().get_mut(&1_001).unwrap().timestamp = old;
+
+        mark_asked_again(&sync, 1_001, &[second], Instant::now());
+        sync.handle_block_request_timeouts();
+        assert_eq!((outstanding_heights(&sync), peers_at(&sync, 1_001)), (vec![1_001], vec![second]));
+        assert!(sync.locators.read().contains_key(&second) && failed_heights(&sync).is_empty());
+
+        mark_asked_again(&sync, 1_001, &[second], old);
+        sync.handle_block_request_timeouts();
+        assert!(outstanding_heights(&sync).is_empty() && !sync.locators.read().contains_key(&second));
+        assert_eq!(failed_heights(&sync), [1_001]);
     }
 
     /// Tests that a chunk is not sent when a peer it was prepared for no longer serves it, and that
@@ -4237,10 +6841,22 @@ mod tests {
     /// `height - 1`: a Beacon block signed by a fresh key, or a Quorum block on `subdag`. The block
     /// goes through the block response encoding, so it passes the checks a peer's block passes on
     /// arrival.
-    fn sample_block(
+    pub(crate) fn sample_block(
         height: u32,
         round: u64,
         subdag: Option<snarkvm::ledger::narwhal::Subdag<CurrentNetwork>>,
+        rng: &mut TestRng,
+    ) -> Block<CurrentNetwork> {
+        sample_block_with_aborted(height, round, subdag, 0, rng)
+    }
+
+    /// As [`sample_block`], with `num_aborted` aborted transaction IDs, of 32 bytes each: a
+    /// larger block.
+    pub(crate) fn sample_block_with_aborted(
+        height: u32,
+        round: u64,
+        subdag: Option<snarkvm::ledger::narwhal::Subdag<CurrentNetwork>>,
+        num_aborted: u32,
         rng: &mut TestRng,
     ) -> Block<CurrentNetwork> {
         use snarkvm::{
@@ -4268,13 +6884,22 @@ mod tests {
         let previous_hash = Field::<CurrentNetwork>::from_u32(height - 1).into();
         let (ratifications, solutions) = (Ratifications::try_from(vec![]).unwrap(), genesis.solutions().clone());
         let transactions = Transactions::from(&[]);
+        let aborted_transactions: Vec<_> =
+            (0..num_aborted).map(|n| Field::<CurrentNetwork>::from_u32(n).into()).collect();
         let block = match subdag {
-            Some(subdag) => {
-                Block::new_quorum(previous_hash, header, subdag, ratifications, solutions, vec![], transactions, vec![])
-            }
+            Some(subdag) => Block::new_quorum(
+                previous_hash,
+                header,
+                subdag,
+                ratifications,
+                solutions,
+                vec![],
+                transactions,
+                aborted_transactions,
+            ),
             None => {
                 let private_key = PrivateKey::new(rng).unwrap();
-                let (aborted_solutions, aborted_transactions) = (vec![], vec![]);
+                let aborted_solutions = vec![];
                 Block::new_beacon(
                     &private_key,
                     previous_hash,

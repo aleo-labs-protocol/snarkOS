@@ -27,11 +27,17 @@ pub use snarkos_node_sync_locators as locators;
 mod ping;
 pub use ping::Ping;
 
+// The commits that follow use these items.
+#[allow(dead_code)]
 mod block_sync;
 pub use block_sync::*;
 
 mod helpers;
 pub use helpers::*;
+
+// The commits that follow use these items.
+#[allow(dead_code)]
+pub mod links;
 
 mod serving;
 pub use serving::{BlockRequestOutcome, serve_block_request};
