@@ -28,7 +28,7 @@ use std::{
 
 use anyhow::anyhow;
 use once_cell::sync::OnceCell;
-use snarkos_utilities::locks::parking_lot::Mutex;
+use snarkos_utilities::locks::{parking_lot::Mutex, tokio::Mutex as TMutex};
 use tokio::{
     io::split,
     net::{TcpListener, TcpSocket, TcpStream},
@@ -41,7 +41,10 @@ use tracing::*;
 use crate::{
     BannedPeers,
     Config,
+    FirstBytes,
     Stats,
+    TlsSink,
+    classify_first_bytes,
     connections::{Connection, ConnectionSide, Connections, DisconnectOrigin, canonical_ip, create_connection_span},
     protocols::{Protocol, Protocols},
 };
@@ -141,6 +144,21 @@ pub struct InnerTcp {
     pub(crate) protocols: Protocols,
     /// A set of connections that have not been finalized yet.
     connecting: Mutex<HashSet<SocketAddr>>,
+    /// Held while an inbound connection is checked against the limits and added to `connecting`.
+    inbound_admission: Mutex<()>,
+    /// Takes over inbound TLS connections, if set.
+    tls_sink: OnceCell<Arc<dyn TlsSink>>,
+    /// The number of inbound connections waiting for their first bytes, per canonical IP.
+    waiting: Mutex<HashMap<IpAddr, usize>>,
+    /// The tasks of inbound connections waiting for their first bytes. `None` once `shut_down`
+    /// has taken them: no connection waits after that.
+    waiting_tasks: Mutex<Option<Vec<JoinHandle<()>>>>,
+    /// Held by a shutdown until it has ended: shutdowns run one after another.
+    shutting_down: TMutex<()>,
+    /// The permits of the listener: an inbound connection holds one from before it is accepted
+    /// until it is set up, handed to the sink or dropped. There are `max_connections` of them,
+    /// and with a sink as many more as connections may wait for their first bytes.
+    inbound_permits: Arc<Semaphore>,
     /// Contains objects related to the node's active connections.
     pub(crate) connections: Connections,
     /// Contains the set of currently banned peers.
@@ -149,6 +167,16 @@ pub struct InnerTcp {
     stats: Stats,
     /// The node's tasks.
     pub(crate) tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// Aborts the tasks, and waits until each has ended.
+async fn end_all(tasks: Vec<JoinHandle<()>>) {
+    for task in &tasks {
+        task.abort();
+    }
+    for task in tasks {
+        let _ = task.await;
+    }
 }
 
 impl Tcp {
@@ -165,6 +193,15 @@ impl Tcp {
         // A zero here would render the node inoperable, and would do so obscurely (at the first
         // connection) rather than up front.
         assert!(config.max_connections_per_ip != 0, "Config::max_connections_per_ip must not be 0");
+        // With a zero here no connection would wait for its first bytes, so a TLS sink would be
+        // given none.
+        assert!(config.max_waiting_per_ip != 0, "Config::max_waiting_per_ip must not be 0");
+        assert!(config.max_waiting_per_loopback_ip != Some(0), "Config::max_waiting_per_loopback_ip must not be 0");
+        // With a zero here a connection would be handed to a TLS sink only if its first bytes had
+        // arrived by the time it was accepted.
+        assert!(config.first_bytes_timeout_ms != 0, "Config::first_bytes_timeout_ms must not be 0");
+
+        let inbound_permits = Arc::new(Semaphore::new(config.max_connections as usize));
 
         // Initialize the Tcp stack.
         let tcp = Tcp(Arc::new(InnerTcp {
@@ -173,6 +210,12 @@ impl Tcp {
             listening_addr: Default::default(),
             protocols: Default::default(),
             connecting: Default::default(),
+            inbound_admission: Default::default(),
+            tls_sink: Default::default(),
+            waiting: Default::default(),
+            waiting_tasks: Mutex::new(Some(Vec::new())),
+            shutting_down: Default::default(),
+            inbound_permits,
             connections: Default::default(),
             banned_peers: Default::default(),
             stats: Stats::new(Instant::now()),
@@ -266,17 +309,61 @@ impl Tcp {
         &self.span
     }
 
-    /// Gracefully shuts down the stack.
+    /// Registers the sink for inbound TLS connections. Panics if called twice.
+    ///
+    /// With a sink, some inbound connections wait for their first bytes before the connection
+    /// limits apply; [`TlsSink`] states which, and what happens to each.
+    ///
+    /// The listener gets as many more permits as connections may wait: a connection holds one of
+    /// the listener's permits while it waits, as it does while it is set up.
+    pub fn set_tls_sink(&self, sink: Arc<dyn TlsSink>) {
+        assert!(self.tls_sink.set(sink).is_ok(), "The TLS sink was set more than once");
+        self.inbound_permits.add_permits(self.max_waiting());
+    }
+
+    /// Returns how many inbound connections may wait for their first bytes at once: half of
+    /// `max_connections`, rounded up.
+    fn max_waiting(&self) -> usize {
+        (self.config.max_connections as usize).div_ceil(2)
+    }
+
+    /// Gracefully shuts down the stack. Every call returns after the tasks of the connections
+    /// waiting for their first bytes have ended, after the disconnects that `shut_down` began, and
+    /// after the tasks of the stack itself have ended: also a call made while another one runs,
+    /// or after one that was dropped before its end.
+    ///
+    /// A disconnect handler that calls `shut_down` waits for the shutdown that runs, which waits
+    /// for the handler, until `Disconnect::TIMEOUT` ends the handler.
     pub async fn shut_down(&self) {
+        // The shutdown is a task of its own: it runs to its end if this call is dropped.
+        let tcp = self.clone();
+        let shutdown = tokio::spawn(async move {
+            // A shutdown waits here for the one that runs.
+            let _turn = tcp.shutting_down.lock().await;
+            tcp.shut_down_in_turn().await;
+        });
+        if let Err(e) = shutdown.await
+            && e.is_panic()
+        {
+            std::panic::resume_unwind(e.into_panic());
+        }
+    }
+
+    /// Shuts down the stack. `shut_down` runs one of these at a time.
+    async fn shut_down_in_turn(&self) {
         debug!(parent: self.span(), "Shutting down the TCP stack");
 
         // Retrieve all tasks.
-        let mut tasks = std::mem::take(&mut *self.tasks.lock()).into_iter();
+        let tasks = std::mem::take(&mut *self.tasks.lock());
 
         // Abort the listening task first.
-        if let Some(listening_task) = tasks.next() {
+        if let Some(listening_task) = tasks.first() {
             listening_task.abort(); // abort the listening task first
         }
+
+        // End the connections waiting for their first bytes, and wait until their tasks have ended.
+        let waiting_tasks = self.waiting_tasks.lock().take().unwrap_or_default();
+        end_all(waiting_tasks).await;
 
         // Disconnect from all connected peers.
         let mut disconnect_tasks = JoinSet::new();
@@ -288,10 +375,8 @@ impl Tcp {
         }
         while disconnect_tasks.join_next().await.is_some() {}
 
-        // Abort all remaining tasks.
-        for handle in tasks {
-            handle.abort();
-        }
+        // Abort all remaining tasks, and wait until each has ended.
+        end_all(tasks).await;
     }
 }
 
@@ -433,7 +518,7 @@ impl Tcp {
         // connection limits are still enforced inside `can_add_connection`;
         // this bound exists separately to prevent per-SYN task-creation overhead
         // from being unbounded under flood.
-        let inbound_permits = Arc::new(Semaphore::new(self.config.max_connections as usize));
+        let inbound_permits = self.inbound_permits.clone();
 
         let tcp = self.clone();
         let listening_task = tokio::spawn(async move {
@@ -518,12 +603,125 @@ impl Tcp {
     fn handle_connection(&self, stream: TcpStream, addr: SocketAddr, permit: OwnedSemaphorePermit) {
         debug!(parent: self.span(), "Received a connection from {addr}");
 
-        if self.can_add_connection(addr).is_err() || self.is_self_connect(addr) {
-            debug!(parent: self.span(), "Rejecting the connection from {addr}");
-            return;
+        if let Some(sink) = self.tls_sink.get()
+            && let Some(waiting) = self.admit_waiting(addr)
+        {
+            self.spawn_waiting(sink.clone(), waiting, stream, addr, permit);
+        } else {
+            self.handle_as_regular(stream, addr, permit);
+        }
+    }
+
+    /// Counts an inbound connection as waiting for its first bytes, if the conditions of
+    /// [`TlsSink`] let it wait. Returns `None`, and counts nothing, otherwise.
+    fn admit_waiting(&self, addr: SocketAddr) -> Option<Waiting> {
+        if self.connections.num_with_ip(addr) == 0 || self.is_banned_in_either_form(addr) {
+            return None;
         }
 
-        self.connecting.lock().insert(addr);
+        let ip = canonical_ip(addr);
+        let ip_limit = match self.config.max_waiting_per_loopback_ip {
+            Some(limit) if ip.is_loopback() => limit,
+            _ => self.config.max_waiting_per_ip,
+        } as usize;
+        let total_limit = self.max_waiting();
+
+        // The two checks and the increment are one step under this lock.
+        let mut counts = self.waiting.lock();
+        let num_with_ip = counts.get(&ip).copied().unwrap_or(0);
+        if num_with_ip >= ip_limit || counts.values().sum::<usize>() >= total_limit {
+            drop(counts);
+            debug!(
+                parent: self.span(),
+                "Not waiting for the first bytes from {addr}: too many connections are waiting"
+            );
+            return None;
+        }
+        counts.insert(ip, num_with_ip + 1);
+
+        Some(Waiting { tcp: self.clone(), ip })
+    }
+
+    /// Checks whether the address' IP is banned in its native or its IPv4-mapped form. The ban
+    /// list is keyed by the form an IP was banned in.
+    fn is_banned_in_either_form(&self, addr: SocketAddr) -> bool {
+        let is_banned = |ip: IpAddr| self.banned_peers.is_ip_banned(&ip);
+
+        match canonical_ip(addr) {
+            IpAddr::V4(ip) => is_banned(ip.into()) || is_banned(ip.to_ipv6_mapped().into()),
+            ip => is_banned(ip),
+        }
+    }
+
+    /// Spawns the task in which an inbound connection waits for its first bytes, and keeps the
+    /// task for `shut_down` to end. Drops the connection if `shut_down` has taken the tasks.
+    fn spawn_waiting(
+        &self,
+        sink: Arc<dyn TlsSink>,
+        waiting: Waiting,
+        stream: TcpStream,
+        addr: SocketAddr,
+        permit: OwnedSemaphorePermit,
+    ) {
+        let mut waiting_tasks = self.waiting_tasks.lock();
+        let Some(tasks) = waiting_tasks.as_mut() else {
+            drop(waiting_tasks);
+            debug!(parent: self.span(), "Dropping the connection from {addr}: shutting down");
+            return;
+        };
+        tasks.retain(|task| !task.is_finished());
+
+        let tcp = self.clone();
+        tasks.push(tokio::spawn(async move {
+            tcp.handle_by_first_bytes(sink, waiting, stream, addr, permit).await;
+        }));
+    }
+
+    /// Waits for an inbound connection's first bytes and deals with it as [`TlsSink`] states; it
+    /// counts as waiting until the wait ends.
+    ///
+    /// The permit is released when the connection is handed to the sink or dropped, or by the
+    /// task that sets it up.
+    async fn handle_by_first_bytes(
+        &self,
+        sink: Arc<dyn TlsSink>,
+        waiting: Waiting,
+        stream: TcpStream,
+        addr: SocketAddr,
+        permit: OwnedSemaphorePermit,
+    ) {
+        let first_bytes_timeout = Duration::from_millis(self.config.first_bytes_timeout_ms);
+        let first_bytes = timeout(first_bytes_timeout, classify_first_bytes(&stream)).await;
+        // The wait is over; what follows does not count as waiting.
+        drop(waiting);
+
+        match first_bytes {
+            Ok(Ok(FirstBytes::Tls)) => {
+                debug!(parent: self.span(), "Handing the TLS connection from {addr} to the sink");
+                sink.accept(stream, addr);
+            }
+            Ok(Ok(FirstBytes::Other)) => self.handle_as_regular(stream, addr, permit),
+            Ok(Ok(FirstBytes::Closed)) => {
+                debug!(parent: self.span(), "The connection from {addr} was closed before its first byte")
+            }
+            Ok(Err(e)) => debug!(parent: self.span(), "Couldn't read the first bytes from {addr}: {e}"),
+            Err(_) => {
+                debug!(
+                    parent: self.span(),
+                    "No TLS ClientHello from {addr} in time; handling it as a regular connection"
+                );
+                self.handle_as_regular(stream, addr, permit);
+            }
+        }
+    }
+
+    /// Handles an inbound connection as a regular connection: checks it against the limits and, if
+    /// it passes, spawns the task that sets it up. `shut_down` does not end that task: ending a
+    /// task that is setting a connection up makes the handshake task panic.
+    fn handle_as_regular(&self, stream: TcpStream, addr: SocketAddr, permit: OwnedSemaphorePermit) {
+        if !self.admit_inbound(addr) {
+            return;
+        }
 
         let tcp = self.clone();
         tokio::spawn(async move {
@@ -535,6 +733,20 @@ impl Tcp {
                 error!(parent: tcp.span(), "Failed to connect with {addr}: {e}");
             }
         });
+    }
+
+    /// Checks an inbound connection against the limits and, if it passes, adds it to `connecting`.
+    fn admit_inbound(&self, addr: SocketAddr) -> bool {
+        // Without the lock, connections checked at the same time could all pass before any is counted.
+        let _guard = self.inbound_admission.lock();
+
+        if self.can_add_connection(addr).is_err() || self.is_self_connect(addr) {
+            debug!(parent: self.span(), "Rejecting the connection from {addr}");
+            return false;
+        }
+
+        self.connecting.lock().insert(addr);
+        true
     }
 
     /// Checks if the given IP address is the same as the listening address of this `Tcp`.
@@ -691,6 +903,24 @@ impl Tcp {
     }
 }
 
+/// Counts one inbound connection as waiting for its first bytes, until dropped.
+struct Waiting {
+    tcp: Tcp,
+    ip: IpAddr,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut counts = self.tcp.waiting.lock();
+        if let Some(num_with_ip) = counts.get_mut(&self.ip) {
+            *num_with_ip -= 1;
+            if *num_with_ip == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
 impl fmt::Debug for Tcp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "The TCP stack config: {:?}", self.config)
@@ -705,6 +935,7 @@ mod tests {
         net::{IpAddr, Ipv4Addr},
         str::FromStr,
     };
+    use tokio::sync::mpsc;
 
     #[tokio::test]
     async fn test_new() {
@@ -1004,4 +1235,55 @@ mod tests {
         assert!(tcp.is_connected(peer_ip));
         assert!(!tcp.is_connecting(peer_ip));
     }
+
+    /// A sink that forwards what it is given.
+    pub(super) struct ChannelSink(pub(super) mpsc::UnboundedSender<(TcpStream, SocketAddr)>);
+
+    impl TlsSink for ChannelSink {
+        fn accept(&self, stream: TcpStream, addr: SocketAddr) {
+            let _ = self.0.send((stream, addr));
+        }
+    }
+
+    /// A loopback `Tcp` with the given limits.
+    pub(super) fn tcp_with_limits(max_connections: u16, max_waiting_per_ip: u16, first_bytes_timeout_ms: u64) -> Tcp {
+        Tcp::new(Config {
+            listener_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            max_connections,
+            max_waiting_per_ip,
+            first_bytes_timeout_ms,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    #[should_panic(expected = "Config::max_waiting_per_ip must not be 0")]
+    fn new_asserts_nonzero_limits_max_waiting_per_ip() {
+        Tcp::new(Config { max_waiting_per_ip: 0, ..Default::default() });
+    }
+
+    #[test]
+    #[should_panic(expected = "Config::max_waiting_per_loopback_ip must not be 0")]
+    fn new_asserts_nonzero_limits_max_waiting_per_loopback_ip() {
+        Tcp::new(Config { max_waiting_per_loopback_ip: Some(0), ..Default::default() });
+    }
+
+    #[test]
+    #[should_panic(expected = "Config::first_bytes_timeout_ms must not be 0")]
+    fn new_asserts_nonzero_limits_first_bytes_timeout_ms() {
+        Tcp::new(Config { first_bytes_timeout_ms: 0, ..Default::default() });
+    }
+
+    #[test]
+    #[should_panic(expected = "The TLS sink was set more than once")]
+    fn set_tls_sink_twice_panics() {
+        let tcp = tcp_with_limits(1, 4, 200);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        tcp.set_tls_sink(Arc::new(ChannelSink(tx.clone())));
+        tcp.set_tls_sink(Arc::new(ChannelSink(tx)));
+    }
 }
+
+#[cfg(test)]
+#[path = "tcp/first_bytes_tests.rs"]
+mod first_bytes_tests;

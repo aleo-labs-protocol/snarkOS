@@ -22,6 +22,10 @@ pub use banned_peers::BannedPeers;
 pub mod connections;
 pub use connections::{Connection, ConnectionSide};
 
+mod first_bytes;
+pub use first_bytes::TlsSink;
+pub(crate) use first_bytes::{FirstBytes, classify_first_bytes};
+
 mod stats;
 pub use stats::Stats;
 

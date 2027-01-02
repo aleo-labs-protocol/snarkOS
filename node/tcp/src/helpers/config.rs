@@ -16,7 +16,10 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 #[cfg(doc)]
-use crate::protocols::{self, Handshake, Reading, Writing};
+use crate::{
+    TlsSink,
+    protocols::{self, Handshake, Reading, Writing},
+};
 
 /// The Tcp's configuration. See the source of [`Config::default`] for the defaults.
 #[derive(Debug, Clone)]
@@ -54,6 +57,15 @@ pub struct Config {
     pub max_connections_per_ip: u16,
     /// The maximum time (in milliseconds) allowed to establish a raw (before the [`Handshake`] protocol) TCP connection.
     pub connection_timeout_ms: u16,
+    /// With a TLS sink: how long (in milliseconds) an inbound connection may wait for its first bytes; see
+    /// [`TlsSink`]. Must not be `0`.
+    pub first_bytes_timeout_ms: u64,
+    /// With a TLS sink: how many inbound connections from one IP may wait for their first bytes at once; see
+    /// [`TlsSink`]. Must not be `0`.
+    pub max_waiting_per_ip: u16,
+    /// With a TLS sink: the number that takes the place of `max_waiting_per_ip` for a loopback IP, if it is
+    /// set. Every node of a network on one host has that IP. Must not be `Some(0)`.
+    pub max_waiting_per_loopback_ip: Option<u16>,
 }
 
 impl Config {
@@ -84,6 +96,9 @@ impl Default for Config {
             max_connections: 100,
             max_connections_per_ip: 25,
             connection_timeout_ms: 3_000,
+            first_bytes_timeout_ms: 3_000,
+            max_waiting_per_ip: 4,
+            max_waiting_per_loopback_ip: None,
         }
     }
 }
