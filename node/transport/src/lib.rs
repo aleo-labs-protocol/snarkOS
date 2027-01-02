@@ -20,13 +20,46 @@
 
 //! Authenticated connections between snarkOS nodes.
 
+mod budget;
+pub use budget::Budget;
+
+mod conn;
+pub use conn::{Config, EndReason, Frames, StartError};
+pub(crate) use conn::{Requester, Server, start_requester};
+
 mod hello;
 pub use hello::Role;
 
 mod identity;
 pub use identity::{Admission, Identity};
 
+mod items;
+pub use items::ITEM_LENGTH_BYTES;
+
+mod request;
+pub use request::Response;
+
+mod route;
+pub use route::{Class, Pace, Refusal, RequestError, Route};
+
 mod rt;
+
+mod serve;
+#[cfg(test)]
+pub(crate) use serve::start_server;
+pub use serve::{
+    FramesReceived,
+    Handler,
+    ItemSender,
+    LinkStats,
+    MostInService,
+    Peer,
+    Place,
+    Refusals,
+    Reply,
+    ReplyEnded,
+    ServingCounts,
+};
 
 mod setup;
 pub use setup::SetupError;
