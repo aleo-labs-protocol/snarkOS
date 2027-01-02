@@ -39,6 +39,7 @@ members = [
   "node/sync/communication-service",
   "node/sync/locators",
   "node/tcp",
+  "node/transport",
   "utilities",
 ]
 
@@ -58,6 +59,9 @@ version = "1.0"
 
 [workspace.dependencies.async-trait]
 version = "0.1"
+
+[workspace.dependencies.aws-lc-rs]
+version = "1"
 
 [workspace.dependencies.axum]
 version = "0.8"
@@ -124,6 +128,10 @@ version = "1.6"
 [workspace.dependencies.rayon]
 version = "1"
 
+[workspace.dependencies.rustls]
+version = "0.23.46"
+default-features = false
+
 [workspace.dependencies.tempfile]
 version = "3"
 
@@ -138,11 +146,19 @@ version = "0.3"
 [workspace.dependencies.tokio]
 version = "1.48"
 
+[workspace.dependencies.tokio-rustls]
+version = "0.26"
+default-features = false
+
 [workspace.dependencies.tokio-util]
 version = "0.7"
 
 [workspace.dependencies.http]
 version = "1.5"
+
+[workspace.dependencies.hyper]
+version = "1.11"
+default-features = false
 
 [workspace.dependencies.itertools]
 version = "0.15"
@@ -272,6 +288,10 @@ version = "=5.1.1"
 
 [workspace.dependencies.snarkos-node-tcp]
 path = "node/tcp"
+version = "=5.1.1"
+
+[workspace.dependencies.snarkos-node-transport]
+path = "node/transport"
 version = "=5.1.1"
 
 [workspace.dependencies.snarkos-utilities]

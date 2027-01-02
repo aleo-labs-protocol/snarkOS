@@ -88,6 +88,7 @@ jobs run on every event.
 | `test (node-rest-distribution)` | `cpu` | all | 90 | `snarkos-node`, `-node-bft-storage-service`; then `-node-rest`, `snarkos-ledger-distribution`; one build; then a filter for the tests of `snarkos-node` and `-node-rest` that need the heights of `dev-network`, with that feature |
 | `test (bft)` | `cpu` | all | 90 | `snarkos-node-bft` with `metrics` |
 | `test (router-sync)` | `cpu` | all | 90 | `snarkos-node-router`; then `-node-sync` |
+| `test (transport)` | `cpu` | all | 90 | `snarkos-node-transport` |
 | `build-snarkos` | `cpu` | all | 60 | release `snarkos` with `dev-network`, as an artifact |
 | `devnet (devnet)` | `cpu` | all | 40 | `test_db_backup.sh`, `test_devnet.sh` |
 | `devnet (simple-node)` | `cpu` | all | 60 | `test_simple_node.sh` |
