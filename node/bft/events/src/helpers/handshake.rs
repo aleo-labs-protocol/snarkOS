@@ -86,6 +86,11 @@
 //! The fields that every peer at [`HandshakeTrailer::CBOR_VERSION`] sends are required; a map that
 //! lacks one is malformed. So are bytes after the map.
 //!
+//! The key `links` says that the sender accepts links from the receiver. It is `true` or left out: a
+//! map without it comes from a sender that accepts none, as does every map from a build that predates
+//! the key. Only the map carries it. The original layout has no place for it, so the answer of a peer
+//! that is sent that layout, or sends it, reads as no.
+//!
 //! ## The original layout
 //!
 //! Peers that predate a field ignore whatever follows the fields they know, as this layout is decoded
@@ -149,15 +154,18 @@ fn payload_version(bytes: &[u8]) -> u32 {
     bytes.first_chunk::<4>().map_or(0, |version| u32::from_le_bytes(*version))
 }
 
-/// Encodes message 2 in the encoding that a peer at `peer_version` reads.
+/// Encodes message 2 in the encoding that a peer at `peer_version` reads. Only the CBOR map carries
+/// `accepts_links`.
 pub fn encode_responder_info<N: Network>(
     peer_version: u32,
     info: PeerInfo<N>,
     schedule: ConsensusSchedule,
     genesis_hash: [u8; 32],
+    accepts_links: bool,
 ) -> Result<Vec<u8>, ConnectError> {
     if reads_cbor(info.version, peer_version) {
-        encode_payload(&Versioned(info.version, CborResponderInfo::from_parts(info, schedule, genesis_hash)))
+        let payload = CborResponderInfo::from_parts(info, schedule, genesis_hash, accepts_links);
+        encode_payload(&Versioned(info.version, payload))
     } else {
         encode_payload(&ResponderInfo { info, trailer: HandshakeTrailer::new(schedule, genesis_hash) })
     }
@@ -177,18 +185,20 @@ pub fn decode_responder_info<N: Network>(
     }
 }
 
-/// Encodes message 3 in the encoding that a peer at `peer_version` reads.
+/// Encodes message 3 in the encoding that a peer at `peer_version` reads. Only the CBOR map carries
+/// `accepts_links`.
 pub fn encode_initiator_info<N: Network>(
     peer_version: u32,
     info: PeerInfo<N>,
     schedule: ConsensusSchedule,
     genesis_hash: [u8; 32],
+    accepts_links: bool,
     signature: Data<Signature<N>>,
 ) -> Result<Vec<u8>, ConnectError> {
     if reads_cbor(info.version, peer_version) {
         let mut signature_bytes = Vec::new();
         signature.serialize_blocking_into(&mut signature_bytes).map_err(ConnectError::other)?;
-        let payload = CborInitiatorInfo::from_parts(info, schedule, genesis_hash, signature_bytes);
+        let payload = CborInitiatorInfo::from_parts(info, schedule, genesis_hash, accepts_links, signature_bytes);
         encode_payload(&Versioned(info.version, payload))
     } else {
         encode_payload(&InitiatorInfo { info, signature, trailer: HandshakeTrailer::new(schedule, genesis_hash) })
@@ -219,6 +229,11 @@ pub fn decode_initiator_info<N: Network>(
 
 /// Constant for an unknown commit hash.
 const UNKNOWN_COMMIT_HASH: [u8; 40] = [b'?'; 40];
+
+/// Whether a flag of a CBOR map is left out of it.
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
 
 /// A value that serde encodes as a byte string of its little-endian bytes.
 ///
@@ -525,6 +540,9 @@ pub struct HandshakeTrailer {
     /// The little-endian bytes of the hash of the sender's genesis block, if it sent one. Bytes of
     /// the wrong length are kept as sent, so that they fail the genesis check instead of reading as none.
     pub genesis_hash: Option<Vec<u8>>,
+    /// Whether the sender accepts links. Only a CBOR map carries it: the original layout neither
+    /// writes nor reads it, and a trailer read from that layout holds `false`.
+    pub accepts_links: bool,
 }
 
 impl HandshakeTrailer {
@@ -536,9 +554,9 @@ impl HandshakeTrailer {
     /// The first event version whose handshake trailer must carry the genesis hash.
     pub const GENESIS_VERSION: u32 = 12;
 
-    /// Returns a trailer with every field.
+    /// Returns a trailer with every field of the original layout, of a sender that accepts no links.
     pub fn new(schedule: ConsensusSchedule, genesis_hash: [u8; 32]) -> Self {
-        Self { schedule: Some(schedule), genesis_hash: Some(genesis_hash.to_vec()) }
+        Self { schedule: Some(schedule), genesis_hash: Some(genesis_hash.to_vec()), accepts_links: false }
     }
 
     /// Parses a trailer, or returns `None` if it is malformed.
@@ -547,7 +565,7 @@ impl HandshakeTrailer {
         let mut fields = rest.get(..usize::from(u16::from_le_bytes(*length)))?;
         let schedule = ConsensusSchedule::read_le(&mut fields).ok()?;
         let genesis_hash = (!fields.is_empty()).then(|| fields[..fields.len().min(32)].to_vec());
-        Some(Self { schedule: Some(schedule), genesis_hash })
+        Some(Self { schedule: Some(schedule), genesis_hash, accepts_links: false })
     }
 }
 
@@ -662,11 +680,13 @@ pub struct CborResponderInfo<N: Network> {
     schedule: ConsensusSchedule,
     #[serde(rename = "genesis")]
     genesis_hash: AsBytes<[u8; 32]>,
+    #[serde(rename = "links", default, skip_serializing_if = "is_false")]
+    accepts_links: bool,
 }
 
 impl<N: Network> CborResponderInfo<N> {
     /// Initializes the payload. The version of `info` is sent ahead of the map, not in it.
-    fn from_parts(info: PeerInfo<N>, schedule: ConsensusSchedule, genesis_hash: [u8; 32]) -> Self {
+    fn from_parts(info: PeerInfo<N>, schedule: ConsensusSchedule, genesis_hash: [u8; 32], accepts_links: bool) -> Self {
         let PeerInfo { version: _, listener_port, address, restrictions_id, snarkos_sha } = info;
         Self {
             listener_port,
@@ -675,6 +695,7 @@ impl<N: Network> CborResponderInfo<N> {
             snarkos_sha: snarkos_sha.map(AsBytes),
             schedule,
             genesis_hash: AsBytes(genesis_hash),
+            accepts_links,
         }
     }
 
@@ -687,10 +708,14 @@ impl<N: Network> CborResponderInfo<N> {
             snarkos_sha,
             schedule,
             genesis_hash: AsBytes(genesis_hash),
+            accepts_links,
         } = self;
         let snarkos_sha = snarkos_sha.map(|AsBytes(sha)| sha).filter(|sha| *sha != UNKNOWN_COMMIT_HASH);
         let info = PeerInfo { version, listener_port, address, restrictions_id, snarkos_sha };
-        ResponderInfo { info, trailer: HandshakeTrailer::new(schedule, genesis_hash) }
+        ResponderInfo {
+            info,
+            trailer: HandshakeTrailer { accepts_links, ..HandshakeTrailer::new(schedule, genesis_hash) },
+        }
     }
 }
 
@@ -715,6 +740,8 @@ pub struct CborInitiatorInfo<N: Network> {
     schedule: ConsensusSchedule,
     #[serde(rename = "genesis")]
     genesis_hash: AsBytes<[u8; 32]>,
+    #[serde(rename = "links", default, skip_serializing_if = "is_false")]
+    accepts_links: bool,
     #[serde(rename = "sig")]
     signature: RawBytes,
 }
@@ -722,9 +749,22 @@ pub struct CborInitiatorInfo<N: Network> {
 impl<N: Network> CborInitiatorInfo<N> {
     /// Initializes the payload from the little-endian bytes of the signature. The version of `info`
     /// is sent ahead of the map, not in it.
-    fn from_parts(info: PeerInfo<N>, schedule: ConsensusSchedule, genesis_hash: [u8; 32], signature: Vec<u8>) -> Self {
-        let CborResponderInfo { listener_port, address, restrictions_id, snarkos_sha, schedule, genesis_hash } =
-            CborResponderInfo::from_parts(info, schedule, genesis_hash);
+    fn from_parts(
+        info: PeerInfo<N>,
+        schedule: ConsensusSchedule,
+        genesis_hash: [u8; 32],
+        accepts_links: bool,
+        signature: Vec<u8>,
+    ) -> Self {
+        let CborResponderInfo {
+            listener_port,
+            address,
+            restrictions_id,
+            snarkos_sha,
+            schedule,
+            genesis_hash,
+            accepts_links,
+        } = CborResponderInfo::from_parts(info, schedule, genesis_hash, accepts_links);
         Self {
             listener_port,
             address,
@@ -732,6 +772,7 @@ impl<N: Network> CborInitiatorInfo<N> {
             snarkos_sha,
             schedule,
             genesis_hash,
+            accepts_links,
             signature: RawBytes(signature),
         }
     }
@@ -746,10 +787,18 @@ impl<N: Network> CborInitiatorInfo<N> {
             snarkos_sha,
             schedule,
             genesis_hash,
+            accepts_links,
             signature: RawBytes(signature),
         } = self;
-        let responder =
-            CborResponderInfo { listener_port, address, restrictions_id, snarkos_sha, schedule, genesis_hash };
+        let responder = CborResponderInfo {
+            listener_port,
+            address,
+            restrictions_id,
+            snarkos_sha,
+            schedule,
+            genesis_hash,
+            accepts_links,
+        };
         let ResponderInfo { info, trailer } = responder.into_parts(version);
         InitiatorInfo { info, signature: Data::Buffer(Bytes::from(signature)), trailer }
     }
@@ -824,7 +873,8 @@ pub mod prop_tests {
         (proptest::option::of(any_schedule()), proptest::option::of(collection::vec(any::<u8>(), 1..=32)))
             .prop_map(|(schedule, genesis_hash)| {
                 let genesis_hash = genesis_hash.filter(|_| schedule.is_some());
-                HandshakeTrailer { schedule, genesis_hash }
+                // The original layout does not carry the answer on links.
+                HandshakeTrailer { schedule, genesis_hash, accepts_links: false }
             })
             .boxed()
     }
@@ -1068,7 +1118,7 @@ pub mod prop_tests {
             };
             let schedule = ConsensusSchedule::new(vec![0, 24, 70_000, u32::MAX]).unwrap();
             let signature = Data::Buffer(Bytes::from_static(&[1, 2, 3, 4]));
-            let bytes = encode_initiator_info(CBOR_RECEIVER, info, schedule, [0x11; 32], signature).unwrap();
+            let bytes = encode_initiator_info(CBOR_RECEIVER, info, schedule, [0x11; 32], false, signature).unwrap();
 
             let address_bytes = "012a0e240f8bb01bbe896a69d93cb916bccc6f7f188097885d8d140774158a08";
             let mut restrictions_id = [0u8; 32];
@@ -1126,7 +1176,8 @@ pub mod prop_tests {
             let Data::Buffer(bytes) = signature else { unreachable!() };
             let length = if extra_byte { bytes.len() + 1 } else { bytes.len() - 1 };
             let signature = Data::Buffer(bytes.iter().copied().cycle().take(length).collect());
-            let message_3 = encode_initiator_info(CBOR_RECEIVER, info, schedule, genesis_hash, signature).unwrap();
+            let message_3 =
+                encode_initiator_info(CBOR_RECEIVER, info, schedule, genesis_hash, false, signature).unwrap();
             assert!(decode_initiator_info::<CurrentNetwork>(CBOR_RECEIVER, peer_addr(), &message_3).is_err());
         }
 
@@ -1137,7 +1188,8 @@ pub mod prop_tests {
             genesis_hash: [u8; 32],
             #[strategy(any_raw_signature())] signature: Data<Signature<CurrentNetwork>>,
         ) {
-            let bytes = encode_initiator_info(CBOR_RECEIVER, info, schedule.clone(), genesis_hash, signature).unwrap();
+            let bytes =
+                encode_initiator_info(CBOR_RECEIVER, info, schedule.clone(), genesis_hash, false, signature).unwrap();
             let (version, mut map) = split_cbor(&bytes);
             let nested = Value::Map(vec![(Value::Integer(1.into()), Value::Bytes(vec![2]))]);
             map.insert(0, (Value::Text("later".into()), nested));
@@ -1154,7 +1206,7 @@ pub mod prop_tests {
             genesis_hash: [u8; 32],
             #[strategy(any_raw_signature())] signature: Data<Signature<CurrentNetwork>>,
         ) {
-            let bytes = encode_initiator_info(CBOR_RECEIVER, info, schedule, genesis_hash, signature).unwrap();
+            let bytes = encode_initiator_info(CBOR_RECEIVER, info, schedule, genesis_hash, false, signature).unwrap();
             let (version, map) = split_cbor(&bytes);
             let with_nesting = |depth: usize| {
                 let nested = (0..depth).fold(Value::Null, |value, _| Value::Array(vec![value]));
@@ -1172,7 +1224,7 @@ pub mod prop_tests {
             #[strategy(any_schedule())] schedule: ConsensusSchedule,
             genesis_hash: [u8; 32],
         ) {
-            let bytes = encode_responder_info(CBOR_RECEIVER, info, schedule, genesis_hash).unwrap();
+            let bytes = encode_responder_info(CBOR_RECEIVER, info, schedule, genesis_hash, false).unwrap();
             let (version, mut map) = split_cbor(&bytes);
             map.push((Value::Integer(100.into()), Value::Null));
             let result = decode_responder_info::<CurrentNetwork>(CBOR_RECEIVER, peer_addr(), &join_cbor(version, map));
@@ -1185,7 +1237,7 @@ pub mod prop_tests {
             #[strategy(any_schedule())] schedule: ConsensusSchedule,
             genesis_hash: [u8; 32],
         ) {
-            let bytes = encode_responder_info(CBOR_RECEIVER, info, schedule.clone(), genesis_hash).unwrap();
+            let bytes = encode_responder_info(CBOR_RECEIVER, info, schedule.clone(), genesis_hash, false).unwrap();
             let (version, map) = split_cbor(&bytes);
             let mut map: Vec<_> = map
                 .into_iter()
@@ -1203,7 +1255,7 @@ pub mod prop_tests {
             #[strategy(any_schedule())] schedule: ConsensusSchedule,
             genesis_hash: [u8; 32],
         ) {
-            let bytes = encode_responder_info(CBOR_RECEIVER, info, schedule, genesis_hash).unwrap();
+            let bytes = encode_responder_info(CBOR_RECEIVER, info, schedule, genesis_hash, false).unwrap();
             let (version, mut map) = split_cbor(&bytes);
             map.retain(|(key, _)| key.as_text() != Some("sha"));
             map.push((Value::Text("sha".into()), Value::Bytes(UNKNOWN_COMMIT_HASH.to_vec())));
@@ -1219,7 +1271,7 @@ pub mod prop_tests {
             genesis_hash: [u8; 32],
             #[strategy(any_raw_signature())] signature: Data<Signature<CurrentNetwork>>,
         ) {
-            let bytes = encode_initiator_info(CBOR_RECEIVER, info, schedule, genesis_hash, signature).unwrap();
+            let bytes = encode_initiator_info(CBOR_RECEIVER, info, schedule, genesis_hash, false, signature).unwrap();
             let (version, map) = split_cbor(&bytes);
             let without = |key: &str| {
                 let map = map.iter().filter(|(k, _)| k.as_text() != Some(key)).cloned().collect();
@@ -1239,7 +1291,7 @@ pub mod prop_tests {
             genesis_hash: [u8; 32],
             #[strategy(collection::vec(any::<u8>(), 1..8))] leftover: Vec<u8>,
         ) {
-            let bytes = encode_responder_info(CBOR_RECEIVER, info, schedule, genesis_hash).unwrap();
+            let bytes = encode_responder_info(CBOR_RECEIVER, info, schedule, genesis_hash, false).unwrap();
             assert!(decode_responder_info::<CurrentNetwork>(CBOR_RECEIVER, peer_addr(), &bytes).is_ok());
             let extended = [bytes, leftover].concat();
             assert!(decode_responder_info::<CurrentNetwork>(CBOR_RECEIVER, peer_addr(), &extended).is_err());
@@ -1295,13 +1347,13 @@ pub mod prop_tests {
             let peer_version = HandshakeTrailer::CBOR_VERSION - 1;
             let trailer = HandshakeTrailer::new(schedule.clone(), genesis_hash);
 
-            let message_2 = encode_responder_info(peer_version, info, schedule.clone(), genesis_hash).unwrap();
+            let message_2 = encode_responder_info(peer_version, info, schedule.clone(), genesis_hash, false).unwrap();
             assert_eq!(message_2, ResponderInfo { info, trailer: trailer.clone() }.to_bytes_le().unwrap());
             let decoded = decode_responder_info(peer_version, peer_addr(), &message_2).unwrap();
             assert_eq!(decoded, ResponderInfo { info, trailer: trailer.clone() });
 
             let message_3 =
-                encode_initiator_info(peer_version, info, schedule, genesis_hash, signature.clone()).unwrap();
+                encode_initiator_info(peer_version, info, schedule, genesis_hash, false, signature.clone()).unwrap();
             assert_eq!(message_3, InitiatorInfo { info, signature, trailer }.to_bytes_le().unwrap());
         }
 
@@ -1318,13 +1370,14 @@ pub mod prop_tests {
                     && ciborium::from_reader::<Value, _>(&bytes[4..]).unwrap().is_map()
             };
 
-            let message_2 = encode_responder_info(CBOR_RECEIVER, info, schedule.clone(), genesis_hash).unwrap();
+            let message_2 = encode_responder_info(CBOR_RECEIVER, info, schedule.clone(), genesis_hash, false).unwrap();
             assert!(is_cbor_map(&message_2));
             let decoded = decode_responder_info(CBOR_RECEIVER, peer_addr(), &message_2).unwrap();
             assert_eq!(decoded, ResponderInfo { info, trailer: trailer.clone() });
 
             let message_3 =
-                encode_initiator_info(CBOR_RECEIVER, info, schedule, genesis_hash, Data::Object(signature)).unwrap();
+                encode_initiator_info(CBOR_RECEIVER, info, schedule, genesis_hash, false, Data::Object(signature))
+                    .unwrap();
             assert!(is_cbor_map(&message_3));
             let InitiatorInfo { info: decoded_info, signature: decoded_signature, trailer: decoded_trailer } =
                 decode_initiator_info(CBOR_RECEIVER, peer_addr(), &message_3).unwrap();
@@ -1341,7 +1394,7 @@ pub mod prop_tests {
             genesis_hash: [u8; 32],
         ) {
             info.version %= HandshakeTrailer::CBOR_VERSION;
-            let message_2 = encode_responder_info(CBOR_RECEIVER, info, schedule.clone(), genesis_hash).unwrap();
+            let message_2 = encode_responder_info(CBOR_RECEIVER, info, schedule.clone(), genesis_hash, false).unwrap();
             let trailer = HandshakeTrailer::new(schedule, genesis_hash);
             assert_eq!(message_2, ResponderInfo { info, trailer }.to_bytes_le().unwrap());
         }
@@ -1376,6 +1429,91 @@ pub mod prop_tests {
             assert!(decode_responder_info::<CurrentNetwork>(CBOR_RECEIVER, peer_addr(), &message_2).is_err());
         }
 
+        /// A sender that accepts no links leaves the key out, so its maps are the bytes of a build that
+        /// predates the key. One that accepts links adds the key with `true`, and nothing else.
+        #[proptest]
+        fn the_links_key_is_left_out_when_false(
+            #[strategy(any_cbor_peer_info())] info: PeerInfo<CurrentNetwork>,
+            #[strategy(any_schedule())] schedule: ConsensusSchedule,
+            genesis_hash: [u8; 32],
+            #[strategy(any_raw_signature())] signature: Data<Signature<CurrentNetwork>>,
+        ) {
+            let is_links = |(key, _): &(Value, Value)| key.as_text() == Some("links");
+            let message_2 =
+                |links| encode_responder_info(CBOR_RECEIVER, info, schedule.clone(), genesis_hash, links).unwrap();
+            let message_3 = |links| {
+                encode_initiator_info(CBOR_RECEIVER, info, schedule.clone(), genesis_hash, links, signature.clone())
+                    .unwrap()
+            };
+            for (without, with) in [(message_2(false), message_2(true)), (message_3(false), message_3(true))] {
+                assert!(!split_cbor(&without).1.iter().any(is_links));
+                let (version, mut map) = split_cbor(&with);
+                let links: Vec<_> = map.extract_if(.., |entry| is_links(entry)).collect();
+                assert_eq!(links, [(Value::Text("links".into()), Value::Bool(true))]);
+                assert_eq!(join_cbor(version, map), without);
+            }
+            let decoded =
+                |links| decode_responder_info::<CurrentNetwork>(CBOR_RECEIVER, peer_addr(), &message_2(links));
+            assert!(decoded(true).unwrap().trailer.accepts_links);
+            assert!(!decoded(false).unwrap().trailer.accepts_links);
+            let decoded =
+                |links| decode_initiator_info::<CurrentNetwork>(CBOR_RECEIVER, peer_addr(), &message_3(links));
+            assert!(decoded(true).unwrap().trailer.accepts_links);
+            assert!(!decoded(false).unwrap().trailer.accepts_links);
+        }
+
+        /// A map from a build that predates the key has none: its sender accepts no links.
+        #[proptest]
+        fn a_map_without_the_links_key_does_not_accept(
+            #[strategy(any_cbor_peer_info())] info: PeerInfo<CurrentNetwork>,
+            #[strategy(any_schedule())] schedule: ConsensusSchedule,
+            genesis_hash: [u8; 32],
+            #[strategy(any_raw_signature())] signature: Data<Signature<CurrentNetwork>>,
+        ) {
+            let without_links = |bytes: &[u8]| {
+                let (version, mut map) = split_cbor(bytes);
+                map.retain(|(key, _)| key.as_text() != Some("links"));
+                join_cbor(version, map)
+            };
+            let message_2 = encode_responder_info(CBOR_RECEIVER, info, schedule.clone(), genesis_hash, true).unwrap();
+            let decoded =
+                decode_responder_info::<CurrentNetwork>(CBOR_RECEIVER, peer_addr(), &without_links(&message_2));
+            assert!(!decoded.unwrap().trailer.accepts_links);
+            let message_3 =
+                encode_initiator_info(CBOR_RECEIVER, info, schedule, genesis_hash, true, signature).unwrap();
+            let decoded =
+                decode_initiator_info::<CurrentNetwork>(CBOR_RECEIVER, peer_addr(), &without_links(&message_3));
+            assert!(!decoded.unwrap().trailer.accepts_links);
+        }
+
+        /// A peer below the CBOR version is sent the original layout, which has no place for the
+        /// answer: the bytes are the same whatever it is, and it reads back as no.
+        #[proptest]
+        fn the_original_layout_never_carries_the_answer(
+            #[strategy(any_cbor_peer_info())] info: PeerInfo<CurrentNetwork>,
+            #[strategy(any_schedule())] schedule: ConsensusSchedule,
+            genesis_hash: [u8; 32],
+            #[strategy(any_signature())] signature: Signature<CurrentNetwork>,
+        ) {
+            let peer_version = HandshakeTrailer::CBOR_VERSION - 1;
+            let message_2 =
+                |links| encode_responder_info(peer_version, info, schedule.clone(), genesis_hash, links).unwrap();
+            let message_3 = |links| {
+                let signature = Data::Object(signature);
+                encode_initiator_info(peer_version, info, schedule.clone(), genesis_hash, links, signature).unwrap()
+            };
+            assert_eq!(message_2(true), message_2(false));
+            assert_eq!(message_3(true), message_3(false));
+            let decoded = decode_responder_info::<CurrentNetwork>(peer_version, peer_addr(), &message_2(true));
+            assert!(!decoded.unwrap().trailer.accepts_links);
+            let decoded = decode_initiator_info::<CurrentNetwork>(peer_version, peer_addr(), &message_3(true));
+            assert!(!decoded.unwrap().trailer.accepts_links);
+            // A trailer that holds the answer writes the bytes of one that does not.
+            let trailer = HandshakeTrailer::new(schedule.clone(), genesis_hash);
+            let accepting = HandshakeTrailer { accepts_links: true, ..trailer.clone() };
+            assert_eq!(accepting.to_bytes_le().unwrap(), trailer.to_bytes_le().unwrap());
+        }
+
         /// A message 3 whose every field is at its longest has room for at least twice the versions
         /// that this build schedules.
         #[test]
@@ -1393,7 +1531,8 @@ pub mod prop_tests {
             let fits = |num_versions: usize| {
                 let schedule = ConsensusSchedule::new(vec![u32::MAX; num_versions]).unwrap();
                 let signature = Data::Object(signature);
-                let message_3 = encode_initiator_info(CBOR_RECEIVER, info, schedule, [0xff; 32], signature).unwrap();
+                let message_3 =
+                    encode_initiator_info(CBOR_RECEIVER, info, schedule, [0xff; 32], true, signature).unwrap();
                 message_3.len() <= MAX_HANDSHAKE_PAYLOAD_LEN
             };
             let room = (0..=ConsensusSchedule::MAX_VERSIONS).take_while(|num_versions| fits(*num_versions)).count() - 1;

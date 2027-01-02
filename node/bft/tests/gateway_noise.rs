@@ -63,7 +63,9 @@ use snarkos_node_network::{
         write_noise_magic,
     },
 };
+use snarkos_node_sync::links::{LinkOptions, route::BUDGET_BYTES};
 use snarkos_node_tcp::{ConnectError, P2P, protocols::Handshake};
+use snarkos_node_transport::Budget;
 use snarkvm::{
     ledger::{narwhal::Data, store::helpers::memory::ConsensusMemory},
     prelude::{FromBytes, TestRng, ToBytes},
@@ -117,12 +119,25 @@ async fn run_test_gateway(
     account: Account<CurrentNetwork>,
     ledger: Arc<TranslucentLedgerService<CurrentNetwork, ConsensusMemory<CurrentNetwork>>>,
 ) -> Gateway<CurrentNetwork> {
+    run_test_gateway_with(account, ledger, false).await
+}
+
+/// Builds and runs a gateway for `account` on the given ledger. If `accepts_links`, its links are
+/// enabled, with the options of a gateway that dials none.
+async fn run_test_gateway_with(
+    account: Account<CurrentNetwork>,
+    ledger: Arc<TranslucentLedgerService<CurrentNetwork, ConsensusMemory<CurrentNetwork>>>,
+    accepts_links: bool,
+) -> Gateway<CurrentNetwork> {
     let storage = sample_storage(ledger.clone());
     let gateway = sample_gateway(account, storage, ledger);
+    if accepts_links {
+        gateway.enable_links(LinkOptions::default(), Budget::new(BUDGET_BYTES));
+    }
 
     // Set up primary channels; the rx is discarded as these tests exercise the gateway alone.
     let (primary_tx, _primary_rx) = init_primary_channels();
-    gateway.run(primary_tx, [].into(), None).await;
+    gateway.run(primary_tx, [].into(), None).await.unwrap();
 
     gateway
 }
@@ -142,6 +157,40 @@ async fn two_gateways_complete_a_noise_handshake() {
     deadline!(Duration::from_secs(5), move || {
         a.connected_addresses().contains(&addr_b) && b.connected_addresses().contains(&addr_a)
     });
+}
+
+/// Each end of a handshake learns whether the other accepts links, in either role: a gateway whose
+/// links are enabled says that it does, and the pool of its peer holds the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_end_learns_the_others_answer() {
+    let mut rng = TestRng::default();
+    let (accounts, committee) = shared_test_committee(COMMITTEE_SIZE, &mut rng);
+    let accounts_ = accounts.clone();
+    let mut rng_ = TestRng::fixed(rng.random());
+    let ledger = task::spawn_blocking(move || sample_ledger(&accounts_, &committee, &mut rng_)).await.unwrap();
+    // The first two gateways accept links, and the last two do not.
+    let mut gateways = Vec::new();
+    for (index, account) in accounts.iter().enumerate() {
+        gateways.push(run_test_gateway_with(account.clone(), ledger.clone(), index < 2).await);
+    }
+    let accepts_links = |index: usize| index < 2;
+    let held = |gateway: usize, peer: usize| {
+        let peers = gateways[gateway].get_connected_peers();
+        peers.into_iter().find(|held| held.aleo_addr == accounts[peer].address()).map(|held| held.accepts_links)
+    };
+
+    // The initiator and the responder: both accept, neither does, and each one alone.
+    for (initiator, responder) in [(0, 1), (2, 3), (0, 2), (3, 1)] {
+        gateways[initiator].tcp().connect(dial_addr(&gateways[responder])).await.unwrap();
+        let (first, second) = (gateways[initiator].clone(), gateways[responder].clone());
+        let (first_address, second_address) = (accounts[initiator].address(), accounts[responder].address());
+        deadline!(Duration::from_secs(5), move || {
+            first.connected_addresses().contains(&second_address)
+                && second.connected_addresses().contains(&first_address)
+        });
+        assert_eq!(held(initiator, responder), Some(accepts_links(responder)), "{initiator} of {responder}");
+        assert_eq!(held(responder, initiator), Some(accepts_links(initiator)), "{responder} of {initiator}");
+    }
 }
 
 /// The handshake hands a bare stream back to the connection, where [`Reading`] builds an event codec
@@ -263,6 +312,32 @@ async fn a_gateway_that_reached_itself_does_not_dial_the_address_again() {
     assert!(matches!(gateway.connect(public_addr), Err(ConnectError::SelfConnect { .. })));
 }
 
+/// A gateway that accepts links says so in its reply to a first message of its own, and reads that
+/// reply as it reads one without the answer: it does not dial the address again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_that_accepts_links_and_reached_itself_does_not_dial_the_address_again() {
+    let mut rng = TestRng::default();
+    let (accounts, committee) = shared_test_committee(COMMITTEE_SIZE, &mut rng);
+    let accounts_ = accounts.clone();
+    let mut rng_ = TestRng::fixed(rng.random());
+    let ledger = task::spawn_blocking(move || sample_ledger(&accounts_, &committee, &mut rng_)).await.unwrap();
+    let gateway = run_test_gateway_with(accounts[0].clone(), ledger, true).await;
+
+    let forwarder = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (public_addr, target) = (forwarder.local_addr().unwrap(), dial_addr(&gateway));
+    task::spawn(async move {
+        while let Ok((mut inbound, _)) = forwarder.accept().await {
+            let mut outbound = TcpStream::connect(target).await.unwrap();
+            let _ = copy_bidirectional(&mut inbound, &mut outbound).await;
+        }
+    });
+
+    gateway.add_trusted_peer(public_addr);
+    assert!(gateway.connect(public_addr).unwrap().await.unwrap().is_err());
+
+    assert!(matches!(gateway.connect(public_addr), Err(ConnectError::SelfConnect { .. })));
+}
+
 /// The reply of a gateway that dialed itself can be lost, as the gateway resets the connection behind
 /// it.
 #[tokio::test(flavor = "multi_thread")]
@@ -321,7 +396,7 @@ async fn a_replayed_first_message_does_not_stop_dials() {
     let restrictions_id = gateway.ledger().latest_restrictions_id();
     let info = PeerInfo::<CurrentNetwork>::new(peer_addr.port(), accounts[1].address(), restrictions_id, None);
     let schedule = ConsensusSchedule::of::<CurrentNetwork>();
-    let answer = encode_responder_info(info.version, info, schedule, genesis_hash(&gateway)).unwrap();
+    let answer = encode_responder_info(info.version, info, schedule, genesis_hash(&gateway), false).unwrap();
     let mut noise = pending.into_session().unwrap();
     noise.send(&answer).await.unwrap();
     noise.recv().await.unwrap();
@@ -417,7 +492,7 @@ async fn handshake_with_gateway_sending(
     let genesis_hash = trailer.genesis_hash.as_deref().and_then(|hash| <[u8; 32]>::try_from(hash).ok());
     let our_message = match trailer.schedule.clone().zip(genesis_hash) {
         Some((schedule, genesis_hash)) => {
-            encode_initiator_info(peer_info.version, our_info, schedule, genesis_hash, signature).unwrap()
+            encode_initiator_info(peer_info.version, our_info, schedule, genesis_hash, false, signature).unwrap()
         }
         // Only the original layout can carry a trailer that lacks a field or holds a malformed one.
         None => InitiatorInfo { info: our_info, signature, trailer }.to_bytes_le().unwrap(),
@@ -503,7 +578,7 @@ async fn a_contradicted_handshake_hint_is_rejected() {
     let our_info = PeerInfo::new(4133, peer.address(), peer_info.restrictions_id, None);
     let schedule = ConsensusSchedule::of::<CurrentNetwork>();
     let our_message =
-        encode_initiator_info(peer_info.version, our_info, schedule, genesis_hash(&gateway), signature).unwrap();
+        encode_initiator_info(peer_info.version, our_info, schedule, genesis_hash(&gateway), false, signature).unwrap();
     noise.send(&our_message).await.unwrap();
 
     let mut noise = noise.into_transport_mode().unwrap();
@@ -538,7 +613,7 @@ async fn an_initiator_cannot_be_checked_as_one_validator_and_admitted_as_another
     let our_info = PeerInfo::new(4134, actual.address(), peer_info.restrictions_id, None);
     let schedule = ConsensusSchedule::of::<CurrentNetwork>();
     let our_message =
-        encode_initiator_info(peer_info.version, our_info, schedule, genesis_hash(&gateway), signature).unwrap();
+        encode_initiator_info(peer_info.version, our_info, schedule, genesis_hash(&gateway), false, signature).unwrap();
     noise.send(&our_message).await.unwrap();
 
     // The signature is perfectly valid for `actual`; what must fail is that the gateway ran its
@@ -739,7 +814,7 @@ async fn an_initiator_that_owes_a_genesis_hash_is_rejected_without_one() {
         &peer,
         4148,
         HandshakeTrailer::GENESIS_VERSION,
-        HandshakeTrailer { schedule: Some(ConsensusSchedule::of::<CurrentNetwork>()), genesis_hash: None },
+        HandshakeTrailer { schedule: Some(ConsensusSchedule::of::<CurrentNetwork>()), ..Default::default() },
         sign,
     )
     .await
@@ -761,7 +836,7 @@ async fn an_initiator_that_predates_the_genesis_hash_is_accepted_without_one() {
         &peer,
         4149,
         HandshakeTrailer::GENESIS_VERSION - 1,
-        HandshakeTrailer { schedule: Some(ConsensusSchedule::of::<CurrentNetwork>()), genesis_hash: None },
+        HandshakeTrailer { schedule: Some(ConsensusSchedule::of::<CurrentNetwork>()), ..Default::default() },
         sign,
     )
     .await
@@ -787,6 +862,7 @@ async fn an_initiator_with_a_truncated_genesis_hash_is_rejected() {
         let trailer = HandshakeTrailer {
             schedule: Some(ConsensusSchedule::of::<CurrentNetwork>()),
             genesis_hash: Some(truncated),
+            accepts_links: false,
         };
         let sign = honest_signer(peer.clone());
         let (verdict, _stream) =
@@ -821,7 +897,8 @@ async fn an_initiator_with_a_truncated_genesis_hash_in_cbor_is_rejected() {
     let our_info = PeerInfo::new(4153, peer.address(), peer_info.restrictions_id, None);
     let schedule = ConsensusSchedule::of::<CurrentNetwork>();
     let genesis_hash = genesis_hash(&gateway);
-    let message_3 = encode_initiator_info(peer_info.version, our_info, schedule, genesis_hash, signature).unwrap();
+    let message_3 =
+        encode_initiator_info(peer_info.version, our_info, schedule, genesis_hash, false, signature).unwrap();
 
     // Re-encode the value of "genesis", a 32-byte string, as its first 31 bytes.
     let genesis_entry = [&b"\x67genesis\x58\x20"[..], &genesis_hash].concat();
@@ -883,7 +960,7 @@ async fn run_sync_gateway(
     let gateway = sample_gateway(accounts[0].clone(), sample_storage(ledger.clone()), ledger);
     let (sync_sender, sync_receiver) = init_sync_channels();
     let (primary_tx, primary_rx) = init_primary_channels();
-    gateway.run(primary_tx, [].into(), Some(sync_sender)).await;
+    gateway.run(primary_tx, [].into(), Some(sync_sender)).await.unwrap();
 
     let SyncReceiver { rx_block_sync_block_unavailable, mut rx_block_sync_remove_peer, .. } = sync_receiver;
     task::spawn(async move {

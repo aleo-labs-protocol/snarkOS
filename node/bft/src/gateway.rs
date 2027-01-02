@@ -77,8 +77,11 @@ use snarkos_node_network::{
 };
 use snarkos_node_sync::{
     BlockRequestOutcome,
+    BlockSync,
+    InsertBlockResponseError,
     MAX_BLOCKS_BEHIND,
     communication_service::CommunicationService,
+    links::{FetchHooks, LinkOptions, ListenerLinks, WeakListenerLinks},
     serve_block_request,
 };
 use snarkos_node_tcp::{
@@ -91,6 +94,7 @@ use snarkos_node_tcp::{
     connections::DisconnectOrigin,
     protocols::{Disconnect, Handshake, OnConnect, Reading, Writing},
 };
+use snarkos_node_transport::Budget;
 use snarkos_utilities::{
     NodeDataDir,
     locks::parking_lot::{Mutex, RwLock},
@@ -113,7 +117,7 @@ use std::{
     future::Future,
     io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 use tokio::{
@@ -233,6 +237,15 @@ pub struct InnerGateway<N: Network> {
     trusted_peers_only: bool,
     /// The development mode.
     dev: Option<u16>,
+    /// The options and the node's budget for the links, if `enable_links` turned links on.
+    links_enabled: OnceCell<(LinkOptions, Budget)>,
+    /// The links of the gateway, from `run` to `shut_down`, and the task that holds them. The
+    /// links hold the gateway, so the gateway does not hold its links: the task does, and it
+    /// ends at `shut_down` or with the runtime, as the other tasks of the gateway do.
+    links: Mutex<Option<(WeakListenerLinks<N, Gateway<N>>, JoinHandle<()>)>>,
+    /// The block sync that the links fetch blocks for, if `fetch_blocks_for` named one. The block
+    /// sync holds the links once they fetch for it, so the gateway does not hold the block sync.
+    block_sync: OnceCell<Weak<BlockSync<N>>>,
 }
 
 impl<N: Network> PeerPoolHandling<N> for Gateway<N> {
@@ -287,7 +300,12 @@ impl<N: Network> Gateway<N> {
         // simultaneous attempt to connect to each other. Note, that later,
         // during handshake, the Gateway applies its own limit to the number of
         // active connections and removes duplicates.
-        let tcp = Tcp::new(Config::new(ip, Committee::<N>::max_committee_size() * 10));
+        let mut config = Config::new(ip, Committee::<N>::max_committee_size() * 10);
+        if dev.is_some() {
+            // Every node of a local network has the loopback IP.
+            config.max_waiting_per_loopback_ip = Some(64);
+        }
+        let tcp = Tcp::new(config);
 
         // Prepare the collection of the initial peers.
         let mut initial_peers = HashMap::new();
@@ -331,16 +349,45 @@ impl<N: Network> Gateway<N> {
             node_data_dir,
             trusted_peers_only,
             dev,
+            links_enabled: Default::default(),
+            links: Default::default(),
+            block_sync: Default::default(),
         })))
     }
 
-    /// Run the gateway.
+    /// Makes the gateway have links from when it runs: it takes the links of its connected
+    /// validators, and does with them what `options` say. `budget` is the node's one budget. A node
+    /// whose build advertises links calls this, before `run`.
+    pub fn enable_links(&self, options: LinkOptions, budget: Budget) {
+        let enabled = self.links_enabled.set((options, budget));
+        assert!(enabled.is_ok(), "The links of the gateway were enabled more than once");
+    }
+
+    /// Whether the gateway accepts links, which it says in its handshakes: its links are enabled.
+    fn accepts_links(&self) -> bool {
+        self.links_enabled.get().is_some()
+    }
+
+    /// Makes the links of the gateway fetch blocks for `block_sync` from when the gateway runs, if
+    /// the options of `enable_links` turn that on. Call it before `run`.
+    pub fn fetch_blocks_for(&self, block_sync: &Arc<BlockSync<N>>) {
+        let block_sync = Arc::downgrade(block_sync);
+        assert!(self.block_sync.set(block_sync).is_ok(), "The block sync of the gateway was set more than once");
+    }
+
+    /// Returns the links of the gateway, if they are enabled and the gateway runs.
+    pub fn links(&self) -> Option<ListenerLinks<N, Self>> {
+        self.links.lock().as_ref().and_then(|(links, _)| links.upgrade())
+    }
+
+    /// Run the gateway. Fails if its links are enabled and do not start: the gateway is shut down
+    /// before the error is returned.
     pub async fn run(
         &self,
         primary_sender: PrimarySender<N>,
         worker_senders: IndexMap<u8, WorkerSender<N>>,
         sync_sender: Option<SyncSender<N>>,
-    ) {
+    ) -> Result<()> {
         debug!("Starting the gateway for the memory pool...");
 
         // Set the primary sender.
@@ -360,6 +407,18 @@ impl<N: Network> Gateway<N> {
         if let Some(telemetry_worker) = self.telemetry_worker.lock().take() {
             self.spawn(telemetry_worker.run());
         }
+
+        // Make the links, which the callbacks of the protocols call. A task holds them.
+        let enabled = self.links_enabled.get();
+        let links = enabled.map(|(options, _)| ListenerLinks::new(*options, self.clone()));
+        *self.links.lock() = links.as_ref().map(|links| {
+            let held = links.clone();
+            let holder = tokio::spawn(async move {
+                let _held = held;
+                std::future::pending::<()>().await
+            });
+            (links.downgrade(), holder)
+        });
 
         // Enable the TCP protocols.
         self.enable_handshake().await;
@@ -384,10 +443,54 @@ impl<N: Network> Gateway<N> {
         let listen_addr = self.tcp.enable_listener().await.expect("Failed to enable the TCP listener");
         debug!("Listening for validator connections at address {listen_addr:?}");
 
+        // Start the links, whose listener has its port now.
+        if let (Some(links), Some((_, budget))) = (links, enabled) {
+            let max_peers = Committee::<N>::max_committee_size().into();
+            let started = links.start_serving(self.account.clone(), self.ledger.clone(), budget.clone(), max_peers);
+            if let Err(error) = started {
+                // The listener and the tasks of the gateway run by now.
+                self.shut_down().await;
+                return Err(error.context("Failed to start the links of the gateway"));
+            }
+            #[cfg(feature = "metrics")]
+            links.on_report(Box::new(|report| {
+                metrics::record_link_serving(metrics::LinkServing {
+                    listener: report.owner,
+                    served: report.served,
+                    refused_for_place: report.refused_for_place,
+                    refused_for_listener: report.refused_for_listener,
+                    rate_limited: report.rate_limited,
+                    not_read: report.not_read,
+                    in_service: report.in_service,
+                    most_in_service: report.most_in_service,
+                });
+            }));
+            #[cfg(feature = "metrics")]
+            links.on_block_read(Box::new(|read| {
+                metrics::record_link_block_read(read.owner, read.is_first, read.took.as_secs_f64());
+            }));
+            if let Some(block_sync) = self.block_sync.get().and_then(Weak::upgrade) {
+                let self_ = self.clone();
+                // As for a block response that block sync refuses: the gateway disconnects from a
+                // peer that is banned for it.
+                let refused = move |peer_ip, error| {
+                    if let Err(error) = self_.block_response_refused(peer_ip, error) {
+                        self_.disconnect_for_protocol_violation(peer_ip, &error);
+                    }
+                };
+                if let Err(error) = links.fetch_blocks(&block_sync, refused, link_fetch_hooks()) {
+                    // The listener, the tasks and the links of the gateway run by now.
+                    self.shut_down().await;
+                    return Err(error.context("Failed to make the links of the gateway fetch blocks"));
+                }
+            }
+        }
+
         // Initialize the heartbeat.
         self.initialize_heartbeat();
 
         info!("Started the gateway for the memory pool at '{}'", self.local_ip());
+        Ok(())
     }
 }
 
@@ -419,6 +522,19 @@ impl<N: Network> Gateway<N> {
     fn max_cache_duplicates(&self) -> usize {
         self.max_committee_size().pow(2)
     }
+}
+
+/// The hooks that count, as metrics, the block requests answered over links and the blocks they
+/// brought.
+fn link_fetch_hooks() -> FetchHooks {
+    #[cfg(feature = "metrics")]
+    return FetchHooks {
+        request: Box::new(|| metrics::increment_counter(metrics::link::BLOCK_REQUESTS)),
+        block: Box::new(|| metrics::increment_counter(metrics::link::BLOCKS)),
+        ..FetchHooks::default()
+    };
+    #[cfg(not(feature = "metrics"))]
+    FetchHooks::default()
 }
 
 #[async_trait]
@@ -630,6 +746,7 @@ impl<N: Network> Gateway<N> {
                 0,
                 get_repo_commit_hash(),
                 ConnectionMode::Gateway,
+                false,
             );
         }
     }
@@ -822,37 +939,7 @@ impl<N: Network> Gateway<N> {
                     // Send the blocks to the sync module.
                     match sync_sender.insert_block_response(peer_ip, blocks.0, latest_consensus_version).await {
                         Ok(_) => Ok(true),
-                        Err(err) if err.is_benign() => {
-                            let err: anyhow::Error = err.into();
-                            let err = err.context(format!("Ignoring block response from peer '{peer_ip}'"));
-                            debug!("{}", flatten_error(err));
-                            Ok(true)
-                        }
-                        Err(err) if err.is_consensus_version_ahead() => {
-                            let err: anyhow::Error = err.into();
-                            let err = err.context(format!(
-                                "Peer sent a block response with a newer consensus version '{peer_ip}'"
-                            ));
-                            warn!("{}", flatten_error(&err));
-                            Ok(true)
-                        }
-                        Err(err) if err.is_consensus_version_behind() => {
-                            let err: anyhow::Error = err.into();
-                            let err = err.context(format!("Peer sent an invalid block response '{peer_ip}'"));
-
-                            let msg = flatten_error(&err);
-                            error!("{msg}");
-                            self.ip_ban_peer(peer_ip, Some(&msg));
-                            Err(err)
-                        }
-                        Err(err) => {
-                            let err: anyhow::Error = err.into();
-                            let err = err.context(format!("Peer '{peer_ip}' sent an invalid block response"));
-                            warn!("{}", flatten_error(err));
-
-                            // TODO(kaimast): This needs more testing to ensure disconnect is the correct action.
-                            Ok(true)
-                        }
+                        Err(err) => self.block_response_refused(peer_ip, err),
                     }
                 } else {
                     debug!("Ignoring block response from '{peer_ip}' - no sync sender");
@@ -1029,6 +1116,43 @@ impl<N: Network> Gateway<N> {
         });
     }
 
+    /// Handles the error of block sync for a block that `peer_ip` served, in a `BlockResponse` or
+    /// over a link. Returns whether the peer still follows the protocol, or the error of a peer
+    /// that is banned for it.
+    fn block_response_refused(&self, peer_ip: SocketAddr, err: InsertBlockResponseError<N>) -> Result<bool> {
+        match err {
+            err if err.is_benign() => {
+                let err: anyhow::Error = err.into();
+                let err = err.context(format!("Ignoring block response from peer '{peer_ip}'"));
+                debug!("{}", flatten_error(err));
+                Ok(true)
+            }
+            err if err.is_consensus_version_ahead() => {
+                let err: anyhow::Error = err.into();
+                let err = err.context(format!("Peer sent a block response with a newer consensus version '{peer_ip}'"));
+                warn!("{}", flatten_error(&err));
+                Ok(true)
+            }
+            err if err.is_consensus_version_behind() => {
+                let err: anyhow::Error = err.into();
+                let err = err.context(format!("Peer sent an invalid block response '{peer_ip}'"));
+
+                let msg = flatten_error(&err);
+                error!("{msg}");
+                self.ip_ban_peer(peer_ip, Some(&msg));
+                Err(err)
+            }
+            err => {
+                let err: anyhow::Error = err.into();
+                let err = err.context(format!("Peer '{peer_ip}' sent an invalid block response"));
+                warn!("{}", flatten_error(err));
+
+                // TODO(kaimast): This needs more testing to ensure disconnect is the correct action.
+                Ok(true)
+            }
+        }
+    }
+
     /// Spawns a task with the given future; it should only be used for long-running tasks.
     fn spawn<T: Future<Output = ()> + Send + 'static>(&self, future: T) {
         let mut handles = self.handles.lock();
@@ -1045,6 +1169,17 @@ impl<N: Network> Gateway<N> {
         }
         // Abort the tasks.
         self.handles.lock().iter().for_each(|handle| handle.abort());
+        // The links are given up: they hold the gateway. This call holds them while it shuts them
+        // down, and returns after the task that held them has ended.
+        let links = self.links.lock().take();
+        if let Some((links, holder)) = links {
+            let links = links.upgrade();
+            holder.abort();
+            let _ = holder.await;
+            if let Some(links) = links {
+                links.shutdown().await;
+            }
+        }
         // Close the listener.
         self.tcp.shut_down().await;
     }
@@ -1378,14 +1513,19 @@ impl<N: Network> Gateway<N> {
         if let Err(error) = self.inbound(peer_addr, message).await
             && let Some(peer_ip) = self.resolver.read().get_listener(peer_addr)
         {
-            warn!("{CONTEXT} Disconnecting from '{peer_ip}' - {error}");
-            let self_ = self.clone();
-            self.spawn(async move {
-                Transport::send(&self_, peer_ip, DisconnectReason::ProtocolViolation.into()).await;
-                // Disconnect from this peer.
-                self_.disconnect(peer_ip);
-            });
+            self.disconnect_for_protocol_violation(peer_ip, &error);
         }
+    }
+
+    /// Tells `peer_ip` that it violated the protocol, and disconnects from it.
+    fn disconnect_for_protocol_violation(&self, peer_ip: SocketAddr, error: &anyhow::Error) {
+        warn!("{CONTEXT} Disconnecting from '{peer_ip}' - {error}");
+        let self_ = self.clone();
+        self.spawn(async move {
+            Transport::send(&self_, peer_ip, DisconnectReason::ProtocolViolation.into()).await;
+            // Disconnect from this peer.
+            self_.disconnect(peer_ip);
+        });
     }
 
     // Remove addresses whose ban time has expired.
@@ -1594,6 +1734,9 @@ impl<N: Network> Disconnect for Gateway<N> {
             // To properly fix this, we either needk hold a lock here, or add a dedicated "disconnecting" state, so that
             // a peer is not re-added while the rest of the disconnect logic is running.
             let was_fully_connected = self.downgrade_peer_to_candidate(peer_ip);
+            if let Some(links) = self.links() {
+                links.on_disconnect(peer_ip);
+            }
 
             // Remove the peer from the sync module. Except for some tests, there is always a sync sender.
             if was_fully_connected && let Some(sync_sender) = self.sync_sender.get() {
@@ -1634,6 +1777,9 @@ impl<N: Network> OnConnect for Gateway<N> {
             self.cache.increment_outbound_validators_requests(listener_addr);
             let _ =
                 <Self as Transport<N>>::send(self, listener_addr, Event::ValidatorsRequest(ValidatorsRequest)).await;
+        }
+        if let Some(links) = self.links() {
+            links.on_connect(peer_addr).await;
         }
     }
 }
@@ -1703,7 +1849,8 @@ impl<N: Network> Handshake for Gateway<N> {
 
         // On failure, the handshake has already returned any peer it marked as connecting to the
         // candidates.
-        let (peer_info, peer_schedule, connecting) = handshake_result?;
+        let (peer_info, peer_trailer, connecting) = handshake_result?;
+        let HandshakeTrailer { schedule: peer_schedule, accepts_links: peer_accepts_links, .. } = peer_trailer;
         let addr = connecting.listener_addr();
         let node_type = if bootstrap_peers::<N>(self.is_dev()).contains(&addr) {
             NodeType::BootstrapClient
@@ -1743,6 +1890,7 @@ impl<N: Network> Handshake for Gateway<N> {
                     peer_info.version,
                     peer_info.snarkos_sha,
                     ConnectionMode::Gateway,
+                    peer_accepts_links,
                 );
                 true
             }
@@ -1853,7 +2001,7 @@ impl<N: Network> Gateway<N> {
         restrictions_id: Field<N>,
         genesis_hash: [u8; 32],
         stream: &'a mut TcpStream,
-    ) -> Result<(PeerInfo<N>, Option<ConsensusSchedule>, ConnectingPeerGuard<'a, N>), ConnectError> {
+    ) -> Result<(PeerInfo<N>, HandshakeTrailer, ConnectingPeerGuard<'a, N>), ConnectError> {
         // Introduce the peer into the peer pool.
         let connecting = self.add_connecting_peer(peer_addr)?;
 
@@ -1913,9 +2061,10 @@ impl<N: Network> Gateway<N> {
         let Ok(our_signature) = self.account.sign_bytes(&binding, &mut rand::rng()) else {
             return Err(ConnectError::other(anyhow!("Failed to sign the handshake binding")));
         };
-        let schedule = ConsensusSchedule::of::<N>();
+        let (schedule, accepts_links, signature) =
+            (ConsensusSchedule::of::<N>(), self.accepts_links(), Data::Object(our_signature));
         let our_message =
-            encode_initiator_info(peer_info.version, our_info, schedule, genesis_hash, Data::Object(our_signature))?;
+            encode_initiator_info(peer_info.version, our_info, schedule, genesis_hash, accepts_links, signature)?;
         noise.send(&our_message).await?;
 
         // Capture the binding for the responder's proof before the hash becomes unavailable; it
@@ -1946,7 +2095,7 @@ impl<N: Network> Gateway<N> {
             return Err(reason.into_connect_error(peer_addr));
         }
 
-        Ok((peer_info, peer_trailer.schedule, connecting))
+        Ok((peer_info, peer_trailer, connecting))
     }
 
     /// The connection responder side of the Noise handshake.
@@ -1965,7 +2114,7 @@ impl<N: Network> Gateway<N> {
         restrictions_id: Field<N>,
         genesis_hash: [u8; 32],
         stream: &'a mut TcpStream,
-    ) -> Result<(PeerInfo<N>, Option<ConsensusSchedule>, ConnectingPeerGuard<'a, N>), ConnectError> {
+    ) -> Result<(PeerInfo<N>, HandshakeTrailer, ConnectingPeerGuard<'a, N>), ConnectError> {
         /* Message 1: the peer's cleartext hint. Everything it claims is re-checked in message 3. */
 
         // The first message is read without deriving any keys, so that everything below costs the
@@ -1980,9 +2129,10 @@ impl<N: Network> Gateway<N> {
         if hint.address == self.account.address() && self.take_dial_id(pending.first_message()) {
             let our_info =
                 PeerInfo::new(self.local_ip().port(), self.account.address(), restrictions_id, self.snarkos_sha());
-            let schedule = ConsensusSchedule::of::<N>();
+            let (schedule, accepts_links) = (ConsensusSchedule::of::<N>(), self.accepts_links());
             let mut noise = pending.into_session()?;
-            let _ = noise.send(&encode_responder_info(hint.version, our_info, schedule, genesis_hash)?).await;
+            let our_message = encode_responder_info(hint.version, our_info, schedule, genesis_hash, accepts_links)?;
+            let _ = noise.send(&our_message).await;
             return Err(DisconnectReason::SelfConnect.into_connect_error(peer_addr));
         }
 
@@ -2008,7 +2158,8 @@ impl<N: Network> Gateway<N> {
 
         let our_info =
             PeerInfo::new(self.local_ip().port(), self.account.address(), restrictions_id, self.snarkos_sha());
-        noise.send(&encode_responder_info(hint.version, our_info, ConsensusSchedule::of::<N>(), genesis_hash)?).await?;
+        let (schedule, accepts_links) = (ConsensusSchedule::of::<N>(), self.accepts_links());
+        noise.send(&encode_responder_info(hint.version, our_info, schedule, genesis_hash, accepts_links)?).await?;
 
         // The binding the initiator is expected to have signed.
         let peer_binding = binding_message(HANDSHAKE_DOMAIN, Role::Initiator, &noise.handshake_hash()?);
@@ -2064,7 +2215,7 @@ impl<N: Network> Gateway<N> {
 
         finish_noise_handshake(noise);
 
-        Ok((peer_info, peer_trailer.schedule, connecting))
+        Ok((peer_info, peer_trailer, connecting))
     }
 
     /// Tells the initiator why it was turned away. Returns the error that ends the handshake: the
@@ -2365,6 +2516,9 @@ mod prop_tests {
 
         let tcp_config = gateway.tcp().config();
         assert_eq!(tcp_config.max_connections, Committee::<CurrentNetwork>::max_committee_size() * 10);
+        // A node in dev mode keeps the number of every node for an IP that is not loopback.
+        assert_eq!(tcp_config.max_waiting_per_ip, snarkos_node_tcp::Config::default().max_waiting_per_ip);
+        assert_eq!(tcp_config.max_waiting_per_loopback_ip, Some(64));
         assert_eq!(gateway.account().address(), account.address());
     }
 
@@ -2395,6 +2549,9 @@ mod prop_tests {
 
         let tcp_config = gateway.tcp().config();
         assert_eq!(tcp_config.max_connections, Committee::<CurrentNetwork>::max_committee_size() * 10);
+        assert_eq!(tcp_config.max_waiting_per_ip, snarkos_node_tcp::Config::default().max_waiting_per_ip);
+        // A node outside dev mode has no number of its own for loopback.
+        assert_eq!(tcp_config.max_waiting_per_loopback_ip, None);
         assert_eq!(gateway.account().address(), account.address());
     }
 
@@ -2446,7 +2603,7 @@ mod prop_tests {
             (workers, tx_workers)
         };
 
-        gateway.run(primary_sender, worker_senders, None).await;
+        gateway.run(primary_sender, worker_senders, None).await.unwrap();
         assert_eq!(
             gateway.local_ip(),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), MEMORY_POOL_PORT + dev.port().unwrap())
@@ -2480,6 +2637,7 @@ mod prop_tests {
                 version,
                 None,
                 ConnectionMode::Gateway,
+                false,
             );
             gateway.peer_pool().write().insert(addr, peer);
             addr

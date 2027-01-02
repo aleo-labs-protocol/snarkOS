@@ -49,7 +49,7 @@ async fn new_test_gateway(
     // Set up primary channels, we discard the rx as we're testing the gateway sans BFT.
     let (primary_tx, _primary_rx) = init_primary_channels();
 
-    gateway.run(primary_tx, [].into(), None).await;
+    gateway.run(primary_tx, [].into(), None).await.unwrap();
 
     (accounts, gateway)
 }

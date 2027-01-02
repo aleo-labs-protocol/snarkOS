@@ -325,9 +325,37 @@ async fn new_router(
     is_dev: bool,
     rng: &mut TestRng,
 ) -> TestRouter<CurrentNetwork> {
+    // As a node does: the message version of the build.
+    let message_version = Message::<CurrentNetwork>::latest_message_version();
+    router_at_version(
+        message_version,
+        node_type,
+        listening_port,
+        max_peers,
+        trusted_peers,
+        trusted_peers_only,
+        is_dev,
+        rng,
+    )
+    .await
+}
+
+/// Initializes a router that sends `message_version` in its handshake, whatever the build schedules.
+#[allow(clippy::too_many_arguments)]
+pub async fn router_at_version(
+    message_version: u32,
+    node_type: NodeType,
+    listening_port: u16,
+    max_peers: u16,
+    trusted_peers: &[SocketAddr],
+    trusted_peers_only: bool,
+    is_dev: bool,
+    rng: &mut TestRng,
+) -> TestRouter<CurrentNetwork> {
     let committee = snarkvm::ledger::committee::test_helpers::sample_committee(rng);
     let ledger_service = MockLedgerService::new(committee);
     new_router_with_ledger(
+        message_version,
         ledger_service,
         node_type,
         listening_port,
@@ -342,6 +370,7 @@ async fn new_router(
 
 #[allow(clippy::too_many_arguments)]
 async fn new_router_with_ledger(
+    message_version: u32,
     ledger_service: MockLedgerService<CurrentNetwork>,
     node_type: NodeType,
     listening_port: u16,
@@ -361,6 +390,7 @@ async fn new_router_with_ledger(
         trusted_peers_only,
         NodeDataDir::new_test(None),
         is_dev,
+        message_version,
     )
     .await
     .expect("couldn't create router")
@@ -379,7 +409,19 @@ pub async fn client_with_ledger(
     max_peers: u16,
     rng: &mut TestRng,
 ) -> TestRouter<CurrentNetwork> {
-    new_router_with_ledger(ledger_service, NodeType::Client, listening_port, max_peers, &[], false, true, rng).await
+    let message_version = Message::<CurrentNetwork>::latest_message_version();
+    new_router_with_ledger(
+        message_version,
+        ledger_service,
+        NodeType::Client,
+        listening_port,
+        max_peers,
+        &[],
+        false,
+        true,
+        rng,
+    )
+    .await
 }
 
 /// Initializes a prover router. Setting the `listening_port = 0` will result in a random port being assigned.

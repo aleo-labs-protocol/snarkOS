@@ -20,7 +20,8 @@ use crate::{
     Validator,
     network::{NodeType, Peer, PeerPoolHandling},
     rest::RestVerificationLimits,
-    router::Outbound,
+    router::{Outbound, messages::Message},
+    sync::links::LinkOptions,
     traits::NodeInterface,
 };
 
@@ -83,6 +84,7 @@ impl<N: Network> Node<N> {
         auto_db_checkpoints: Option<PathBuf>,
         dev_txs: bool,
         dev: Option<u16>,
+        link_options: LinkOptions,
         dev_hotswap_config: Option<DevHotswapConfig>,
         proposal_spent_limit_multiplier: u64,
         signal_handler: Arc<SignalHandler>,
@@ -108,6 +110,8 @@ impl<N: Network> Node<N> {
                 trusted_peers_only,
                 dev_txs,
                 dev,
+                Message::<N>::latest_message_version(),
+                link_options,
                 dev_hotswap_config,
                 proposal_spent_limit_multiplier,
                 signal_handler,
@@ -153,6 +157,7 @@ impl<N: Network> Node<N> {
         trusted_peers_only: bool,
         auto_db_checkpoints: Option<PathBuf>,
         dev: Option<u16>,
+        link_options: LinkOptions,
         signal_handler: Arc<SignalHandler>,
     ) -> Result<Self> {
         let client = Arc::new(
@@ -175,6 +180,8 @@ impl<N: Network> Node<N> {
                 node_data_dir,
                 trusted_peers_only,
                 dev,
+                Message::<N>::latest_message_version(),
+                link_options,
                 signal_handler,
             )
             .await?,

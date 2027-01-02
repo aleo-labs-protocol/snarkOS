@@ -17,19 +17,23 @@
 
 use crate::{
     helpers::Paced,
-    links::route::{BLOCKS, MAX_BLOCKS, MAX_REPLY_BLOCK_BYTES, decode_request, encode_status, encode_too_large},
+    links::{
+        fetch::ITEM_STEP_BYTES,
+        route::{BLOCKS, MAX_BLOCKS, MAX_REPLY_BLOCK_BYTES, decode_request, encode_status, encode_too_large},
+    },
     serving::{BlockItems, BlockRequestStream, ReplyLimits, ReplyWarnings, stream_block_request},
 };
 use snarkos_node_bft_ledger_service::LedgerService;
 use snarkos_node_router::messages::{BlockRequest, BlockResponseStatus};
-use snarkos_node_transport::{Handler, Identity, ItemSender, Peer, Place, Refusal, Reply, Route};
+use snarkos_node_transport::{Handler, ITEM_LENGTH_BYTES, Identity, ItemSender, Peer, Place, Refusal, Reply, Route};
 use snarkos_utilities::locks::parking_lot::Mutex;
 use snarkvm::{console::network::Network, ledger::Block};
 
 use anyhow::Result;
 use bytes::Bytes;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
+    net::SocketAddr,
     sync::{
         Arc,
         OnceLock,
@@ -45,6 +49,41 @@ const MAX_TOO_LARGE_HEIGHTS: usize = 1_024;
 /// Called with each read of a block for a reply: whether the block is the first of its reply, and
 /// how long the read and the encoding took. Must not block.
 pub(crate) type ReadHook = Box<dyn Fn(bool, Duration) + Send + Sync>;
+
+/// Called with the listener address of a peer when bytes of a block moved to it: HTTP/2 took the
+/// end of a block of a reply, or [`ITEM_STEP_BYTES`] of the reply since the hook was last called
+/// for it (see `Reply::on_taken`). Must not block.
+pub(crate) type MovedHook = Box<dyn Fn(SocketAddr) + Send + Sync>;
+
+/// Where the blocks of a reply end that HTTP/2 has not taken whole, in bytes of the reply, in
+/// order: the producer adds a block before it sends it.
+type BlockEnds = Arc<Mutex<VecDeque<u64>>>;
+
+/// What HTTP/2 has taken of one reply with blocks.
+struct Taken {
+    block_ends: BlockEnds,
+    step_bytes: u64,
+    /// The bytes of the reply that were taken.
+    bytes: u64,
+    /// As many of them as were taken when bytes of a block last moved.
+    moved_at: u64,
+}
+
+impl Taken {
+    /// Notes that `bytes` more of the reply were taken. Returns whether bytes of a block moved
+    /// with them: the end of a block was taken, or `step_bytes` since this last returned `true`.
+    fn add(&mut self, bytes: usize) -> bool {
+        self.bytes += bytes as u64;
+        let mut block_ends = self.block_ends.lock();
+        let num_ended = block_ends.iter().take_while(|end| **end <= self.bytes).count();
+        block_ends.drain(..num_ended);
+        let has_moved = num_ended > 0 || self.bytes - self.moved_at >= self.step_bytes;
+        if has_moved {
+            self.moved_at = self.bytes;
+        }
+        has_moved
+    }
+}
 
 /// Where the handler reads the ledger.
 struct Source<N: Network> {
@@ -69,6 +108,10 @@ pub struct BlocksHandler<N: Network> {
     producing: Arc<AtomicUsize>,
     /// Called with each read of a block, if it is set.
     on_read: Arc<OnceLock<ReadHook>>,
+    /// Called when bytes of a block moved to a peer, if it is set.
+    on_moved: Arc<OnceLock<MovedHook>>,
+    /// The bytes of a reply that are told as moved (see [`MovedHook`]).
+    step_bytes: u64,
     /// The paced lines of the replies.
     warnings: Arc<ReplyWarnings>,
     /// The line of a status check that failed.
@@ -127,6 +170,8 @@ impl<N: Network> BlocksHandler<N> {
             too_large: Default::default(),
             producing: Default::default(),
             on_read: Default::default(),
+            on_moved: Default::default(),
+            step_bytes: ITEM_STEP_BYTES,
             warnings: Default::default(),
             check_failed: Default::default(),
         }
@@ -135,6 +180,12 @@ impl<N: Network> BlocksHandler<N> {
     /// Has `hook` called with each read of a block for a reply (see [`produce`]). The first hook stays.
     pub(crate) fn on_read(&self, hook: ReadHook) {
         let _ = self.on_read.set(hook);
+    }
+
+    /// Has `hook` called when bytes of a block moved to a peer (see [`MovedHook`]). The first
+    /// hook stays.
+    pub(crate) fn on_moved(&self, hook: MovedHook) {
+        let _ = self.on_moved.set(hook);
     }
 
     /// A handler over a ledger at `latest` whose blocks `get_block` reads, with limits of its own.
@@ -167,7 +218,7 @@ impl<N: Network> BlocksHandler<N> {
 }
 
 impl<N: Network, I: Identity> Handler<I> for BlocksHandler<N> {
-    async fn handle(&self, _peer: &Peer<I>, route: &'static Route, body: Bytes, place: Place) -> Reply {
+    async fn handle(&self, peer: &Peer<I>, route: &'static Route, body: Bytes, place: Place) -> Reply {
         if route.path != BLOCKS.path {
             return Reply::refused(Refusal::UnknownRoute);
         }
@@ -200,8 +251,18 @@ impl<N: Network, I: Identity> Handler<I> for BlocksHandler<N> {
                 let (sender, reply) = Reply::stream(place);
                 let (too_large, on_read) = (self.too_large.clone(), self.on_read.clone());
                 let producing = Producing::new(&self.producing);
-                tokio::spawn(produce(sender, items, too_large, limits.max_item_bytes, on_read, producing));
-                reply
+                let block_ends = BlockEnds::default();
+                let ends = block_ends.clone();
+                tokio::spawn(produce(sender, items, too_large, limits.max_item_bytes, on_read, producing, ends));
+                let (on_moved, peer_addr) = (self.on_moved.clone(), peer.listener_addr);
+                let mut taken = Taken { block_ends, step_bytes: self.step_bytes, bytes: 0, moved_at: 0 };
+                reply.on_taken(move |bytes| {
+                    if taken.add(bytes)
+                        && let Some(hook) = on_moved.get()
+                    {
+                        hook(peer_addr);
+                    }
+                })
             }
             Err(error) => {
                 let BlockRequest { start_height, end_height } = request;
@@ -236,7 +297,8 @@ impl Drop for Producing {
 /// sender, and with it the place of its request among the bulk requests of the peer.
 ///
 /// `on_read` is called with each read before anything is sent after it: a read is reported also
-/// when nobody reads the reply any more.
+/// when nobody reads the reply any more. Where each block ends in the reply is added to
+/// `block_ends` before the block is sent.
 async fn produce<N, G>(
     sender: ItemSender,
     mut items: BlockItems<N, G>,
@@ -244,11 +306,15 @@ async fn produce<N, G>(
     max_item_bytes: u64,
     on_read: Arc<OnceLock<ReadHook>>,
     _producing: Producing,
+    block_ends: BlockEnds,
 ) where
     N: Network,
     G: FnMut(u32) -> Result<Block<N>> + Send + 'static,
 {
     let mut is_first = true;
+    // The bytes of the reply up to the end of the last item, and those of one item in it.
+    let mut reply_bytes = 0;
+    let framed_bytes = |item: &Bytes| (ITEM_LENGTH_BYTES + item.len()) as u64;
     loop {
         let read = spawn_blocking(move || {
             let item = items.next_item();
@@ -269,12 +335,15 @@ async fn produce<N, G>(
                 Some((height, _)) => too_large.reply(height),
                 None => encode_status(BlockResponseStatus::Blocks),
             };
+            reply_bytes += framed_bytes(&start);
             if sender.send(start).await.is_err() {
                 return;
             }
             is_first = false;
         }
         let Some((read_items, Some(item))) = read else { return };
+        reply_bytes += framed_bytes(&item);
+        block_ends.lock().push_back(reply_bytes);
         if sender.send(item).await.is_err() {
             return;
         }
@@ -707,6 +776,200 @@ mod tests {
         // At most one block was read after the one whose `send` failed or was the last to be taken.
         let read = read.lock().unwrap().clone();
         assert!(read == [1, 2, 3] || read == [1, 2, 3, 4], "{read:?}");
+        shut_down([&serving, &requesting]).await;
+    }
+
+    /// The peers that `handler` tells bytes of a block moved to.
+    fn moved_to(handler: &BlocksHandler<CurrentNetwork>) -> Arc<Mutex<Vec<SocketAddr>>> {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let tell = told.clone();
+        handler.on_moved(Box::new(move |peer_ip| tell.lock().unwrap().push(peer_ip)));
+        told
+    }
+
+    /// What is taken of a reply moves at the end of each block, once for all the ends that are
+    /// taken together, and at each step since: below a step, not with a status alone, nor with
+    /// the bytes that follow the last block.
+    #[test]
+    fn bytes_of_a_block_move_at_its_end_and_at_each_step() {
+        let block_ends = BlockEnds::default();
+        let mut taken = Taken { block_ends: block_ends.clone(), step_bytes: 100, bytes: 0, moved_at: 0 };
+        // A status of 10 bytes, with no block sent.
+        assert!(!taken.add(10));
+        block_ends.lock().extend([40, 50, 60, 400]);
+        assert!(!taken.add(29));
+        // The ends of three blocks at once.
+        assert!(taken.add(25));
+        assert_eq!(*block_ends.lock(), [400]);
+        // Inside the fourth block: a step since the ends, and a step since that one.
+        assert!(!taken.add(99));
+        assert!(taken.add(1));
+        assert!(!taken.add(99));
+        assert!(taken.add(100));
+        // Its end, one byte short and then whole.
+        assert!(!taken.add(36));
+        assert!(taken.add(1));
+        // An item after the last block, and the end of the reply.
+        assert!(!taken.add(50) && !taken.add(0));
+        // A block that is sent later.
+        block_ends.lock().push_back(460);
+        assert!(taken.add(10) && block_ends.lock().is_empty());
+    }
+
+    /// The end of each block of a reply that is taken is told with the peer of the reply, while
+    /// the reply is on its way: the read of each block after the first waits for the test.
+    #[tokio::test]
+    async fn a_reply_is_told_with_its_peer_at_the_end_of_each_block_that_is_taken() {
+        let (resume, resumed) = mpsc::channel::<()>();
+        let resumed = Mutex::new(resumed);
+        let get_block = move |height| {
+            if height > 1 {
+                resumed.lock().unwrap().recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+            Ok(block_at(height))
+        };
+        let handler = handler(100, None, MAX_REPLY_BLOCK_BYTES, get_block);
+        let told = moved_to(&handler);
+        let (serving, requesting) = pair(handler).await;
+
+        let mut response = request(&requesting, &serving, 1, 4).await.unwrap();
+        assert_eq!(next_status(&mut response).await, BlockResponseStatus::Blocks);
+        for height in 1..4 {
+            assert_eq!(next_block(&mut response).await.unwrap().1.height(), height);
+            assert_eq!(*told.lock().unwrap(), vec![requesting.addr; height as usize]);
+            // The read of the next block goes on.
+            resume.send(()).unwrap();
+        }
+        // The end of the reply tells nothing more.
+        assert!(response.next().await.unwrap().is_none());
+        assert_eq!(told.lock().unwrap().len(), 3);
+        shut_down([&serving, &requesting]).await;
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_a_block_is_not_told_as_a_reply_with_blocks() {
+        let get_block = |height| if height == 70 { Err(anyhow!("no block")) } else { Ok(block_at(height)) };
+        let handler = handler(100, Some(50), MAX_REPLY_BLOCK_BYTES, get_block);
+        let told = moved_to(&handler);
+        let (serving, requesting) = pair(handler).await;
+
+        let pruned = BlockResponseStatus::Pruned { oldest_retained: 50 };
+        assert_eq!(fetch(&requesting, &serving, 48, 53).await, (pruned, vec![]));
+        let not_yet = BlockResponseStatus::NotYet { latest_height: 100 };
+        assert_eq!(fetch(&requesting, &serving, 98, 102).await, (not_yet, vec![]));
+        assert_eq!(fetch(&requesting, &serving, 70, 72).await, (BlockResponseStatus::Blocks, vec![]));
+        let refused = request(&requesting, &serving, 6, 5).await;
+        assert!(matches!(refused, Err(RequestError::Refused(Refusal::BadRequest))));
+        assert_eq!(serving.links.link_stats(requesting.addr).unwrap().served, 4);
+
+        // A reply with a block, after the four: it is the one that is told.
+        assert_eq!(fetch(&requesting, &serving, 60, 61).await.1.len(), 1);
+        eventually(|| !told.lock().unwrap().is_empty()).await;
+        assert_eq!(*told.lock().unwrap(), [requesting.addr]);
+        shut_down([&serving, &requesting]).await;
+    }
+
+    /// Each step of a reply that is taken is told while the reply is on its way: its requester
+    /// reads the status and nothing more, so less than the first block is taken. Nothing more
+    /// is told until the requester reads on.
+    #[tokio::test]
+    async fn a_reply_is_told_at_each_step_that_is_taken() {
+        const STEP_BYTES: u64 = 256 * 1024;
+        // A block of several times what a requester that does not read lets through.
+        let rng = &mut snarkvm::prelude::TestRng::fixed(1);
+        let large = crate::block_sync::tests::sample_block_with_aborted(1, 1, None, 150_000, rng);
+        let large_bytes = encode_block_item(version_at(1), &large).unwrap().len() as u64;
+        assert!(large_bytes > 4 * 1024 * 1024);
+        let mut handler =
+            BlocksHandler::for_test(100, None, large_bytes, BLOCKS.max_item_bytes, move |_| Ok(large.clone()));
+        handler.step_bytes = STEP_BYTES;
+        let handler = Arc::new(handler);
+        let told = moved_to(&handler);
+        let (serving, requesting) = pair(handler).await;
+
+        let mut response = request(&requesting, &serving, 1, 2).await.unwrap();
+        assert_eq!(next_status(&mut response).await, BlockResponseStatus::Blocks);
+        eventually(|| told.lock().unwrap().len() >= 2).await;
+        // What is taken comes to a stop, short of the block.
+        let mut steps = 0;
+        while steps != told.lock().unwrap().len() {
+            steps = told.lock().unwrap().len();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert!((steps as u64) * STEP_BYTES < large_bytes / 2, "{steps} steps of a block of {large_bytes} bytes");
+        assert_eq!(*told.lock().unwrap(), vec![requesting.addr; steps]);
+        assert_eq!(serving.links.link_stats(requesting.addr).unwrap().not_read, 0);
+
+        // The requester reads the reply to its end: the other steps are told, and the end of the block.
+        assert_eq!(response.next().await.unwrap().unwrap().len() as u64, large_bytes);
+        assert!(response.next().await.unwrap().is_none());
+        let all = (large_bytes / STEP_BYTES) as usize;
+        eventually(|| told.lock().unwrap().len() > all).await;
+        assert_eq!(*told.lock().unwrap(), vec![requesting.addr; all + 1]);
+        shut_down([&serving, &requesting]).await;
+    }
+
+    /// A block is told at its end and not before: with no step in the block, nothing is told while
+    /// its requester reads the status and nothing more, and one end once the requester reads on.
+    #[tokio::test]
+    async fn a_block_is_not_told_before_its_end_is_taken() {
+        // A block of several times what a requester that does not read lets through.
+        let rng = &mut snarkvm::prelude::TestRng::fixed(1);
+        let large = crate::block_sync::tests::sample_block_with_aborted(1, 1, None, 150_000, rng);
+        let large_bytes = encode_block_item(version_at(1), &large).unwrap().len() as u64;
+        assert!(large_bytes > 4 * 1024 * 1024);
+        let mut handler =
+            BlocksHandler::for_test(100, None, large_bytes, BLOCKS.max_item_bytes, move |_| Ok(large.clone()));
+        handler.step_bytes = u64::MAX;
+        let handler = Arc::new(handler);
+        let told = moved_to(&handler);
+        let (serving, requesting) = pair(handler).await;
+
+        let mut response = request(&requesting, &serving, 1, 2).await.unwrap();
+        assert_eq!(next_status(&mut response).await, BlockResponseStatus::Blocks);
+        // Time for the start of the block to be taken.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(told.lock().unwrap().is_empty(), "the start of a block is not its end");
+
+        assert_eq!(response.next().await.unwrap().unwrap().len() as u64, large_bytes);
+        assert!(response.next().await.unwrap().is_none());
+        eventually(|| !told.lock().unwrap().is_empty()).await;
+        assert_eq!(*told.lock().unwrap(), [requesting.addr]);
+        shut_down([&serving, &requesting]).await;
+    }
+
+    /// The blocks that were taken of a reply that its requester gives up are told, and nothing
+    /// after them: not the block that is read after the reply was given up.
+    #[tokio::test]
+    async fn a_reply_that_is_given_up_is_told_for_the_blocks_that_were_taken() {
+        // The read of block 3 waits until the test lets it go on.
+        let (resume, resumed) = mpsc::channel::<()>();
+        let resumed = Mutex::new(resumed);
+        let get_block = move |height| {
+            if height == 3 {
+                resumed.lock().unwrap().recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+            Ok(block_at(height))
+        };
+        let handler = handler(100, None, MAX_REPLY_BLOCK_BYTES, get_block);
+        let told = moved_to(&handler);
+        let (serving, requesting) = pair(handler.clone()).await;
+
+        let mut response = request(&requesting, &serving, 1, 6).await.unwrap();
+        assert_eq!(next_status(&mut response).await, BlockResponseStatus::Blocks);
+        for height in [1, 2] {
+            assert_eq!(next_block(&mut response).await.unwrap().1.height(), height);
+        }
+        // Once for each block, or once for both where they were taken together.
+        let num_told = told.lock().unwrap().len();
+        assert!((1..=2).contains(&num_told), "{num_told}");
+        drop(response);
+        let cut = || serving.links.link_stats(requesting.addr).is_some_and(|stats| stats.replies_cut_by_reset == 1);
+        eventually(cut).await;
+        resume.send(()).unwrap();
+        eventually(|| handler.num_producing() == 0).await;
+        assert_eq!(serving.links.link_stats(requesting.addr).unwrap().not_read, 1);
+        assert_eq!(*told.lock().unwrap(), vec![requesting.addr; num_told]);
         shut_down([&serving, &requesting]).await;
     }
 

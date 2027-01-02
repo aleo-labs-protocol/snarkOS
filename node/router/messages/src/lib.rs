@@ -148,6 +148,15 @@ impl<N: Network> From<DisconnectReason> for Message<N> {
 }
 
 impl<N: Network> Message<N> {
+    /// The oldest message version whose sender accepts links: a client or validator that sends it
+    /// takes the links of its connected peers.
+    ///
+    /// A row of `VERSIONS` with this number turns links on: once the row's consensus version has
+    /// a height, every client and validator accepts links and serves blocks over them. The
+    /// number is kept for the consensus version that turns links on; until its row exists, no
+    /// row may hold this number or a higher one. If a network schedules its next consensus
+    /// version in a build that does not accept links, this number moves to the version after.
+    pub const LINK_MESSAGE_VERSION: u32 = 37;
     /// The oldest message version that receives `BlockResponse` status replies and `Ping` floors.
     pub const STATUS_MESSAGE_VERSION: u32 = 34;
     /// The version of the network protocol; this is incremented for breaking changes between migration versions.
@@ -435,6 +444,14 @@ mod tests {
         assert_eq!(Versions::latest_message_version_with(up_to(ConsensusVersion::V23)), status_version);
         assert_eq!(Versions::message_version_of(version_at(v23_height - 1)), status_version - 1);
         assert_eq!(Versions::message_version_of(version_at(v23_height)), status_version);
+    }
+
+    /// Tests that no row reaches the link message version: a row at that number or above turns
+    /// links on for every client and validator once its consensus version has a height.
+    #[test]
+    fn test_no_row_reaches_the_link_message_version() {
+        type Versions = Message<MainnetV0>;
+        assert!(Versions::VERSIONS.iter().all(|(_, version)| *version < Versions::LINK_MESSAGE_VERSION));
     }
 
     /// Tests that the message version of the signed executions and the proof switch (ARC-53) takes

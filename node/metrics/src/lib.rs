@@ -63,6 +63,9 @@ pub fn initialize_metrics(ip: Option<SocketAddr>) {
     // proof verification, up to full checks of deployments, which take seconds.
     const VERIFICATION_SECS_BUCKETS: &[f64] =
         &[0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
+    // Block read buckets, for `link::BLOCK_READ_SECS`: up to the 60 s that a requester waits for an
+    // item of a reply (`ITEM_WAIT` in `snarkos-node-sync`).
+    const BLOCK_READ_SECS_BUCKETS: &[f64] = &[0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 45.0, 60.0];
 
     let builder = metrics_exporter_prometheus::PrometheusBuilder::new()
         .set_buckets_for_metric(metrics_exporter_prometheus::Matcher::Suffix("_secs".to_string()), SECS_BUCKETS)
@@ -77,6 +80,11 @@ pub fn initialize_metrics(ip: Option<SocketAddr>) {
             VERIFICATION_SECS_BUCKETS,
         )
         .expect("can't set the verification histogram buckets")
+        .set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Full(link::BLOCK_READ_SECS.to_string()),
+            BLOCK_READ_SECS_BUCKETS,
+        )
+        .expect("can't set the block read histogram buckets")
         .set_buckets_for_metric(
             metrics_exporter_prometheus::Matcher::Prefix("snarkos_bft_subdag_".to_string()),
             COUNT_BUCKETS,
@@ -338,6 +346,51 @@ pub fn add_transmission_latency_metric<N: Network>(tracker: &Mutex<TransmissionT
     record_stale(counts);
 }
 
+/// What the serving ends of the links of a listener counted since their last report, how many
+/// requests for blocks they have in service, and the most that they had in service at once since
+/// that report.
+pub struct LinkServing {
+    /// The listener: `[Router]`, or `[MemoryPool]` for the gateway.
+    pub listener: &'static str,
+    pub served: u64,
+    /// Refused for want of a place of the peer or of its IP.
+    pub refused_for_place: u64,
+    /// Refused for want of a place among those of all peers of the listener.
+    pub refused_for_listener: u64,
+    pub rate_limited: u64,
+    pub not_read: u64,
+    pub in_service: u64,
+    pub most_in_service: u64,
+}
+
+/// Records `serving`. A node has a listener or two, so each adds its own change to the counters.
+pub fn record_link_serving(serving: LinkServing) {
+    let LinkServing {
+        listener,
+        served,
+        refused_for_place,
+        refused_for_listener,
+        rate_limited,
+        not_read,
+        in_service,
+        most_in_service,
+    } = serving;
+    metrics::counter!(link::SERVED_REQUESTS).increment(served);
+    counter_1(link::REFUSED_REQUESTS, "why", "place", refused_for_place);
+    counter_1(link::REFUSED_REQUESTS, "why", "listener", refused_for_listener);
+    counter_1(link::REFUSED_REQUESTS, "why", "rate", rate_limited);
+    metrics::counter!(link::UNREAD_REQUESTS).increment(not_read);
+    metrics::gauge!(link::REQUESTS_IN_SERVICE, "listener" => listener).set(in_service as f64);
+    metrics::gauge!(link::MOST_REQUESTS_IN_SERVICE, "listener" => listener).set(most_in_service as f64);
+}
+
+/// Records the time to read and encode a block for a reply over the links of `listener`, and
+/// whether it is the first block of its reply.
+pub fn record_link_block_read(listener: &'static str, is_first: bool, secs: f64) {
+    let first = if is_first { "true" } else { "false" };
+    histogram_2(link::BLOCK_READ_SECS, "listener", listener, "first", first, secs);
+}
+
 pub fn gauge_label<V: Into<f64>>(name: &'static str, label_key: &'static str, label_value: String, value: V) {
     metrics::gauge!(name, label_key => label_value).set(value.into());
 }
@@ -510,5 +563,89 @@ mod transmission_tracker {
         // Only the two transactions that were still tracked age out as stale.
         assert_eq!(stale, [0, 2]);
         assert!(tracker.entries.is_empty() && tracker.expiry.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod exporter {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        time::Duration,
+    };
+
+    /// Tests the histogram of the block reads as the exporter serves it: its name, its labels
+    /// `listener` and `first`, and the buckets of its own, which reach 60 s and are not those of
+    /// the other `_secs` histograms. The test installs the recorder of the process.
+    #[test]
+    fn the_block_reads_are_scraped_with_their_labels_and_their_buckets() {
+        let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        initialize_metrics(Some(addr));
+        record_link_block_read("[Router]", true, 0.3);
+        record_link_block_read("[Router]", false, 45.5);
+        record_link_block_read("[MemoryPool]", true, 70.0);
+
+        let scrape = || {
+            let mut stream = TcpStream::connect(addr).ok()?;
+            stream.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
+            stream.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").ok()?;
+            let mut page = String::new();
+            let _ = stream.read_to_string(&mut page);
+            Some(page)
+        };
+        let mut page = String::new();
+        for _ in 0..50 {
+            page = scrape().unwrap_or_default();
+            if page.contains("snarkos_link_block_read_secs_bucket") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        shut_down_metrics();
+
+        let buckets: Vec<&str> =
+            page.lines().filter(|line| line.starts_with("snarkos_link_block_read_secs_bucket")).collect();
+        // The count of the bucket up to `le` of the series with the two labels, if there is one.
+        let bucket = |listener: &str, first: &str, le: &str| {
+            let labels = [format!("listener=\"{listener}\""), format!("first=\"{first}\""), format!("le=\"{le}\"")];
+            let found: Vec<_> = buckets.iter().filter(|line| labels.iter().all(|label| line.contains(label))).collect();
+            assert!(found.len() <= 1, "{found:?}");
+            found.first().map(|line| line.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
+        };
+        // Buckets of its own: 0.25 and 0.5 around the read of 0.3 s, 45 and 60 around that of 45.5 s.
+        assert_eq!((bucket("[Router]", "true", "0.25"), bucket("[Router]", "true", "0.5")), (Some(0), Some(1)));
+        assert_eq!((bucket("[Router]", "false", "45"), bucket("[Router]", "false", "60")), (Some(0), Some(1)));
+        // A read of 70 s is above every bucket but the last.
+        assert_eq!((bucket("[MemoryPool]", "true", "60"), bucket("[MemoryPool]", "true", "+Inf")), (Some(0), Some(1)));
+        // No bucket of the other `_secs` histograms.
+        assert_eq!((bucket("[Router]", "true", "0.75"), bucket("[Router]", "true", "3")), (None, None));
+    }
+
+    /// Tests the counter of refused requests as it is rendered: each of the three counts of a
+    /// report goes to the series of its own reason. The recorder is this thread's own.
+    #[test]
+    fn the_refusals_of_a_report_are_counted_by_their_reason() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let serving = LinkServing {
+            listener: "[Router]",
+            served: 2,
+            refused_for_place: 3,
+            refused_for_listener: 5,
+            rate_limited: 7,
+            not_read: 11,
+            in_service: 13,
+            most_in_service: 17,
+        };
+        metrics::with_local_recorder(&recorder, || record_link_serving(serving));
+
+        let page = recorder.handle().render();
+        let refused = |why: &str| {
+            let series = format!("{}{{why=\"{why}\"}} ", link::REFUSED_REQUESTS);
+            let counts: Vec<&str> = page.lines().filter_map(|line| line.strip_prefix(series.as_str())).collect();
+            assert_eq!(counts.len(), 1, "{page}");
+            counts[0].parse::<u64>().unwrap()
+        };
+        assert_eq!(["place", "listener", "rate"].map(refused), [3, 5, 7]);
     }
 }

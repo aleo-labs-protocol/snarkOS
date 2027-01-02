@@ -769,6 +769,7 @@ mod tests {
             node_type,
             version: 1,
             snarkos_sha: None,
+            accepts_links: false,
             last_height_seen: None,
             first_seen: now,
             last_seen: now,
@@ -814,6 +815,7 @@ mod tests {
             1,
             None,
             ConnectionMode::Router,
+            false,
         );
 
         assert_eq!(pool.number_of_candidate_peers(), 0);
@@ -1115,6 +1117,7 @@ mod tests {
             0,
             None,
             ConnectionMode::Router,
+            false,
         );
         drop(connecting);
         assert!(pool.downgrade_peer_to_candidate(listener_addr));

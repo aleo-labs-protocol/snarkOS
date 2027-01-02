@@ -353,7 +353,8 @@ impl<N: Network> Primary<N> {
         }
     }
 
-    /// Run the primary instance.
+    /// Run the primary instance. If the gateway does not run, the primary is shut down and the
+    /// error of the gateway is returned.
     pub async fn run(
         &self,
         ping: Option<Arc<Ping<N>>>,
@@ -405,8 +406,12 @@ impl<N: Network> Primary<N> {
         self.load_proposal_cache().await?;
         // Next, run the sync module.
         self.sync.run(ping, sync_receiver).await?;
-        // Next, initialize the gateway.
-        self.gateway.run(primary_sender, worker_senders, Some(sync_sender)).await;
+        // Next, initialize the gateway. If it does not run, the workers and the sync module are
+        // stopped before the error is returned.
+        if let Err(error) = self.gateway.run(primary_sender, worker_senders, Some(sync_sender)).await {
+            self.shut_down().await;
+            return Err(error);
+        }
         // Lastly, start the primary handlers.
         self.start_handlers(primary_receiver);
 
@@ -2550,7 +2555,11 @@ mod tests {
 
     use snarkos_node_bft_ledger_service::{CoreLedgerService, MockLedgerService};
     use snarkos_node_bft_storage_service::BFTMemoryService;
-    use snarkos_node_sync::BlockSync;
+    use snarkos_node_sync::{
+        BlockSync,
+        links::{LinkOptions, route::BUDGET_BYTES},
+    };
+    use snarkos_node_transport::Budget;
     use snarkos_utilities::SimpleStoppable;
     use snarkvm::{
         ledger::{
@@ -5484,10 +5493,80 @@ mod tests {
         assert!(!ProposalCache::<CurrentNetwork>::exists(&node_data_dir));
     }
 
+    /// A primary whose gateway does not run is shut down before `run` returns the error. Here the
+    /// links of the gateway do not start: its budget is too small for links that serve the blocks
+    /// route. No task of the primary is left then: with its last handle, the ledger is released.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_a_primary_whose_gateway_does_not_run_is_shut_down() {
+        type CurrentLedger = Ledger<CurrentNetwork, ConsensusMemory<CurrentNetwork>>;
+
+        let rng = &mut TestRng::default();
+        let dir = tempfile::tempdir().unwrap();
+        let genesis = sample_genesis_block(rng);
+        let ledger = Arc::new(CoreLedgerService::new(
+            spawn_blocking!(CurrentLedger::load(genesis, StorageMode::new_test(None))).unwrap(),
+            SimpleStoppable::new(),
+        ));
+        let max_gc_rounds = BatchHeader::<CurrentNetwork>::MAX_GC_ROUNDS as u64;
+        let storage = Storage::new(ledger.clone(), Arc::new(BFTMemoryService::new()), max_gc_rounds).unwrap();
+        let block_sync = Arc::new(BlockSync::new(ledger.clone(), ConnectionMode::Gateway));
+        let primary = Primary::new(
+            Account::new(rng).unwrap(),
+            storage,
+            ledger.clone(),
+            block_sync,
+            Some("127.0.0.1:0".parse().unwrap()),
+            &[],
+            false,
+            NodeDataDir::new(dir.path().to_path_buf()),
+            None,
+            1,
+        )
+        .unwrap();
+        primary.gateway().enable_links(LinkOptions::new(true, false), Budget::default());
+
+        let (primary_sender, primary_receiver) = init_primary_channels();
+        let error = primary.run(None, None, None, primary_sender, primary_receiver).await.unwrap_err();
+        assert!(format!("{error:#}").starts_with("Failed to start the links of the gateway: "), "{error:#}");
+
+        let ledger = {
+            let weak = Arc::downgrade(&ledger);
+            drop((ledger, primary));
+            weak
+        };
+        let released = async {
+            while ledger.strong_count() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let released = tokio::time::timeout(std::time::Duration::from_secs(5), released).await;
+        assert!(released.is_ok(), "the ledger is still referenced after `run` returned the error");
+    }
+
     /// After `BFT::run`, the primary and the sync module must reach the BFT through their callbacks,
     /// and a BFT that is dropped without `shut_down` must release the ledger once its tasks are gone.
     #[test]
     fn test_bft_callbacks_do_not_keep_the_ledger_alive() {
+        check_a_dropped_bft_releases_the_ledger(None);
+    }
+
+    /// The same with the links of the gateway enabled: the links hold the gateway, which holds the
+    /// ledger, so the gateway must not hold its links.
+    #[test]
+    fn test_gateway_links_do_not_keep_the_ledger_alive() {
+        check_a_dropped_bft_releases_the_ledger(Some(LinkOptions::default()));
+    }
+
+    /// The same with links that fetch blocks for block sync, which then holds the links.
+    #[test]
+    fn test_gateway_links_that_fetch_blocks_do_not_keep_the_ledger_alive() {
+        check_a_dropped_bft_releases_the_ledger(Some(LinkOptions::new(false, true)));
+    }
+
+    /// Runs a BFT whose gateway has links with the options `links`, if any, checks that the primary
+    /// reaches the BFT, drops the BFT without `shut_down` and then the runtime, and checks that
+    /// nothing holds the ledger any more.
+    fn check_a_dropped_bft_releases_the_ledger(links: Option<LinkOptions>) {
         type CurrentLedger = Ledger<CurrentNetwork, ConsensusMemory<CurrentNetwork>>;
 
         let rng = &mut TestRng::default();
@@ -5507,7 +5586,7 @@ mod tests {
                 Account::new(rng).unwrap(),
                 storage,
                 ledger.clone(),
-                block_sync,
+                block_sync.clone(),
                 Some("127.0.0.1:0".parse().unwrap()),
                 &[],
                 false,
@@ -5516,6 +5595,13 @@ mod tests {
                 1,
             )
             .unwrap();
+            // As a validator whose build advertises links does, before the BFT runs.
+            if let Some(options) = links {
+                let gateway = bft.primary().gateway();
+                gateway.enable_links(options, Budget::new(BUDGET_BYTES));
+                gateway.fetch_blocks_for(&block_sync);
+            }
+            drop(block_sync);
 
             // Run a clone and keep the original, as `Consensus` does.
             let (primary_sender, primary_receiver) = init_primary_channels();
@@ -5528,6 +5614,8 @@ mod tests {
             let round = primary.current_round();
             primary.try_increment_to_the_next_round(round + 1).await.unwrap();
             assert_eq!(primary.current_round(), round, "the primary advanced the round without the BFT");
+            // The gateway has its links, and the callbacks of the gateway reach them.
+            assert_eq!(primary.gateway().links().map(|links| links.options()), links);
 
             Arc::downgrade(&ledger)
         });

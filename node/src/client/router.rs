@@ -29,6 +29,7 @@ use snarkos_node_router::{
         UnconfirmedTransaction,
     },
 };
+use snarkos_node_sync::InsertBlockResponseError;
 use snarkos_node_tcp::{ConnectError, Connection, ConnectionSide, Tcp, connections::DisconnectOrigin};
 use snarkvm::{
     console::network::{ConsensusVersion, Network},
@@ -79,6 +80,9 @@ impl<N: Network, C: ConsensusStorage<N>> OnConnect for Client<N, C> {
                 self.ping.on_peer_connected(listener_addr);
             }
         }
+        if let Some(links) = &self.links {
+            links.on_connect(peer_addr).await;
+        }
     }
 }
 
@@ -90,6 +94,9 @@ impl<N: Network, C: ConsensusStorage<N>> Disconnect for Client<N, C> {
 
         if let Some(peer_ip) = self.router.resolve_to_listener(peer_addr) {
             let was_fully_connected = self.router.downgrade_peer_to_candidate(peer_ip);
+            if let Some(links) = &self.links {
+                links.on_disconnect(peer_ip);
+            }
 
             // Only remove the peer from sync if the handshake was successful.
             // This handles the cases where a client unsuccessfully tries to connect to another client using the router.
@@ -135,6 +142,59 @@ impl<N: Network, C: ConsensusStorage<N>> Reading for Client<N, C> {
 }
 
 impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
+    /// Handles the error of block sync for a block that `peer_ip` served, in a `BlockResponse` or
+    /// over a link. Returns whether the peer still follows the protocol.
+    fn block_response_refused(router: &Router<N>, peer_ip: SocketAddr, err: InsertBlockResponseError<N>) -> bool {
+        match err {
+            err if err.is_benign() => {
+                let err: anyhow::Error = err.into();
+                debug!("{}", flatten_error(err.context(format!("Ignoring block response from peer '{peer_ip}'"))));
+                true
+            }
+            err if err.is_consensus_version_ahead() => {
+                let err: anyhow::Error = err.into();
+                let err = err.context(format!("Peer sent a block response with a newer consensus version '{peer_ip}'"));
+                warn!("{}", flatten_error(&err));
+                true
+            }
+            err if err.is_consensus_version_behind() => {
+                // If the error indicates the peer missed an upgrade and forked, ban it.
+                let err: anyhow::Error = err.into();
+                let err = err.context(format!("Peer sent an invalid block response '{peer_ip}'"));
+
+                let msg = flatten_error(&err);
+                error!("{msg}");
+                router.ip_ban_peer(peer_ip, Some(&err.to_string()));
+
+                false
+            }
+            err => {
+                let err: anyhow::Error = err.into();
+                let err = err.context(format!("Failed to insert block response from '{peer_ip}'"));
+                warn!("{}", flatten_error(err));
+
+                // TODO(kaimast): This needs more testing to ensure disconnect is the correct action.
+                true
+            }
+        }
+    }
+
+    /// Handles the error of block sync for a block that `peer_ip` served over a link: as for one of
+    /// a `BlockResponse`, and the node disconnects from a peer that no longer follows the protocol.
+    pub(super) fn link_block_refused(router: &Router<N>, peer_ip: SocketAddr, err: InsertBlockResponseError<N>) {
+        if !Self::block_response_refused(router, peer_ip, err) {
+            Self::disconnect_for_protocol_violation(router, peer_ip);
+        }
+    }
+
+    /// Tells `peer_ip` that it violated the protocol, and disconnects from it.
+    fn disconnect_for_protocol_violation(router: &Router<N>, peer_ip: SocketAddr) {
+        warn!("Disconnecting from '{peer_ip}' for protocol violation");
+        router.send(peer_ip, Message::Disconnect(DisconnectReason::ProtocolViolation.into()));
+        // Disconnect from this peer.
+        router.disconnect(peer_ip);
+    }
+
     async fn process_message_inner(
         &self,
         peer_addr: SocketAddr,
@@ -146,10 +206,7 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
 
             //TODO(kaimast): set disconnect reason based on error
             if let Some(peer_ip) = self.router().resolve_to_listener(peer_addr) {
-                warn!("Disconnecting from '{peer_ip}' for protocol violation");
-                self.router().send(peer_ip, Message::Disconnect(DisconnectReason::ProtocolViolation.into()));
-                // Disconnect from this peer.
-                self.router().disconnect(peer_ip);
+                Self::disconnect_for_protocol_violation(self.router(), peer_ip);
             }
         }
     }
@@ -158,7 +215,17 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
 #[async_trait]
 impl<N: Network, C: ConsensusStorage<N>> Routing<N> for Client<N, C> {}
 
-impl<N: Network, C: ConsensusStorage<N>> Heartbeat<N> for Client<N, C> {}
+impl<N: Network, C: ConsensusStorage<N>> Heartbeat<N> for Client<N, C> {
+    fn is_syncing_with(&self, peer_ip: SocketAddr, is_block_synced: bool) -> bool {
+        self.links.as_ref().is_some_and(|links| links.is_syncing_with(peer_ip, is_block_synced))
+    }
+
+    /// A node with links does not disconnect from a peer to make room for `NEW_PEER_GRACE` after
+    /// it connected.
+    fn is_newly_connected(&self, connected_at: Instant) -> bool {
+        self.links.is_some() && is_within_new_peer_grace(connected_at, Instant::now())
+    }
+}
 
 impl<N: Network, C: ConsensusStorage<N>> Outbound<N> for Client<N, C> {
     /// Returns a reference to the router.
@@ -210,36 +277,7 @@ impl<N: Network, C: ConsensusStorage<N>> Inbound<N> for Client<N, C> {
         // We do not need to explicitly sync here because insert_block_response, will wake up the sync task.
         match self.sync.insert_block_responses(peer_ip, blocks, latest_consensus_version) {
             Ok(_) => true,
-            Err(err) if err.is_benign() => {
-                let err: anyhow::Error = err.into();
-                debug!("{}", flatten_error(err.context(format!("Ignoring block response from peer '{peer_ip}'"))));
-                true
-            }
-            Err(err) if err.is_consensus_version_ahead() => {
-                let err: anyhow::Error = err.into();
-                let err = err.context(format!("Peer sent a block response with a newer consensus version '{peer_ip}'"));
-                warn!("{}", flatten_error(&err));
-                true
-            }
-            Err(err) if err.is_consensus_version_behind() => {
-                // If the error indicates the peer missed an upgrade and forked, ban it.
-                let err: anyhow::Error = err.into();
-                let err = err.context(format!("Peer sent an invalid block response '{peer_ip}'"));
-
-                let msg = flatten_error(&err);
-                error!("{msg}");
-                self.router().ip_ban_peer(peer_ip, Some(&err.to_string()));
-
-                false
-            }
-            Err(err) => {
-                let err: anyhow::Error = err.into();
-                let err = err.context(format!("Failed to insert block response from '{peer_ip}'"));
-                warn!("{}", flatten_error(err));
-
-                // TODO(kaimast): This needs more testing to ensure disconnect is the correct action.
-                true
-            }
+            Err(err) => Self::block_response_refused(self.router(), peer_ip, err),
         }
     }
 
@@ -405,6 +443,8 @@ pub(super) mod tests {
             NodeDataDir::new_test(None),
             false,
             None,
+            Message::<CurrentNetwork>::latest_message_version(),
+            LinkOptions::default(),
             SignalHandler::new(None),
         )
         .await

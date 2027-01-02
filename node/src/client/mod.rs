@@ -34,11 +34,17 @@ use snarkos_node_router::{
     Routing,
     messages::{Message, UnconfirmedSolution, UnconfirmedTransaction},
 };
-use snarkos_node_sync::{AdvanceBlockSyncError, BlockSync, Ping};
+use snarkos_node_sync::{
+    AdvanceBlockSyncError,
+    BlockSync,
+    Ping,
+    links::{FetchHooks, LinkOptions, ListenerLinks, advertises_links, is_within_new_peer_grace, route::BUDGET_BYTES},
+};
 use snarkos_node_tcp::{
     P2P,
     protocols::{Disconnect, Handshake, OnConnect, Reading},
 };
+use snarkos_node_transport::Budget;
 use snarkos_utilities::{NodeDataDir, SignalHandler, Stoppable, locks::parking_lot::Mutex};
 
 use snarkvm::{
@@ -145,6 +151,21 @@ pub struct Client<N: Network, C: ConsensusStorage<N>> {
     signal_handler: Arc<SignalHandler>,
     /// The deployment freeze policy, read at most once per block.
     admission_policy: Arc<AdmissionPolicyCache<N>>,
+    /// The links of the router, if the build advertises links.
+    links: Option<ListenerLinks<N, Router<N>>>,
+}
+
+/// The hooks that count, as metrics, the block requests answered over links and the blocks they
+/// brought.
+fn link_fetch_hooks() -> FetchHooks {
+    #[cfg(feature = "metrics")]
+    return FetchHooks {
+        request: Box::new(|| snarkos_node_metrics::increment_counter(snarkos_node_metrics::link::BLOCK_REQUESTS)),
+        block: Box::new(|| snarkos_node_metrics::increment_counter(snarkos_node_metrics::link::BLOCKS)),
+        ..FetchHooks::default()
+    };
+    #[cfg(not(feature = "metrics"))]
+    FetchHooks::default()
 }
 
 impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
@@ -168,6 +189,8 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
         node_data_dir: NodeDataDir,
         trusted_peers_only: bool,
         dev: Option<u16>,
+        message_version: u32,
+        link_options: LinkOptions,
         signal_handler: Arc<SignalHandler>,
     ) -> Result<Self> {
         // Initialize the ledger.
@@ -224,13 +247,14 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
         let router = Router::new(
             node_ip,
             NodeType::Client,
-            account,
+            account.clone(),
             ledger_service.clone(),
             trusted_peers,
             Self::MAXIMUM_NUMBER_OF_PEERS as u16,
             trusted_peers_only,
             node_data_dir.clone(),
             dev.is_some(),
+            message_version,
         )
         .await?;
 
@@ -246,6 +270,8 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
         // Initialize the node.
         let mut node = Self {
             ledger: ledger.clone(),
+            links: advertises_links::<N>(router.message_version())
+                .then(|| ListenerLinks::new(link_options, router.clone())),
             router,
             rest: None,
             sync: sync.clone(),
@@ -303,6 +329,22 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
 
         // Initialize the routing.
         node.initialize_routing().await;
+        // Start the links of the router, whose listener has its port now.
+        if let Some(links) = &node.links {
+            let max_peers = node.router.tcp().config().max_connections.into();
+            let router = node.router.clone();
+            let refused = move |peer_ip, error| Self::link_block_refused(&router, peer_ip, error);
+            let started = links.start_serving(account, ledger_service, Budget::new(BUDGET_BYTES), max_peers);
+            #[cfg(feature = "metrics")]
+            {
+                links.on_report(Box::new(crate::record_link_serving));
+                links.on_block_read(Box::new(crate::record_link_block_read));
+            }
+            if let Err(error) = started.and_then(|()| links.fetch_blocks(&node.sync, refused, link_fetch_hooks())) {
+                node.shut_down().await;
+                return Err(error);
+            }
+        }
         // Initialize the sync module.
         node.initialize_sync();
         node.spawn(crate::monitor_stuck_sync(node.sync.clone(), node.signal_handler.clone(), cdn_fallback));
@@ -332,6 +374,11 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
     pub fn router(&self) -> &Router<N> {
         &self.router
     }
+
+    /// Returns the links of the router, if the build advertises links.
+    pub fn links(&self) -> Option<&ListenerLinks<N, Router<N>>> {
+        self.links.as_ref()
+    }
 }
 
 /// Sync-specific code.
@@ -347,7 +394,7 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
         self.spawn(async move {
             let mut next_request_slot = None;
             while !self_.signal_handler.is_stopped() {
-                // Wait for peer updates, a peer's block request limit to allow a request, or timeout.
+                // Wait for peer updates, the time when a peer that gets no block request now gets one, or timeout.
                 let deadline = Instant::now() + Self::MAX_SYNC_INTERVAL;
                 let deadline = next_request_slot.map_or(deadline, |slot: Instant| slot.min(deadline));
                 let _ = tokio::time::timeout_at(deadline.into(), self_.sync.wait_for_peer_update()).await;
@@ -760,6 +807,10 @@ impl<N: Network, C: ConsensusStorage<N>> NodeInterface<N> for Client<N, C> {
         // Abort the tasks.
         trace!("Shutting down the client...");
         self.handles.lock().iter().for_each(|handle| handle.abort());
+
+        if let Some(links) = &self.links {
+            links.shutdown().await;
+        }
 
         // Shut down the router. The abort of a sync task does not end the check or the advance of a block that
         // waits for the record commitments tree, but the stop of the build does.
