@@ -15,8 +15,6 @@
 
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
-// The layers that follow use these items.
-#![allow(dead_code, unused_imports)]
 
 //! Authenticated connections between snarkOS nodes.
 
@@ -35,6 +33,9 @@ pub use identity::{Admission, Identity};
 
 mod items;
 pub use items::ITEM_LENGTH_BYTES;
+
+mod link;
+pub use link::{Gauges, LinkConfig, LinkEnd, LinkEvent, Links, Observer, SetupFailure, TurnedAway};
 
 mod request;
 pub use request::Response;
@@ -64,6 +65,8 @@ pub use serve::{
 mod setup;
 pub use setup::SetupError;
 pub(crate) use setup::{Established, Setup};
+
+mod sockets;
 
 mod tls;
 pub(crate) use tls::TlsConfigs;

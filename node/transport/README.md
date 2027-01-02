@@ -30,5 +30,14 @@ places of the requests in service, and the counts of what was served and refused
 (`budget.rs`) bounds the bytes of the items that the node's connections hold in assembly, and of the
 item that each reply returned last. `rt.rs` runs hyper on the crate's tokio.
 
-Tests share their files with the code. Those in `request.rs` cover the whole path of a request and its
-reply, the serving end included. `test_helpers.rs` holds what they share.
+**Links** (`link.rs`). A link is two connections between two nodes, both dialed by one of them: the
+dialer sends its requests on the first, the acceptor on the second. `Links` holds the links of one
+listener: it dials and redials (`open`), takes inbound connections (`accept`), sends requests
+(`request`), and tells an `Observer` when a link comes up and when it ends. `LinkConfig` holds their
+settings. `sockets.rs` makes the outbound TCP streams and sets the options of a link's sockets.
+
+Start reading at `Links` and `LinkConfig`, then `Route` and `Handler`, then `Identity` and `Admission`.
+
+Tests share their files with the code, but for those of links in `link/tests.rs`. Those in `request.rs`
+cover the whole path of a request and its reply, the serving end included. `test_helpers.rs` holds what
+they share.
